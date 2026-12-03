@@ -1,6 +1,9 @@
 #!/bin/bash
 # app/build_app.sh [out dir]: build DAISY.app, the converter, with the conversion tools inside it
 set -e; H="$(cd "$(dirname "$0")/.." && pwd)"; O="${1:-$H/build}/DAISY.app"; rm -rf "$O"
+. "$H/versions.env"; have_clang=$(clang --version | head -1 | sed 's/.*version //;s/ .*//'); have_py=$(python3 --version 2>&1 | cut -d' ' -f2)
+echo "versions: clang $have_clang (pinned $CLANG), python $have_py (pinned $PYTHON), bundled python $PYTHON_BUNDLED"
+[ "$have_clang" = "$CLANG" ] && [ "$have_py" = "$PYTHON" ] || echo "versions: WARNING this machine differs from versions.env"
 C="$O/Contents"; mkdir -p "$C/MacOS" "$C/Resources/kit/tests/d3d11"
 clang -arch x86_64 -arch arm64 -O2 -fobjc-arc -mmacosx-version-min=12.0 -ffile-prefix-map="$H"=. -framework Cocoa -framework WebKit "$H/app/main.m" -o "$C/MacOS/DAISY"
 cp "$H/app/convert.sh" "$H/app/ui.html" "$H/assets/daisy.icns" "$C/Resources/"
