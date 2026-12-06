@@ -9,7 +9,8 @@
 typedef WINAPI64 int64_t (*wndproc)(void *, uint32_t, uint64_t, int64_t);
 typedef struct { void *h; uint32_t m, pad; uint64_t w; int64_t l; uint32_t t; int32_t x, y; } msg64;
 typedef struct { int min, max, page, pos, track, drag; } sbar; struct gobj; struct gdc;
-typedef struct w64win { uint32_t magic; NSWindow *win; wndproc proc; int lcw, lch, lcset;   /* lc*: the client size the last WM_SIZE said */ uint32_t style, ex, cs; char cls[64]; int shown; uint32_t tid; int msgonly; struct w64win *parent, *owner, *kid, *next, *lastf; int rx, ry, rw, rh; uint16_t *t16; uint64_t id; void *inst; uint8_t *xb; int nx, klass, ansi; int64_t ud; struct gobj *br; struct gobj *font; struct gdc *ownDC; int dirty, erase, ncdirty, whole, dying, clear, trk, extra, cblis; int32_t dr[4]; sbar sb[2]; int sbon[2]; void *ctl; struct hm *menu; void *subs, *subold; } w64win;
+typedef struct w64win { uint32_t magic; NSWindow *win; wndproc proc; int lcw, lch, lcset;   /* lc*: the client size the last WM_SIZE said */ uint32_t style, ex, cs; char cls[64]; int shown; uint32_t tid; int msgonly; struct w64win *parent, *owner, *kid, *next, *lastf; int rx, ry, rw, rh; uint16_t *t16; uint64_t id; void *inst; uint8_t *xb; int nx, klass, ansi; int64_t ud; struct gobj *br; struct gobj *font; struct gdc *ownDC; int dirty, erase, ncdirty, whole, dying, clear, trk, extra, cblis; int32_t dr[4]; sbar sb[2]; int sbon[2]; void *ctl; struct hm *menu; void *subs, *subold;
+    int lazy, lx, ly, lw, lh; uint32_t lstyle; } w64win;   /* lazy: a hidden top-level window made off the main thread has no NSWindow until shown (win.h mkns) */
 #define NWIN 8192
 #include <wctype.h>
 #include <ctype.h>

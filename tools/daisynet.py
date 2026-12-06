@@ -150,6 +150,49 @@ def cppcli(x):
     except (ValueError, struct.error, IndexError, KeyError): return False
 
 
+def com_stubs(asms, work):
+    """Windows framework calls this compiler cannot make: a P/Invoke that passes or returns a COM interface or an
+    object needs the built-in COM marshalling Windows' .NET has and NativeAOT does not, and its call throws
+    MarshalDirectiveException. WinForms makes one on every window it destroys (UiaReturnRawElementProvider, to let UI
+    Automation go), so the exception ended WM_DESTROY before HandleDestroyed and Application.Run never returned. Each
+    such method's body becomes 'return 0' (null, false, S_OK) through an ILLink substitution file. Only the
+    framework's own: a program's own COM call still fails by name."""
+    ms, iface = [], set()
+    for x in asms:
+        try: m = clrmeta.Meta(x); ms.append((x, m)); iface |= m.interfaces()
+        except (ValueError, struct.error, IndexError, KeyError): pass
+    out, n, big = ['<linker>'], 0, []
+    badrows = {x: [(t, nm, mi) for t, nm, cl, mi in m.pinvoke_types() if any(c == 'object' or c in iface for c in cl)] for x, m in ms}
+    names = {(t, nm) for v in badrows.values() for t, nm, _ in v}
+    for x, m in ms:
+        rows = [mi for _, _, mi in badrows[x]]
+        if not rows and not names: continue
+        # an extern method has no body to replace: its callers are stubbed, when small (a helper such as
+        # Control.ReleaseUiaProvider); a large caller (a WndProc) is left alone and named
+        bad = {}
+        for t, nm, size, sig in m.callers(rows, names):
+            # ilc stubs a body only when 0 is a value of its return type: void, a number, a bool, a pointer
+            if size <= 160 and sig and sig.split(' ', 1)[0] in STUBBABLE: bad.setdefault(t, set()).add(sig)
+            else: big.append(f'{t}.{nm} ({size} bytes{"" if sig else ", signature not written"})')
+        if not bad: continue
+        out.append(f'  <assembly fullname="{os.path.splitext(os.path.basename(x))[0]}">')
+        for t in sorted(bad):
+            out.append(f'    <type fullname="{xmlq(t)}">' + ''.join(f'<method signature="{xmlq(sg)}" body="stub" />' for sg in sorted(bad[t])) + '</type>'); n += len(bad[t])
+        out.append('  </assembly>')
+    if not n: return None
+    f = f'{work}/comstubs.xml'; open(f, 'w').write('\n'.join(out + ['</linker>']) + '\n')
+    print(f'daisynet: {n} framework methods that call through built-in COM answer 0 ({f})')
+    if big: print('daisynet: large methods that call through built-in COM, left as they are: ' + ', '.join(big[:20]))
+    return f
+
+
+STUBBABLE = {'System.Void', 'System.Boolean', 'System.Char', 'System.SByte', 'System.Byte', 'System.Int16', 'System.UInt16',
+             'System.Int32', 'System.UInt32', 'System.Int64', 'System.UInt64', 'System.Single', 'System.Double', 'System.IntPtr', 'System.UIntPtr'}
+
+
+def xmlq(v): return v.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
+
+
 def pkg(kit, name):
     p = f'{kit}/{name}/{VER}'
     if not os.path.isdir(p): sys.exit(f'daisynet: the kit has no {name} {VER} ({p})')
@@ -195,6 +238,7 @@ def build(a, arch, out):
         print('daisynet: mixed-mode (C++/CLI) assemblies, left out: ' + ', '.join(os.path.basename(x) for x in mixed))
     work = os.path.abspath(a.work or out + '.work'); os.makedirs(work, exist_ok=True)
     name = os.path.splitext(os.path.basename(exe))[0]
+    subs = com_stubs([wnames[n] for n in sorted(seen)], work)
     # the native functions the program and the Windows framework parts it uses import, read from their metadata
     used = set(mine) | {x for x in refs.values() if x.startswith(tuple(winfw[:1]))}
     imports = []
@@ -212,6 +256,7 @@ def build(a, arch, out):
     rsp += [f'--initassembly:{x}' for x in ('System.Private.CoreLib', 'System.Private.StackTraceMetadata',
                                              'System.Private.TypeLoader', 'System.Private.Reflection.Execution')]
     rsp += [f'--directpinvoke:{x}' for x in NATIVE] + [f'--directpinvokelist:{work}/direct.{arch}.txt', '--splitinit']
+    if subs: rsp.append(f'--substitution:{subs}')
     rsp += [f'--feature:{x}' for x in FEATURES] + [f'--runtimeknob:{x}' for x in FEATURES]
     rsp += [f'--runtimeknob:RUNTIME_IDENTIFIER={RID[arch]}', '--stacktracedata', '--scanreflection', '--resilient',
             '--singlewarn', '--generateunmanagedentrypoints:System.Private.CoreLib']
@@ -227,7 +272,8 @@ def build(a, arch, out):
     rt = [f'{sdk}/libbootstrapperdll.o', f'{sdk}/libRuntime.WorkstationGC.a', f'{sdk}/libeventpipe-disabled.a',
           f'{sdk}/libstdc++compat.a'] + [f'{fwn}/{x}.a' for x in NATIVE]
     rt = [private_copy(x, set(alias), work, arch) for x in rt]
-    link = ['/usr/bin/clang', '-arch', arch, '-ld_classic', f'{work}/{name}.{arch}.o', '-o', out,
+    # -no_deduplicate: identical functions keep their own names, so a crash report or a sample names the method
+    link = ['/usr/bin/clang', '-arch', arch, '-ld_classic', '-Wl,-no_deduplicate', f'{work}/{name}.{arch}.o', '-o', out,
             '-exported_symbols_list', f'{work}/{name}.exports'] + rt + wobjs
     for f in ('GSS', 'Cocoa', 'Metal', 'QuartzCore', 'IOSurface', 'OpenGL', 'AudioToolbox', 'GameController'): link += ['-framework', f]
     link += ["-Wl,-rpath,@executable_path", '-ldl', '-lobjc', '-lswiftCore', '-lswiftFoundation', '-lz', '-licucore',

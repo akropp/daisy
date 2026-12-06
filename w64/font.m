@@ -9,6 +9,7 @@
 #define G(n, r, ...) W64(gdi32, n, r, __VA_ARGS__)
 static NSString *u16s(const uint16_t *s, int n) { if (n < 0) { n = 0; while (s[n]) n++; } return [NSString stringWithCharacters:s length:n]; }
 static NSString *face(NSString *f) { static NSDictionary *m; if (!m) m = [@{@"ms shell dlg": @"Arial", @"ms shell dlg 2": @"Arial", @"ms sans serif": @"Arial", @"segoe ui": @"Arial", @"tahoma": @"Tahoma", @"system": @"Arial", @"consolas": @"Menlo", @"courier": @"Courier New", @"lucida console": @"Menlo", @"calibri": @"Arial", @"cambria": @"Times New Roman", @"ms serif": @"Times New Roman", @"": @"Arial"} retain]; NSString *r = m[f.lowercaseString]; return r ? r : f; }
+NSString *w64_face(NSString *f) { return face(f); }   /* gdip.m */
 static gobj *mkfont(int height, int weight, int italic, const uint16_t *fc) { @autoreleasepool { gobj *o = calloc(1, sizeof *o); o->kind = 4; int n = 0; while (fc && n < 31 && fc[n]) n++; NSString *req = fc ? u16s(fc, n) : @""; memcpy(o->face, fc ? fc : (const uint16_t *)"", n * 2); o->weight = weight ? weight : 400; o->italic = italic; o->height = height; NSString *fam = face(req);
     NSFontManager *fm = [NSFontManager sharedFontManager]; NSFont *f = [fm fontWithFamily:fam traits:(italic ? NSItalicFontMask : 0) | (o->weight >= 600 ? NSBoldFontMask : 0) weight:o->weight >= 600 ? 9 : 5 size:100]; if (!f) f = [fm fontWithFamily:fam traits:0 weight:5 size:100]; if (!f) f = [NSFont fontWithName:fam size:100]; if (!f) f = [fm fontWithFamily:@"Arial" traits:o->weight >= 600 ? NSBoldFontMask : 0 weight:5 size:100]; if (!f) f = [NSFont systemFontOfSize:100];
     CTFontRef c = (CTFontRef)f; double a = CTFontGetAscent(c) / 100, d = CTFontGetDescent(c) / 100; double em = height < 0 ? -height : height > 0 ? height / (a + d) : 12; CTFontRef r = CTFontCreateCopyWithAttributes(c, em, NULL, NULL); o->ct = (void *)r; o->em = em; o->asc = ceil(a * em); o->desc = ceil(d * em); o->lead = CTFontGetLeading(r); return o; } }
@@ -101,6 +102,7 @@ G(EnumFontFamiliesW, int, gdc *d, const uint16_t *fam, WINAPI64 int (*cb)(const 
     return w_gdi32_EnumFontFamiliesExW(d, (const uint8_t *)lf, cb, lp, 0);
 }
 #endif
+#ifdef DAISY_W32   /* 64-bit and .NET programs: gdip.m */
 /* ---- GDI+ flat API, the part SumatraPDF draws its frame with: solid fills, lines and string formats over GDI */
 typedef struct { gdc *dc; int own; void *img; } gpg;   /* own: a DC made for an image (img), freed with the Graphics */
 typedef struct { uint32_t argb; float w; } gpb;
@@ -332,3 +334,4 @@ W64(gdiplus, GdipSetStringFormatTrimming, int, gpsf *f, int v) { if (f) f->trim 
 typedef struct { gobj *f; } gpf;
 W64(gdiplus, GdipCreateFontFromDC, int, gdc *d, gpf **o) { if (!o) return 2; gpf *f = calloc(1, sizeof *f); f->f = d ? w_gdi32_GetCurrentObject(d, 6) : 0; *o = f; return 0; }
 W64(gdiplus, GdipDeleteFont, int, gpf *f) { free(f); return 0; }
+#endif   /* DAISY_W32: the 32-bit GDI+ */

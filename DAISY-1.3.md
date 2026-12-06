@@ -57,3 +57,20 @@ Each step: corpus of real Windows-only programs, one test round, results in this
   RESULT: wf.exe (net48 WinForms: Form, Label, TextBox, Button, OnPaint) -> 60 MB x86_64 Mach-O; runs, WinForms
   constructs its controls, then stops: GdiplusStartup = 18 (64-bit DAISY has no GDI+; font.m's is the 32-bit one).
   NEXT: GDI+ for 64-bit and managed programs on CoreGraphics + CoreText (one file), then arm64 managed build.
+- 12-06 WinForms RUNS END TO END on the PC (x86_64): form shown, OnPaint through the new GDI+, Button click reads the
+  TextBox, Close -> FormClosing/FormClosed -> HandleDestroyed -> Application.Run returns -> exit 0.
+  * w64/gdip.m (new): GDI+ on CoreGraphics + CoreText for 64-bit and .NET programs - Graphics (HDC via per-call layers
+    blended with w64_argb, image graphics on its own pixels), half-pixel offset rule, clip regions as path trees with
+    exact coverage, brushes (solid, hatch, texture, linear tiled/flipped with blends, path gradient as radial), pens
+    (dash, caps, joins, brush pens), paths (arcs by true angle, cardinal splines, widen/flatten/string glyphs),
+    matrices, images (ImageIO decode incl. GIF frames + delays, LockBits all common formats, scan0-backed bitmaps,
+    encoders/decoders, save), image attributes, fonts/families/collections/LOGFONT, text layout (wrap, line limit,
+    ellipsis, alignment, hotkey prefix, measure, character ranges). 493 of the 563 imports WinForms+Drawing make.
+    font.m's GDI+ is 32-bit only now; pro.c's "not initialized" stub is gone.
+  * win.h: a hidden top-level window made off the main thread gets its NSWindow when first shown (mkns): .NET
+    SystemEvents makes one on its own thread while the main thread waits for it = deadlock before.
+  * daisynet: framework methods that call P/Invokes needing built-in COM (UI Automation, drag helper) are stubbed to
+    return 0 through an ILLink substitution file (found by signature + IL call scan in clrmeta.py); WM_DESTROY's
+    UiaReturnRawElementProvider threw MarshalDirectiveException and HandleDestroyed never ran. -no_deduplicate keeps
+    method names in samples.
+  NEXT: arm64 managed build of w64; real Windows-only WinForms apps (corpus); then XNA/FNA, Unity Mono, WPF, strip.

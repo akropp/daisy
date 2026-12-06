@@ -211,17 +211,7 @@ W64(ole32, CoIncrementMTAUsage, uint32_t, void **c) { *c = (void *)1; return 0; 
 NO(ole32, CoDecrementMTAUsage, 0, 0)
 NO(winhttp, WinHttpGetProxyForUrl, 12180, 0)
 
-/* GDI+ is not here (status 18, not initialized). A program that runs GDI+'s background work itself
-   (SuppressBackgroundThread) calls the hook GdiplusStartup hands back whatever the status (SumatraPDF): it gets
-   ones that do nothing rather than a null pointer. */
-W64(gdiplus, GdiplusNotificationHook, int, uint64_t *tok) { if (tok) *tok = 0; return 18; }
-W64(gdiplus, GdiplusNotificationUnhook, int, uint64_t tok) { (void)tok; return 0; }
-W64(gdiplus, GdiplusStartup, int, uint64_t *tok, const uint32_t *in, void **out) {
-    void *w64_native_fn(const char *, const char *);   /* the table's entries, which the program's code can call */
-    if (tok) *tok = 0;
-    if (out && in && in[4]) { out[0] = w64_native_fn("gdiplus.dll", "GdiplusNotificationHook"); out[1] = w64_native_fn("gdiplus.dll", "GdiplusNotificationUnhook"); }
-    return 18;
-}
+/* GDI+ for 64-bit programs: gdip.m */
 /* local security policy (7-Zip asks for the large-pages right): no policy store here, access denied like a normal user */
 W64(advapi32, LsaOpenPolicy, uint32_t, void *sys, void *attr, uint32_t acc, void **h) { if (h) *h = 0; return 0xC0000022; }
 W64(advapi32, LsaClose, uint32_t, void *h) { return 0; }
