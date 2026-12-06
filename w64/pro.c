@@ -25,7 +25,7 @@ static int ncpu(void) { int n = 1; size_t l = 4; sysctlbyname("hw.logicalcpu", &
 static int tn(void) { return t_team ? t_team->n : 1; }
 typedef struct { team *t; int num, argc; void *fn; uint64_t a[32]; } fjob;
 static void call(fjob *j) { team *o = t_team; int on = t_num; uint32_t od = t_dyn, os = t_single; t_team = j->t; t_num = j->num; t_dyn = t_single = 0; uint64_t *a = j->a;
-#ifdef __aarch64__
+#if W64_LIFTED
     a64_call64((uint64_t)(uintptr_t)j->fn, 32, a);   /* all 32: past the eighth they are stack arguments, which a slot does not carry */
 #else
     ((WINAPI64 void (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))j->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23], a[24], a[25], a[26], a[27], a[28], a[29], a[30], a[31]);

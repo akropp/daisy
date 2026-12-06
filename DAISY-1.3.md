@@ -74,3 +74,7 @@ Each step: corpus of real Windows-only programs, one test round, results in this
     UiaReturnRawElementProvider threw MarshalDirectiveException and HandleDestroyed never ran. -no_deduplicate keeps
     method names in samples.
   NEXT: arm64 managed build of w64; real Windows-only WinForms apps (corpus); then XNA/FNA, Unity Mono, WPF, strip.
+- 12-06 arm64 managed: the same wf.exe -> native arm64 Mach-O (cross-built on the Intel PC), runs END TO END on the M4
+  mini (exit 0, no Rosetta, no JIT). w64.h W64_LIFTED (= arm64 and not managed) marks code for lifted programs only;
+  crt.c keeps a per-thread SSE status on managed arm64; gap.c gets an arm64 host fiber switch (x19-x30, d8-d15, sp);
+  managed.c names the SEH entry points a .NET program never reaches (abort with a message if it does).

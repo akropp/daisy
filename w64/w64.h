@@ -12,6 +12,13 @@ static inline CGSize w64_screen(void) { return CGDisplayBounds(CGMainDisplayID()
 #ifdef DAISY_W32
 #include "w32.h"
 #else
+/* W64_LIFTED: the program's own code runs as lifted arm64 (a cpu_t holds its registers). Not for a .NET program,
+   whose code is compiled for the Mac directly. */
+#if defined(__aarch64__) && !defined(DAISY_MANAGED)
+#define W64_LIFTED 1
+#else
+#define W64_LIFTED 0
+#endif
 #if defined(DAISY_MANAGED)
 /* a .NET program compiled ahead of time (tools/daisynet.py): its imports call these functions directly with the Mac's
    own convention, so they carry no Windows convention and are global (the link names each one after its Windows
