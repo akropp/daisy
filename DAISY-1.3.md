@@ -1,0 +1,46 @@
+# DAISY 1.3 — every program rewritten into a native Mac app, managed code included
+
+Owner 2026-12-06: ".NET and Mono for 1.3, full coverage, as many apps as we can get" and "I don't want translation,
+that's the entire point: rewrite it for Mac, recompile it for Mac, and strip translation from DAISY entirely."
+Build/install machine for this: the test PC (Tahoe 26.7.1, Intel) ONLY (Owner's pick 12-06). Nothing else gets installs.
+
+## A. Managed code: IL is compiled ahead of time into the app. No JIT, no IL interpreter at run time.
+| family | how it becomes native | open source used |
+|---|---|---|
+| .NET Core / 5-9, single-file bundles | unpack the bundle; NativeAOT (ilc) over every assembly, nothing trimmed (reflection keeps working) | dotnet/runtime (MIT) |
+| .NET Framework 2-4.8 | same NativeAOT pass; mscorlib/System facades map Framework names onto .NET 8 | dotnet/runtime (MIT) |
+| WinForms | real System.Windows.Forms (dotnet/winforms, MIT) compiled in; its user32/gdi32/comctl32 P/Invokes bind to DAISY's own Win32 layer (w64) | dotnet/winforms |
+| XNA 4.0 games | Microsoft.Xna.* swapped for FNA (same API), then NativeAOT | FNA (MS-PL) |
+| MonoGame games | MonoGame's DesktopGL build, then NativeAOT | MonoGame (MS-PL) |
+| Unity Mono games | UnityPlayer.dll rewritten as today; Unity's mono fork built for macOS with full AOT (JIT compiled out) | Unity-Technologies/mono (MIT) |
+| WPF | managed WPF (dotnet/wpf, MIT) compiled in; its native parts (wpfgfx, PresentationNative) rewritten by DAISY like any DLL | dotnet/wpf |
+Wall named up front: System.Reflection.Emit makes code while running. Under NativeAOT, IsDynamicCodeSupported = false and
+most libraries take their non-Emit path. A program that only Emits is refused by name, never run through an interpreter.
+
+## B. Strip translation from DAISY (measured 12-06, grep of the tree)
+1. 64-bit x86_64 output keeps the program's code byte for byte and runs it in place (tools/daisy64.py:9) —
+   Rosetta on Apple silicon. Default becomes universal: arm64 lifted + x86_64; Rosetta is never the route.
+2. app/convert.sh defaults DAISY_ARCH to x86_64 "through Rosetta on Apple silicon" — default follows the Mac's chip.
+3. Shader tools (tools/msc12) run through Rosetta on Apple chips — build them arm64 too.
+4. Direct3D shaders convert the first time the program creates them (045d732) — harvest at build time; runtime
+   conversion only for shaders the program compiles from HLSL source text, and counted.
+5. `--jit` / W64_JIT (Unity Mono writes code at run time) — removed; replaced by A.
+Not translation, stays: a program's own script interpreters (LuaJIT interpreter mode, Qt QML, id Tech 3 VM).
+
+## Order (one piece finished entirely before the next, Owner 12-05)
+1. .NET 8 SDK on the PC (user folder, no sudo). Proof: an IL console exe → NativeAOT → Mac binary, x86_64 + arm64.
+2. intake.py: .NET detection → managed route instead of refusal (Framework / Core / bundle / XNA / Unity Mono / WPF).
+3. WinForms on w64. 4. XNA→FNA, MonoGame. 5. Unity Mono full AOT. 6. WPF. 7. Section B items 1-5.
+Each step: corpus of real Windows-only programs, one test round, results in this file.
+
+## Results
+- 12-06 step 1 DONE: .NET 8.0.428 SDK in the PC's ~/.dotnet (dotnet-install.sh, no sudo). A real .NET Framework 4.8 exe
+  (net48 reference assemblies: generics, LINQ, Dictionary, reflection, exceptions) compiled by NativeAOT into Mach-O
+  x86_64 AND arm64 (cross-compiled on the Intel PC). Both run with the exe removed; IsDynamicCodeSupported = False (no JIT).
+  arm64 run on the laptop M1 natively; x86_64 on the PC. Rig: PC ~/daisy13/p1 (fw = the IL exe, host = AOT project
+  that roots fw and calls its entry point). 2.6 MB binary.
+- 12-06 tools/daisynet.py: DAISY drives ilc DIRECTLY on the program's own exe (no SDK, no MSBuild, no stand-in project):
+  every program assembly rooted whole, framework copies win over a program's old System.*, mixed-mode C++/CLI named and
+  left out, clang link, lipo. fw.exe -> universal Mach-O; runs on the PC (x86_64, de_DE prints 31,5753) and the M1
+  (arm64, 31.5753). Kit = 4 NuGet packages (ilcompiler host + per-target ilcompiler + netcore runtime pack), 8.0.34.
+  NEXT: intake.py managed route; WinForms (P/Invokes to user32/gdi32 -> DAISY's Win32 layer, built with the Mac ABI).
