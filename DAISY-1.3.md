@@ -44,3 +44,16 @@ Each step: corpus of real Windows-only programs, one test round, results in this
   left out, clang link, lipo. fw.exe -> universal Mach-O; runs on the PC (x86_64, de_DE prints 31,5753) and the M1
   (arm64, 31.5753). Kit = 4 NuGet packages (ilcompiler host + per-target ilcompiler + netcore runtime pack), 8.0.34.
   NEXT: intake.py managed route; WinForms (P/Invokes to user32/gdi32 -> DAISY's Win32 layer, built with the Mac ABI).
+- 12-06 WinForms on DAISY's own Windows layer, x86_64 (PC): tools/clrmeta.py reads P/Invokes and references from
+  ECMA-335 metadata in Python (matches a C# reader 1021/1021, all 60 WindowsDesktop assemblies parse). w64 builds with
+  -DDAISY_MANAGED (w64.h: no ms_abi, weak global natives, native va_list; loader.c: lazy TEB per thread, no SEH - the
+  .NET runtime owns faults; w64/managed.c: main -> w64_init -> __managed__Main with a stand-in PE image for
+  GetModuleHandle(NULL)). daisynet links every import the program and its Windows framework parts make to DAISY's
+  function by a one-jump forwarder (--directpinvokelist), renames 9 Win32-named NativeAOT runtime symbols
+  (CloseHandle, SetEvent, ...) in a private same-length copy of libRuntime + ranlib, takes only the Windows framework
+  parts in the program's reference closure (WPF's C++/CLI DirectWriteForwarder otherwise starts on load), and tells
+  C++/CLI from ReadyToRun by CRT imports (both clear ILONLY). Gap for WinForms: user32 182/196, gdi32 72/83,
+  kernel32 34/34, GDI+ 65/563.
+  RESULT: wf.exe (net48 WinForms: Form, Label, TextBox, Button, OnPaint) -> 60 MB x86_64 Mach-O; runs, WinForms
+  constructs its controls, then stops: GdiplusStartup = 18 (64-bit DAISY has no GDI+; font.m's is the 32-bit one).
+  NEXT: GDI+ for 64-bit and managed programs on CoreGraphics + CoreText (one file), then arm64 managed build.

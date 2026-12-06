@@ -12,22 +12,38 @@ static inline CGSize w64_screen(void) { return CGDisplayBounds(CGMainDisplayID()
 #ifdef DAISY_W32
 #include "w32.h"
 #else
-#ifdef __aarch64__
+#if defined(DAISY_MANAGED)
+/* a .NET program compiled ahead of time (tools/daisynet.py): its imports call these functions directly with the Mac's
+   own convention, so they carry no Windows convention and are global (the link names each one after its Windows
+   import). Its callbacks (window procedures, enumerators) are compiled code with the Mac convention too. */
+#define WINAPI64
+/* weak: a function two sources define (a fuller one added later beside an early one) is taken from the first source
+   in link order, the same one the section lookup (find_native) answers with in a game's build */
+#define W64_LINK __attribute__((weak))
+#include <stdarg.h>                              /* the C runtime's variadic functions take the Mac's own va_list */
+#define __builtin_ms_va_list va_list
+#define __builtin_ms_va_start(a, last) va_start(a, last)
+#define __builtin_ms_va_end(a) va_end(a)
+#define __builtin_ms_va_copy(d, s) va_copy(d, s)
+#define __builtin_ms_va_arg(a, T) va_arg(a, T)
+#elif defined(__aarch64__)
 #include "a64.h"                                 /* lifted code: WINAPI64, WCALL and GCALL for arm64 */
+#define W64_LINK static
 #else
 #define WINAPI64 __attribute__((ms_abi))
+#define W64_LINK static
 #endif
 typedef struct { uint64_t base, size, entry, slot; char name[]; } w64_mod;
 typedef struct { const char *dll, *name; void *fn; } w64_native;
-#define W64(dll, nm, ret, ...) static WINAPI64 ret w_##dll##_##nm(__VA_ARGS__); \
+#define W64(dll, nm, ret, ...) W64_LINK WINAPI64 ret w_##dll##_##nm(__VA_ARGS__); \
     __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_##dll##_##nm = {#dll ".dll", #nm, (void *)w_##dll##_##nm}; \
-    static WINAPI64 ret w_##dll##_##nm(__VA_ARGS__)
+    W64_LINK WINAPI64 ret w_##dll##_##nm(__VA_ARGS__)
 #define W64ADDR(dll, nm, sym) __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_##dll##_##nm = {#dll ".dll", #nm, (void *)(sym)};
 #define W64ALIAS(dll, dll2, nm) __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_##dll2##_##nm = {#dll2 ".dll", #nm, (void *)w_##dll##_##nm};
 void w64_seh_init(void); void w64_seh_thread(void); int w64_run(const w64_mod *m, int argc, char **argv);
 #define W64ADDRN(dll, nm, sym, n) W64ADDR(dll, nm, sym)
 /* calls into the program's own code; the 32-bit build (w32.h) and arm64 (a64.h) route these through the runtime */
-#ifndef __aarch64__
+#if !defined(__aarch64__) || defined(DAISY_MANAGED)
 #define WCALL(p, h, m, wp, lp) ((wndproc)(p))((void *)(h), (m), (wp), (lp))
 #define GCALL(type, f, n, ...) (f)(__VA_ARGS__)
 #define A64_FN(p) (p)                            /* the program's code is callable as it is */

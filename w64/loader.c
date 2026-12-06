@@ -47,12 +47,17 @@ int w64_has_luajit(void) {
     return found;
 }
 #define AT(m, rva, T) ((T *)(uintptr_t)((m)->base + (rva)))
+#ifdef DAISY_MANAGED
+/* a .NET program's threads are started by its runtime, not by CreateThread: each gets its thread block on first use */
+uint8_t *w64_teb(void) { void w64_thread_attach(void); uint8_t *t = pthread_getspecific(g_key); if (!t) { w64_thread_attach(); t = pthread_getspecific(g_key); } return t; }
+#else
 uint8_t *w64_teb(void) { return pthread_getspecific(g_key); }
+#endif
 static void w64_thread_notify(uint32_t reason);
 
 static uint8_t w64_peb[0x1000];
 void w64_thread_attach(void) {
-    if (w64_teb()) return;
+    if (pthread_getspecific(g_key)) return;
     uint8_t *t = calloc(1, 0x2000), *sp = pthread_get_stackaddr_np(pthread_self());
     *(uint64_t *)(t + 0x08) = (uint64_t)sp;
     *(uint64_t *)(t + 0x10) = (uint64_t)sp - pthread_get_stacksize_np(pthread_self());
@@ -72,13 +77,18 @@ void w64_thread_attach(void) {
 #ifndef __aarch64__
     int w64_jit(void); if (w64_jit()) { __asm__ volatile("movq %0, %%gs:0x30; movq %1, %%gs:0x58" : : "r"(t), "r"(arr)); }
 #endif
+#ifndef DAISY_MANAGED   /* the .NET runtime owns faults in a managed program: null references become exceptions */
     w64_seh_thread();
+#endif
     w64_thread_notify(2);  /* DLL_THREAD_ATTACH: on the main thread g_nmods == 0 (modules load later), so only real new threads notify */
 }
 void w64_init(void) {
     if (pthread_key_create(&g_key, 0)) abort();
-    w64_thread_attach(); w64_seh_init();
-#ifndef __aarch64__   /* lifted code reaches the TEB through its own gs: base, not the host's */
+    w64_thread_attach();
+#ifndef DAISY_MANAGED
+    w64_seh_init();
+#endif
+#if !defined(__aarch64__) && !defined(DAISY_MANAGED)   /* lifted code reaches the TEB through its own gs: base, not the host's */
     /* the thunks read gs:[key*8]: prove that is where this macOS keeps the slot before any Windows code runs */
     uint64_t v; __asm__("movq %%gs:(%1), %0" : "=r"(v) : "r"((uint64_t)g_key * 8));
     if (v != (uint64_t)w64_teb()) { fprintf(stderr, "w64: thread slot is not at gs:[key*8]\n"); abort(); }
