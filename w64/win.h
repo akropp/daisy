@@ -217,7 +217,7 @@ U(RealChildWindowFromPoint, void *, void *h, uint64_t pt) { return w_user32_Chil
 U(GetClassNameW, int, void *h, uint16_t *o, int n) { w64win *w = W(h); int i = 0; for (; w && w->cls[i] && i < n - 1; i++) o[i] = w->cls[i]; if (n) o[i] = 0; return i; }
 U(GetClassNameA, int, void *h, char *o, int n) { w64win *w = W(h); if (!w) return 0; snprintf(o, n, "%s", w->cls); return (int)strlen(o); }
 /* text */
-static void settext(w64win *w, const uint16_t *t) { free(w->t16); w->t16 = wdup(t); if (!w->parent && w->win) { NSString *q = ns(w->t16); on_main(^{ w->win.title = q; }); } }
+static void settext(w64win *w, const uint16_t *t) { free(w->t16); w->t16 = wdup(t); if (getenv("W64_TRACE_TITLE")) fprintf(stderr, "w64: settext %p parent %p win %p \"%s\"\n", (void *)w, (void *)w->parent, (__bridge void *)w->win, [ns(t) UTF8String]); if (!w->parent && w->win) { NSString *q = ns(w->t16); on_main(^{ w->win.title = q; }); } }
 U(SetWindowTextW, int, void *h, const uint16_t *t) { w64win *w = W(h); if (!w) return 0; static const uint16_t z = 0; if (w->ansi) { char *b = malloc(wl(t) + 1); nrw(t, b, wl(t) + 1); int r = wsend(w, 0xc, 0, (int64_t)b) != 0; free(b); return r; } return (int)wsend(w, 0xc, 0, (int64_t)(t ? t : &z)); }
 U(SetWindowTextA, int, void *h, const char *t) { w64win *w = W(h); if (!w) return 0; if (w->ansi) return (int)wsend(w, 0xc, 0, (int64_t)(t ? t : "")); uint16_t *q = w16(t); int r = (int)wsend(w, 0xc, 0, (int64_t)q); free(q); return r; }
 U(GetWindowTextLengthW, int, void *h) { return W(h) ? (int)wsend(W(h), 0xe, 0, 0) : 0; }

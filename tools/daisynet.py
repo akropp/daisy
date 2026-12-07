@@ -40,6 +40,10 @@ FEATURES = ['System.Diagnostics.Tracing.EventSource.IsSupported=false',
 # C runtime DLLs a program may import: these names are the Mac's own libc functions, so they are never taken over
 CRT = re.compile(r'^(msvcr\w*|msvcrt|ucrtbase|vcruntime\w*|api-ms-win-crt-.*|libc)$')
 WINFW = 'microsoft.windowsdesktop.app.runtime.win-x64'   # WinForms, WPF, System.Drawing: IL, built for Windows
+# Framework parts whose Mac build is a stand-in and whose Windows build asks Windows, which here is DAISY: system colors
+# (the Mac build hard-codes Windows XP's beige for SystemColors.Control; the Windows one calls GetSysColor) and the
+# registry (the Mac build throws PlatformNotSupported; the Windows one calls advapi32's Reg functions)
+WINBUILD = ('System.Drawing.Primitives', 'Microsoft.Win32.Registry')
 
 
 def modkey(m):
@@ -253,6 +257,7 @@ PINS = {
     ('runtime.osx-x64.microsoft.dotnet.ilcompiler', VER): 'aPlKnVitchQ2q0v4S8Euj/8kMjXgNlWxAMhWlsOkYu5uQNDW6DYdXPmeZpryCEfOMwXXltoruxpEXgLyASU4sw==',
     ('microsoft.netcore.app.runtime.osx-arm64', VER): 'sIkwzozTM7sgX0uiDAubEOV2uKhe6Svf37krfofbzOvmcuMmWWO/Sc5exX6oBNV+mmtrQ3N+E08stqPRKLPd6w==',
     ('microsoft.netcore.app.runtime.osx-x64', VER): 'Ix0hP3yVFnNmnKrJ/HvSlQs5bR4QDK79NFrjylSmknXCbKoe39xUJ78Hdg7ya7koJqeRbiBgz5brc+IowQpCAg==',
+    ('microsoft.netcore.app.runtime.win-x64', VER): '2D7qUIN9TJng4jYaOuHj0WersRfDHCH4/iQuzingKe92cCaNRkXorMG6tMWQ0J5LE1EAdYbwJAnclaQ8pZWMbA==',
     (WINFW, '8.0.22'): 'rZlxI5FLK0PBLPIkHsoYKK1YoOpV2kYwnTcrZKyy73bDio+WWuc8fFPEBss9yDjr/Hwpkfg7qB9Og/M5yev+4A==',
 }
 
@@ -260,7 +265,7 @@ PINS = {
 def fetch(kit, arches):
     import base64, hashlib, shutil, tempfile, urllib.request, zipfile   # noqa: PLC0415
     host = {'x86_64': 'osx-x64', 'arm64': 'osx-arm64'}[platform.machine()]
-    want = {f'runtime.{host}.microsoft.dotnet.ilcompiler', WINFW}
+    want = {f'runtime.{host}.microsoft.dotnet.ilcompiler', WINFW, 'microsoft.netcore.app.runtime.win-x64'}
     for x in arches: want |= {f'runtime.{RID[x]}.microsoft.dotnet.ilcompiler', f'microsoft.netcore.app.runtime.{RID[x]}'}
     for (name, ver), sha in sorted(PINS.items()):
         if name not in want or os.path.isdir(f'{kit}/{name}/{ver}'): continue
@@ -302,6 +307,10 @@ def build(a, arch, out):
         for x in glob.glob(d + '/*.dll'):
             if d in winfw and clr(x) and (not ilonly(x) or cppcli(x)): continue   # C++/CLI: see cppcli
             refs[os.path.basename(x).lower()] = x
+    wb = f'{kit}/microsoft.netcore.app.runtime.win-x64/{VER}/runtimes/win-x64/lib/net8.0'
+    for x in WINBUILD:
+        if os.path.exists(f'{wb}/{x}.dll'): refs[x.lower() + '.dll'] = f'{wb}/{x}.dll'
+        else: print(f'daisynet: no Windows build of {x} in the kit; the Mac one stays')
     # the program's assemblies: every IL file beside the exe and below it; one the framework also has (an old
     # System.ValueTuple.dll a Framework app carries) is the framework's, so there is one definition of each type
     exe = os.path.abspath(a.exe); top = os.path.dirname(exe); mine, mixed = [], []
@@ -364,7 +373,7 @@ def build(a, arch, out):
     name = os.path.splitext(os.path.basename(exe))[0]
     subs = com_stubs([wnames[n] for n in sorted(seen)], work)
     # the native functions the program and the Windows framework parts it uses import, read from their metadata
-    used = set(mine) | {x for x in refs.values() if x.startswith(tuple(winfw[:1]))}
+    used = set(mine) | {x for x in refs.values() if x.startswith(tuple(winfw[:1]) + (wb,))}
     imports = []
     for x in used:
         try: imports += clrmeta.Meta(x).imports_full()
