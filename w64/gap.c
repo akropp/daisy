@@ -125,7 +125,8 @@ K(CloseThreadpoolWork, void, tpw *w) { }
 #define ADV(n, e) FAIL(advapi32, n, e)
 ADV(AllocateLocallyUniqueId, 50) ADV(CryptCreateHash, 0x80090008) ADV(CryptHashData, 0x80090008) ADV(CryptGetHashParam, 0x80090008) ADV(CryptDestroyHash, 0x80090008) ADV(CryptDecrypt, 0x80090008) ADV(CryptDestroyKey, 0x80090008) ADV(CryptEnumProvidersW, 259) ADV(CryptExportKey, 0x80090008) ADV(CryptGetProvParam, 0x80090008) ADV(CryptGetUserKey, 0x80090008) ADV(CryptSetHashParam, 0x80090008) ADV(CryptSignHashW, 0x80090008)
 RET(advapi32, DeregisterEventSource, 1) RET(advapi32, ReportEventW, 1) RET(advapi32, InitializeSecurityDescriptor, 1) RET(advapi32, SetSecurityDescriptorDacl, 1) ADV(CreateProcessWithLogonW, 50) ADV(ImpersonateLoggedOnUser, 50) ADV(OpenThreadToken, 1008) RET(advapi32, RevertToSelf, 1) ADV(CopySid, 50) RET(advapi32, SetEntriesInAclW, 50) RET(advapi32, SetNamedSecurityInfoW, 50) ADV(GetSidSubAuthority, 50) ADV(GetSidSubAuthorityCount, 50) ADV(ConvertStringSecurityDescriptorToSecurityDescriptorW, 50)
-W64(advapi32, CheckTokenMembership, int, void *t, void *s, int *m) { *m = 0; return 1; }
+int w64_sid_member(const void *sid);   /* gap2.c: the accounts the program runs as */
+W64(advapi32, CheckTokenMembership, int, void *t, void *s, int *m) { *m = w64_sid_member(s); return 1; }
 #define CRY(n) FAIL(crypt32, n, 0x80092004)
 CRY(CertFindCertificateInStore) CRY(CertGetCertificateContextProperty) CRY(CertNameToStrW) CRY(CryptMsgClose) CRY(CryptMsgGetParam) CRY(CryptQueryObject) CRY(CertDuplicateCertificateContext) RET(crypt32, CertFreeCertificateContext, 1) CRY(CertGetEnhancedKeyUsage) CRY(CertGetIntendedKeyUsage) CRY(CertGetNameStringW) CRY(CertOpenSystemStoreA) CRY(CertAddEncodedCertificateToStore) RET(crypt32, CertFreeCertificateChain, 0) CRY(CertGetCertificateChain) CRY(CertVerifyCertificateChainPolicy)
 RET(wintrust, WinVerifyTrust, 0x800b0100)

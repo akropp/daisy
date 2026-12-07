@@ -111,3 +111,21 @@ Each step: corpus of real Windows-only programs, one test round, results in this
   Still to add the same way: StatusBar, ToolBar, DataGrid (Framework-only controls); Windows builds of Registry and the
   other Windows-only framework parts (the osx ones throw PlatformNotSupported; the win ones call advapi32 -> w64);
   BinaryFormatter feature switch; backslash paths.
+- 12-06 KeePass, SEEN on the PC: database open (Windows paths through the drive mapping: C:\daisy = the program's folder,
+  C:\<path> = the Mac's /<path>), tree, list, selection, and the entry panel with bold labels and word wrap. RichEdit
+  keeps its formatted text in a TextKit store that follows the edit buffer (EM_SETCHARFORMAT, RTF in and out, caret and
+  clicks on the laid-out lines). The panel was blank because RichTextBox's OnHandleCreated threw in its OLE callback
+  (Marshal.GetIUnknownForObject) before applying its text.
+- 12-06 COM for .NET programs, written at build time (net/fix/Com.cs): for every [ComImport] interface an assembly
+  declares or uses, a caller half (IDynamicInterfaceCastable implementation calling the vtable) and a callee half
+  (UnmanagedCallersOnly vtable calling the managed object); `new ComClass()`, Activator.CreateInstance(COM type),
+  Marshal's COM members and P/Invokes taking COM interfaces go through them. Conversions with no rule (VARIANT,
+  SAFEARRAY) throw NotSupportedException by name. netfix re-reads what it writes the way ilc does (net/fix/Verify.cs).
+  w64: TaskbarList (progress on the Dock icon). KeePass's taskbar object now comes from DAISY instead of failing.
+- 12-06 Apple silicon: KeePass built arm64 on the Intel PC runs NATIVELY on the M4 mini: database, selection, rich
+  entry panel (picture from the window's own pixels: W64_TEST_KEYS "#path"). The arm64 link needed one-jump entries
+  for the C functions .NET calls directly (every kept method is reflection-invokable; the table holds offsets to them).
+- 12-06 identity: WindowsIdentity/NTAccount/LSA answer for MAC\Player (Users; Administrators deny-only, not elevated).
+- 12-06 single-file .NET programs: daisynet unpacks the bundle (manifest v1-6, deflated entries).
+- Open: native DLLs a .NET program carries (KeePassLibC64.dll: PE loader + ms_abi bridge on Intel; arm64 needs B's
+  lifting), XNA/FNA, MonoGame, Unity Mono, WPF, Section B.

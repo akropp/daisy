@@ -119,7 +119,7 @@ K(GetComputerNameA, int, char *o, uint32_t *n) { if (*n < 4) { *n = 4; err(111);
 NO(KERNEL32, GetLogicalProcessorInformationEx, 50, 0) NO(KERNEL32, PeekConsoleInputW, 6, 0) NO(KERNEL32, PeekConsoleInputA, 6, 0) NO(KERNEL32, ReadConsoleInputW, 6, 0) NO(KERNEL32, ReadConsoleInputA, 6, 0) NO(KERNEL32, GetConsoleTitleW, 6, 0)  NO(KERNEL32, CancelSynchronousIo, 1168, 0)   NO(KERNEL32, OpenFileMappingA, 2, 0) NO(KERNEL32, GetNamedPipeHandleStateW, 6, 0) NO(KERNEL32, Module32FirstW, 18, 0) NO(KERNEL32, Module32NextW, 18, 0) NO(KERNEL32, FindFirstVolumeW, 18, ~0ull) NO(KERNEL32, Wow64DisableWow64FsRedirection, 1, 0) NO(KERNEL32, Wow64RevertWow64FsRedirection, 1, 0)
 /* registry: empty. Keys cannot be made or found. */
 NO(advapi32, RegCreateKeyW, 0, 5) NO(advapi32, RegDeleteKeyW, 0, 2) NO(advapi32, RegDeleteKeyExW, 0, 2) NO(advapi32, RegDeleteValueW, 0, 2) NO(advapi32, RegEnumKeyA, 0, 259) NO(advapi32, RegEnumKeyExA, 0, 259) NO(advapi32, RegEnumKeyExW, 0, 259) NO(advapi32, RegEnumValueA, 0, 259) NO(advapi32, RegEnumValueW, 0, 259) NO(advapi32, RegFlushKey, 0, 0) NO(advapi32, RegGetValueW, 0, 2) NO(advapi32, RegQueryInfoKeyW, 0, 2) NO(advapi32, RegNotifyChangeKeyValue, 0, 2) NO(advapi32, RegConnectRegistryW, 0, 53)
-NO(advapi32, EventRegister, 0, 0) NO(advapi32, EventUnregister, 0, 0) NO(advapi32, EventWriteTransfer, 0, 0) NO(advapi32, EventSetInformation, 0, 0) NO(advapi32, RegisterEventSourceW, 5, 0) NO(advapi32, RegisterEventSourceA, 5, 0) NO(advapi32, GetTokenInformation, 5, 0) NO(advapi32, AllocateAndInitializeSid, 5, 0) NO(advapi32, LookupAccountSidW, 1332, 0)
+NO(advapi32, EventRegister, 0, 0) NO(advapi32, EventUnregister, 0, 0) NO(advapi32, EventWriteTransfer, 0, 0) NO(advapi32, EventSetInformation, 0, 0) NO(advapi32, RegisterEventSourceW, 5, 0) NO(advapi32, RegisterEventSourceA, 5, 0) 
 W64(advapi32, CryptAcquireContextW, int, void **h, void *a, void *b, uint32_t t, uint32_t f) { *h = (void *)1; return 1; }
 NO(avicap32, capGetDriverDescriptionA, 0, 0) NO(shlwapi, SHLoadIndirectString, 0, 0x80004005) NO(dwrite, DWriteCreateFactory, 0, 0x80004005) NO(d2d1, D2D1CreateFactory, 0, 0x80004005)
 NO(crypt32, CertOpenSystemStoreW, 2, 0) NO(crypt32, CertOpenStore, 2, 0) NO(crypt32, CertEnumCertificatesInStore, 2, 0) NO(crypt32, CertCloseStore, 0, 1)
@@ -187,7 +187,7 @@ NO(dwmapi, DwmDefWindowProc, 0, 0) NO(dwmapi, DwmEnableBlurBehindWindow, 0, 0x80
 /* composition reads as off, as on the 32-bit layer: a program that sees it on removes the Windows caption and draws
    its own title bar in the client area (WinMerge 64 drew a second title row under the Mac one) */
 W64(dwmapi, DwmIsCompositionEnabled, uint32_t, int *o) { if (o) *o = 0; return 0; }
-NO(advapi32, DuplicateToken, 5, 0) NO(advapi32, GetNamedSecurityInfoW, 0, 5) NO(advapi32, GetEffectiveRightsFromAclW, 0, 5) NO(advapi32, BuildTrusteeWithSidW, 0, 0) NO(advapi32, AccessCheck, 5, 0) NO(advapi32, FreeSid, 0, 0) NO(advapi32, GetLengthSid, 0, 0)
+W64(advapi32, DuplicateToken, int, void *t, uint32_t l, void **o) { if (!o) return 0; *o = t; return 1; } NO(advapi32, GetNamedSecurityInfoW, 0, 5) NO(advapi32, GetEffectiveRightsFromAclW, 0, 5) NO(advapi32, BuildTrusteeWithSidW, 0, 0) NO(advapi32, AccessCheck, 5, 0) NO(advapi32, FreeSid, 0, 0) NO(advapi32, GetLengthSid, 0, 0)
 NO(imm32, ImmAssociateContextEx, 0, 1) NO(imm32, ImmGetDefaultIMEWnd, 0, 0) NO(imm32, ImmGetOpenStatus, 0, 0) NO(imm32, ImmGetVirtualKey, 0, 0)
 NO(ole32, OleSetClipboard, 0, 0) NO(ole32, OleGetClipboard, 0, 0x80004005) NO(ole32, OleFlushClipboard, 0, 0) NO(ole32, OleIsCurrentClipboard, 0, 1) NO(ole32, ReleaseStgMedium, 0, 0) NO(ole32, CoLockObjectExternal, 0, 0)
 W64(ole32, CoCreateGuid, uint32_t, uint8_t *u) { arc4random_buf(u, 16); u[7] = (u[7] & 15) | 0x40; u[8] = (u[8] & 63) | 0x80; return 0; }
@@ -213,11 +213,11 @@ NO(winhttp, WinHttpGetProxyForUrl, 12180, 0)
 
 /* GDI+ for 64-bit programs: gdip.m */
 /* local security policy (7-Zip asks for the large-pages right): no policy store here, access denied like a normal user */
-W64(advapi32, LsaOpenPolicy, uint32_t, void *sys, void *attr, uint32_t acc, void **h) { if (h) *h = 0; return 0xC0000022; }
+W64(advapi32, LsaOpenPolicy, uint32_t, void *sys, void *attr, uint32_t acc, void **h) { if (h) *h = 0; if (acc & ~0x00020800u) return 0xC0000022; if (h) *h = (void *)(uint64_t)0x15a0; return 0; }   /* name and SID lookups (gap2.c) open; any other right is denied */
 W64(advapi32, LsaClose, uint32_t, void *h) { return 0; }
 W64(advapi32, LsaAddAccountRights, uint32_t, void *h, void *sid, void *r, uint32_t n) { return 0xC0000022; }
-W64(advapi32, LsaNtStatusToWinError, uint32_t, uint32_t s) { return s == 0xC0000022 ? 5 : s ? 317 : 0; }
-W64(advapi32, LsaFreeMemory, uint32_t, void *p) { return 0; }
+W64(advapi32, LsaNtStatusToWinError, uint32_t, uint32_t s) { return s == 0xC0000022 ? 5 : s == 0xC0000073 || s == 0x107 ? 1332 : s == 0xC000000D ? 87 : s ? 317 : 0; }
+W64(advapi32, LsaFreeMemory, uint32_t, void *p) { free(p); return 0; }   /* the lookups' blocks (gap2.c) are malloc'd */
 
 /* IMalloc on the task allocator: DirectX's shader compiler (in Flameshot's Qt) cannot start without one, and its
    cleanup then crashed on the thread-local it never made */

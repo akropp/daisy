@@ -81,6 +81,11 @@ namespace DAISY.Compat
     {
         static readonly OperatingSystem s_os = new OperatingSystem(PlatformID.Win32NT, new Version(10, 0, 19045, 0));
         public static OperatingSystem get_OSVersion() => s_os;
+        // the names DAISY's Windows layer gives (GetUserName, GetComputerName, the identity in gap2.c): one account,
+        // MAC\Player, never the Mac's own user or host name (programs log them and send them to servers)
+        public static string get_UserName() => "Player";
+        public static string get_UserDomainName() => "MAC";
+        public static string get_MachineName() => "MAC";
         public static string get_NewLine() => "\r\n";
     }
 

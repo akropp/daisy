@@ -93,3 +93,12 @@ int32_t SystemNative_GetSpaceInfoForMountPoint(const char *p, void *o) { P(p); r
 REAL(int32_t, GetFormatInfoForMountPoint, const char *, char *, int32_t, int64_t *);
 int32_t SystemNative_GetFormatInfoForMountPoint(const char *p, char *b, int32_t n, int64_t *t) { P(p); return GetFormatInfoForMountPoint_r(pt, b, n, t); }
 #endif
+
+/* The last error. A Windows function DAISY implements keeps it where Windows does (the thread's TEB); .NET on the Mac
+   reads a P/Invoke's last error from errno (Marshal.GetLastSystemError -> SystemNative_GetErrNo), so the Windows
+   framework parts (WindowsIdentity looks for ERROR_NO_TOKEN) read 0. Both are cleared before a call; after it, a
+   Windows error wins, otherwise errno (the System.Native functions .NET itself calls set only errno). */
+REAL(int32_t, GetErrNo, void); REAL(void, SetErrNo, int32_t);
+uint8_t *w64_teb(void);
+int32_t SystemNative_GetErrNo(void) { uint32_t w = *(uint32_t *)(w64_teb() + 0x68); return w ? (int32_t)w : GetErrNo_r(); }
+void SystemNative_SetErrNo(int32_t e) { *(uint32_t *)(w64_teb() + 0x68) = (uint32_t)e; SetErrNo_r(e); }

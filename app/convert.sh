@@ -315,7 +315,8 @@ if [ -n "$managed" ]; then
     NK="${DAISY_NETKIT:-$K/net}"; M="$B/$n.app/Contents/MacOS"; mkdir -p "$M" "$B/$n.app/Contents/Resources" "$B/data"
     echo "STAGE Copying program files"; rsync -a "${f%/}/" "$B/data/" || { echo "FAILED: could not copy the program files"; exit 1; }
     echo "PROGRESS 20"; echo "STAGE Compiling $asm for the Mac"
-    "$PY" -I -B "$K/kit/tools/daisynet.py" --fetch --kit "$NK" --exe "$B/data/$asm" --out "$M/$n" --arch "$A64" --work "$B/net" > "$B/build.log" 2>&1
+    # IL has no processor of its own: the app is built for both (Intel and Apple silicon) unless DAISY_ARCH says one
+    "$PY" -I -B "$K/kit/tools/daisynet.py" --fetch --kit "$NK" --exe "$B/data/$asm" --out "$M/$n" --arch "${DAISY_ARCH:-universal}" --work "$B/net" > "$B/build.log" 2>&1
     rc=$?; [ "$rc" -gt 128 ] && echo "the compiler was stopped by signal $((rc - 128)) (out of memory, or a crash)" >> "$B/build.log"
     rm -rf "$B/net"
     [ -x "$M/$n" ] && printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>daisy.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/></dict></plist>' "$n" "$n" "$n" > "$B/$n.app/Contents/Info.plist"

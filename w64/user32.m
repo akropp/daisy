@@ -430,9 +430,9 @@ static void *test_keys(void *a) {
             if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test focus %s -> %p (%s, rank %lld, class %s, painted %p n %d)\n", c, (void *)g_focus, best ? "found" : "not found", best ? (long long)test_rank(best) : 0ll, best ? best->cls : "", (void *)w64_test_list, w64_test_list && w64_test_list->ctl ? ((lview *)w64_test_list->ctl)->n : -1); }
         else if (*p == 's') { static uint8_t lv[88]; int n = (int)strtol(p + 1, (char **)&p, 10); memset(lv, 0, sizeof lv); *(uint32_t *)lv = 8; *(int32_t *)(lv + 4) = n; *(uint32_t *)(lv + 12) = 3; *(uint32_t *)(lv + 16) = 3;
             /* the program may rebuild its list after loading (KeePass does): check the item took, else retry on the list now on screen */
-            for (int tries = 0; tries < 20; tries++) {
+            for (int tries = 0, held = 0; tries < 30; tries++) {   /* done when the selection has held for 2 s (the program may refill the list) */
                 w64win *f = tgt && W(tgt) ? tgt : g_focus; if (!f) break;
-                if (tries && strcasestr(f->cls, "SysListView32")) { lview *t = f->ctl; if (W(f) && t && n < t->n && t->i[n].st & 2) break;
+                if (tries && strcasestr(f->cls, "SysListView32")) { lview *t = f->ctl; if (W(f) && t && n < t->n && t->i[n].st & 2) { if (++held >= 4) break; usleep(500000); continue; } held = 0;
                     if (w64_test_list && W(w64_test_list) && w64_test_list != f) { tgt = f = w64_test_list; g_focus = f; post(f, 0x7, 0, 0); } }
                 post(f, 0x102b, (uint64_t)n, (int64_t)lv);   /* LVM_SETITEMSTATE: selected + focused */
                 usleep(500000); }

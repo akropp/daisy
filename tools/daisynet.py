@@ -497,11 +497,58 @@ def build(a, arch, out):
     print(f'daisynet: {arch}: {len(mine)} program assemblies, {len(refs)} framework assemblies -> {out}')
 
 
+# A single-file .NET program: the apphost carries a bundle (the program's assemblies, the runtime's, its other files)
+# after its own code. The apphost marks it with a 32-byte signature; the 8 bytes before it hold the bundle header's
+# offset (0 in a plain apphost). Header: major, minor, file count, bundle id, then (2.0+) deps.json and
+# runtimeconfig.json offsets and sizes and flags; each entry: offset, size, (6.0+) compressed size, type, path.
+BUNDLE_SIG = bytes.fromhex('8b1202b96a612038727b930214d7a03213f5b9e6efae3318ee3b2dce24b36aae')
+
+
+def unbundle(exe, outdir):
+    d = open(exe, 'rb').read(); i = d.find(BUNDLE_SIG)
+    if i < 8: return None
+    hdr = struct.unpack_from('<q', d, i - 8)[0]
+    if hdr <= 0 or hdr >= len(d): return None
+    def s7(o):   # a 7-bit length-prefixed UTF-8 string
+        n = sh = 0
+        while True:
+            b = d[o]; o += 1; n |= (b & 0x7f) << sh; sh += 7
+            if b < 0x80: break
+        return d[o:o + n].decode('utf-8'), o + n
+    major, minor, count = struct.unpack_from('<IIi', d, hdr); o = hdr + 12
+    _, o = s7(o)
+    if major >= 2: o += 8 * 5
+    import zlib
+    os.makedirs(outdir, exist_ok=True); names = []
+    for _ in range(count):
+        off, size = struct.unpack_from('<qq', d, o); o += 16
+        csize = 0
+        if major >= 6: csize = struct.unpack_from('<q', d, o)[0]; o += 8
+        o += 1   # type: 1 assembly, 2 native library, 3 deps.json, 4 runtimeconfig.json, 5 symbols
+        path, o = s7(o)
+        raw = d[off:off + (csize or size)]
+        if csize: raw = zlib.decompress(raw, -15)   # DeflateStream: raw deflate
+        dst = os.path.normpath(os.path.join(outdir, path.replace('\\', '/')))
+        if not dst.startswith(os.path.abspath(outdir)): continue   # a path that climbs out of the folder is not written
+        os.makedirs(os.path.dirname(dst), exist_ok=True); open(dst, 'wb').write(raw); names.append(path)
+    print(f'daisynet: single-file bundle {major}.{minor}: {len(names)} files unpacked')
+    return names
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--kit', required=True); ap.add_argument('--exe', required=True); ap.add_argument('--out', required=True)
     ap.add_argument('--arch', default='universal', choices=['x86_64', 'arm64', 'universal']); ap.add_argument('--work'); ap.add_argument('--fetch', action='store_true', help='download the compiler kit into --kit if it is missing'); ap.add_argument('--gap', action='store_true', help='only report what the program uses that .NET 8 lacks')
     a = ap.parse_args()
+    if not clr(a.exe):
+        # a single-file program: its assemblies come out of the bundle, the program's own one is named after the exe
+        ub = os.path.abspath(a.work or a.out + '.work') + '/bundle'
+        names = unbundle(a.exe, ub)
+        if names:
+            main_dll = os.path.splitext(os.path.basename(a.exe))[0] + '.dll'
+            hit = [n for n in names if os.path.basename(n).lower() == main_dll.lower()]
+            if not hit: sys.exit(f'daisynet: the bundle in {a.exe} has no {main_dll}')
+            a.exe = os.path.join(ub, hit[0])
     if not clr(a.exe): sys.exit(f'daisynet: {a.exe} is not a .NET program')
     if not ilonly(a.exe): sys.exit(f'daisynet: {a.exe} is mixed-mode C++/CLI: its native half goes through the native route')
     arches = ['x86_64', 'arm64'] if a.arch == 'universal' else [a.arch]
