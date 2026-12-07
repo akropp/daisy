@@ -1,0 +1,228 @@
+# Unity games on DAISY
+
+A Windows Unity game is two things: the engine (UnityPlayer.dll, native C++) and the game's scripts. How the scripts
+ship decides the route.
+
+| backend | what ships | DAISY route |
+|---|---|---|
+| IL2CPP | `GameAssembly.dll` beside the exe (the scripts, already machine code) + `X_Data/il2cpp_data` | native: GameAssembly.dll is rewritten like any DLL. Nothing runs as IL, nothing is compiled while running. Works today (intake.py names it "Unity IL2CPP" and goes on). |
+| Mono, MonoBleedingEdge (2017.1 and later) | `X_Data/Managed/*.dll` (IL) + `MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll` | ahead of time (this document). Today intake.py refuses it by name. |
+| Mono, legacy (Unity 5 and earlier, 2017 with the old runtime) | `X_Data/Managed/*.dll` + `X_Data/Mono/mono.dll` (Mono 2.x, .NET 3.5 profile) | refused by name (section 7) |
+
+`MonoBleedingEdge`'s runtime JIT-compiles IL into machine code while the game runs. That is translation at run time,
+which DAISY does not do: `--jit` / `W64_JIT` is gone (daisy64.py refuses it), and the Mono interpreter is ruled out
+for the same reason. The route below compiles every method before the app ships and ships a runtime that cannot
+make code.
+
+## 1. Detection (`tools/unity.py detect`)
+
+| field | read from | why there |
+|---|---|---|
+| Unity version + changeset | UnityPlayer.dll's version resource, key `Unity Version` (`2021.3.9f1_ad3870b89536`); else the serialized header of `X_Data/globalgamemanagers` (`mainData` before 5.x, `data.unity3d` when packed); else `FileVersion` (no build letter) | the resource names the exact engine build; the data header is what the editor wrote; both survive repacking |
+| backend | `GameAssembly.dll` beside the exe or `X_Data/il2cpp_data` = IL2CPP; a Mono runtime beside it = Mono | an IL assembly *named* GameAssembly.dll inside Managed does not count (selftest arm; the corpus has one) |
+| Mono flavour | `MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll` (or `-sgen`) = bleedingedge; `X_Data/Mono/mono.dll` or `Mono/EmbedRuntime/mono.dll` = legacy | |
+| class library profile | `Managed/mscorlib.dll` assembly version: 4.0.0.0 = .NET 4.x, 2.0.0.0 = 3.5 | the runtime must match the game's own corlib |
+| bits | PE machine of UnityPlayer.dll, else the exe | |
+| fork branch | `unity-<major>.<minor>-mbe`, then `unity-<major>.<minor>`, `unity-<major>-mbe`, `unity-master` | checked against the remote by unity_aot.sh; the first that exists wins and is printed |
+
+Measured on the corpus game (Unity 2021.3.9f1, 64-bit, MonoBleedingEdge, 126 assemblies, corlib 4.0.0.0): route
+`aot`, arches x86_64 + arm64, branch tried first `unity-2021.3-mbe`.
+
+## 2. The routes weighed
+
+### (i) Full AOT with Unity's own Mono fork, runtime built for the Mac with its JIT compiled out — CHOSEN
+
+Unity-Technologies/mono (MIT) is the exact runtime the game was tested on, and it carries Unity's own embedding
+functions (`mono_unity_*`, 53 of the 286 the engine takes). It has a full-AOT mode (made for iOS, where writable
+executable memory does not exist), gsharedvt for generic code over value types, and since 2020.2 an arm64 macOS
+port (Unity's Apple silicon editor). Built with `--enable-minimal=jit` it has no code generator at all; with the
+interpreter also left out it can run only what was compiled before the app shipped. A method that was not compiled
+stops with its name ("Attempting to JIT compile method … while running in aot-only mode"); it is never run another way.
+
+Two ways to place it were weighed:
+
+| | (i-a) a Mac Mono dylib, the engine reaches it through a bridge — **chosen** | (i-b) keep a Windows build of the fork, emit Windows AOT images, rewrite both like any DLL |
+|---|---|---|
+| managed code on Apple silicon | native arm64 AOT code: the game's scripts at full speed | x86-64 AOT code, then lifted to arm64: every script method pays the lifter's cost |
+| garbage collector | bdwgc on Darwin stops threads with Mach calls, scans native stacks | bdwgc on Windows stops threads with SuspendThread + GetThreadContext; w64 on arm64 has no GetThreadContext (k32.c: "not reachable from here yet") |
+| null checks | Mono's own signal handler, chained (Unity already calls `mono_set_signal_chaining`) | vectored exceptions through w64's SEH emulation, through lifted code |
+| tool chain | the fork's own macOS build + clang | a Windows-target cross build of the fork and a PE linker, then pe2mac over very large images |
+| cost | the calling-convention seam (section 4): generated, static | none at the seam; everything else above |
+
+(i-a) wins on Apple silicon outright and costs one generated seam, made at build time from metadata and headers.
+
+### (ii) Mono's interpreter — RULED OUT
+
+It runs IL by interpretation while the game plays. The owner's rule is rewrite, never translate; it is left out of
+the runtime build so it cannot be reached by accident (`--enable-minimal=...,interpreter`, `--disable-interpreter`
+where the fork has it).
+
+### (iii) IL to C++ the way IL2CPP does — NOT AVAILABLE
+
+- Unity's il2cpp is proprietary, ships only inside the Unity editor under Unity's licence, and is not ours to run on
+  someone else's game.
+- Its output also only fits libil2cpp (the IL2CPP runtime), not the Mono embedding API UnityPlayer.dll of a Mono
+  build calls (286 functions, many of them Unity-internal: liveness walks, mempool chunk walks, GC heap walks, object
+  header offsets). A Mono-built UnityPlayer cannot drive an IL2CPP runtime.
+- Open alternatives: .NET NativeAOT (ilc, MIT, what daisynet.py uses) compiles IL ahead of time, but onto .NET's
+  own runtime and object layout, not Mono's: the engine would need all 286 Mono functions emulated over a foreign
+  runtime and garbage collector. IL2C, CIL2CPP and similar projects are experiments without the class library
+  coverage a Unity game needs. Cpp2IL goes the other direction. None is a route.
+
+## 3. What the engine takes from the runtime (`tools/unity.py mono-names`)
+
+UnityPlayer.dll does not import Mono: it opens `MonoBleedingEdge\EmbedRuntime\mono-2.0-bdwgc.dll` with LoadLibrary
+and asks GetProcAddress for each function by name, so the list is the engine's own name strings (and, before 2017.2,
+the player exe's imports from mono.dll). Unity 2021.3.9f1: **286 functions**, 53 of them `mono_unity_*`.
+`mono-names` prints each one; the 28 that carry engine code addresses into the runtime (callbacks, the icall table,
+the unitytls function table, `vprintf`) are tagged with what their adapter must do.
+
+The census of the managed side (`tools/unity.py boundary <Managed> --engine UnityPlayer.dll`), same game, 0.4 s:
+
+| | count |
+|---|---|
+| internal-call names the engine registers | 9,220 |
+| …declared by the game's assemblies (`[MethodImpl(InternalCall)]`) | 8,444 |
+| distinct argument shapes among those | 123 |
+| shapes not decidable from metadata | 0 |
+| P/Invokes, all assemblies | 1,338 (nearly all in the class libraries, picking the platform at run time) |
+| P/Invokes passing a delegate (a native callback into managed code) | 16 |
+| assemblies outside the class libraries that use Reflection.Emit | 0 |
+
+## 4. The seam into DAISY
+
+The managed code and the Mono runtime are Mac code (System V on x86-64, AAPCS on arm64). UnityPlayer.dll and the
+game's plug-in DLLs are Windows code: rewritten x86-64 using the Windows x64 convention, or lifted code reached
+through w64's dispatcher on arm64 (`w64/a64.h`). Every crossing goes through code made at build time; nothing is
+made while the game runs.
+
+**4.1 Loading the runtime (implemented).** `w64/loader.c`, `w64_module_()`, right after the stand-in check: the
+names `mono-2.0-bdwgc.dll`, `mono-2.0-sgen.dll` and `mono.dll` answer as `mono_bridge.dll` when the build carries
+the bridge (it checks for `mono_bridge.dll!mono_jit_init_version` in the w64nat table). The engine's
+`LoadLibraryW(…\mono-2.0-bdwgc.dll)` then returns the bridge's native handle and every GetProcAddress goes to
+`find_native("mono_bridge.dll", name)`. A build without the bridge is unchanged. The bridge needs its own name
+because `find_native` turns `-` into `_` and the W64() macro needs an identifier (`mono_2.0_bdwgc` is not one).
+daisy64.py must also leave the Windows runtime out of the rewrite: `--skip mono-2.0-bdwgc.dll,monoposixhelper.dll`.
+
+**4.2 The bridge (`mono_bridge.c`, generated at build time).** One `W64(mono_bridge, mono_x, ret, args)` per name
+from 3, each calling the Mac runtime's `mono_x`, prototypes taken from the fork's own headers (`mono/jit/jit.h`,
+`mono/metadata/*.h`, the `mono_unity_*` header). On x86-64 W64() makes them `ms_abi`; on arm64 tools/a64thunks.py
+makes their dispatcher entries from the WINAPI64 definitions, as for every other native function. The handwritten
+part is the callback adapters (`unity.py` `CALLBACK_FNS`): each stores the engine's pointer and passes the runtime a
+Mac function that calls it with the Windows convention (on arm64: `a64_call64`/`WCALL`). Two need care:
+`mono_unity_install_unitytls_interface` (a table of engine functions; each entry wrapped, layout from the fork's
+`unitytls.h`) and `mono_unity_set_vprintf_func` (a `va_list` is a different object in the two conventions: the
+adapter formats on the Mac side and hands the engine a finished string through a `%s` format).
+`mono_jit_init_version`'s adapter first calls `mono_jit_set_aot_mode(MONO_AOT_MODE_FULL)`: Unity never calls it on
+Windows, and without it the runtime would look for a JIT it does not have.
+
+**4.3 Internal calls (the engine's functions the scripts call).** The engine registers ~9,200 of them with
+`mono_add_internal_call(name, pointer)`. The bridge's adapter looks the name up in a table generated from the
+census: a thunk per declared internal call, for its shape (123 shapes in 2021.3), and binds the engine's pointer
+into that thunk's slot before registering the thunk with the runtime. A registered name with no declaration (776
+here: modules this game does not ship) gets a thunk that stops with the name if it is ever reached. The general
+callback slots on arm64 (`a64_cbm`, `A64_CBN` = 4,096) are too few for 8,444 internal calls, hence per-name thunks.
+Value types by value: the shape carries the size and the per-8-byte class, which is what the System V side needs;
+the Windows side passes anything not 1, 2, 4 or 8 bytes by address.
+
+**4.4 P/Invokes into the game's DLLs.** The runtime first tries the Mac's own dlopen: the class libraries' Mac paths
+(libc, CoreFoundation, libSystem) resolve to the real Mac libraries, System V both sides, no thunk. A Windows DLL
+name fails there and reaches the dl fallback; the bridge registers its own fallback in place of the engine's: load =
+`w64_module(name)`, symbol = the generated thunk for (dll, entry point, shape) with its slot bound to
+`w64_proc(handle, symbol)`. `__Internal` and `UnityPlayer` names resolve to the engine's exports the same way. A
+P/Invoke with an undecidable shape is refused by name at that moment.
+
+**4.5 Delegates handed to native code** (16 here). Full AOT already requires `[MonoPInvokeCallback]` and compiles
+the native-to-managed wrapper; that wrapper is System V. The P/Invoke thunk for a `@` argument replaces the
+pointer with a fixed slot of a Windows-convention entry for that delegate shape (a static pool per shape, sized at
+build time, never code made at run time; on arm64 a registered a64 thunk, because lifted code can only call native
+addresses that have one).
+
+**4.6 Where the AOT images are found.** Each image ships beside its assembly as `<Assembly>.dll.dylib` (one
+universal file, x86_64 + arm64) in the app's copy of `X_Data/Managed`: the runtime opens `<image path>.dylib`
+for every assembly it loads, and Unity passes the real paths of Managed (`mono_set_assemblies_path_null_separated`,
+`mono_assembly_load_from_full`). The runtime dylib goes in `Contents/Frameworks` and the app links it by
+`@rpath`. An assembly with no image stops the game at load with its name (aot-only mode refuses it); there is
+no fallback.
+
+**4.7 Paths.** The engine sees DAISY's Windows paths (`C:\daisy\…` = the game's folder, `C:\<path>` = the Mac's
+`/path`) and hands them to the runtime and to the scripts (`Application.dataPath`). The Mac runtime's file layer
+needs the same translation .NET programs get from `w64/netpath.c` (`w64_netpath`, which also undoes a Windows path
+glued to the Mac's current folder by `Path.GetFullPath`). One patch to the fork: every path entry of its Unix file
+layer (`mono/metadata/w32file-unix.c`, the `_wapi_open/_wapi_stat/_wapi_access/...` wrappers, the same place
+Mono's old IOMAP hooked) passes the path through `w64_netpath` first. The bridge translates the path arguments of
+the embedding calls itself (`mono_set_dirs`, `mono_domain_assembly_open`, `mono_assembly_open`,
+`mono_image_open_from_data_with_name`, `mono_unity_set_data_dir`, `mono_config_parse`).
+
+**4.8 Faults and threads.** w64 installs its fault handler at start; the runtime installs its own later with
+chaining on (`mono_set_signal_chaining`, which Unity calls), so a fault in AOT code becomes a
+NullReferenceException and any other fault reaches w64's exception dispatch as before. Engine threads are pthreads
+under w64's CreateThread and attach with `mono_thread_attach`. On x86-64 their stacks are the native stacks and the
+collector scans them as usual. **On arm64 it does not see the engine's registers or stack:** lifted code keeps its
+registers in a heap `cpu_t` and its stack in a separate 64 MB mapping (`w64/a64glue.c`, `a64_cpu`). The bridge
+must push, per attached thread, the live part of that stack (`rsp` to its top) and the `cpu_t` registers as roots
+(bdwgc's push-other-roots hook), through an accessor a64glue does not have yet.
+
+**4.9 Exceptions thrown by internal calls.** `mono_raise_exception` from inside an engine function unwinds to the
+managed handler by the runtime's own frame records, dropping the engine's frames between. On x86-64 that is the
+same stack and behaves as on Windows. On arm64 the dropped frames are lifted frames on the guest stack; the first
+oracle (section 6) must include an internal call that throws.
+
+## 5. What full AOT cannot run, named
+
+- **Reflection.Emit / DynamicMethod**: there is no code generator. None of the game's own assemblies use it in the
+  corpus game (only System.Core and System.ComponentModel.Composition reference it, on paths a game reaches only if it
+  asks). A game whose own code needs it is refused by name from the census, never run through an interpreter.
+- **Generic code over value types the compiler never saw** (`MakeGenericType` at run time): gsharedvt compiles one
+  shared body for those; what it cannot cover is printed by `print-skipped` into `skipped.txt`, which is the work list.
+- **System.Linq.Expressions `Compile()`**: on a runtime without a code generator the class library walks the
+  expression tree itself (its own interpreter of a data structure, like a game's script VM). Counted, reported.
+
+## 6. Proving it
+
+The oracle is the corpus game, run once on the candidate, with arms that must fail on the wrong build:
+- the runtime dylib has no code generator (`check_nojit` in unity_aot.sh: no `mono_arch_output_basic_block`) and
+  has the AOT loader;
+- no writable+executable mapping in the running game (`vmmap <pid>` shows no `rwx`), and the process has no JIT
+  entitlement;
+- an assembly with its image removed stops with its name (the negative arm: proves images are what runs);
+- the first scene draws (frame dump), an internal call that throws reaches its managed `catch`, a P/Invoke into a
+  plug-in DLL returns, and a delegate callback from a plug-in arrives.
+
+## 7. Refused by name, and why
+
+- **Legacy Mono** (Mono 2.x, 3.5 profile): its fork has no arm64 code generator and no x86-64 full-AOT mode Unity
+  ever shipped. Later: move such a game onto MonoBleedingEdge's runtime (its scripts target the 3.5 API, a subset).
+  Note: intake.py's refusal today checks for MonoBleedingEdge only; a legacy game is not refused there and would
+  fail when its runtime tries to JIT. `unity.py detect` refuses it.
+- **32-bit Unity Mono**: DAISY's 32-bit route keeps pointers in the low 4 GB and the engine stores runtime pointers
+  in 32-bit fields; a Mac Mono runtime is 64-bit only.
+- **Unity 2017.1-2020.1 on arm64**: the fork has no arm64 macOS port before 2020.2. Intel works; arm64 waits for a
+  back-port of the port.
+
+## 8. Commands (build machine: the Intel test PC)
+
+```
+python3 tools/unity.py --selftest
+python3 tools/unity.py detect "<game folder>"
+python3 tools/unity.py mono-names "<game folder>/UnityPlayer.dll"
+python3 tools/unity.py boundary "<game folder>/<X>_Data/Managed" --engine "<game folder>/UnityPlayer.dll" --json > boundary.json
+tools/unity_aot.sh "<game folder>" ~/unity-mono-cache <out> --dry-run      # the whole plan, nothing run
+tools/unity_aot.sh "<game folder>" ~/unity-mono-cache <out> --arch x86_64  # first: the native half
+tools/unity_aot.sh "<game folder>" ~/unity-mono-cache <out>                # then universal (arm64 = cross)
+```
+
+unity_aot.sh output: `<out>/runtime/` (the runtime and MonoPosixHelper, universal, `@rpath` ids),
+`<out>/managed/` (the assemblies and their `.dll.dylib` images), `<out>/manifest.txt` (branch, commit, flags,
+sha256 of every image), `<out>/skipped.txt` (the methods not compiled), `<out>/logs/`.
+
+## 9. Not done yet
+
+1. Run unity_aot.sh on the PC; expect flag changes for the fork's configure (GC option name, the arm64 cross
+   runtime's cache variables, the offsets tool). The x86-64 half on the Intel PC needs none of the cross parts.
+2. The bridge generator (headers -> `mono_bridge.c`) and the 28 callback adapters; daisy64.py: a Unity Mono mode
+   that adds the bridge, the generated thunks and the runtime to the app, and passes `--skip`.
+3. The thunk generator from `boundary --json` (internal calls, P/Invokes, delegate slots), x86-64 and arm64.
+4. The fork patch for paths (4.7) and the arm64 root-scanning accessor in a64glue (4.8).
+5. intake.py: route Unity Mono to this instead of refusing (it refuses by name today, which stays correct until 1-4
+   pass the oracle), and refuse legacy Mono by name there too.

@@ -337,6 +337,12 @@ void *w64_module(const char *name) { void *h = w64_module_(name); for (int i = 0
 static void *w64_module_(const char *name) {
     for (const char *q = name; *q; q++) if (*q == '\\' || *q == '/') name = q + 1; char b[256]; snprintf(b, sizeof b, "%s%s", name, strchr(name, '.') ? "" : ".dll"); if (b[0] && b[strlen(b) - 1] == '.') b[strlen(b) - 1] = 0;
     { const char *q = standin(b); if (q) return (void *)q; }
+    /* Unity opens its Mono runtime by path (MonoBleedingEdge\EmbedRuntime\mono-2.0-bdwgc.dll; Mono\mono.dll before
+       2017.2) and takes every mono_* function with GetProcAddress. A Unity Mono build links the Mac build of the same
+       Mono fork, with its JIT compiled out, behind the bridge whose functions are registered as mono_bridge.dll
+       (docs/UNITY.md); the Windows runtime is never loaded. Without the bridge in the build nothing changes here. */
+    if (!strcasecmp(b, "mono-2.0-bdwgc.dll") || !strcasecmp(b, "mono-2.0-sgen.dll") || !strcasecmp(b, "mono.dll"))
+        if (find_native("mono_bridge.dll", "mono_jit_init_version")) return (void *)"mono_bridge.dll";
     static char *missd[64]; static int missn; for (int i = 0; i < missn && i < 64; i++) if (missd[i] && !strcasecmp(missd[i], b)) return 0; /* programs ask for the same absent library thousands of times */
     for (int i = 0; i < g_nmods; i++) if (!strcasecmp(g_mods[i]->name, b)) return (void *)g_mods[i]->base;
     { const w64_mod *d = load_deferred(b); if (d) return (void *)d->base; }
