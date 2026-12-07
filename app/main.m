@@ -3,9 +3,10 @@
 #import <WebKit/WebKit.h>
 
 @class App;
-@interface App : NSObject <NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate>
+@interface App : NSObject <NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSOpenSavePanelDelegate>
 @property NSWindow *win; @property WKWebView *web; @property NSURL *src; @property NSTask *task; @property NSString *done; @property int checkRc;
 @property BOOL loaded, checked, converting; @property NSTimer *poll;
+@property NSURL *gameDir; @property NSString *exeChoice;   // a dropped folder, and the program chosen in it (relative), if not DAISY's pick
 - (void)chosen:(NSURL *)u;
 @end
 
@@ -58,6 +59,8 @@ static NSString *js(NSString *s) {   // a JSON string literal
     if ([cmd isEqual:@"loaded"]) { self.loaded = YES; [self sendReady]; if (self.src) [self chosen:self.src]; }
     else if ([cmd isEqual:@"choose"]) [self choose];
     else if ([cmd isEqual:@"convert"]) [self convert];
+    else if ([cmd isEqual:@"exe"] && !self.converting) { id p = m.body[@"path"]; self.exeChoice = [p isKindOfClass:NSString.class] && [p length] ? p : nil; }
+    else if ([cmd isEqual:@"chooseExe"]) [self chooseExe];
     else if ([cmd isEqual:@"tools"]) {   // Apple's installer runs on its own; look again every 5 s until the compiler is there
         [self run:@[@"--install-tools"] line:^(NSString *l) {} then:^(int rc) {}];
         [self.poll invalidate]; __weak App *me = self;
@@ -71,13 +74,44 @@ static NSString *js(NSString *s) {   // a JSON string literal
 - (void)applicationWillTerminate:(NSNotification *)n { if (self.task.running) [self.task terminate]; }
 - (void)application:(NSApplication *)a openURLs:(NSArray<NSURL *> *)urls { if (urls.firstObject.isFileURL) [self chosen:urls.firstObject]; }
 - (void)chosen:(NSURL *)u {
-    if (self.converting) return; self.src = u;
+    if (self.converting) return; self.src = u; self.exeChoice = nil;
     NSNumber *dir = nil; [u getResourceValue:&dir forKey:NSURLIsDirectoryKey error:nil];
     NSString *ext = u.pathExtension.uppercaseString, *kind = dir.boolValue ? @"DIR" : (ext.length && ext.length <= 4 ? ext : @"FILE"), *size;
     if (dir.boolValue) size = @"Folder";
     else { NSNumber *b = nil; [u getResourceValue:&b forKey:NSURLFileSizeKey error:nil]; size = [NSByteCountFormatter stringFromByteCount:b.longLongValue countStyle:NSByteCountFormatterCountStyleFile]; }
     [self call:[NSString stringWithFormat:@"daisy.chosen(%@,%@,%@)", js(u.lastPathComponent), js(size), js(kind)]];
+    self.gameDir = dir.boolValue ? u : nil; if (self.gameDir && self.loaded) [self candidates:u];
 }
+// The game's programs, best first, with why: the page lists them when more than one could be the game. Only for a
+// folder: an installer or archive is unpacked during the conversion, and a dropped .exe is already the choice.
+- (void)candidates:(NSURL *)u {
+    __weak App *me = self; NSMutableArray *lines = [NSMutableArray new];
+    [self run:@[@"--candidates", u.path] env:nil line:^(NSString *l) { [lines addObject:l]; } then:^(int rc) {
+        if (![me.src isEqual:u] || me.converting) return;   // another game was chosen meanwhile
+        NSDictionary *j = nil;
+        for (NSString *l in lines.reverseObjectEnumerator) if ([l hasPrefix:@"{"]) {
+            id o = [NSJSONSerialization JSONObjectWithData:[l dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+            j = [o isKindOfClass:NSDictionary.class] ? o : nil; break; }
+        NSArray *c = [j[@"candidates"] isKindOfClass:NSArray.class] ? j[@"candidates"] : @[];
+        NSString *list = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:c options:0 error:nil] encoding:NSUTF8StringEncoding] ?: @"[]";
+        [me call:[NSString stringWithFormat:@"daisy.candidates(%@,%d)", list, [j[@"plausible"] isKindOfClass:NSNumber.class] ? [j[@"plausible"] intValue] : 0]];
+    }];
+}
+// "Choose the program...": an .exe inside the game's folder, passed to the converter as DAISY_EXE
+- (void)chooseExe {
+    if (!self.gameDir || self.converting) return;
+    NSOpenPanel *p = [NSOpenPanel openPanel]; p.canChooseFiles = YES; p.canChooseDirectories = NO; p.directoryURL = self.gameDir; p.delegate = self;
+    p.message = @"Choose the game's program (.exe) inside its folder"; p.prompt = @"Choose";
+    [p beginSheetModalForWindow:self.win completionHandler:^(NSModalResponse r) {
+        NSString *rel = r == NSModalResponseOK ? [self inGame:p.URL] : nil; if (!rel || self.converting) return;
+        self.exeChoice = rel; [self call:[NSString stringWithFormat:@"daisy.exeChosen(%@)", js(rel)]]; }];
+}
+- (NSString *)inGame:(NSURL *)u {   // the path relative to the game's folder, or nil outside it: the game reads everything from there
+    NSString *d = self.gameDir.URLByResolvingSymlinksInPath.path, *f = u.URLByResolvingSymlinksInPath.path;
+    return d && [f hasPrefix:[d stringByAppendingString:@"/"]] ? [f substringFromIndex:d.length + 1] : nil; }
+- (BOOL)panel:(id)s shouldEnableURL:(NSURL *)u {   // folders to look in; only .exe files inside the game's folder to pick
+    NSNumber *dir = nil; [u getResourceValue:&dir forKey:NSURLIsDirectoryKey error:nil];
+    return dir.boolValue || ([u.pathExtension.lowercaseString isEqual:@"exe"] && [self inGame:u] != nil); }
 - (void)choose {
     NSOpenPanel *p = [NSOpenPanel openPanel]; p.canChooseDirectories = YES; p.canChooseFiles = YES; p.message = @"Choose a Windows game or program (its .exe, folder, installer or archive), an old Mac app, or audio plug-ins (.vst, .dll, a folder or zip of them)";
     [p beginSheetModalForWindow:self.win completionHandler:^(NSModalResponse r) { if (r == NSModalResponseOK) [self chosen:p.URL]; }];
@@ -85,7 +119,7 @@ static NSString *js(NSString *s) {   // a JSON string literal
 - (void)convert {
     if (!self.src || self.converting) return; self.converting = YES; self.done = nil; __weak App *me = self; __block NSString *fail = nil;
     NSMutableString *all = [NSMutableString new];   // the whole run, kept next to the tools for a failed conversion
-    [self run:@[self.src.path] line:^(NSString *l) { if (![l hasPrefix:@"PROGRESS "]) [all appendFormat:@"%@\n", l];
+    [self run:@[self.src.path] env:self.exeChoice ? @{@"DAISY_EXE": self.exeChoice} : nil line:^(NSString *l) { if (![l hasPrefix:@"PROGRESS "]) [all appendFormat:@"%@\n", l];
         if ([l hasPrefix:@"DONE "]) me.done = [l substringFromIndex:5];
         else if ([l hasPrefix:@"FAILED: "]) fail = [l substringFromIndex:8];
         else if ([l hasPrefix:@"STAGE "]) [me call:[NSString stringWithFormat:@"daisy.stage(%@)", js([l substringFromIndex:6])]];
@@ -117,10 +151,13 @@ static NSString *js(NSString *s) {   // a JSON string literal
                        : res ? [res substringFromIndex:8] : @"the log tool stopped unexpectedly";
         [me call:[NSString stringWithFormat:@"daisy.logsDone(%@,%@)", js(kind), js([text stringByAbbreviatingWithTildeInPath])]]; }];
 }
-// Runs convert.sh; each output line goes to `line` on the main thread, then `fin` with the exit code.
-- (void)run:(NSArray *)args line:(void (^)(NSString *))line then:(void (^)(int))fin {
+// Runs convert.sh (with `extra` added to its environment); each output line goes to `line` on the main thread, then
+// `fin` with the exit code.
+- (void)run:(NSArray *)args line:(void (^)(NSString *))line then:(void (^)(int))fin { [self run:args env:nil line:line then:fin]; }
+- (void)run:(NSArray *)args env:(NSDictionary *)extra line:(void (^)(NSString *))line then:(void (^)(int))fin {
     NSTask *t = [NSTask new]; t.executableURL = [NSURL fileURLWithPath:@"/bin/bash"]; t.arguments = [@[self.script] arrayByAddingObjectsFromArray:args];
-    NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy]; env[@"PATH"] = @"/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"; t.environment = env;
+    NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy]; env[@"PATH"] = @"/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin";
+    [env addEntriesFromDictionary:extra ?: @{}]; t.environment = env;
     NSPipe *p = [NSPipe pipe]; t.standardOutput = p; t.standardError = p; NSMutableData *buf = [NSMutableData new];
     dispatch_semaphore_t eof = dispatch_semaphore_create(0);
     void (^emit)(BOOL) = ^(BOOL all) {   // complete lines only, unless the pipe has closed

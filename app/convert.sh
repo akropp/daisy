@@ -34,6 +34,8 @@ check() {
 }
 [ "$1" = --check ] && { check; exit $?; }
 [ "$1" = --install-tools ] && { xcode-select --install >/dev/null 2>&1; exit 0; }   # Apple's own installer dialog
+# the app's list of the game's programs before converting (a folder only; an installer is not unpacked for it)
+[ "$1" = --candidates ] && { "$PY" -I -B "$R/kit/tools/intake.py" --list "$2"; exit $?; }
 [ "$1" = --send-logs ] && { "$PY" -I -B "$R/kit/tools/sendlogs.py" "$2" "$3" "$4"; exit $?; }   # the Send logs button: <version> <notes> <contact>
 [ -e "$1" ] || { echo "FAILED: nothing at $1"; exit 1; }
 check >/dev/null || { echo "FAILED: Apple's developer tools are not installed yet"; exit 1; }
@@ -249,6 +251,15 @@ if [ -d "$MA/Contents/MacOS" ]; then
         [ -f "$ic" ] && cp "$ic" "$t.app/Contents/Resources/AppIcon.icns" && /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string AppIcon' "$t.app/Contents/Info.plist" >/dev/null 2>&1
     fi
     strip -S "$t.app/Contents/MacOS/"* 2>/dev/null; install_app "$t" "$D"; exit 0
+fi
+# DAISY_EXE=<program>: the user chose the game's program (DAISY.app's list or its Choose button), absolute or relative
+# to the game's folder. A dropped folder is checked here, so a wrong choice stops before anything is copied; for an
+# installer or archive the folder exists only once intake has unpacked it, and intake checks it there the same way.
+if [ -n "$DAISY_EXE" ]; then
+    if [ -d "$1" ]; then
+        DAISY_EXE=$("$PY" -I -B "$K/kit/tools/intake.py" --check-exe "${1%/}" "$DAISY_EXE" 2>&1) || { echo "FAILED: $DAISY_EXE"; exit 1; }
+    fi
+    export DAISY_EXE; echo "program chosen: $DAISY_EXE"
 fi
 echo "STAGE Unpacking $(basename "$1")"; echo "PROGRESS 2"
 # unpacking reports by size: a folder copies 1:1; an installer or archive is assumed to expand to about 2.5x

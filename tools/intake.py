@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """intake.py <installer, archive or folder> <output folder>: unpack a game the user owns and pick its program.
-Prints one JSON line: {folder, exe, bits, top, engine}. Folders may be a Steam download (steamapps/common/<game>)."""
+Prints one JSON line: {folder, exe, bits, top, engine, candidates, ...}. Folders may be a Steam download (steamapps/common/<game>).
+DAISY_EXE=<program> (absolute, or relative to the game's folder) converts that program instead of the one picked here.
+intake.py --list <folder>: the ranked programs only ({candidates, plausible}), nothing unpacked, for the app to show.
+intake.py --check-exe <folder> <program>: prints the program's path if it is a Windows program inside the folder.
+intake.py --selftest: synthetic game folders, one named arm per rule."""
 import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
-import sys, os, re, subprocess, json, glob, struct, shutil
-src, out = sys.argv[1], sys.argv[2]; SKIP = ('unins', 'crash', 'redist', 'setup', 'vcredist', 'dxsetup', 'prereq', 'dotnet', 'launcher', 'config', 'updater', 'server', 'editor', 'helper', 'touchup', 'start_protected_game', 'easyanticheat', 'eac_', 'battleye', 'beservice', '_be.exe')
+import sys, os, re, subprocess, json, glob, struct, shutil, zlib
+SKIP = ('unins', 'crash', 'redist', 'setup', 'vcredist', 'dxsetup', 'prereq', 'dotnet', 'launcher', 'config', 'updater', 'server', 'editor', 'helper', 'touchup', 'start_protected_game', 'easyanticheat', 'eac_', 'battleye', 'beservice', '_be.exe')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import anticheat
 def inno_head(g, n=32 << 20):
     try:
@@ -50,25 +54,399 @@ def gui(f):
         o = struct.unpack_from('<I', d, 0x3c)[0]; return struct.unpack_from('<H', d, o + 24 + 68)[0] == 2
     except Exception: return False
 def norm(s): return re.sub(r'[^a-z0-9]', '', s.lower())
-def exes(d):
-    r = []; root = norm(os.path.basename(os.path.normpath(d)))
-    for g in glob.glob(d + '/**/*.exe', recursive=True):
+REDIST_DIR = re.compile(r'(^|/)(_commonredist|commonredist|redist|redistributables?|_redist|directx|dotnet|vcredist|prereq[a-z]*)(/|$)')
+REDIST_EXE = re.compile(r'(ndp\d|vc_?redist|dxsetup|dotnetfx|oalinst|physx|xnafx|dxwebsetup)')
+# What a SKIP name says the program is, for the reason shown to the user. A SKIP program is listed (the user may still
+# choose it) but never picked on its own: a folder holding only those is not a game (a plug-in installer's leftovers).
+SKIPWHY = (('unins', 'an uninstaller'), ('crash', 'a crash reporter'), ('launcher', 'a launcher'), ('updater', 'an updater'),
+           ('setup', 'a setup program'), ('config', 'a settings tool'), ('server', 'a server'), ('editor', 'an editor'),
+           ('prereq', 'a prerequisites installer'), ('redist', 'a redistributable installer'))
+# Helpers that 1.2 did not know by name: ranked below every other program, but still picked when nothing else is there.
+SOFT = re.compile(r'patcher|benchmark|bugreport|errorreport|reporter|settings|dedicated|update|repair|register|activat|modmanager|overlay|dxdiag|manual|readme')
+# The same, read from the program's own version resource: a launcher called PlayX.exe says "X Launcher" there.
+DESC = re.compile(r'\b(launcher|updater|auto[- ]?update|patcher|crash|bug ?report|error ?report|uninstall|setup|installer|configurat|config|settings|benchmark|server|editor|redistributable|anti-?cheat)', re.I)
+def u16(b, o): return struct.unpack_from('<H', b, o)[0]
+def u32(b, o): return struct.unpack_from('<I', b, o)[0]
+def vinfo(f):
+    """ProductName, FileDescription, OriginalFilename and InternalName from the program's version resource. Only the
+    header and the resource directory are read (seeks), never the whole program."""
+    try:
+        with open(f, 'rb') as h:
+            d = h.read(4096); p = u32(d, 0x3c); o = p + 24; dd = o + (112 if u16(d, o) == 0x20b else 96)
+            base = u32(d, dd + 16); so = o + u16(d, p + 20)   # data directory 2: the resource table
+            if not base: return {}
+            secs = [struct.unpack_from('<IIII', d, so + 40 * i + 8) for i in range(u16(d, p + 6))]
+            def rd(rva, n):
+                for vs, va, rs, ro in secs:
+                    if va <= rva < va + max(vs, rs): h.seek(ro + rva - va); return h.read(n)
+                raise ValueError('outside every section')
+            def ents(off):   # one resource directory: (id, offset) per entry
+                hd = rd(base + off, 16); k = u16(hd, 12) + u16(hd, 14); e = rd(base + off + 16, 8 * k)
+                return [struct.unpack_from('<II', e, 8 * i) for i in range(k)]
+            off = next(x for i, x in ents(0) if i == 16)   # RT_VERSION
+            for _ in range(2):   # its name, then its language: the first of each
+                if not off & 0x80000000: return {}
+                off = ents(off & 0x7fffffff)[0][1]
+            if off & 0x80000000: return {}
+            rva, n = struct.unpack_from('<II', rd(base + off, 8))
+            s = rd(rva, min(n, 1 << 16)); s = s[:len(s) & ~1].decode('utf-16-le', 'replace')
+    except Exception: return {}
+    r = {}
+    for k in ('ProductName', 'FileDescription', 'OriginalFilename', 'InternalName'):
+        # key, its padding, then the value; an empty value is followed by the next entry's binary header, which is
+        # not printable text and is dropped
+        m = re.search(k + '\x00+([^\x00]+)', s)
+        if m and m.group(1).strip().isprintable(): r[k] = m.group(1).strip()
+    return r
+def lnk(p):
+    """the program a Windows shortcut starts: its LinkInfo path (C:\\Games\\X\\x.exe) and relative path; a shortcut
+    that keeps only a shell item list has the .exe names written inside it, which are read instead"""
+    try:
+        with open(p, 'rb') as h: b = h.read(1 << 16)
+        if b[:4] != b'L\0\0\0': return []
+        fl = u32(b, 0x14); i = 0x4c; r = []
+        def cs(o): return b[o:b.index(b'\0', o)].decode('latin-1')
+        if fl & 1: i += 2 + u16(b, i)   # the shell item list
+        if fl & 2:   # LinkInfo
+            sz, hs, lf = struct.unpack_from('<III', b, i)
+            if lf & 1:
+                if hs >= 0x24 and u32(b, i + 28):
+                    o = e = i + u32(b, i + 28)
+                    while b[e:e + 2] not in (b'\0\0', b''): e += 2
+                    r.append(b[o:e].decode('utf-16-le', 'replace'))
+                lb, sfx = u32(b, i + 16), u32(b, i + 24)
+                if lb: r.append(cs(i + lb) + (cs(i + sfx) if sfx else ''))
+            i += sz
+        w = 2 if fl & 0x80 else 1
+        for bit in (4, 8, 0x10, 0x20, 0x40):   # name, relative path, working folder, arguments, icon
+            if fl & bit:
+                n = u16(b, i); s = b[i + 2:i + 2 + n * w].decode('utf-16-le' if w == 2 else 'latin-1', 'replace'); i += 2 + n * w
+                if bit == 8: r.append(s)
+        if not any(x.lower().endswith('.exe') for x in r):
+            for t in (b.decode('latin-1'), b[:len(b) & ~1].decode('utf-16-le', 'replace'), b[1:][:(len(b) - 1) & ~1].decode('utf-16-le', 'replace')):
+                r += re.findall(r'[\w .()\[\]\\:-]+\.exe', t, re.I)
+        return [x for x in r if x.lower().endswith('.exe')]
+    except Exception: return []
+def egmanifest(p):
+    """Epic's own install manifest (.egstore/*.manifest): its LaunchExeString. The binary form is a header (magic
+    0x44BEC00C, header size, sizes, SHA-1, stored-as flags) then the data, zlib-compressed when flag 1 is set; the data
+    opens with the meta block: size, version, feature level, is-file-data, app id, app name, build version, launch exe."""
+    try:
+        with open(p, 'rb') as h: d = h.read(64 << 20)
+        if d[:1] == b'{': return str(json.loads(d).get('LaunchExeString', ''))
+        if u32(d, 0) != 0x44BEC00C: return ''
+        hs, comp = u32(d, 4), u32(d, 12); body = d[hs:hs + comp]
+        if d[36] & 1: body = zlib.decompress(body)
+        def fs(o):   # an FString: i32 length, negative for UTF-16, then the text and its terminator
+            n = struct.unpack_from('<i', body, o)[0]; o += 4
+            if n < 0: return body[o:o - 2 * n].decode('utf-16-le').rstrip('\0'), o - 2 * n
+            return body[o:o + n].decode('latin-1').rstrip('\0'), o + n
+        o = 4 + 1 + 4 + 1 + 4
+        for _ in range(2): _, o = fs(o)
+        return fs(o)[0]
+    except Exception: return ''
+def match(target, base, cands, root):
+    """the candidates a launch entry names. Entries are Windows paths, relative to their own file (GOG, Epic) or
+    absolute on the machine the installer ran on (shortcuts), so the candidate sharing the longest tail of path parts
+    wins; among equals, one under the entry's own folder"""
+    t = [x for x in re.split(r'[\\/]+', str(target).strip().strip('"').lower()) if x not in ('', '.', '..')]
+    if not t or not t[-1].endswith('.exe'): return []
+    best, hit = 0, []
+    for g in cands:
+        c = os.path.relpath(g, root).lower().split(os.sep); k = 0
+        while k < min(len(c), len(t)) and c[-1 - k] == t[-1 - k]: k += 1
+        if k and k > best: best, hit = k, [g]
+        elif k and k == best: hit.append(g)
+    under = [g for g in hit if os.path.normpath(g).lower().startswith(os.path.normpath(base).lower() + os.sep)]
+    return under or hit
+def rank(d):
+    """Every Windows program in the folder, best first: [{g, b, score, tier, why}]. tier 2 = may be the game,
+    1 = a helper by name or description (picked only when nothing else is there), 0 = a SKIP or tool name (listed for
+    the user, never picked). The game's own launch data ranks first, then engine layout, then the older rules."""
+    root = os.path.normpath(d); F = {k: [] for k in ('exe', 'gog', 'item', 'egm', 'lnk', 'vdf', 'acf', 'appid')}
+    for q, ds, fs in os.walk(root):
+        ds[:] = sorted(x for x in ds if not x.startswith('.') or x.lower() == '.egstore')   # glob's rule: no hidden folders
+        for n in sorted(fs):
+            l = n.lower(); p = os.path.join(q, n)
+            if n.startswith('.'): continue   # AppleDouble ._x.exe files on external disks
+            # .EXE as well: glob matched the extension case-sensitively, so GAME.EXE was never seen
+            if l.endswith('.exe'): F['exe'].append(p)
+            elif l.startswith('goggame-') and l.endswith('.info'): F['gog'].append(p)
+            elif l.endswith('.item'): F['item'].append(p)
+            elif l.endswith('.manifest') and os.path.basename(q).lower() == '.egstore': F['egm'].append(p)
+            elif l.endswith('.lnk'): F['lnk'].append(p)
+            elif l == 'installscript.vdf': F['vdf'].append(p)
+            elif l.startswith('appmanifest_') and l.endswith('.acf'): F['acf'].append(p)
+            elif l == 'steam_appid.txt': F['appid'].append(p)
+    cands = {}
+    for g in F['exe']:
         n = os.path.basename(g).lower(); b = pe(g)
-        if not b or any(k in n for k in SKIP) or n[:-4] in TOOLS: continue
         # installers of Windows parts that Steam and other stores keep beside a game (.NET, Visual C++, DirectX)
-        if re.search(r'(^|/)(_commonredist|commonredist|redist|redistributables?|_redist|directx|dotnet|vcredist|prereq[a-z]*)(/|$)', os.path.relpath(os.path.dirname(g), d).lower().replace(os.sep, '/')) \
-                or re.match(r'(ndp\d|vc_?redist|dxsetup|dotnetfx|oalinst|physx|xnafx|dxwebsetup)', n): continue
-        s = os.path.getsize(g); q = os.path.dirname(g); dat = glob.glob(glob.escape(g[:-4]) + '_Data')
-        # the program named after the game's folder is the game, even when a tool beside it is bigger
-        src = os.path.isfile(os.path.join(os.path.dirname(g), 'bin', 'engine.dll'))   # a Source engine game: its launcher sits above bin\\engine.dll
-        r.append((s + (1 << 39 if gui(g) else 0) + (1 << 40 if dat or 'shipping' in n else 0) + (1 << 41 if root and norm(n[:-4]) == root else 0) + (1 << 42 if src else 0) + (b == 64) * (1 << 20), g, b))
-    return sorted(r, reverse=True)
+        if not b or REDIST_DIR.search(os.path.relpath(os.path.dirname(g), root).lower().replace(os.sep, '/')) or REDIST_EXE.match(n): continue
+        cands[g] = b
+    names = {norm(os.path.basename(root))}; credit = {}
+    def give(target, base, bit, why):
+        for g in match(target, base, cands, root):
+            if bit > credit.get(g, (0, ''))[0]: credit[g] = (bit, why)
+    def text(p, n=1 << 20):
+        try:
+            with open(p, encoding='utf-8-sig', errors='replace') as h: return h.read(n)
+        except OSError: return ''
+    def js(p):
+        try: j = json.loads(text(p)); return j if isinstance(j, dict) else {}
+        except ValueError: return {}
+    # GOG: goggame-<id>.info, playTasks; the primary one is what GOG Galaxy's Play button runs
+    for p in F['gog']:
+        j = js(p); names.add(norm(str(j.get('name', '')))); t = [x for x in j.get('playTasks') or [] if isinstance(x, dict) and x.get('path')]
+        for x in [x for x in t if x.get('isPrimary')] or [x for x in t if x.get('category', 'game') == 'game'][:1]:
+            give(x['path'], os.path.dirname(p), 1 << 46, "GOG's launch entry")
+    # Epic: the launcher's .item (LaunchExecutable) and the game's own .egstore manifest (LaunchExeString)
+    for p in F['item']:
+        j = js(p)
+        if j.get('LaunchExecutable'):
+            names.add(norm(str(j.get('DisplayName', '')))); give(j['LaunchExecutable'], os.path.dirname(p), 1 << 46, "Epic's launch entry")
+    for p in F['egm']:
+        x = egmanifest(p)
+        if x: give(x, os.path.dirname(os.path.dirname(p)), 1 << 46, "Epic's launch entry")
+    # an installer's Start-menu or Desktop shortcut, extracted with the game
+    for p in F['lnk']:
+        for x in lnk(p): give(x, os.path.dirname(p), 1 << 45, "the installer's shortcut")
+    # Steam: installscript.vdf names the game's program (firewall and registry entries); appmanifest has its name
+    for p in F['vdf']:
+        for x in re.findall(r'"([^"]*\.exe)"', text(p), re.I): give(x, os.path.dirname(p), 1 << 44, "named in Steam's install script")
+    for p in F['acf']:
+        m = re.search(r'"name"\s+"([^"]+)"', text(p))
+        if m: names.add(norm(m.group(1)))
+    names.discard('')
+    # Unreal: <Project>/Binaries/Win64/<Project>-Win64-Shipping.exe is the game; the small <Project>.exe above it only
+    # starts it. Either is a working launch, the -Shipping one is preferred, and a launch entry naming the stub counts
+    # for the program it starts.
+    ship = {g for g in cands if os.path.basename(g).lower()[:-4].endswith('-shipping')
+            and re.search(r'binaries[\\/]win(64|32)$', os.path.dirname(g).lower())}
+    stub = {}
+    for s in ship:
+        r0 = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(s))))
+        for g in cands:
+            if g not in ship and os.path.dirname(g) == r0:
+                stub[g] = s
+                if g in credit and credit[g][0] > credit.get(s, (0, ''))[0]: credit[s] = (credit[g][0], credit[g][1] + ', through its Unreal stub')
+    appid = {os.path.dirname(p) for p in F['appid']}
+    r = []
+    for g, b in cands.items():
+        n = os.path.basename(g).lower(); stem = n[:-4]; s = os.path.getsize(g); v = vinfo(g); why = []; bits = 0
+        hard = next((k for k in SKIP if k in n), None) or (stem in TOOLS and 'tool')
+        desc = v.get('FileDescription', '')
+        vm = any(norm(x) in names for x in (v.get('ProductName', ''), desc, os.path.splitext(v.get('OriginalFilename', ''))[0], os.path.splitext(v.get('InternalName', ''))[0]) if x)
+        sw = SOFT.search(stem); dw = DESC.search(desc) if desc and norm(desc) not in names else None
+        if g in credit: bits |= credit[g][0]; why.append(credit[g][1])
+        dat = glob.glob(glob.escape(g[:-4]) + '_Data')
+        if g in ship: bits |= 1 << 43; why.append('the Unreal game program')
+        elif g in stub: why.append('Unreal stub that starts ' + os.path.basename(stub[g]))
+        if dat: bits |= 1 << 43; why.append(f'Unity program ({os.path.basename(dat[0])} beside it)')
+        elif 'shipping' in n and g not in ship: bits |= 1 << 40
+        # a Source engine game: its launcher sits above bin\\engine.dll
+        if os.path.isfile(os.path.join(os.path.dirname(g), 'bin', 'engine.dll')): bits |= 1 << 42; why.append('Source engine game')
+        # the program named after the game's folder (or its store name) is the game, even when a tool beside it is bigger
+        if norm(stem) in names: bits |= 1 << 41; why.append('named after the game')
+        elif vm: bits |= 1 << 40; why.append('its version info names the game')
+        if os.path.dirname(g) in appid: bits |= 1 << 38; why.append('beside steam_appid.txt')
+        w = gui(g); bits |= (1 << 39) if w else 0; why.append('windowed' if w else 'console program')
+        bits += s + (b == 64) * (1 << 20)
+        tier = 0 if hard else 1 if sw or dw else 2
+        if hard: why.insert(0, 'looks like ' + (dict(SKIPWHY).get(hard) or ("one of the engine's tools" if hard == 'tool' else 'a helper')) + ', not the game')
+        elif dw: why.insert(0, f'its version info says "{desc}"')
+        elif sw: why.insert(0, f'"{sw.group(0)}" in its name suggests a helper')
+        r.append(dict(g=g, b=b, score=(tier << 48) + bits, tier=tier,
+                      why=', '.join(why[:3]) + f', {b}-bit, {s / 1048576:.1f} MB'))
+    return sorted(r, key=lambda c: (c['score'], c['g']), reverse=True)
+def exes(d):
+    """the programs that may be picked on their own, best first: (score, path, bits)"""
+    return [(c['score'], c['g'], c['b']) for c in rank(d) if c['tier']]
+def listed(root, R, top=None, n=12):
+    """the candidates for the JSON and the app: {exe (relative to the game's folder), score, why}, best first, with
+    the program actually used first"""
+    rr = os.path.realpath(root)
+    r = [dict(exe=os.path.relpath(os.path.realpath(c['g']), rr), score=c['score'], why=c['why']) for c in R]
+    if top:
+        t = os.path.relpath(os.path.realpath(top), rr); i = next((k for k, c in enumerate(r) if c['exe'] == t), None)
+        c = r.pop(i) if i is not None else dict(exe=t, score=0, why='')
+        if os.environ.get('DAISY_EXE'): c['why'] = 'chosen by you' + (', ' + c['why'] if c['why'] else '')
+        r.insert(0, c)
+    return r[:n]
+def chosen(folder, p):
+    """DAISY_EXE: the program the user chose, absolute or relative to the game's folder. It must be inside the folder
+    (everything the game reads comes from there) and be a 32-bit or 64-bit Windows program."""
+    q = os.path.realpath(p if os.path.isabs(p) else os.path.join(folder, p)); rf = os.path.realpath(folder)
+    if not q.startswith(rf + os.sep): sys.exit(f"the chosen program {p} is not inside the game's folder")
+    if not os.path.isfile(q) or not pe(q): sys.exit(f'the chosen program {p} is not a 32-bit or 64-bit Windows program')
+    return os.path.join(folder, os.path.relpath(q, rf))   # in the folder's own spelling, as the rules below compare paths
 def sections(f):
     try:
         with open(f, 'rb') as h: b = h.read(4096)
         o = struct.unpack_from('<I', b, 60)[0]; n, opt = struct.unpack_from('<H', b, o + 6)[0], struct.unpack_from('<H', b, o + 20)[0]
         return [b[o + 24 + opt + 40 * i:o + 32 + opt + 40 * i].rstrip(b'\0').decode('latin-1').lower() for i in range(n)]
     except Exception: return []
+def _exes_12(d):
+    """the 1.2 ranking, unchanged, so the arms below can show which picks it got wrong"""
+    r = []; root = norm(os.path.basename(os.path.normpath(d)))
+    for g in glob.glob(d + '/**/*.exe', recursive=True):
+        n = os.path.basename(g).lower(); b = pe(g)
+        if not b or any(k in n for k in SKIP) or n[:-4] in TOOLS: continue
+        if REDIST_DIR.search(os.path.relpath(os.path.dirname(g), d).lower().replace(os.sep, '/')) or REDIST_EXE.match(n): continue
+        s = os.path.getsize(g); dat = glob.glob(glob.escape(g[:-4]) + '_Data')
+        src = os.path.isfile(os.path.join(os.path.dirname(g), 'bin', 'engine.dll'))
+        r.append((s + (1 << 39 if gui(g) else 0) + (1 << 40 if dat or 'shipping' in n else 0) + (1 << 41 if root and norm(n[:-4]) == root else 0) + (1 << 42 if src else 0) + (b == 64) * (1 << 20), g, b))
+    return sorted(r, reverse=True)
+def _fake_pe(path, bits=64, gui=True, size=0, info=None):
+    """a program with only what the ranking reads: MZ, PE\\0\\0, machine, subsystem, and a version resource"""
+    vi = rs = b''
+    if info:
+        def st(k, v):   # one String entry: wLength, wValueLength, wType=1, key, padding, value, padding
+            x = struct.pack('<HHH', 0, len(v) + 1, 1) + (k + '\0').encode('utf-16-le'); x += b'\0' * (-len(x) % 4)
+            x += (v + '\0').encode('utf-16-le'); x += b'\0' * (-len(x) % 4); return struct.pack('<H', len(x)) + x[2:]
+        vi = 'VS_VERSION_INFO\0StringFileInfo\0040904b0\0'.encode('utf-16-le') + b''.join(st(k, v) for k, v in info.items())
+        hd = struct.pack('<IIHHHH', 0, 0, 0, 0, 0, 1)   # root: RT_VERSION -> name -> language -> data
+        rs = (hd + struct.pack('<II', 16, 0x80000018) + hd + struct.pack('<II', 1, 0x80000030) + hd + struct.pack('<II', 0x409, 0x48)
+              + struct.pack('<IIII', 0x1058, len(vi), 0, 0) + vi)
+    opt = 240 if bits == 64 else 224; dd = 112 if bits == 64 else 96
+    mz = bytearray(0x40); mz[:2] = b'MZ'; struct.pack_into('<I', mz, 0x3c, 0x40)
+    coff = b'PE\0\0' + struct.pack('<HHIIIHH', 0x8664 if bits == 64 else 0x14c, 1 if rs else 0, 0, 0, 0, opt, 0x22)
+    o = bytearray(opt); struct.pack_into('<H', o, 0, 0x20b if bits == 64 else 0x10b); struct.pack_into('<H', o, 68, 2 if gui else 3)
+    struct.pack_into('<I', o, dd - 4, 16)
+    if rs: struct.pack_into('<II', o, dd + 16, 0x1000, len(rs))
+    sec = struct.pack('<8sIIIIIIHHI', b'.rsrc', len(rs), 0x1000, len(rs), 0x400, 0, 0, 0, 0, 0x40000040) if rs else b''
+    h = bytes(mz) + coff + bytes(o) + sec; h += b'\0' * (0x400 - len(h)) + rs
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'wb') as f: f.write(h); f.truncate(max(size, len(h)))   # sparse: the size costs no disk
+def _fake_lnk(path, target):
+    """a shortcut with only a LinkInfo local base path, as an installer's Start-menu entry has"""
+    h = bytearray(0x4c); struct.pack_into('<I', h, 0, 0x4c); struct.pack_into('<I', h, 0x14, 2)
+    lb = target.encode('latin-1') + b'\0'
+    li = struct.pack('<IIIIIII', 0x1c + len(lb) + 1, 0x1c, 1, 0, 0x1c, 0, 0x1c + len(lb)) + lb + b'\0'
+    with open(path, 'wb') as f: f.write(bytes(h) + li)
+def _fake_egstore(path, exe):
+    meta = struct.pack('<IBIBI', 0, 0, 18, 1, 0)
+    for s in ('Wisp', '1.0.0', exe, ''): meta += struct.pack('<i', len(s) + 1) + s.encode() + b'\0'
+    z = zlib.compress(meta); hd = struct.pack('<IIII', 0x44BEC00C, 41, len(meta), len(z)) + b'\0' * 20 + b'\1' + struct.pack('<I', 18)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'wb') as f: f.write(hd + z)
+def selftest():
+    import tempfile
+    T = tempfile.mkdtemp(prefix='intake-selftest.'); bad = []; MB = 1 << 20
+    def mk(rel, **kw): _fake_pe(os.path.join(T, rel), **kw)
+    def put(rel, s):
+        p = os.path.join(T, rel); os.makedirs(os.path.dirname(p), exist_ok=True); open(p, 'w').write(s)
+    def say(ok, name, detail):
+        print(('ok    ' if ok else 'FAIL  ') + name + ': ' + detail)
+        if not ok: bad.append(name)
+    def arm(name, folder, want, new=False):
+        d = os.path.join(T, folder); e = exes(d); got = os.path.relpath(e[0][1], d) if e else None
+        detail = f'picked {got}'
+        ok = got == want
+        if new:   # the 1.2 ranking must have got this one wrong, or the arm proves nothing about the change
+            o = _exes_12(d); old = os.path.relpath(o[0][1], d) if o else None; detail += f'; 1.2 picked {old}'; ok = ok and old != want
+        say(ok, name, detail + ('' if got == want else f' (want {want})'))
+    try:
+        # GOG: the primary play task is the DX9 build; the bigger DX11 build beside it is a second task
+        mk('Tomb Raider GOTY/bin/tomb_dx9.exe', bits=32, size=2 * MB); mk('Tomb Raider GOTY/bin/tomb_dx11.exe', bits=32, size=6 * MB)
+        put('Tomb Raider GOTY/goggame-1207658930.info', json.dumps({'gameId': '1207658930', 'name': 'Tomb Raider', 'playTasks': [
+            {'category': 'game', 'isPrimary': True, 'name': 'Tomb Raider', 'path': 'bin\\tomb_dx9.exe', 'type': 'FileTask'},
+            {'category': 'game', 'name': 'Tomb Raider DX11', 'path': 'bin\\tomb_dx11.exe', 'type': 'FileTask'}]}))
+        arm("GOG's primary play task wins over a bigger build of the same game", 'Tomb Raider GOTY', 'bin/tomb_dx9.exe', new=True)
+        # Epic: the launcher's .item names the program; a bigger map tool sits beside it
+        mk('HollowEpic/HollowRun.exe', size=3 * MB); mk('HollowEpic/mapper.exe', size=9 * MB)
+        put('HollowEpic/7B2A.item', json.dumps({'DisplayName': 'Hollow Run', 'LaunchExecutable': 'HollowRun.exe', 'InstallLocation': 'C:\\Program Files\\Epic Games\\Hollow'}))
+        arm("Epic's .item LaunchExecutable wins over a bigger tool", 'HollowEpic', 'HollowRun.exe', new=True)
+        mk('WispInstall/Bin/WispGame.exe', size=2 * MB); mk('WispInstall/Bin/WispTool.exe', size=5 * MB)
+        _fake_egstore(os.path.join(T, 'WispInstall/.egstore/0001.manifest'), 'Bin/WispGame.exe')
+        arm("Epic's .egstore manifest (binary, zlib) names the program", 'WispInstall', 'Bin/WispGame.exe', new=True)
+        # Unity: X.exe beside X_Data; the crash handler and a bigger tracker are not the game
+        mk('MuddyRacing/Muddy.exe', size=1 * MB); os.makedirs(os.path.join(T, 'MuddyRacing/Muddy_Data'))
+        mk('MuddyRacing/UnityCrashHandler64.exe', size=3 * MB); mk('MuddyRacing/tracker.exe', size=4 * MB)
+        arm('Unity: the program beside its _Data folder', 'MuddyRacing', 'Muddy.exe')
+        # Unreal: the stub at the top is named after the folder, which 1.2 ranked above the -Shipping program
+        mk('Proj/Proj.exe', size=MB // 3); mk('Proj/Proj/Binaries/Win64/Proj-Win64-Shipping.exe', size=80 * MB)
+        mk('Proj/Engine/Binaries/Win64/CrashReportClient.exe', size=20 * MB)
+        arm('Unreal: the -Shipping program wins over its stub named after the folder', 'Proj', 'Proj/Binaries/Win64/Proj-Win64-Shipping.exe', new=True)
+        mk('Grove/Grove.exe', size=MB // 3); mk('Grove/Grove/Binaries/Win64/Grove-Win64-Shipping.exe', size=60 * MB)
+        put('Grove/G1.item', json.dumps({'DisplayName': 'Grove', 'LaunchExecutable': 'Grove.exe'}))
+        arm("Unreal: Epic launching the stub still converts the -Shipping program", 'Grove', 'Grove/Binaries/Win64/Grove-Win64-Shipping.exe', new=True)
+        # launchers bigger than the game: by name, and by version info only
+        mk('Lantern/Launcher.exe', size=40 * MB); mk('Lantern/lantern_game.exe', size=5 * MB)
+        arm('a launcher.exe bigger than the game is never picked', 'Lantern', 'lantern_game.exe')
+        mk('Ember/PlayEmber.exe', size=30 * MB, info={'ProductName': 'Ember', 'FileDescription': 'Ember Launcher', 'OriginalFilename': 'PlayEmber.exe'})
+        mk('Ember/bin/ember_x64.exe', size=10 * MB, info={'ProductName': 'Ember', 'FileDescription': 'Ember', 'OriginalFilename': 'ember_x64.exe'})
+        arm('a launcher known only by its version info ("Ember Launcher") goes below the game', 'Ember', 'bin/ember_x64.exe', new=True)
+        # crash reporters: by name, and by version info only
+        mk('Quill/CrashReporter.exe', size=50 * MB); mk('Quill/QuillGame.exe', size=5 * MB)
+        arm('a crash reporter bigger than the game is never picked', 'Quill', 'QuillGame.exe')
+        mk('QuillTwo/bs64.exe', size=20 * MB, info={'ProductName': 'BugSplat', 'FileDescription': 'BugSplat Crash Reporter'}); mk('QuillTwo/q.exe', size=5 * MB)
+        arm('a crash reporter known only by its version info goes below the game', 'QuillTwo', 'q.exe', new=True)
+        # uninstallers: never picked, still listed; a folder of nothing else has no game
+        mk('Fen/unins000.exe', bits=32, size=3 * MB); mk('Fen/fen_game.exe', bits=32, size=1 * MB)
+        arm('an uninstaller bigger than the game is never picked', 'Fen', 'fen_game.exe')
+        mk('OnlyUnins/unins000.exe', bits=32, size=3 * MB)
+        r = rank(os.path.join(T, 'OnlyUnins'))
+        say(not exes(os.path.join(T, 'OnlyUnins')) and len(r) == 1 and r[0]['tier'] == 0 and 'uninstaller' in r[0]['why'],
+            'a folder holding only an uninstaller picks nothing but lists it', f"listed {[(os.path.basename(c['g']), c['why']) for c in r]}")
+        # an installer's shortcut: absolute path on the machine it was made on; the folder name matches nothing
+        mk('MarshFiles/bin/marsh.exe', size=2 * MB); mk('MarshFiles/bin/mtool.exe', size=7 * MB)
+        _fake_lnk(os.path.join(T, 'MarshFiles/Marsh.lnk'), 'C:\\Games\\Marsh\\bin\\marsh.exe')
+        arm("an installer shortcut's target wins over a bigger program", 'MarshFiles', 'bin/marsh.exe', new=True)
+        # the older rules, kept
+        mk('Hexen/hexen.exe', bits=32, size=1 * MB); mk('Hexen/glbsp.exe', bits=32, size=3 * MB)
+        arm("the program named after the folder wins over a bigger tool", 'Hexen', 'hexen.exe')
+        mk('Xash/xash.exe', bits=32, size=1 * MB); mk('Xash/mdldec.exe', bits=32, gui=False, size=4 * MB)
+        arm('a windowed program wins over a bigger console tool', 'Xash', 'xash.exe')
+        mk('Portal 2/portal2.exe', bits=32, size=MB // 2); put('Portal 2/bin/engine.dll', 'x'); mk('Portal 2/bin/vbsp.exe', bits=32, size=3 * MB)
+        mk('Portal 2/bin/shadercompile.exe', bits=32, size=3 * MB)
+        arm('Source: the launcher above bin\\engine.dll wins over the map tools', 'Portal 2', 'portal2.exe')
+        mk('Cave/game/cave64.exe', size=3 * MB); put('Cave/game/steam_appid.txt', '480'); mk('Cave/tools/viewer.exe', size=6 * MB)
+        arm('Steam: the program beside steam_appid.txt wins over a bigger one', 'Cave', 'game/cave64.exe', new=True)
+        mk('Trek/t64.exe', size=2 * MB, info={'ProductName': 'Trek', 'FileDescription': 'Trek'}); mk('Trek/viewer.exe', size=5 * MB)
+        arm("the version info naming the game wins over a bigger program", 'Trek', 't64.exe', new=True)
+        mk('Rift/RIFT.EXE', bits=32, size=2 * MB); mk('Rift/docs/viewer.exe', bits=32, size=1 * MB)
+        arm('an upper-case GAME.EXE is seen (glob matched .exe case-sensitively)', 'Rift', 'RIFT.EXE', new=True)
+        # the whole program: candidates in the JSON, DAISY_EXE, --list, --check-exe
+        me = os.path.abspath(__file__)
+        def run(args, exe=None):
+            env = {k: v for k, v in os.environ.items() if k != 'DAISY_EXE'}
+            if exe is not None: env['DAISY_EXE'] = exe
+            p = subprocess.run([sys.executable, '-I', '-B', me] + args, capture_output=True, text=True, env=env, timeout=60)
+            try: j = json.loads(p.stdout.strip().splitlines()[-1])
+            except (ValueError, IndexError): j = {}
+            return p.returncode, j, p.stderr.strip()
+        tomb = os.path.join(T, 'Tomb Raider GOTY')
+        rc, j, err = run([tomb, tomb]); c = j.get('candidates') or [{}]
+        say(rc == 0 and j.get('exe') == 'tomb_dx9.exe' and c[0].get('exe') == 'bin/tomb_dx9.exe' and 'GOG' in c[0].get('why', '') and len(c) == 2,
+            'the JSON lists the candidates best first, exe is the first', f"rc {rc}, exe {j.get('exe')}, candidates {[(x.get('exe'), x.get('why')) for x in c]} {err[-200:]}")
+        hexen = os.path.join(T, 'Hexen')
+        rc, j, err = run([hexen, hexen], exe='glbsp.exe'); c = j.get('candidates') or [{}]
+        say(rc == 0 and j.get('exe') == 'glbsp.exe' and c[0].get('exe') == 'glbsp.exe' and c[0].get('why', '').startswith('chosen by you'),
+            'DAISY_EXE relative to the folder replaces the pick', f"rc {rc}, exe {j.get('exe')}, first {c[0]}")
+        rc, j, err = run([hexen, hexen], exe=os.path.join(hexen, 'glbsp.exe'))
+        say(rc == 0 and j.get('exe') == 'glbsp.exe', 'DAISY_EXE absolute replaces the pick', f"rc {rc}, exe {j.get('exe')}")
+        rc, j, err = run([hexen, hexen], exe='../Fen/fen_game.exe')
+        say(rc != 0 and 'not inside' in err, 'DAISY_EXE outside the game folder is refused', f'rc {rc}: {err[-120:]}')
+        put('Hexen/notes.exe', 'not a program')
+        rc, j, err = run([hexen, hexen], exe='notes.exe')
+        say(rc != 0 and 'not a 32-bit or 64-bit' in err, 'DAISY_EXE that is not a Windows program is refused', f'rc {rc}: {err[-120:]}')
+        rc, j, err = run(['--list', tomb]); c = j.get('candidates') or [{}]
+        say(rc == 0 and j.get('plausible') == 2 and [x.get('exe') for x in c] == ['bin/tomb_dx9.exe', 'bin/tomb_dx11.exe'],
+            '--list ranks without converting', f"rc {rc}, plausible {j.get('plausible')}, {[x.get('exe') for x in c]}")
+        rc, j, err = run(['--list', os.path.join(T, 'Tomb Raider GOTY/goggame-1207658930.info')])
+        say(rc == 0 and j.get('candidates') == [], '--list of a file (an installer) lists nothing', f"rc {rc}, {j}")
+        p = subprocess.run([sys.executable, '-I', '-B', me, '--check-exe', hexen, 'hexen.exe'], capture_output=True, text=True, timeout=60)
+        say(p.returncode == 0 and p.stdout.strip() == os.path.join(hexen, 'hexen.exe'), '--check-exe prints the program inside the folder', f'rc {p.returncode}: {p.stdout.strip()[-80:]}')
+    finally: shutil.rmtree(T, ignore_errors=True)
+    print(f"{'FAILED ' + str(len(bad)) if bad else 'all passed'}")
+    return 1 if bad else 0
+if sys.argv[1:2] == ['--selftest']: sys.exit(selftest())
+if sys.argv[1:2] == ['--list']:   # the app's candidate list, before converting: a folder only, nothing is unpacked
+    R = rank(sys.argv[2]) if os.path.isdir(sys.argv[2]) else []
+    print(json.dumps(dict(candidates=listed(sys.argv[2], R), plausible=sum(c['tier'] == 2 for c in R)))); sys.exit(0)
+if sys.argv[1:2] == ['--check-exe']: print(chosen(sys.argv[2], sys.argv[3])); sys.exit(0)
+src, out = sys.argv[1], sys.argv[2]
 pick = None
 if os.path.isdir(src): out = src
 else:
@@ -79,8 +457,11 @@ else:
         if f0 in ('/', home) or f0 in [os.path.join(home, x) for x in ('Downloads', 'Desktop', 'Documents')]:
             sys.exit("drop the game's whole folder, not only its program")
         out, pick = f0, os.path.abspath(src)
-e = exes(out)
+R = rank(out); e = [(c['score'], c['g'], c['b']) for c in R if c['tier']]
 if pick: e = [x for x in e if x[1] == pick] or [(0, pick, pe(pick))]
+if os.environ.get('DAISY_EXE', '').strip():   # the user chose the program (DAISY.app's list or its Choose button)
+    g0 = chosen(out, os.environ['DAISY_EXE'].strip()); e = [(0, g0, pe(g0))]
+    print(f'intake: converting the chosen program {os.path.relpath(g0, out)}', file=sys.stderr)
 if not e: sys.exit('no Windows program found')
 if '.bind' in sections(e[0][1]): sys.exit("the game's program is locked by Steam's DRM (SteamStub), which DAISY cannot rewrite")
 _, g, b = e[0]; f = os.path.dirname(g); top = f; eng = ''
@@ -160,4 +541,4 @@ if want and shutil.which('7zz'):
             if d[:-4] in os.path.basename(c).lower() and subprocess.run(['7zz', 'e', '-y', '-ssc-', '-o' + f, c, d], capture_output=True).returncode == 0 \
                     and os.path.exists(os.path.join(f, d)):
                 print(f'intake: {d} taken from the game\'s {os.path.basename(c)}', file=sys.stderr); break
-print(json.dumps(dict(folder=f, exe=os.path.basename(g), bits=b, top=top, engine=eng or ('.NET' if managed else ''), managed=managed, asm=asm, anticheat=anticheat.found(top), offline=bool(anticheat.found(top)))))
+print(json.dumps(dict(folder=f, exe=os.path.basename(g), bits=b, top=top, engine=eng or ('.NET' if managed else ''), managed=managed, asm=asm, anticheat=anticheat.found(top), offline=bool(anticheat.found(top)), candidates=listed(out, R, g))))
