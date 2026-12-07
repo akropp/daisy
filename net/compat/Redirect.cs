@@ -58,6 +58,14 @@ namespace DAISY.Compat
         public static string PtrToStringAuto(IntPtr p, int n) => System.Runtime.InteropServices.Marshal.PtrToStringUni(p, n);
         public static IntPtr SecureStringToGlobalAllocAuto(System.Security.SecureString s) => System.Runtime.InteropServices.Marshal.SecureStringToGlobalAllocUnicode(s);
         public static IntPtr SecureStringToCoTaskMemAuto(System.Security.SecureString s) => System.Runtime.InteropServices.Marshal.SecureStringToCoTaskMemUnicode(s);
+        // Built-in COM is not in a compiled program; DAISY's wrapper (Com.cs) stands in.
+        public static IntPtr GetIUnknownForObject(object o) => ComCcw.For(o);
+        public static IntPtr GetComInterfaceForObject(object o, Type t)
+        {
+            if (o == null) return IntPtr.Zero;
+            if (!ComCcw.Implements(o, t.GUID)) throw new InvalidCastException();
+            return ComCcw.For(o);
+        }
     }
 
     // A Windows program is told it runs on Windows, as it does here: its Windows code (user32, the registry, Windows paths

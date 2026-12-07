@@ -421,8 +421,11 @@ static void *test_keys(void *a) {
        superclasses the common controls: WindowsForms10.SysListView32.app.0...); "!x/y" clicks there (client pixels) */
     while (p && *++p) {
         if (*p == '@') { char c[64]; int k = 0; for (p++; *p && *p != ',' && k < 63; p++) c[k++] = *p; c[k] = 0;
-            w64win *best = 0; for (int i = 0; i < g_nw; i++) if (g_w[i] && W(g_w[i]) && strcasestr(g_w[i]->cls, c) && w_user32_IsWindowVisible(g_w[i]) && test_onscreen(g_w[i]) && (!best || test_rank(g_w[i]) > test_rank(best))) best = g_w[i];   /* the largest visible one */
-            if (strcasestr("SysListView32", c) && w64_test_list && W(w64_test_list)) best = w64_test_list;   /* the list on screen with items */
+            w64win *best = 0; int lst = !!strcasestr("SysListView32", c);
+            for (int tries = 0; tries < 600 && !best; tries++) {   /* wait (up to 60 s) for the window: a program's load time varies run to run */
+            if (tries) usleep(100000);
+            for (int i = 0; i < g_nw; i++) if (g_w[i] && W(g_w[i]) && strcasestr(g_w[i]->cls, c) && w_user32_IsWindowVisible(g_w[i]) && test_onscreen(g_w[i]) && (!best || test_rank(g_w[i]) > test_rank(best))) best = g_w[i];   /* the largest visible one */
+            if (lst) best = w64_test_list && W(w64_test_list) && w64_test_list->ctl && ((lview *)w64_test_list->ctl)->n > 0 ? w64_test_list : 0; }   /* the list on screen with items */
             if (best) { w64win *o = g_focus; if (o) post(o, 0x8, (uint64_t)best, 0); g_focus = best; post(best, 0x7, (uint64_t)o, 0); }
             if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test focus %s -> %p (%s, rank %lld, class %s, painted %p n %d)\n", c, (void *)g_focus, best ? "found" : "not found", best ? (long long)test_rank(best) : 0ll, best ? best->cls : "", (void *)w64_test_list, w64_test_list && w64_test_list->ctl ? ((lview *)w64_test_list->ctl)->n : -1); }
         else if (*p == 's') { static uint8_t lv[88]; int n = (int)strtol(p + 1, (char **)&p, 10); memset(lv, 0, sizeof lv); *(uint32_t *)lv = 8; *(int32_t *)(lv + 4) = n; *(uint32_t *)(lv + 12) = 3; *(uint32_t *)(lv + 16) = 3;

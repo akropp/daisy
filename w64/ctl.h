@@ -46,16 +46,17 @@ CTL(p_static) { int ty = w->style & 31; switch (m) { case 0x81: if (0) w->clear 
     case 0xf: { uint8_t ps[72]; gdc *d = cbegin(w, ps); int32_t r[4]; crect(w, r); if (ty == 13) { drawitem(w, d, 5, 0, 1, 0, r, 0); w_user32_EndPaint(w, ps); return 0; } gobj *br = colorbr(w, d, 0x138); if (ty >= 4 && ty <= 6) { fillc(d, 0, 0, r[2], r[3], ty == 4 ? 0 : ty == 5 ? 0x808080 : 0xffffff); } else if (ty >= 16 && ty <= 18) { fillc(d, 0, 0, r[2], ty == 17 ? 0 : 1, 0xa0a0a0); fillc(d, 0, 0, ty == 16 ? 0 : 1, r[3], 0xa0a0a0); if (ty == 18) { fillc(d, 0, r[3] - 1, r[2], 1, 0xa0a0a0); fillc(d, r[2] - 1, 0, 1, r[3], 0xa0a0a0); } } else { w64_rop_fill(d, 0, 0, r[2], r[3], br, 0xf00021); d->bkmode = 1; gobj *g = w->ctl; if ((ty == 3 || ty == 14) && (uint64_t)g > 0x10000) { int iw = g->w, ih = abs(g->h); if (g->kind == 8) w64_argb(d, 0, 0, ty == 3 && r[2] > 0 ? r[2] : iw, ty == 3 && r[3] > 0 ? r[3] : ih, g->px, iw, ih, 0); else if (g->kind == 1) { for (int i = 0; i < iw * ih; i++) fillc(d, i % iw, i / iw, 1, 1, (w64_pixel(g, i % iw, i / iw) & 255) << 16 | (w64_pixel(g, i % iw, i / iw) & 0xff00) | (w64_pixel(g, i % iw, i / iw) >> 16 & 255)); } }
         else { uint16_t *t = wdup(w->t16); if (!strcasecmp(w->cls, "SysLink")) { int k = 0, in = 0; for (int i = 0; t[i]; i++) { if (t[i] == '<') in = 1; else if (t[i] == '>') in = 0; else if (!in) t[k++] = t[i]; } t[k] = 0; d->text = 0xcc6600; } lbl(d, t, 0, 0, r[2], r[3], (ty == 1 ? 1 : ty == 2 ? 2 : 0) | (w->style & 0x200 ? 4 | 0x20 : 0) | (w->style & 0x80 ? 0x800 : 0) | (ty <= 2 ? 0x50 : ty == 12 || ty == 11 ? 0x20 : 0x50) | (w->style & 0xc000 ? 0x8000 | 0x20 : 0), usable(w) ? d->text : 0x909090); free(t); } } w_user32_EndPaint(w, ps); return 0; } } return defp(w, m, wp, lp); }
 /* ---- EDIT */
-typedef struct { uint16_t *t, *u; int n, cap, a, b, topl, sx, mod, lim, ml, mr, un, ua, pwc, drag; uint32_t bk; } edt;
+typedef struct { uint16_t *t, *u; int n, cap, a, b, topl, sx, mod, lim, ml, mr, un, ua, pwc, drag; uint32_t bk; void *rich; } edt;   /* rich: a RichEdit's formatted text (rtx) */
+static int rich_caret(w64win *w, edt *e); static int rich_hit(w64win *w, edt *e, int x, int y); static int rich_lines(w64win *w, edt *e);
 static void eput(edt *e, int a, int b, const uint16_t *s, int k, int undo) { if (undo) { free(e->u); e->u = malloc(2 * (b - a) + 2); memcpy(e->u, e->t + a, 2 * (b - a)); e->un = b - a; e->ua = a; e->drag &= 1; e->pwc = e->pwc; } if (e->n - (b - a) + k + 2 > e->cap) { e->cap = (e->n + k) * 2 + 64; e->t = realloc(e->t, 2 * e->cap); } memmove(e->t + a + k, e->t + b, 2 * (e->n - b)); memcpy(e->t + a, s, 2 * k); e->n += k - (b - a); e->t[e->n] = 0; e->a = e->b = a + k; e->mod = 1; }
 static int eline(edt *e, int l) { int i = 0; while (l > 0 && i < e->n) if (e->t[i++] == 10) l--; return l > 0 ? -1 : i; }
 static int elen(edt *e, int i) { int k = i; while (k < e->n && e->t[k] != 13 && e->t[k] != 10) k++; return k - i; }
 static int eln(edt *e, int p) { int l = 0; for (int i = 0; i < p && i < e->n; i++) if (e->t[i] == 10) l++; return l; }
 static int ecount(edt *e) { return eln(e, e->n) + 1; }
 static int epx(w64win *w, edt *e, int i, int k) { if (w->style & 0x20) { static const uint16_t dot = 0x2022; return k * tw(w, &dot, 1, 0); } return tw(w, e->t + i, k, 0); }
-static int ehit(w64win *w, edt *e, int x, int y) { int lh = lineh(w), l = w->style & 4 ? imin(ecount(e) - 1, imax(0, y / lh + e->topl)) : 0, i = eline(e, l); if (i < 0) i = 0; int k = elen(e, i); x += e->sx - e->ml; for (int j = 0; j < k; j++) if (epx(w, e, i, j) + (epx(w, e, i, j + 1) - epx(w, e, i, j)) / 2 > x) return i + j; return i + k; }
-static void esb(w64win *w, edt *e) { if (!(w->style & 4)) return; int32_t r[4]; crect(w, r); int lh = lineh(w); int32_t si[7] = {28, 7, 0, ecount(e) - 1, r[3] / lh, e->topl}; if (w->style & 0x200000) setsi(w, 1, si, 1); }
-static void ecaret(w64win *w, edt *e) { int32_t r[4]; crect(w, r); int lh = lineh(w), l = eln(e, e->b), i = eline(e, l); int x = epx(w, e, i, e->b - i); int vis = imax(1, r[3] / lh); if (w->style & 4) { if (l < e->topl) e->topl = l; if (l >= e->topl + vis) e->topl = l - vis + 1; } int W_ = r[2] - e->ml - e->mr; if (x - e->sx > W_ - 2) e->sx = x - W_ + 2; if (x < e->sx) e->sx = x; esb(w, e); if (g_focus == w) { g_car.x = e->ml + x - e->sx; g_car.y = (w->style & 4 ? (l - e->topl) * lh : 0) + (w->style & 4 ? 0 : 1); blink(1); } inval(w, 0, 0, 0); }
+static int ehit(w64win *w, edt *e, int x, int y) { if (e->rich) return rich_hit(w, e, x, y); int lh = lineh(w), l = w->style & 4 ? imin(ecount(e) - 1, imax(0, y / lh + e->topl)) : 0, i = eline(e, l); if (i < 0) i = 0; int k = elen(e, i); x += e->sx - e->ml; for (int j = 0; j < k; j++) if (epx(w, e, i, j) + (epx(w, e, i, j + 1) - epx(w, e, i, j)) / 2 > x) return i + j; return i + k; }
+static void esb(w64win *w, edt *e) { if (!(w->style & 4)) return; int32_t r[4]; crect(w, r); int lh = lineh(w); int32_t si[7] = {28, 7, 0, (e->rich ? rich_lines(w, e) : ecount(e)) - 1, r[3] / lh, e->topl}; if (w->style & 0x200000) setsi(w, 1, si, 1); }
+static void ecaret(w64win *w, edt *e) { if (e->rich && rich_caret(w, e)) return; int32_t r[4]; crect(w, r); int lh = lineh(w), l = eln(e, e->b), i = eline(e, l); int x = epx(w, e, i, e->b - i); int vis = imax(1, r[3] / lh); if (w->style & 4) { if (l < e->topl) e->topl = l; if (l >= e->topl + vis) e->topl = l - vis + 1; } int W_ = r[2] - e->ml - e->mr; if (x - e->sx > W_ - 2) e->sx = x - W_ + 2; if (x < e->sx) e->sx = x; esb(w, e); if (g_focus == w) { g_car.x = e->ml + x - e->sx; g_car.y = (w->style & 4 ? (l - e->topl) * lh : 0) + (w->style & 4 ? 0 : 1); blink(1); } inval(w, 0, 0, 0); }
 static void etext(w64win *w, const uint16_t *s, int k) { edt *e = w->ctl; int a = imin(e->a, e->b), b = imax(e->a, e->b); if (e->lim > 0 && e->n - (b - a) + k > e->lim) k = imax(0, e->lim - e->n + (b - a)); eput(e, a, b, s, k, 1); ecaret(w, e); cmdn(w, 0x400); cmdn(w, 0x300); }
 static void clipput(const uint16_t *s, int n) { NSString *q = [NSString stringWithCharacters:s length:n]; q = [q stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]; NSPasteboard *p = [NSPasteboard generalPasteboard]; [p clearContents]; [p setString:q forType:NSPasteboardTypeString]; }
 static uint16_t *clipget(void) { NSString *q = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString]; if (!q) return 0; q = [[q stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"] stringByReplacingOccurrencesOfString:@"\n" withString:@"\r\n"]; return fromns(q); }
@@ -307,10 +308,99 @@ static WINAPI64 int64_t p_mdiclient(w64win *w, uint32_t m, uint64_t wp, int64_t 
    EDITSTREAM callbacks (.NET's RichTextBox sets and reads Text and Rtf that way); RTF is read and written with the
    Mac's own RTF reader and writer (NSAttributedString). Formatting is accepted and reported as the default. */
 typedef WINAPI64 uint32_t (*es_cb)(uint64_t, uint8_t *, int32_t, int32_t *);
-typedef struct { w64win *w; int set; uint8_t cf[116]; } rcf;   /* a RichEdit's current character format (CHARFORMAT2W) */
-static rcf g_rcf[64];
-static rcf *rich_cf(w64win *w, int make) { rcf *fr = 0; for (int i = 0; i < 64; i++) { if (g_rcf[i].w == w) return &g_rcf[i]; if (!fr && (!g_rcf[i].w || !W(g_rcf[i].w))) fr = &g_rcf[i]; }
-    if (!make || !fr) return 0; memset(fr, 0, sizeof *fr); fr->w = w; return fr; }
+/* A RichEdit's formatted text lives in a TextKit store that follows the edit buffer (the text the program reads and
+   writes stays the edit control's): fonts, bold, italic, underline, strike-out, colours; laid out and drawn by the
+   Mac's text system with word wrap, and the caret and clicks follow the laid-out lines. Sizes are pixels, as GDI's. */
+typedef struct { w64win *w; NSTextStorage *s; NSLayoutManager *lm; NSTextContainer *tc; NSDictionary *ins; int hasbk; uint32_t bk; } rtx;
+static rtx g_rtx[64];
+NSString *w64_face(NSString *f);   /* font.m */
+static NSString *const RFace = @"w64face";   /* the Windows face name the program chose, reported back as it was given */
+static rtx *rich_x(w64win *w, int make) { rtx *fr = 0; for (int i = 0; i < 64; i++) { if (g_rtx[i].w == w && W(w)) return &g_rtx[i]; if (!fr && (!g_rtx[i].w || !W(g_rtx[i].w))) fr = &g_rtx[i]; }
+    if (!make || !fr) return 0; [fr->s release]; [fr->lm release]; [fr->tc release]; [fr->ins release]; memset(fr, 0, sizeof *fr); fr->w = w;
+    fr->s = [NSTextStorage new]; fr->lm = [NSLayoutManager new]; fr->tc = [[NSTextContainer alloc] initWithSize:NSMakeSize(1e7, 1e7)];
+    fr->tc.lineFragmentPadding = 0; [fr->lm addTextContainer:fr->tc]; [fr->s addLayoutManager:fr->lm]; return fr; }
+static NSFont *rich_deffont(w64win *w) { gobj *f = cfont(w); return f && f->ct ? (NSFont *)f->ct : [NSFont systemFontOfSize:12]; }
+static NSDictionary *rich_def(w64win *w) { gobj *f = cfont(w); NSString *face = f && f->face[0] ? [NSString stringWithCharacters:f->face length:wl(f->face)] : @"Segoe UI";
+    return @{NSFontAttributeName: rich_deffont(w), NSForegroundColorAttributeName: NSColor.blackColor, RFace: face}; }
+static NSColor *rgbcol(uint32_t c) { return [NSColor colorWithSRGBRed:(c & 255) / 255.0 green:(c >> 8 & 255) / 255.0 blue:(c >> 16 & 255) / 255.0 alpha:1]; }
+static uint32_t colref(NSColor *n) { NSColor *c = [n colorUsingColorSpace:NSColorSpace.sRGBColorSpace]; if (!c) return 0; return (uint32_t)lround(c.redComponent * 255) | (uint32_t)lround(c.greenComponent * 255) << 8 | (uint32_t)lround(c.blueComponent * 255) << 16; }
+/* the store follows the edit buffer: the changed middle is replaced, carrying the format of the text before it (or the
+   format the program set for the insertion point) */
+static void rich_sync(w64win *w, rtx *x) { edt *e = w->ctl; if (!e || !x) return; @autoreleasepool {
+    NSString *nw = [NSString stringWithCharacters:e->t length:e->n], *od = x->s.string; if ([od isEqualToString:nw]) return;
+    NSUInteger n = od.length, m = nw.length, p = 0, q = 0; while (p < n && p < m && [od characterAtIndex:p] == [nw characterAtIndex:p]) p++;
+    while (q < n - p && q < m - p && [od characterAtIndex:n - 1 - q] == [nw characterAtIndex:m - 1 - q]) q++;
+    NSDictionary *at = x->ins ?: n ? [x->s attributesAtIndex:p ? p - 1 : 0 effectiveRange:NULL] : rich_def(w);
+    NSAttributedString *ins = [[[NSAttributedString alloc] initWithString:[nw substringWithRange:NSMakeRange(p, m - p - q)] attributes:at] autorelease];
+    [x->s replaceCharactersInRange:NSMakeRange(p, n - p - q) withAttributedString:ins]; if (m - p - q) { [x->ins release]; x->ins = nil; } } }
+/* CHARFORMAT2W: cbSize 0, dwMask 4, dwEffects 8, yHeight 12 (twips), crTextColor 20, szFaceName 26, wWeight 90, crBackColor 96 */
+static NSDictionary *cf_apply(w64win *w, NSDictionary *a, const uint8_t *cf) { uint32_t sz = I32(cf, 0), msk = I32(cf, 4), ef = I32(cf, 8);
+    NSMutableDictionary *d = [[a mutableCopy] autorelease]; NSFont *f = d[NSFontAttributeName] ?: rich_deffont(w); NSFontManager *fm = NSFontManager.sharedFontManager;
+    if (msk & 0x20000000) { int k = 0; while (k < 32 && ((uint16_t *)(cf + 26))[k]) k++; NSString *face = [NSString stringWithCharacters:(uint16_t *)(cf + 26) length:k];
+        if (k) { d[RFace] = face; NSFont *g = [fm convertFont:f toFamily:w64_face(face) ?: face]; if (g) f = g; } }
+    if (msk & 0x80000000 && I32(cf, 12) > 0) f = [fm convertFont:f toSize:I32(cf, 12) / 15.0];
+    int bold = -1; if (msk & 1) bold = ef & 1; if (sz >= 92 && msk & 0x400000) bold = *(uint16_t *)(cf + 90) >= 600;
+    if (bold >= 0) f = bold ? [fm convertFont:f toHaveTrait:NSBoldFontMask] : [fm convertFont:f toNotHaveTrait:NSBoldFontMask];
+    if (msk & 2) f = ef & 2 ? [fm convertFont:f toHaveTrait:NSItalicFontMask] : [fm convertFont:f toNotHaveTrait:NSItalicFontMask];
+    d[NSFontAttributeName] = f;
+    if (msk & 4) d[NSUnderlineStyleAttributeName] = @(ef & 4 ? NSUnderlineStyleSingle : 0);
+    if (msk & 8) d[NSStrikethroughStyleAttributeName] = @(ef & 8 ? NSUnderlineStyleSingle : 0);
+    if (msk & 0x40000000) d[NSForegroundColorAttributeName] = ef & 0x40000000 ? NSColor.blackColor : rgbcol(I32(cf, 20));
+    if (sz >= 100 && msk & 0x04000000) { if (ef & 0x04000000) [d removeObjectForKey:NSBackgroundColorAttributeName]; else d[NSBackgroundColorAttributeName] = rgbcol(I32(cf, 96)); }
+    return d; }
+static void cf_fill(NSDictionary *a, uint8_t *cf) { uint32_t sz = I32(cf, 0); NSFont *f = a[NSFontAttributeName]; NSFontTraitMask t = f ? [NSFontManager.sharedFontManager traitsOfFont:f] : 0;
+    memset(cf + 4, 0, sz - 4); I32(cf, 4) = 0xec00000f | (sz >= 92 ? 0x400000 : 0); I32(cf, 8) = (t & NSBoldFontMask ? 1 : 0) | (t & NSItalicFontMask ? 2 : 0) | ([a[NSUnderlineStyleAttributeName] intValue] ? 4 : 0) | ([a[NSStrikethroughStyleAttributeName] intValue] ? 8 : 0);
+    NSColor *fg = a[NSForegroundColorAttributeName]; if (!fg) I32(cf, 8) |= 0x40000000; else I32(cf, 20) = colref(fg);
+    I32(cf, 12) = (int32_t)lround((f ? f.pointSize : 13) * 15); cf[24] = 1;
+    NSString *face = a[RFace] ?: f.familyName ?: @"Segoe UI"; NSUInteger k = MIN(face.length, 31); [face getCharacters:(uint16_t *)(cf + 26) range:NSMakeRange(0, k)];
+    if (sz >= 92) *(uint16_t *)(cf + 90) = t & NSBoldFontMask ? 700 : 400;
+    if (sz >= 100) { NSColor *bg = a[NSBackgroundColorAttributeName]; if (bg) I32(cf, 96) = colref(bg); else I32(cf, 8) |= 0x04000000; } }
+/* RTF sizes are points; the store holds pixels (96 per inch) */
+static NSAttributedString *rich_scaled(NSAttributedString *a, double k) { NSMutableAttributedString *m = [[a mutableCopy] autorelease];
+    [a enumerateAttribute:NSFontAttributeName inRange:NSMakeRange(0, a.length) options:0 usingBlock:^(id v, NSRange r, BOOL *stop) { if (v) [m addAttribute:NSFontAttributeName value:[NSFontManager.sharedFontManager convertFont:v toSize:((NSFont *)v).pointSize * k] range:r]; }];
+    return m; }
+static void rich_wrap(w64win *w, rtx *x) { edt *e = w->ctl; int32_t r[4]; crect(w, r); int wrap = !(w->style & 0x80) && !(w->style & 0x100000);
+    CGFloat cw = wrap ? MAX(8, r[2] - e->ml - e->mr) : 1e7; if (x->tc.size.width != cw) x->tc.size = NSMakeSize(cw, 1e7); [x->lm ensureLayoutForTextContainer:x->tc]; }
+/* the laid-out lines' tops; the last is the empty line after a final line break */
+static int rich_tops(rtx *x, CGFloat *ys, CGFloat *hs, int max) { __block int k = 0;
+    [x->lm enumerateLineFragmentsForGlyphRange:NSMakeRange(0, x->lm.numberOfGlyphs) usingBlock:^(NSRect rc, NSRect used, NSTextContainer *tc, NSRange gr, BOOL *stop) { if (k < max) { ys[k] = rc.origin.y; hs[k] = rc.size.height; } k++; }];
+    NSRect ex = x->lm.extraLineFragmentRect; if (ex.size.height > 0) { if (k < max) { ys[k] = ex.origin.y; hs[k] = ex.size.height; } k++; } return k; }
+static int rich_lines(w64win *w, edt *e) { rtx *x = e->rich; rich_sync(w, x); rich_wrap(w, x); CGFloat y[1], h[1]; return MAX(1, rich_tops(x, y, h, 0)); }
+static CGFloat rich_top(rtx *x, int l) { if (l <= 0) return 0; CGFloat *ys = malloc(sizeof(CGFloat) * (l + 1) * 2); int n = rich_tops(x, ys, ys + l + 1, l + 1); CGFloat y = n > l ? ys[l] : n ? ys[n - 1] : 0; free(ys); return y; }
+static int rich_hit(w64win *w, edt *e, int px, int py) { rtx *x = e->rich; rich_sync(w, x); rich_wrap(w, x); if (!x->s.length) return 0;
+    NSPoint pt = NSMakePoint(px - e->ml + e->sx, py + rich_top(x, e->topl)); CGFloat fr = 0;
+    NSUInteger g = [x->lm glyphIndexForPoint:pt inTextContainer:x->tc fractionOfDistanceThroughGlyph:&fr]; NSUInteger c = [x->lm characterIndexForGlyphAtIndex:g];
+    if (fr > 0.5 && c < x->s.length) { unichar u = [x->s.string characterAtIndex:c]; if (u != 13 && u != 10) c++; }
+    NSRect ex = x->lm.extraLineFragmentRect; if (ex.size.height > 0 && pt.y >= ex.origin.y) c = x->s.length;
+    if (c > 0 && c < x->s.length && [x->s.string characterAtIndex:c] == 10 && [x->s.string characterAtIndex:c - 1] == 13) c--;
+    return (int)MIN(c, (NSUInteger)e->n); }
+static int rich_caret(w64win *w, edt *e) { rtx *x = e->rich; if (!x) return 0; rich_sync(w, x); rich_wrap(w, x); int32_t r[4]; crect(w, r);
+    NSUInteger n = x->s.length, c = MIN((NSUInteger)e->b, n); NSRect lr; CGFloat cx;
+    if (!n || (c == n && x->lm.extraLineFragmentRect.size.height > 0)) { lr = x->lm.extraLineFragmentRect; if (!n || lr.size.height <= 0) lr = NSMakeRect(0, 0, 1, lineh(w)); cx = 0; }
+    else { int end = c == n; NSUInteger g = [x->lm glyphIndexForCharacterAtIndex:end ? n - 1 : c]; lr = [x->lm lineFragmentRectForGlyphAtIndex:g effectiveRange:NULL];
+        NSRect b = [x->lm boundingRectForGlyphRange:NSMakeRange(g, 1) inTextContainer:x->tc]; cx = end ? NSMaxX(b) : b.origin.x; }
+    int k = 0, tot = 0; { CGFloat ys[4096], hs[4096]; tot = rich_tops(x, ys, hs, 4096); for (int i = 0; i < tot && i < 4096; i++) if (ys[i] <= lr.origin.y + 0.5) k = i;
+        if (w->style & 4) { if (k < e->topl) e->topl = k; while (e->topl < k && lr.origin.y + lr.size.height - ys[e->topl < 4096 ? e->topl : 0] > r[3]) e->topl++; } }
+    int W_ = r[2] - e->ml - e->mr; if (cx - e->sx > W_ - 2) e->sx = (int)cx - W_ + 2; if (cx < e->sx) e->sx = (int)cx;
+    esb(w, e); if (g_focus == w) { g_car.x = e->ml + (int)cx - e->sx; g_car.y = (int)(lr.origin.y - rich_top(x, e->topl)); g_car.ch = (int)lr.size.height; blink(1); } inval(w, 0, 0, 0); return 1; }
+static void rich_paint(w64win *w, rtx *x) { edt *e = w->ctl; uint8_t ps[72]; gdc *d = cbegin(w, ps); int32_t r[4]; crect(w, r); int W_ = r[2], H_ = r[3];
+    if (W_ > 0 && H_ > 0) @autoreleasepool { rich_sync(w, x); rich_wrap(w, x);
+        uint32_t bg = x->hasbk ? x->bk : ({ gobj *br = colorbr(w, d, w->style & 0x800 || !usable(w) ? 0x138 : 0x133); br->color; });
+        uint32_t *px = calloc((size_t)W_ * H_, 4); CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB(); CGContextRef c = CGBitmapContextCreate(px, W_, H_, 8, W_ * 4, cs, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little); CGColorSpaceRelease(cs);
+        CGContextSetRGBFillColor(c, (bg & 255) / 255.0, (bg >> 8 & 255) / 255.0, (bg >> 16 & 255) / 255.0, 1); CGContextFillRect(c, CGRectMake(0, 0, W_, H_));
+        CGContextTranslateCTM(c, 0, H_); CGContextScaleCTM(c, 1, -1);
+        NSGraphicsContext *g = [NSGraphicsContext graphicsContextWithCGContext:c flipped:YES]; [NSGraphicsContext saveGraphicsState]; NSGraphicsContext.currentContext = g;
+        CGFloat y0 = rich_top(x, e->topl); NSPoint org = NSMakePoint(e->ml - e->sx, -y0 + (w->style & 4 ? 0 : 1));
+        NSRange gr = [x->lm glyphRangeForBoundingRect:NSMakeRect(e->sx, y0, W_, H_) inTextContainer:x->tc];
+        int a = imin(e->a, e->b), b = imax(e->a, e->b); NSRange sel = NSMakeRange(a, b - a); int shown = a < b && b <= (int)x->s.length && (g_focus == w || w->style & 0x100);
+        if (shown) { NSRange sg = [x->lm glyphRangeForCharacterRange:sel actualCharacterRange:NULL]; [[NSColor colorWithSRGBRed:0 green:120 / 255.0 blue:215 / 255.0 alpha:1] setFill];
+            [x->lm enumerateEnclosingRectsForGlyphRange:sg withinSelectedGlyphRange:sg inTextContainer:x->tc usingBlock:^(NSRect rc, BOOL *stop) { NSRectFill(NSOffsetRect(rc, org.x, org.y)); }];
+            [x->lm addTemporaryAttribute:NSForegroundColorAttributeName value:NSColor.whiteColor forCharacterRange:sel]; }
+        [x->lm drawBackgroundForGlyphRange:gr atPoint:org]; [x->lm drawGlyphsForGlyphRange:gr atPoint:org];
+        if (shown) [x->lm removeTemporaryAttribute:NSForegroundColorAttributeName forCharacterRange:sel];
+        [NSGraphicsContext restoreGraphicsState]; CGContextRelease(c);
+        for (size_t i = 0; i < (size_t)W_ * H_; i++) px[i] |= 0xff000000u; w64_argb(d, 0, 0, W_, H_, px, W_, H_, 0); free(px); }
+    w_user32_EndPaint(w, ps); }
 #pragma pack(push, 4)   /* richedit.h packs its structures to 4 on 64-bit Windows too: the callback sits at offset 12 */
 typedef struct { uint64_t cookie; uint32_t err; void *cb; } es_t;
 #pragma pack(pop)
@@ -320,18 +410,26 @@ static void rich_set(w64win *w, NSString *q, int sel) { NSUInteger n = q.length;
 static NSString *rich_get(w64win *w) { edt *e = w->ctl; return e ? [NSString stringWithCharacters:e->t length:e->n] : @""; }
 CTL(p_rich) {
     if (getenv("W64_TRACE_RICH") && ((m >= 0x400 && m < 0x500) || m == 0xc || m == 0xd || m == 0xe)) fprintf(stderr, "w64: rich %p msg 0x%x wp %llx\n", (void *)w, m, (unsigned long long)wp);
+    if (m == 0x81) { int64_t r = p_edit(w, m, wp, lp); edt *e = w->ctl; if (e) e->rich = rich_x(w, 1); return r; }
     switch (m) {
     case 0x449: {   /* EM_STREAMIN: SF_TEXT 1, SF_RTF 2, SF_UNICODE 0x10, SFF_SELECTION 0x8000 */
         es_t *es = (es_t *)lp; if (!es || !es->cb) return 0; NSMutableData *d = [NSMutableData data]; uint8_t b[4096];
         for (;;) { int32_t got = 0; uint32_t r = GCALL(uint32_t, (es_cb)es->cb, 4, es->cookie, b, (int32_t)sizeof b, &got); if (r) { es->err = r; break; } if (got <= 0) break; [d appendBytes:b length:got]; }
-        NSString *q = (wp & 2) ? rtf_text(d) : nil;
+        NSAttributedString *ra = nil; if ((wp & 2) && d.length >= 5 && !memcmp(d.bytes, "{\\rtf", 5)) ra = [[[NSAttributedString alloc] initWithData:d options:@{NSDocumentTypeDocumentAttribute: NSRTFTextDocumentType} documentAttributes:nil error:nil] autorelease];
+        NSString *q = ra ? ra.string : nil;
         if (!q) q = (wp & 0x10) ? [[NSString alloc] initWithData:d encoding:NSUTF16LittleEndianStringEncoding] : ([[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: [[NSString alloc] initWithData:d encoding:NSWindowsCP1252StringEncoding]);
         q = [q stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]; q = [q stringByReplacingOccurrencesOfString:@"\n" withString:@"\r\n"];
         if (getenv("W64_TRACE_RICH")) fprintf(stderr, "w64: streamin flags %llx bytes %lu text %lu \"%.80s\"\n", (unsigned long long)wp, (unsigned long)d.length, (unsigned long)q.length, q.UTF8String);
-        rich_set(w, q ?: @"", (wp & 0x8000) != 0); return q.length; }
+        rtx *x = rich_x(w, 1); edt *e0 = w->ctl; int sa = e0 ? imin(e0->a, e0->b) : 0, sb = e0 ? imax(e0->a, e0->b) : 0; rich_sync(w, x);
+        rich_set(w, q ?: @"", (wp & 0x8000) != 0);
+        if (x && ra) { NSMutableAttributedString *m = [[rich_scaled(ra, 4.0 / 3) mutableCopy] autorelease]; NSRange f; while ((f = [m.string rangeOfString:@"\n"]).location != NSNotFound && !(f.location && [m.string characterAtIndex:f.location - 1] == 13)) [m replaceCharactersInRange:f withString:@"\r\n"];
+            if (wp & 0x8000) [x->s replaceCharactersInRange:NSMakeRange(sa, MIN((NSUInteger)sb, x->s.length) - MIN((NSUInteger)sa, x->s.length)) withAttributedString:m]; else [x->s setAttributedString:m]; }
+        rich_sync(w, x); inval(w, 0, 1, 0); return q.length; }
     case 0x44a: {   /* EM_STREAMOUT */
         es_t *es = (es_t *)lp; if (!es || !es->cb) return 0; NSString *q = rich_get(w); NSData *d;
-        if (wp & 2) { NSAttributedString *a = [[NSAttributedString alloc] initWithString:[q stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]]; d = [a RTFFromRange:NSMakeRange(0, a.length) documentAttributes:@{}]; }
+        if (wp & 2) { rtx *x = rich_x(w, 1); rich_sync(w, x); edt *e0 = w->ctl; NSMutableAttributedString *a = [[rich_scaled(x->s, 3.0 / 4) mutableCopy] autorelease];
+            if (wp & 0x8000 && e0) { NSUInteger sa = MIN((NSUInteger)imin(e0->a, e0->b), a.length), sb = MIN((NSUInteger)imax(e0->a, e0->b), a.length); a = [[[a attributedSubstringFromRange:NSMakeRange(sa, sb - sa)] mutableCopy] autorelease]; }
+            [a.mutableString replaceOccurrencesOfString:@"\r\n" withString:@"\n" options:0 range:NSMakeRange(0, a.length)]; d = [a RTFFromRange:NSMakeRange(0, a.length) documentAttributes:@{}]; }
         else d = [q dataUsingEncoding:(wp & 0x10) ? NSUTF16LittleEndianStringEncoding : NSUTF8StringEncoding allowLossyConversion:YES];
         const uint8_t *p = d.bytes; int32_t left = (int32_t)d.length, k = 0;
         while (left > 0) { int32_t n = left > 4096 ? 4096 : left, done = 0; uint32_t r = GCALL(uint32_t, (es_cb)es->cb, 4, es->cookie, (uint8_t *)p + k, n, &done); if (r) { es->err = r; break; } if (done <= 0) break; k += done; left -= done; }
@@ -356,19 +454,22 @@ CTL(p_rich) {
         [q getCharacters:o range:NSMakeRange(a, b - a)]; o[b - a] = 0; return b - a; }
     case 0x445: { uint32_t o = g_remask; g_remask = (uint32_t)lp; return o; }   /* EM_SETEVENTMASK */
     case 0x43b: return g_remask;   /* EM_GETEVENTMASK */
-    case 0x443: { edt *e = w->ctl; uint32_t o = e ? e->bk : 0xffffff; if (e) e->bk = wp ? 0xffffff : (uint32_t)lp; inval(w, 0, 1, 0); return o; }   /* EM_SETBKGNDCOLOR */
-    case 0x43a: {   /* EM_GETCHARFORMAT: CHARFORMAT2W; .NET's SelectionFont is null without a face, and KeePass's text builder failed on it */
-        uint8_t *cf = (uint8_t *)lp; if (!cf) return 0; uint32_t sz = I32(cf, 0); if (sz < 60) return 0; rcf *r = rich_cf(w, 0);
-        if (r && r->set) { memcpy(cf + 4, r->cf + 4, (sz < sizeof r->cf ? sz : sizeof r->cf) - 4); return I32(cf, 4); }
-        gobj *f = cfont(w); memset(cf + 4, 0, sz - 4); I32(cf, 4) = 0xe800000f; I32(cf, 8) = (f && f->italic ? 2 : 0) | (f && f->weight >= 700 ? 1 : 0) | 0x40000000;
-        I32(cf, 12) = (f && f->height ? abs(f->height) : 13) * 15; cf[24] = 1; cf[25] = 0;   /* yHeight in twips (96 dpi pixels x 15), DEFAULT_CHARSET */
-        const uint16_t *fc = f && f->face[0] ? f->face : u"Segoe UI"; for (int k = 0; k < 31 && fc[k]; k++) ((uint16_t *)(cf + 26))[k] = fc[k];
-        if (sz >= 92) *(uint16_t *)(cf + 90) = f && f->weight ? f->weight : 400; return I32(cf, 4); }
-    case 0x444: {   /* EM_SETCHARFORMAT: kept, so a later EM_GETCHARFORMAT reads back what the program set (display stays plain) */
-        uint8_t *cf = (uint8_t *)lp; rcf *r = rich_cf(w, 1); if (cf && r) { uint32_t sz = I32(cf, 0), msk = I32(cf, 4); I32(r->cf, 0) = sizeof r->cf; if (!r->set) w_user32_SendMessageW(w, 0x43a, 0, (int64_t)r->cf);
-            if (msk & 0x20000000) memcpy(r->cf + 26, cf + 26, 64); if (msk & 0x80000000) I32(r->cf, 12) = I32(cf, 12); if (msk & 0x40000000) I32(r->cf, 20) = I32(cf, 20);
-            uint32_t em = msk & 0xf; I32(r->cf, 8) = (I32(r->cf, 8) & ~em) | (I32(cf, 8) & em); if (sz >= 92 && (msk & 0x400000)) *(uint16_t *)(r->cf + 90) = *(uint16_t *)(cf + 90); r->set = 1; }
-        return 1; }
+    case 0x443: { rtx *x = rich_x(w, 1); uint32_t o = x && x->hasbk ? x->bk : 0xffffff; if (x) { x->hasbk = !wp; x->bk = (uint32_t)lp; } inval(w, 0, 1, 0); return o; }   /* EM_SETBKGNDCOLOR: wp 1 = the system colour */
+    case 0x43a: {   /* EM_GETCHARFORMAT: SCF_SELECTION 1 = the format at the selection's start, else the default; .NET's SelectionFont is null without a face */
+        uint8_t *cf = (uint8_t *)lp; if (!cf) return 0; uint32_t sz = I32(cf, 0); if (sz < 60) return 0; rtx *x = rich_x(w, 1); if (!x) return 0; rich_sync(w, x); edt *e0 = w->ctl;
+        NSUInteger at = e0 ? (NSUInteger)imin(e0->a, e0->b) : 0; NSDictionary *a = (wp & 1) && x->ins ? x->ins : (wp & 1) && x->s.length ? [x->s attributesAtIndex:MIN(at, x->s.length - 1) effectiveRange:NULL] : rich_def(w);
+        cf_fill(a, cf); return I32(cf, 4); }
+    case 0x444: {   /* EM_SETCHARFORMAT: SCF_SELECTION 1, SCF_WORD 2, SCF_ALL 4; SCF_DEFAULT 0 sets the format new text takes */
+        uint8_t *cf = (uint8_t *)lp; rtx *x = rich_x(w, 1); edt *e0 = w->ctl; if (!cf || !x || !e0) return 0; rich_sync(w, x); NSUInteger n = x->s.length;
+        NSRange r0 = wp & 4 ? NSMakeRange(0, n) : wp & 1 ? NSMakeRange(MIN((NSUInteger)imin(e0->a, e0->b), n), MIN((NSUInteger)imax(e0->a, e0->b), n) - MIN((NSUInteger)imin(e0->a, e0->b), n)) : NSMakeRange(0, wp ? 0 : n);
+        if (wp & 2 && !r0.length) { NSString *t = x->s.string; NSUInteger a = r0.location, b = a; while (a > 0 && !iswspace([t characterAtIndex:a - 1])) a--; while (b < n && !iswspace([t characterAtIndex:b])) b++; r0 = NSMakeRange(a, b - a); }
+        if (!r0.length) { NSDictionary *base = x->ins ?: n ? [x->s attributesAtIndex:r0.location ? r0.location - 1 : 0 effectiveRange:NULL] : rich_def(w); NSDictionary *nd = cf_apply(w, base, cf); [x->ins release]; x->ins = [nd retain]; return 1; }
+        [x->s beginEditing]; [x->s enumerateAttributesInRange:r0 options:0 usingBlock:^(NSDictionary *a, NSRange r, BOOL *stop) { [x->s setAttributes:cf_apply(w, a, cf) range:r]; }]; [x->s endEditing];
+        if (wp & 4 || !wp) { [x->ins release]; x->ins = nil; } inval(w, 0, 1, 0); return 1; }
+    case 0xf: { rtx *x = rich_x(w, 1); if (!x) break; rich_paint(w, x); return 0; }
+    case 0x30: { int64_t r = p_edit(w, m, wp, lp); rtx *x = rich_x(w, 1); if (x) { rich_sync(w, x); NSFont *nf = rich_deffont(w); NSFontManager *fm = NSFontManager.sharedFontManager; NSDictionary *df = rich_def(w);
+            [x->s enumerateAttribute:NSFontAttributeName inRange:NSMakeRange(0, x->s.length) options:0 usingBlock:^(id v, NSRange rr, BOOL *stop) { NSFontTraitMask t = v ? [fm traitsOfFont:v] & (NSBoldFontMask | NSItalicFontMask) : 0; NSFont *f = nf; if (t & NSBoldFontMask) f = [fm convertFont:f toHaveTrait:NSBoldFontMask]; if (t & NSItalicFontMask) f = [fm convertFont:f toHaveTrait:NSItalicFontMask]; [x->s addAttribute:NSFontAttributeName value:f range:rr]; [x->s addAttribute:RFace value:df[RFace] range:rr]; }];
+            [x->ins release]; x->ins = nil; } return r; }
     case 0x43d: {   /* EM_GETPARAFORMAT: PARAFORMAT2, left aligned */
         uint8_t *pf = (uint8_t *)lp; if (!pf) return 0; uint32_t sz = I32(pf, 0); if (sz < 32) return 0; memset(pf + 4, 0, sz - 4); I32(pf, 4) = 0x8; *(uint16_t *)(pf + 24) = 1; return 0x8; }
     case 0x43c: return 0;   /* EM_GETOLEINTERFACE: no OLE */

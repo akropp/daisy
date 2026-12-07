@@ -106,3 +106,7 @@ W64(uiautomationcore, UiaRaiseStructureChangedEvent, uint32_t, void *p, int t, i
 W64(uiautomationcore, UiaGetReservedNotSupportedValue, uint32_t, void **v) { if (v) *v = 0; return 0; }
 W64(oleacc, LresultFromObject, int64_t, const void *r, uint64_t w, void *u) { return 0x80004002; }   /* E_NOINTERFACE */
 W64(oleacc, CreateStdAccessibleObject, uint32_t, void *w, int32_t id, const void *r, void **o) { if (o) *o = 0; return 0x80004002; }
+
+/* ---- wer: Windows Error Reporting. The Mac has its own crash reporter; a program's exclusion request is accepted. */
+W64(wer, WerAddExcludedApplication, uint32_t, const uint16_t *exe, int all) { return 0; }
+W64(wer, WerRemoveExcludedApplication, uint32_t, const uint16_t *exe, int all) { return 0; }

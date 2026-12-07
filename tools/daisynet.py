@@ -42,8 +42,10 @@ CRT = re.compile(r'^(msvcr\w*|msvcrt|ucrtbase|vcruntime\w*|api-ms-win-crt-.*|lib
 WINFW = 'microsoft.windowsdesktop.app.runtime.win-x64'   # WinForms, WPF, System.Drawing: IL, built for Windows
 # Framework parts whose Mac build is a stand-in and whose Windows build asks Windows, which here is DAISY: system colors
 # (the Mac build hard-codes Windows XP's beige for SystemColors.Control; the Windows one calls GetSysColor) and the
-# registry (the Mac build throws PlatformNotSupported; the Windows one calls advapi32's Reg functions)
-WINBUILD = ('System.Drawing.Primitives', 'Microsoft.Win32.Registry')
+# registry (the Mac build throws PlatformNotSupported; the Windows one calls advapi32's Reg functions), access control
+# and Windows identities (the Mac builds throw on any ACL object or WindowsIdentity; the Windows ones call advapi32)
+WINBUILD = ('System.Drawing.Primitives', 'Microsoft.Win32.Registry', 'System.Security.AccessControl',
+            'System.Security.Principal.Windows')
 
 
 def modkey(m):
