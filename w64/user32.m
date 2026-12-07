@@ -216,7 +216,22 @@ U(MapVirtualKeyW, uint32_t, uint32_t c, uint32_t t) { for (int i = 0; i < 128; i
 U(GetKeyboardLayout, void *, uint32_t t) { return (void *)0x4090409; }
 U(ToUnicode, int, uint32_t k, uint32_t s, void *st, uint16_t *o, int n, uint32_t f) { if (n < 1) return 0; if (k >= 'A' && k <= 'Z') o[0] = k + 32; else if (k >= '0' && k <= '9') o[0] = k; else { o[0] = 0; return 0; } return 1; }
 static void lfont(uint8_t *l) { memset(l, 0, 92); int32_t v[5] = {-12, 0, 0, 0, 400}; memcpy(l, v, 20); l[27] = 0x22; static const char a[] = "Arial"; for (int i = 0; i < 5; i++) l[28 + 2 * i] = a[i]; }
-U(SystemParametersInfoW, int, uint32_t a, uint32_t b, uint8_t *p, uint32_t f) { if (!p) return 0; int32_t w = w64_screen().width, h = w64_screen().height; switch (a) { case 0x30: { int32_t r[4] = {0, 25, w, h}; memcpy(p, r, 16); return 1; } case 0x1f: lfont(p); return 1; case 0x29: { int32_t v[6] = {504, 1, 17, 17, 36, 22}; uint32_t n; memcpy(&n, p, 4); if (n < 500) return 0; memset(p + 4, 0, n - 4); memcpy(p + 4, v + 1, 20); int32_t sm[2] = {22, 22}; memcpy(p + 116, sm, 8); memcpy(p + 216, sm, 8); lfont(p + 24); lfont(p + 124); lfont(p + 224); lfont(p + 316); lfont(p + 408); return 1; } case 0x68: { uint32_t v = 3; memcpy(p, &v, 4); return 1; } case 0x46: case 0x42: return 0; } return 0; }
+U(SystemParametersInfoW, int, uint32_t a, uint32_t b, uint8_t *p, uint32_t f) { if (!p) return 0; int32_t w = w64_screen().width, h = w64_screen().height; switch (a) { case 0x30: { int32_t r[4] = {0, 25, w, h}; memcpy(p, r, 16); return 1; } case 0x1f: lfont(p); return 1; case 0x29: { int32_t v[6] = {504, 1, 17, 17, 36, 22}; uint32_t n; memcpy(&n, p, 4); if (n < 500) return 0; memset(p + 4, 0, n - 4); memcpy(p + 4, v + 1, 20); int32_t sm[2] = {22, 22}; memcpy(p + 116, sm, 8); memcpy(p + 216, sm, 8); lfont(p + 24); lfont(p + 124); lfont(p + 224); lfont(p + 316); lfont(p + 408); return 1; } case 0x68: { uint32_t v = 3; memcpy(p, &v, 4); return 1; }
+    /* HIGHCONTRAST {cbSize, dwFlags, scheme}: off; ANIMATIONINFO {cbSize, iMinAnimate}: on */
+    case 0x42: { uint32_t fl = 0; memcpy(p + 4, &fl, 4); return 1; } case 0x46: { int32_t on = 1; memcpy(p + 4, &on, 4); return 1; } }
+    /* Every other SPI_GET* WPF and WinForms read (SystemParameters: keyboard cues, menu/tooltip animation, hover sizes,
+       focus border, caret width, ...): Windows' defaults. A failure here became a Win32Exception in a type initializer
+       (KeyboardNavigation, Greenshot). Unknown codes succeed and leave the caller's value as it set it. */
+    static const struct { uint32_t c; int32_t v; } d[] = {
+        {0x05, 1}, {0x0a, 31}, {0x0d, 75}, {0x0e, 75}, {0x16, 1}, {0x1b, 0}, {0x24, 1}, {0x26, 1}, {0x38, 0}, {0x44, 0},
+        {0x48, 0}, {0x4a, 1}, {0x62, 4}, {0x64, 4}, {0x66, 400}, {0x6a, 400}, {0x6c, 3}, {0x6e, 1}, {0x70, 10},
+        {0x1000, 0}, {0x1002, 1}, {0x1004, 1}, {0x1006, 1}, {0x1008, 1}, {0x100a, 0}, {0x100c, 0}, {0x100e, 1},
+        {0x1012, 1}, {0x1014, 1}, {0x1016, 1}, {0x1018, 1}, {0x101a, 1}, {0x101c, 0}, {0x101e, 0}, {0x1020, 1},
+        {0x1022, 1}, {0x1024, 1}, {0x1026, 1}, {0x103e, 1}, {0x1042, 1},
+        {0x2000, 200000}, {0x2002, 0}, {0x2004, 3}, {0x2006, 1}, {0x2008, 1200}, {0x200c, 2}, {0x200e, 1200},
+        {0x2010, 0}, {0x2012, 1}, {0x2014, 1}};
+    for (unsigned i = 0; i < sizeof d / sizeof *d; i++) if (d[i].c == a) { memcpy(p, &d[i].v, 4); return 1; }
+    return 1; }
 static uint32_t regmsg(const char *n) { static char *t[512]; static int k; pthread_mutex_lock(&g_m); int i = 0; for (; i < k; i++) if (!strcmp(t[i], n)) break; if (i == k && k < 512) t[k++] = strdup(n); pthread_mutex_unlock(&g_m); return 0xc100 + i; }
 U(RegisterWindowMessageA, uint32_t, const char *n) { return regmsg(n); }
 U(RegisterWindowMessageW, uint32_t, const uint16_t *n) { char b[256]; return regmsg(nrw(n, b, 256)); }
