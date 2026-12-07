@@ -38,6 +38,9 @@ def objpath(job):
     """the object a module job produces: <out>.o for x86-64, <out>.a64.o for arm64"""
     return job[3] + ('.a64.o' if len(job) > 4 and job[4] == 'arm64' else '.o')
 
+# the memory-order policy the lifted code was made with (DAISY_A64_ORDER): part of the cache key, so changing it relifts
+ORDER = os.environ.get('DAISY_A64_ORDER', '')
+
 def one_a64(job):
     """arm64: lift the module to C (pe2mac/lift_a64.py), compile the shards, and combine them into one object"""
     path, pfx, base, out, _ = job
@@ -45,7 +48,7 @@ def one_a64(job):
     lf = os.path.join(HERE, 'pe2mac', 'lift_a64.py')
     newest = max(os.path.getmtime(lf), os.path.getmtime(os.path.join(HERE, 'pe2mac', 'rewrite.py')),
                  os.path.getmtime(os.path.join(HERE, 'runtime', 'arm64', 'x86cpu.h')), os.path.getmtime(path))
-    if os.path.exists(o) and os.path.exists(d + '.base') and open(d + '.base').read() == hex(base) and os.path.getmtime(o) > newest:
+    if os.path.exists(o) and os.path.exists(d + '.base') and open(d + '.base').read() == hex(base) + ORDER and os.path.getmtime(o) > newest:
         return f'{os.path.basename(path)}: up to date (arm64)'
     if os.path.exists(o): os.remove(o)          # a stale object from an older lift must not be linked
     r = subprocess.run([sys.executable, '-I', '-B', lf, path, pfx, d, '--base', hex(base)], capture_output=True, text=True)
@@ -62,7 +65,7 @@ def one_a64(job):
     k = subprocess.run(CC_A64 + ['-r', '-nostdlib', '-o', o] + objs, capture_output=True, text=True)
     if k.returncode:
         return f'COMBINE FAILED {path}\n{k.stderr[:3000]}'
-    open(d + '.base', 'w').write(hex(base))
+    open(d + '.base', 'w').write(hex(base) + ORDER)
     return r.stdout.strip()
 
 def one(job):

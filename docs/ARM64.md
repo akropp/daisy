@@ -88,8 +88,41 @@ native the program called, calling back: a window procedure, a `qsort` comparato
 own `cpu_t`.
 
 **Threads and atomics.** `lock` instructions, `xchg` with memory, `xadd` and `cmpxchg`/`cmpxchg8b` use C11 atomics
-(sequentially consistent); arm64's weaker memory order is otherwise not hidden. Lock-free code that relies on x86 store
-ordering without `lock` needs barriers: see 6.
+(sequentially consistent).
+
+**Memory order.** x86 is TSO: stores are seen in program order and no access passes an older load; only a load may
+pass an older store to another address. Programs rely on that without any `lock`: a spinlock released with a plain
+`mov`, double-checked initialisation, job queues and ring buffers that publish data and then an index. arm64 lets
+loads and stores pass each other, and the C compiler that builds the lifted code may keep a guest value in a register
+across a loop. `DAISY_A64_ORDER`, read by the lifter, chooses how guest loads and stores are written:
+
+| policy | loads | stores | what is left out |
+|---|---|---|---|
+| `tso` (default) | acquire (`ldapr`) | release (`stlr`) | nothing: this is x86's order |
+| `nostack` | acquire, plain for the stack | release, plain for the stack | an instruction whose only memory accesses go through esp/rsp (and push, pop, call, ret) |
+| `none` | plain | plain | everything: the weak order of before, for single-threaded programs and for measuring the cost |
+
+An acquire load followed by release stores is exactly TSO on arm64: the release keeps every earlier access before
+the store, the acquire keeps every later access after the load, and a release store followed by an acquire (RCpc)
+load to another address may still be reordered, which is x86's store buffer. The ordered helpers are the plain ones
+with an `o` (`LD32o`, `ST32o`, ... in `runtime/arm64/x86cpu.h`); the lifter renames an instruction's accesses to them
+(`Lifter.ordered`). `ldapr`/`stlr` need natural alignment, so a misaligned access, and the two halves of a 16-byte
+one, take a plain access with a fence on the ordering side (`dmb ishld` after a load, `dmb ish` before a store).
+Accesses through a raw pointer (the `rep movs`/`stos` fast paths, 80-bit x87 operands, 32-byte vectors, gathers) get
+a release fence before the instruction and an acquire fence after it. Locked instructions are sequentially consistent
+already and are left alone. Not ordered by any policy: memory the runtime's native code touches (it uses its own
+synchronisation).
+
+`nostack` is cheaper and almost always right, but not always: a thread that waits on a flag in its own stack frame,
+set through a pointer by another thread, and then reads the data published with it, reads both through rsp, and
+neither is ordered (the litmus test MPSTACK). rbp-based accesses are always ordered (with frame-pointer omission rbp
+is a general register). `tools/build.py` keeps a lifted 32-bit module while it is newer than its sources and does not
+record the policy, so a change of policy needs a fresh output folder (or the module objects removed).
+
+`tests/arm64/litmus.c` (built by `build.sh` into `<out>/litmus`, run by `litmus.sh`) checks the order with two
+threads and plain `mov`s, many rounds: message passing (also with 16-byte SSE data), load buffering, 2+2W and a
+spinlock released by a plain store must never show the forbidden outcome; store buffering, which x86 allows, is the
+witness that the threads overlap, and the `none` policy is the negative control.
 
 ## 3. What in runtime/ is portable
 
@@ -175,6 +208,10 @@ medians of 5 runs, every variant must print the same.
 3. **Self-modifying and run-time-made code** (Delphi window procedure thunks are handled by pattern, as on x86-64):
    anything else needs a fallback interpreter.
 4. Running the certifier against an Intel Mac.
+5. **x87 range**: `fsin`, `fcos`, `fsincos` and `fptan` of a finite value of 2^63 or more leave it unchanged and set C2
+   on x86; the lifter computes the function and clears C2.
+6. **Memory order cost**: measure `tso` against `nostack` and `none` (`speed.py` builds all three); a cheaper sound
+   policy would order only accesses the lifter cannot prove thread-local (a frame whose address never escapes).
 
 ## Status
 
@@ -193,7 +230,8 @@ PASS 5 programs
 
 `tests/arm64/certify.py`: `2063 forms x 16 states = 33008 runs: 2063 forms identical, 0 differ, 0 not lifted`. It found
 53 differing forms at first and more once x87 was in, all fixed: NaN results of SSE and x87 arithmetic and square roots
-(x86's negative "indefinite" NaN), rcr's OF, the upper half of a 32-bit register after a shift or rotate by 0 and after
+(x86's negative "indefinite" NaN; x87 arithmetic, sin, cos, tan and atan now too, with the x87's own choice between two
+NaN operands: the quiet one, else the larger significand, where SSE takes the first operand's), rcr's OF, the upper half of a 32-bit register after a shift or rotate by 0 and after
 cmpxchg, cmpxchg8b writing edx:eax on success, fprem/fprem1's quotient bits and partial remainder, fxtract of 0, infinity
 and NaN, fxam's classes, and rcpss/rsqrtss on tiny inputs.
 

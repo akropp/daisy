@@ -144,6 +144,12 @@ class Lifter:
         # leaves it out (faults then stop the program, as before).
         self.precise = bits == 64 and os.environ.get('DAISY_A64_PRECISE', '1') != '0'
         # DAISY_A64_UNALIGNED=0: no misaligned fallback for locked instructions (only for checking that it is needed)
+        # memory order (docs/ARM64.md 2): DAISY_A64_ORDER=tso (the default) makes every guest load acquire and every
+        # store release, which is x86's order; nostack leaves accesses addressed only by the stack pointer plain (and
+        # push/pop/call/ret); none is the weak arm64 order of before (single-threaded programs, measuring the cost)
+        self.order = os.environ.get('DAISY_A64_ORDER', 'tso')
+        if self.order not in ORDER_POLICIES:
+            raise SystemExit(f'DAISY_A64_ORDER={self.order}: one of {", ".join(ORDER_POLICIES)}')
         self.unaligned = os.environ.get('DAISY_A64_UNALIGNED', '1') != '0'
         self.reg_index = {r: k for k, r in enumerate(self.gpr)}
         # register names used by the implicit-operand instructions
@@ -400,6 +406,33 @@ class Lifter:
             out = [f'if (__builtin_expect(({self.A})({self.ea(mo)}) & {mo.size - 1}u, 0)) {{ a64_ulock();'] + plain + \
                   ['a64_uunlock(); } else {'] + out + ['}']
         return out, False
+
+    # ---------- memory order ----------
+    def stack_only(self, i):
+        """every guest memory access of i is to the stack through the stack pointer: push/pop/call/ret/enter/leave, or
+        explicit operands based on esp/rsp alone (no index, no segment). rbp is not counted: frame-pointer omission
+        makes it a general register."""
+        m = i.mnemonic.split()[-1]
+        if m in IMPLICIT_MEM or m in STRING_OPS:
+            return False
+        sp = (X.X86_REG_ESP, X.X86_REG_RSP)
+        return all(op.mem.base in sp and not op.mem.index and not op.mem.segment
+                   for op in i.operands if op.type == X.X86_OP_MEM)
+
+    def ordered(self, i, lines, ends):
+        """the instruction's guest loads and stores in the order policy's form (the ordered helpers end in o, see
+        x86cpu.h). Accesses through a raw pointer (string fast paths, x87 80-bit, 32-byte vectors, gathers) get a
+        release fence before and an acquire fence after; locked instructions are already sequentially consistent."""
+        if self.order == 'none' or (self.order == 'nostack' and self.stack_only(i)):
+            return lines
+        out = []
+        for ln in lines:
+            for n in ORDER_HELPERS:
+                ln = ln.replace(f'{n}(M, ', f'{n}o(M, ')
+            out.append(ln)
+        if not ends and any('MEM(' in ln for ln in out) and not any('__atomic' in ln for ln in out):
+            out = ['__atomic_thread_fence(__ATOMIC_RELEASE);'] + out + ['__atomic_thread_fence(__ATOMIC_ACQUIRE);']
+        return out
 
     # ---------- integer ----------
     def i_nop(self, i, o): return []
@@ -844,11 +877,14 @@ class Lifter:
 
 
     # ---------- x87 ----------
-    def fsrc(self, op):
-        """value of an x87 source operand as a double"""
+    def fsrc(self, op, arith=False):
+        """value of an x87 source operand as a double. arith: an arithmetic operand, whose signalling NaN must reach
+        x87_fix still signalling (the x87 prefers the other operand's quiet NaN); fld instead quiets one from m32/m64"""
         if op.type == X.X86_OP_REG:
             return f'ST({self.reg(op.reg)[3]})'
-        return {4: 'LDF(M, {a})', 8: 'LDD(M, {a})', 10: 'f80_load(MEM({a}))'}[op.size].format(a=self.ea(op))
+        if arith:
+            return {4: 'x87_m32(LD32(M, {a}))', 8: 'LDD(M, {a})', 10: 'f80_load(MEM({a}))'}[op.size].format(a=self.ea(op))
+        return {4: 'LDF(M, {a})', 8: 'x87_ld64(LDD(M, {a}))', 10: 'f80_load(MEM({a}))'}[op.size].format(a=self.ea(op))
 
     def isrc(self, op):
         return {2: '(double)(int16_t)LD16(M, {a})', 4: '(double)(int32_t)LD32(M, {a})', 8: '(double)(int64_t)LD64(M, {a})'}[op.size].format(a=self.ea(op))
@@ -898,7 +934,7 @@ class Lifter:
         if not o:                                   # faddp with no operands = faddp st(1), st(0)
             dst, src = 'ST(1)', 'ST(0)'; pop = True
         elif o[0].type == X.X86_OP_MEM:
-            dst, src = 'ST(0)', self.isrc(o[0]) if integer else self.fsrc(o[0])
+            dst, src = 'ST(0)', self.isrc(o[0]) if integer else self.fsrc(o[0], True)
         elif len(o) == 2:
             dst, src = f'ST({self.reg(o[0].reg)[3]})', f'ST({self.reg(o[1].reg)[3]})'
         elif pop:
@@ -906,33 +942,36 @@ class Lifter:
         else:
             dst, src = 'ST(0)', f'ST({self.reg(o[0].reg)[3]})'
         x, y = (src, dst) if rev else (dst, src)
-        e = f'x87_mul(c->fcw, {x}, {y})' if opn == '*' else f'x87_div(c->fcw, {x}, {y})' if opn == '/' else f'{x} {opn} {y}'
-        return [f'{{ double v = {e}; {dst} = v; }}'] + (['fpop(c);'] if pop else [])
+        e = f'x87_mul(c->fcw, a_, b_)' if opn == '*' else f'x87_div(c->fcw, a_, b_)' if opn == '/' else f'a_ {opn} b_'
+        # x87_fix: an invalid operation (0/0, inf - inf, 0 * inf) gives the negative indefinite, and of two NaN
+        # operands the x87's choice, not arm64's (the one difference the certifier found: fdivrp of 0 by 0)
+        return [f'{{ double a_ = {x}, b_ = {y}; double v = x87_fix({e}, a_, b_); {dst} = v; }}'] + (['fpop(c);'] if pop else [])
 
     def i_fchs(self, i, o): return ['ST(0) = -ST(0);']
     def i_fabs(self, i, o): return ['ST(0) = fabs(ST(0));']
-    def i_fsqrt(self, i, o): return ['ST(0) = sse_sqrt(ST(0));']   # x86's NaN for the root of a negative
-    def i_fsin(self, i, o): return ['ST(0) = sin(ST(0)); c->fsw &= ~0x400;']
-    def i_fcos(self, i, o): return ['ST(0) = cos(ST(0)); c->fsw &= ~0x400;']
-    def i_fsincos(self, i, o): return ['{ double v = ST(0); ST(0) = sin(v); fpush(c, cos(v)); c->fsw &= ~0x400; }']
-    def i_fptan(self, i, o): return ['ST(0) = tan(ST(0)); fpush(c, 1.0); c->fsw &= ~0x400;']
-    def i_fpatan(self, i, o): return ['{ double v = atan2(ST(1), ST(0)); fpop(c); ST(0) = v; }']
+    def i_fsqrt(self, i, o): return ['{ double v = ST(0); ST(0) = x87_fix(sqrt(v), v, 0.0); }']   # the root of a negative: the indefinite
+    # sin/cos/tan of an infinity is invalid: the negative indefinite, not libm's positive NaN; a NaN comes back quieted
+    def i_fsin(self, i, o): return ['{ double v = ST(0); ST(0) = x87_fix(sin(v), v, 0.0); c->fsw &= ~0x400; }']
+    def i_fcos(self, i, o): return ['{ double v = ST(0); ST(0) = x87_fix(cos(v), v, 0.0); c->fsw &= ~0x400; }']
+    def i_fsincos(self, i, o): return ['{ double v = ST(0); ST(0) = x87_fix(sin(v), v, 0.0); fpush(c, x87_fix(cos(v), v, 0.0)); c->fsw &= ~0x400; }']
+    def i_fptan(self, i, o): return ['{ double v = ST(0); ST(0) = x87_fix(tan(v), v, 0.0); fpush(c, 1.0); c->fsw &= ~0x400; }']
+    def i_fpatan(self, i, o): return ['{ double v = x87_fix(atan2(ST(1), ST(0)), ST(0), ST(1)); fpop(c); ST(0) = v; }']
     def i_frndint(self, i, o): return ['ST(0) = frnd(c, ST(0));']
     def i_fscale(self, i, o): return ['ST(0) = x87_scale(ST(0), ST(1));']
     # expm1 and log1p keep the precision near 0 that the x87 instructions exist for
-    def i_f2xm1(self, i, o): return ['ST(0) = sse_fix(expm1(ST(0) * M_LN2), ST(0), 0.0);']
-    def i_fyl2x(self, i, o): return ['{ double v = sse_fix(ST(1) * log2(ST(0)), ST(0), ST(1)); fpop(c); ST(0) = v; }']
-    def i_fyl2xp1(self, i, o): return ['{ double v = sse_fix(ST(1) * (log1p(ST(0)) / M_LN2), ST(0), ST(1)); fpop(c); ST(0) = v; }']
+    def i_f2xm1(self, i, o): return ['ST(0) = x87_fix(expm1(ST(0) * M_LN2), ST(0), 0.0);']
+    def i_fyl2x(self, i, o): return ['{ double v = x87_fix(ST(1) * log2(ST(0)), ST(0), ST(1)); fpop(c); ST(0) = v; }']
+    def i_fyl2xp1(self, i, o): return ['{ double v = x87_fix(ST(1) * (log1p(ST(0)) / M_LN2), ST(0), ST(1)); fpop(c); ST(0) = v; }']
     def i_fprem(self, i, o):
         return ['{ double x = ST(0), y = ST(1), p; if (fprem_partial(x, y, &p)) { ST(0) = p; c->fsw = (uint16_t)((c->fsw & ~0x4700u) | 0x400u); } else {',
-                'ST(0) = sse_fix(fmod(x, y), x, y); c->fsw = (uint16_t)((c->fsw & ~0x4700u) | fprem_cc(x, y, 0)); } }']
+                'ST(0) = x87_fix(fmod(x, y), x, y); c->fsw = (uint16_t)((c->fsw & ~0x4700u) | fprem_cc(x, y, 0)); } }']
     def i_fprem1(self, i, o):
         return ['{ double x = ST(0), y = ST(1), p; if (fprem_partial(x, y, &p)) { ST(0) = p; c->fsw = (uint16_t)((c->fsw & ~0x4700u) | 0x400u); } else {',
-                'ST(0) = sse_fix(remainder(x, y), x, y); c->fsw = (uint16_t)((c->fsw & ~0x4700u) | fprem_cc(x, y, 1)); } }']
+                'ST(0) = x87_fix(remainder(x, y), x, y); c->fsw = (uint16_t)((c->fsw & ~0x4700u) | fprem_cc(x, y, 1)); } }']
     def i_fxtract(self, i, o):
         # 0: exponent -inf, significand 0; an infinity: +inf and itself; a NaN: itself twice
         return ['{ double v = ST(0), ex, sg; if (v == 0) { ex = -INFINITY; sg = v; } else if (isinf(v)) { ex = INFINITY; sg = v; }',
-                'else if (v != v) { ex = sg = sse_fix(v, v, 0.0); } else { int e = 0; sg = frexp(v, &e) * 2.0; ex = (double)(e - 1); }',
+                'else if (v != v) { ex = sg = x87_fix(v, v, 0.0); } else { int e = 0; sg = frexp(v, &e) * 2.0; ex = (double)(e - 1); }',
                 'ST(0) = ex; fpush(c, sg); }']
 
     def fcompare(self, i, o, pops, integer=False):
@@ -1684,6 +1723,7 @@ class Lifter:
             stop = [self.SYNC, f'a64_unimpl(c, {hx64(i.address)}, "{i.mnemonic} {i.op_str}");']
             try:
                 lines, ends = self.insn(rva, i)
+                lines = self.ordered(i, lines, ends)
             except Unlifted as e:
                 self.unimpl[str(e)].append(i.address)
                 self.vexmiss += opcode_byte(i) in (0xc4, 0xc5) and i.mnemonic not in VEX_UNOFFERED
@@ -2406,6 +2446,12 @@ FCMOV = {'fcmovb': 2, 'fcmove': 4, 'fcmovbe': 6, 'fcmovu': 10, 'fcmovnb': 3, 'fc
 # read-modify-write instructions whose locked form the lifter makes atomic (insn: the misaligned fallback)
 ATOMIC_RMW = {'add', 'sub', 'and', 'or', 'xor', 'adc', 'sbb', 'inc', 'dec', 'neg', 'not', 'bts', 'btr', 'btc', 'xadd',
               'xchg', 'cmpxchg', 'cmpxchg8b'}
+# memory order (Lifter.ordered): the policies, the guest access helpers that have an ordered form (name + "o"), and
+# instructions that touch memory capstone may not list as an operand
+ORDER_POLICIES = ('tso', 'nostack', 'none')
+ORDER_HELPERS = ('LD8', 'LD16', 'LD32', 'LD64', 'LDF', 'LDD', 'LDX', 'ST8', 'ST16', 'ST32', 'ST64', 'STF', 'STD_', 'STX')
+IMPLICIT_MEM = {'xlatb', 'maskmovq', 'maskmovdqu', 'vmaskmovdqu', 'cmpxchg8b', 'cmpxchg16b', 'xsave', 'xrstor', 'fxsave',
+                'fxrstor', 'fxsave64', 'fxrstor64'}
 X87_ARITH = {'fadd', 'fsub', 'fsubr', 'fmul', 'fdiv', 'fdivr', 'fiadd', 'fisub', 'fisubr', 'fimul', 'fidiv', 'fidivr'}
 SSE_PRED = {'eq': 0, 'lt': 1, 'le': 2, 'unord': 3, 'neq': 4, 'nlt': 5, 'nle': 6, 'ord': 7}
 # the 32 VEX compare predicates as the disassembler spells them (bit 4 only makes the compare signalling)

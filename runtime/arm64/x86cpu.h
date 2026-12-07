@@ -88,6 +88,34 @@ static inline void STD_(uint8_t *M, greg_t a, double v) { memcpy(MEM(a), &v, 8);
 static inline void LDX(uint8_t *M, greg_t a, xmm_t *x) { memcpy(x, MEM(a), 16); }
 static inline void STX(uint8_t *M, greg_t a, const xmm_t *x) { memcpy(MEM(a), x, 16); }
 
+/* Ordered forms (lift_a64.py DAISY_A64_ORDER, docs/ARM64.md 2): x86 is TSO, arm64 is not. Every load acquires and every
+   store releases, which on arm64 is exactly TSO: a later access never passes an earlier load, a store never passes an
+   earlier access, and a load may still pass an earlier store (the store buffer x86 has too). The acquire is RCpc
+   (__ATOMIC_ACQUIRE compiles to ldapr on Apple silicon, ldar where the CPU lacks it); the release is stlr. They also stop
+   the compiler from keeping a guest value in a register across a loop (a spin on a flag). ldapr/stlr need a naturally
+   aligned address (an unaligned one faults across 16 bytes, and without LSE2 anywhere): such an access, and anything
+   wider than 8 bytes, is a plain access with a fence on the side that keeps the order (dmb ishld after a load, dmb ish
+   before a store). x86 gives a misaligned or 16-byte access no single-copy atomicity either, only the order. */
+#define A64_MIS(p, n) __builtin_expect((uintptr_t)(p) & ((n) - 1), 0)
+#define A64_LDO(name, T, n) static inline T name(uint8_t *M, greg_t a) { uint8_t *p = MEM(a); T v; \
+    if (A64_MIS(p, n)) { memcpy(&v, p, n); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; } \
+    return __atomic_load_n((T *)p, __ATOMIC_ACQUIRE); }
+#define A64_STO(name, T, n) static inline void name(uint8_t *M, greg_t a, T v) { uint8_t *p = MEM(a); \
+    if (A64_MIS(p, n)) { __atomic_thread_fence(__ATOMIC_RELEASE); memcpy(p, &v, n); return; } \
+    __atomic_store_n((T *)p, v, __ATOMIC_RELEASE); }
+static inline uint8_t LD8o(uint8_t *M, greg_t a) { return __atomic_load_n(MEM(a), __ATOMIC_ACQUIRE); }
+static inline void ST8o(uint8_t *M, greg_t a, uint8_t v) { __atomic_store_n(MEM(a), v, __ATOMIC_RELEASE); }
+A64_LDO(LD16o, uint16_t, 2) A64_LDO(LD32o, uint32_t, 4) A64_LDO(LD64o, uint64_t, 8)
+A64_STO(ST16o, uint16_t, 2) A64_STO(ST32o, uint32_t, 4) A64_STO(ST64o, uint64_t, 8)
+static inline float  LDFo(uint8_t *M, greg_t a) { uint32_t u = LD32o(M, a); float v; memcpy(&v, &u, 4); return v; }
+static inline double LDDo(uint8_t *M, greg_t a) { uint64_t u = LD64o(M, a); double v; memcpy(&v, &u, 8); return v; }
+static inline void STFo(uint8_t *M, greg_t a, float v)   { uint32_t u; memcpy(&u, &v, 4); ST32o(M, a, u); }
+static inline void STD_o(uint8_t *M, greg_t a, double v) { uint64_t u; memcpy(&u, &v, 8); ST64o(M, a, u); }
+/* 16 bytes: two ordered 8-byte halves, low first (x86 orders the access as a whole against others, not its halves
+   against each other, so any order of the two is one x86 could show) */
+static inline void LDXo(uint8_t *M, greg_t a, xmm_t *x) { x->q[0] = LD64o(M, a); x->q[1] = LD64o(M, a + 8); }
+static inline void STXo(uint8_t *M, greg_t a, const xmm_t *x) { ST64o(M, a, x->q[0]); ST64o(M, a + 8, x->q[1]); }
+
 /* ---------------------------------------------------------------- lazy flags */
 enum { F_ADD, F_SUB, F_LOGIC, F_INC, F_DEC, F_SHL, F_SHR, F_SAR, F_ADC, F_SBB, F_MUL, F_RAW };
 #define FOP(kind, sz) ((kind) << 2 | (sz))      /* sz: 0 = 8 bits, 1 = 16, 2 = 32, 3 = 64 */
@@ -219,12 +247,18 @@ static inline double f80_load(const uint8_t *p) {
     uint64_t man; uint16_t se; memcpy(&man, p, 8); memcpy(&se, p + 8, 2);
     int e = se & 0x7fff; double s = se & 0x8000 ? -1.0 : 1.0;
     if (e == 0 && man == 0) return s * 0.0;
-    if (e == 0x7fff) return (man << 1) ? NAN : s * INFINITY;
+    if (e == 0x7fff) {
+        if (!(man << 1)) return s * INFINITY;
+        /* a NaN keeps its sign and the top 52 bits of its fraction (quiet bit included: fld m80 does not quiet a
+           signalling NaN); a signalling payload held only in the low 11 bits keeps a nonzero fraction */
+        uint64_t f = (man << 1) >> 12; if (!f) f = 1;
+        uint64_t u = (se & 0x8000 ? 0x8000000000000000ull : 0) | 0x7ff0000000000000ull | f; double r; memcpy(&r, &u, 8); return r;
+    }
     return s * ldexp((double)man, e - 16383 - 63);
 }
 static inline void f80_store(uint8_t *p, double v) {
     uint64_t man = 0; uint16_t se = signbit(v) ? 0x8000 : 0;
-    if (isnan(v)) { se |= 0x7fff; man = 0xc000000000000000ull; }
+    if (isnan(v)) { uint64_t u; memcpy(&u, &v, 8); se |= 0x7fff; man = 0x8000000000000000ull | (u & 0x000fffffffffffffull) << 11; }   /* sign and payload kept: the indefinite stays 0xffff c000... */
     else if (isinf(v)) { se |= 0x7fff; man = 0x8000000000000000ull; }
     else if (v != 0) { int e; double f = frexp(fabs(v), &e); man = (uint64_t)ldexp(f, 64); se |= (uint16_t)(e - 1 + 16383); }
     memcpy(p, &man, 8); memcpy(p + 8, &se, 2);
@@ -271,12 +305,38 @@ static inline float  sse_fixf(float r, float a, float b)    { return __builtin_e
 static inline float  fma_fixf(float r, float a, float b, float c) { return __builtin_expect(r != r, 0) ? (a != a ? sse_nanf(a, b) : sse_nanf(b, c)) : r; }
 static inline double fma_fixg(double r, double a, double b, double c) { return __builtin_expect(r != r, 0) ? (a != a ? sse_nan(a, b) : sse_nan(b, c)) : r; }
 static inline double sse_fix(double r, double a, double b)  { return __builtin_expect(r != r, 0) ? sse_nan(a, b) : r; }
+/* x87 NaN results (Intel SDM vol. 1 table 4-7; the same in Bochs' softfloat). The x87 does not take the first
+   operand's NaN as SSE does: a quiet NaN wins over a signalling one, and of two of the same kind the one with the larger
+   significand wins (the positive one when only the signs differ), quieted. An invalid operation with no NaN operand
+   gives the negative indefinite 0xfff8000000000000, where arm64 makes a positive default NaN. The rule is symmetric,
+   so callers need not care which operand is the destination. */
+static inline double x87_nan(double a, double b) {
+    uint64_t ua, ub, u; memcpy(&ua, &a, 8); memcpy(&ub, &b, 8);
+    if (a != a && b != b) {
+        uint64_t qa = ua >> 51 & 1, qb = ub >> 51 & 1, fa = ua & 0x000fffffffffffffull, fb = ub & 0x000fffffffffffffull;
+        u = qa != qb ? (qa ? ua : ub) : fa != fb ? (fa > fb ? ua : ub) : (ua < ub ? ua : ub);
+    } else if (a != a) u = ua;
+    else if (b != b) u = ub;
+    else u = 0xfff0000000000000ull;
+    u |= 0x0008000000000000ull; double r; memcpy(&r, &u, 8); return r;
+}
+static inline double x87_fix(double r, double a, double b) { return __builtin_expect(r != r, 0) ? x87_nan(a, b) : r; }
+/* fld m64 quiets a signalling NaN (the invalid exception, masked); a register copy and fld m80 do not */
+static inline double x87_ld64(double v) { return __builtin_expect(v != v, 0) ? x87_nan(v, 0.0) : v; }
+/* a 32-bit memory operand of x87 arithmetic, widened without quieting a signalling NaN: the C conversion would quiet
+   it, and x87_nan must still see it as signalling to prefer the other operand's quiet NaN */
+static inline double x87_m32(uint32_t u) {
+    if (__builtin_expect((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu), 0)) {
+        uint64_t d = (uint64_t)(u >> 31) << 63 | 0x7ff0000000000000ull | (uint64_t)(u & 0x007fffffu) << 29; double r; memcpy(&r, &d, 8); return r;
+    }
+    float f; memcpy(&f, &u, 4); return (double)f;
+}
 /* x87 fscale: ST(0) * 2^trunc(ST(1)). A NaN operand comes back quieted; 0 * 2^+inf and inf * 2^-inf are invalid; a
    scale past any exponent saturates (the conversion of a huge or NaN ST(1) to int was undefined, and gave 0 on arm64) */
 static inline double x87_scale(double x, double y) {
-    if (x != x || y != y) return sse_nan(x, y);
+    if (x != x || y != y) return x87_nan(x, y);
     if (isinf(y)) {
-        if (y > 0 ? x == 0 : isinf(x)) return sse_nan(0.0, 0.0);
+        if (y > 0 ? x == 0 : isinf(x)) return x87_nan(0.0, 0.0);
         return y > 0 ? copysign(INFINITY, x) : copysign(0.0, x);
     }
     double t = trunc(y); return ldexp(x, t > 100000 ? 100000 : t < -100000 ? -100000 : (int)t);
