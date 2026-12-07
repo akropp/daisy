@@ -1,9 +1,10 @@
 /* milrender: a milcore recording (DAISY_MIL_RECORD) drawn by DAISY's composition engine into PNGs, on any Mac,
    without the program. One PNG per window target, <prefix>-<channel>-<handle>.png, as the target stood when its
-   channel closed or the recording ended. Bitmaps are left out: their pixels lived in the recorded run.
+   channel closed or the recording ended. Bitmaps are left out: their pixels lived in the recorded run. Text is drawn:
+   each glyph run's font is found again from the font record the live engine wrote.
 
-     clang -O1 -I w64 tools/milrender.c w64/wpfgfx_draw.c w64/wpfgfx_chan.c w64/wpfgfx.c w64/wic.c -DDAISY_MANAGED \
-       -framework CoreFoundation -framework CoreGraphics -framework ImageIO -o build/milrender
+     clang -O1 -I w64 tools/milrender.c w64/wpfgfx_draw.c w64/wpfgfx_chan.c w64/wpfgfx.c w64/wic.c w64/dwrite.c \
+       -DDAISY_MANAGED -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework ImageIO -o build/milrender
      build/milrender <recording> <prefix> */
 #include <stdio.h>
 #include <string.h>

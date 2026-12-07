@@ -22,13 +22,16 @@
    Pixel geometry: WPF and CoreGraphics both centre pixels on half-integers, so a rectangle at (10, 10) 20 wide covers
    columns 10-29 in both, and edges between pixels are anti-aliased the same way.
 
-   Not drawn yet (each skipped, never approximated as something else): glyph runs (step 5), Drawing content
+   Glyph runs are drawn with CoreText from the IDWriteFont they carry (dwrite.c), grayscale anti-aliased.
+
+   Not drawn yet (each skipped, never approximated as something else): Drawing content
    (DrawingGroup and friends), image/visual/drawing brushes, dash styles, brush RelativeTransform, Reflect/Repeat gradient
    spread (drawn as Pad), opacity masks, effects, animations (the base values are drawn), arc segments' gaps flags,
    3D. */
 #ifndef DAISY_W32
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
+#include <CoreText/CoreText.h>
 #include <ImageIO/ImageIO.h>
 #include <math.h>
 #include <stdio.h>
@@ -39,10 +42,13 @@
 void wpfgfx_lock(void); void wpfgfx_unlock(void);
 void *w64_native_fn(const char *, const char *);
 void w64_argb(void *dc, int x, int y, int w, int h, const uint32_t *px, int sw, int sh, int grey);   /* draw.h */
+void wpfgfx_record(uint32_t kind, uint32_t ch, const void *p, uint32_t n);   /* wpfgfx_chan.c */
+CTFontRef dwrite_ctfont(void *font); int dwrite_describe(void *font, char *ps, int cap, uint32_t *traits, int *sysui);   /* dwrite.c */
+CTFontRef dwrite_font_from_record(int sysui, uint32_t traits, const char *ps);
 
 /* MILCMD values (wgx_command_types.h, release/8.0) */
 enum {
-    C_CREATE = 0x07, C_DELETE = 0x08, C_DUP = 0x09, C_BITMAPSOURCE = 0x0c, C_RENDERDATA = 0x18,
+    C_CREATE = 0x07, C_DELETE = 0x08, C_DUP = 0x09, C_BITMAPSOURCE = 0x0c, C_RENDERDATA = 0x18, C_GLYPHRUN = 0x3a,
     C_VSETOFFSET = 0x1b, C_VSETTRANSFORM = 0x1c, C_VSETCLIP = 0x1f, C_VSETALPHA = 0x20, C_VSETCONTENT = 0x22,
     C_VREMOVEALL = 0x24, C_VREMOVE = 0x25, C_VINSERT = 0x26,
     C_HWNDTARGET = 0x31, C_TSETTINGS = 0x33, C_TSETROOT = 0x35, C_TSETCLEAR = 0x36,
@@ -75,8 +81,15 @@ static sres *slot(uint32_t ch, uint32_t h, int make) {
     return &t->r[h];
 }
 static sres *live(uint32_t ch, uint32_t h) { sres *s = slot(ch, h, 0); return s && s->type ? s : 0; }
+/* little-endian fields of a packet, 0 past its end */
+static uint32_t U(const uint8_t *p, uint32_t n, uint32_t o) { uint32_t v = 0; if (o + 4 <= n) memcpy(&v, p + o, 4); return v; }
+static double D(const uint8_t *p, uint32_t n, uint32_t o) { double v = 0; if (o + 8 <= n) memcpy(&v, p + o, 8); return v; }
+static float F(const uint8_t *p, uint32_t n, uint32_t o) { float v = 0; if (o + 4 <= n) memcpy(&v, p + o, 4); return v; }
+static uint64_t Q(const uint8_t *p, uint32_t n, uint32_t o) { uint64_t v = 0; if (o + 8 <= n) memcpy(&v, p + o, 8); return v; }
+/* MILCMD_GLYPHRUN_CREATE carries an IDWriteFont the managed side AddRef'd for the engine (GetDWriteFontAddRef) */
+static void *glyphrun_font(const sres *s) { void *f = 0; if (s->pk && s->npk >= 16 && U(s->pk, s->npk, 0) == C_GLYPHRUN) memcpy(&f, s->pk + 8, sizeof f); return f; }
 static void clear_slot(sres *s) {
-    if (!g_offline) com_call(s->bmp, 2);
+    if (!g_offline) { com_call(s->bmp, 2); com_call(glyphrun_font(s), 2); }
     free(s->pk); if (s->v) free(s->v->kids);
     free(s->v); free(s->t); memset(s, 0, sizeof *s);
 }
@@ -86,11 +99,32 @@ static vis *visual(sres *s) {
 }
 static tgt *target(sres *s) { if (!s->t) s->t = calloc(1, sizeof *s->t); return s->t; }
 
-/* little-endian fields of a packet, 0 past its end */
-static uint32_t U(const uint8_t *p, uint32_t n, uint32_t o) { uint32_t v = 0; if (o + 4 <= n) memcpy(&v, p + o, 4); return v; }
-static double D(const uint8_t *p, uint32_t n, uint32_t o) { double v = 0; if (o + 8 <= n) memcpy(&v, p + o, 8); return v; }
-static float F(const uint8_t *p, uint32_t n, uint32_t o) { float v = 0; if (o + 4 <= n) memcpy(&v, p + o, 4); return v; }
-static uint64_t Q(const uint8_t *p, uint32_t n, uint32_t o) { uint64_t v = 0; if (o + 8 <= n) memcpy(&v, p + o, 8); return v; }
+/* ---------------------------------------------------------------- fonts across runs
+   A recording keeps a glyph run's font pointer, which means nothing in another process. The first time the engine meets
+   a font it records how to find it again (record kind 11: u64 pointer, u32 traits, u32 system-UI flag, PostScript
+   name); a replay maps the pointer back to that font */
+typedef struct { uint64_t ptr; CTFontRef ct; } fmap;
+static fmap g_fonts[256]; static int g_nfonts;
+static void note_font(uint32_t ch, void *font) {
+    for (int i = 0; i < g_nfonts; i++) if (g_fonts[i].ptr == (uint64_t)(uintptr_t)font) return;
+    uint8_t rec[16 + 256] = {0}; uint32_t traits = 0; int sysui = 0;
+    if (!font || !dwrite_describe(font, (char *)rec + 16, 255, &traits, &sysui)) return;
+    uint64_t p = (uint64_t)(uintptr_t)font; uint32_t sui = (uint32_t)sysui; memcpy(rec, &p, 8); memcpy(rec + 8, &traits, 4); memcpy(rec + 12, &sui, 4);
+    if (g_nfonts < 256) g_fonts[g_nfonts++].ptr = p;
+    wpfgfx_record(11, ch, rec, 16 + (uint32_t)strlen((char *)rec + 16) + 1);
+}
+static void replay_font(const uint8_t *p, uint32_t n) {
+    if (n < 17 || g_nfonts >= 256) return;
+    uint64_t ptr; uint32_t traits, sui; memcpy(&ptr, p, 8); memcpy(&traits, p + 8, 4); memcpy(&sui, p + 12, 4);
+    char name[256]; memcpy(name, p + 16, n - 16 < 255 ? n - 16 : 255); name[255] = 0;
+    CTFontRef f = dwrite_font_from_record((int)sui, traits, name);
+    if (f) { g_fonts[g_nfonts].ptr = ptr; g_fonts[g_nfonts++].ct = f; }
+}
+static CTFontRef font_of(void *ptr) {
+    if (!g_offline) return dwrite_ctfont(ptr);
+    for (int i = 0; i < g_nfonts; i++) if (g_fonts[i].ptr == (uint64_t)(uintptr_t)ptr) return g_fonts[i].ct;
+    return 0;
+}
 
 /* ---------------------------------------------------------------- batches */
 static void present_channel(uint32_t ch);
@@ -143,7 +177,9 @@ void wpfgfx_engine_batch(uint32_t ch, const uint8_t *p, uint32_t n) {
             break;
         default:   /* a resource's new value: kept whole */
             if (type >= 0x0d && sz >= 8 && (s = live(ch, h))) {
-                uint8_t *k = malloc(sz); if (k) { memcpy(k, c, sz); free(s->pk); s->pk = k; s->npk = sz; }
+                uint8_t *k = malloc(sz);
+                if (k) { memcpy(k, c, sz); if (!g_offline) com_call(glyphrun_font(s), 2); free(s->pk); s->pk = k; s->npk = sz; }
+                if (k && type == C_GLYPHRUN && !g_offline) note_font(ch, glyphrun_font(s));
             }
         }
         if (type != 0x01) drew = 1;   /* anything but a bare sync flush can change a picture */
@@ -383,6 +419,45 @@ static void draw_image(rctx *r, uint32_t h, CGRect dst) {
     free(px);
 }
 
+/* ---------------------------------------------------------------- glyph runs
+   MILCMD_GLYPHRUN_CREATE (74 bytes: font @8, flags @16, origin (2 floats) @20, em size @28, bounds @32, count @64), then
+   count glyph indices (u16), count advances (float), and with flag HasOffsets (0x10) count (x, y) offsets (float):
+   DWrite's advance offset along the line and ascender offset upward */
+static void draw_glyphrun(rctx *r, uint32_t brush, uint32_t run) {
+    sres *s = live(r->ch, run); if (!s || !s->pk || U(s->pk, s->npk, 0) != C_GLYPHRUN) return;
+    const uint8_t *p = s->pk; uint32_t n = s->npk, cnt = U(p, n, 64) & 0xffff, flags = U(p, n, 16) & 0xffff;
+    uint32_t need = 74 + cnt * 6 + (flags & 0x10 ? cnt * 8 : 0);
+    if (!cnt || need > n) return;
+    void *fp = 0; memcpy(&fp, p + 8, sizeof fp);
+    CTFontRef base = font_of(fp); float em = F(p, n, 28), ox = F(p, n, 20), oy = F(p, n, 24);
+    if (!base || !(em > 0)) return;
+    CTFontRef f = CTFontCreateCopyWithAttributes(base, em, 0, 0); if (!f) return;
+    CGGlyph *g = malloc(cnt * sizeof *g); CGPoint *pt = malloc(cnt * sizeof *pt); double x = ox;
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint16_t gi; memcpy(&gi, p + 74 + 2 * i, 2); g[i] = gi;
+        float adv = F(p, n, 74 + cnt * 2 + 4 * i), dx = 0, dy = 0;
+        if (flags & 0x10) { dx = F(p, n, 74 + cnt * 6 + 8 * i); dy = F(p, n, 74 + cnt * 6 + 8 * i + 4); }
+        pt[i] = CGPointMake(x + dx, -(oy - dy));   /* drawn in a y-flipped space: glyphs stand upright */
+        x += adv;
+    }
+    CGContextRef c = r->c; sres *b = live(r->ch, brush); uint32_t bt = b && b->pk ? U(b->pk, b->npk, 0) : 0;
+    CGContextSaveGState(c);
+    CGContextSetShouldSmoothFonts(c, false); CGContextSetShouldAntialias(c, true);
+    CGContextSetAllowsFontSubpixelPositioning(c, true); CGContextSetShouldSubpixelPositionFonts(c, true);
+    if (bt == C_SOLID) {
+        float fc[4]; for (int i = 0; i < 4; i++) fc[i] = F(b->pk, b->npk, 16 + 4 * i);
+        CGFloat k[4]; color_of(fc, D(b->pk, b->npk, 8), k); CGContextSetFillColorSpace(c, srgb()); CGContextSetFillColor(c, k);
+        CGContextScaleCTM(c, 1, -1); CTFontDrawGlyphs(f, g, pt, cnt, c);
+    } else if (bt == C_LINEAR || bt == C_RADIAL) {   /* the glyph outlines are filled with the gradient, mapped over the run's bounds */
+        CGRect bb = CGRectMake(D(p, n, 32), D(p, n, 40), D(p, n, 48), D(p, n, 56));
+        CGMutablePathRef pa = CGPathCreateMutable();
+        for (uint32_t i = 0; i < cnt; i++) { CGAffineTransform m = CGAffineTransformMake(1, 0, 0, -1, pt[i].x, -pt[i].y); CGPathRef gp = CTFontCreatePathForGlyph(f, g[i], &m); if (gp) { CGPathAddPath(pa, 0, gp); CGPathRelease(gp); } }
+        fill_path(r, brush, pa, 0, bb.size.width > 0 ? bb : CGPathGetPathBoundingBox(pa)); CGPathRelease(pa);
+    }
+    CGContextRestoreGState(c);
+    free(g); free(pt); CFRelease(f);
+}
+
 /* ---------------------------------------------------------------- render data */
 /* clip the context to a geometry (an empty or unknown geometry clips everything away, as an empty clip does) */
 static void clip_to(rctx *r, uint32_t geom) {
@@ -419,6 +494,7 @@ static void draw_renderdata(rctx *r, const uint8_t *p, uint32_t n) {
         case I_GEOMETRY: { int eo = 0; pa = CGPathCreateMutable(); add_geom(pa, r->ch, U(d, dn, 8), CGAffineTransformIdentity, &eo, 0);
             shape(r, pa, eo, U(d, dn, 0), U(d, dn, 4)); CGPathRelease(pa); break; }
         case I_IMAGE: case I_IMAGE_A: draw_image(r, U(d, dn, 32), CGRectMake(D(d, dn, 0), D(d, dn, 8), D(d, dn, 16), D(d, dn, 24))); break;
+        case I_GLYPHRUN: draw_glyphrun(r, U(d, dn, 0), U(d, dn, 4)); break;
         case I_PUSHCLIP: case I_PUSHOPACITY: case I_PUSHOPACITY_A: case I_PUSHTRANSFORM: case I_PUSHGUIDES: case I_PUSHGUIDEY1:
         case I_PUSHGUIDEY2: case I_PUSHMASK: case I_PUSHEFFECT:
             if (top == (int)sizeof layer) { fprintf(stderr, "wpfgfx: render data pushes nest deeper than %d\n", top); goto done; }
@@ -529,17 +605,22 @@ int wpfgfx_replay(const char *rec, const char *prefix) {
     uint8_t *b = n > 0 ? malloc((size_t)n) : 0; if (!b || fread(b, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(b); return -1; }
     fclose(f);
     if (n < 12 || memcmp(b, "DAISYMIL", 8)) { free(b); return -1; }
+    /* the font table starts empty: entries the live engine noted (pointers only) must not shadow the recorded ones */
+    for (int i = 0; i < g_nfonts; i++) if (g_fonts[i].ct) CFRelease(g_fonts[i].ct);
+    g_nfonts = 0;
     g_offline = 1; int made = 0; long o = 12; uint8_t seen[256] = {0};
     while (o + 24 <= n) {
         uint32_t h[3]; memcpy(h, b + o, 12); o += 24;
         if (h[2] > (uint64_t)(n - o)) { fprintf(stderr, "wpfgfx: %s: record at %ld cut short\n", rec, o - 24); break; }
         if (h[1] < 256) {
             if (h[0] == 5) { seen[h[1]] = 1; wpfgfx_engine_batch(h[1], b + o, h[2]); }
+            else if (h[0] == 11) replay_font(b + o, h[2]);
             else if (h[0] == 4 && seen[h[1]]) { made += png_channel(h[1], prefix); wpfgfx_engine_channel_gone(h[1]); seen[h[1]] = 0; }
         }
         o += h[2] + (4 - h[2] % 4) % 4;
     }
     for (uint32_t ch = 0; ch < 256; ch++) if (seen[ch]) { made += png_channel(ch, prefix); wpfgfx_engine_channel_gone(ch); }
-    g_offline = 0; free(b); return made;
+    for (int i = 0; i < g_nfonts; i++) if (g_fonts[i].ct) CFRelease(g_fonts[i].ct);
+    g_nfonts = 0; g_offline = 0; free(b); return made;
 }
 #endif

@@ -136,6 +136,19 @@ def implmap(path):
     return out
 
 
+def native_methods(path):
+    """methods of a mixed-mode (C++/CLI) assembly whose bodies are machine code, not IL: ImplFlags code type Native (1)
+    or Unmanaged (4), and not a P/Invoke (Flags 0x2000). NativeAOT cannot compile these; each needs a native object or a
+    replacement. (type, method)"""
+    m = clrmeta.Meta(path); nt = m.rows.get(0x02, 0); starts = [m.row(0x02, i)[5] for i in range(1, nt + 1)]; out = []
+    for mi in range(1, m.rows.get(0x06, 0) + 1):
+        rva, impl, flags, name = m.row(0x06, mi)[:4]
+        if (impl & 3 == 1 or impl & 4) and not flags & 0x2000:
+            t = max((j for j in range(nt) if starts[j] <= mi), default=0) + 1
+            out.append((m.typename(0, t), m.s(name)))
+    return out
+
+
 def find_runtime(root):
     if os.path.isdir(os.path.join(root, 'lib')) and os.path.isdir(os.path.join(root, 'native')): return root
     hits = sorted(glob.glob(os.path.join(root, '**', 'microsoft.windowsdesktop.app.runtime.win-x64', '*', 'runtimes', 'win-x64'),
@@ -150,7 +163,7 @@ def census(rt):
     for x in glob.glob(os.path.join(nat, '*.dll')):
         try: exports[modkey(os.path.basename(x))] = pe_exports(x)
         except (struct.error, ValueError, TypeError, IndexError) as e: print(f'wpf_census: {x}: exports not read ({e})')
-    rows, mixed = {}, {}
+    rows, mixed, natives_of = {}, {}, {}
     for a in ASMS:
         x = os.path.join(lib, a + '.dll')
         if not os.path.exists(x): print(f'wpf_census: {a}.dll not in {lib}'); continue
@@ -162,14 +175,15 @@ def census(rt):
         try:
             pi = pe_imports(x)
             if pi: mixed[a] = pi   # IL-only assemblies import only mscoree!_CorDllMain
+            if a == 'DirectWriteForwarder': natives_of[a] = native_methods(x)
         except (struct.error, TypeError) as e: print(f'wpf_census: {a}: import table not read ({e})')
     for r in rows.values():
         r['path'] = PATH.get(r['entry'], '-')
         ex = exports.get(r['module']); r['export'] = None if ex is None else r['entry'] in ex
-    return rows, {a: v for a, v in mixed.items() if set(map(modkey, v)) - {'mscoree'}}, sorted(exports)
+    return rows, {a: v for a, v in mixed.items() if set(map(modkey, v)) - {'mscoree'}}, sorted(exports), natives_of
 
 
-def report(rows, mixed, natives, everything):
+def report(rows, mixed, natives, everything, natives_of=None):
     by = {}
     for r in rows.values(): by.setdefault(r['module'], []).append(r)
     print('module                     imports  window  text  image  focus  stylus  !export')
@@ -184,6 +198,9 @@ def report(rows, mixed, natives, everything):
         for r in sorted(by[k], key=lambda r: (r['path'] == '-', r['path'], r['entry'])):
             flag = ' !export' if r['export'] is False else ''
             print(f'  {r["path"]:6} {r["entry"]:56} {",".join(sorted(r["asms"]))}{flag}\n         {r["sig"]}')
+    for a, v in (natives_of or {}).items():
+        print(f'\n## {a}: {len(v)} methods with machine-code bodies (NativeAOT cannot compile them)')
+        for t, n in v: print(f'  {t}::{n}')
     for a, v in mixed.items():
         print(f'\n## {a}: native code imports (C++/CLI, PE import table)')
         for dll, names in sorted(v.items()): print(f'  {dll}: {len(names)}: {" ".join(sorted(names))}')
@@ -231,15 +248,15 @@ def main():
     if a[:1] == ['--selftest']: sys.exit(0 if selftest() else 1)
     if not a: sys.exit(__doc__)
     rt = find_runtime(a[0]); print(f'wpf_census: {rt}')
-    rows, mixed, natives = census(rt)
+    rows, mixed, natives, natives_of = census(rt)
     if not rows: sys.exit('wpf_census: no P/Invoke read from any WPF assembly: the census is UNKNOWN, not empty')
-    report(rows, mixed, natives, '--all' in a)
+    report(rows, mixed, natives, '--all' in a, natives_of)
     if '--json' in a:
         out = a[a.index('--json') + 1]
         tmp = out + '.tmp'
         json.dump({'runtime': os.path.basename(os.path.dirname(os.path.dirname(rt))) or rt,
                    'imports': [dict(r, types=sorted(r['types']), asms=sorted(r['asms'])) for r in rows.values()],
-                   'mixed': mixed}, open(tmp, 'w'), indent=1)
+                   'mixed': mixed, 'native_methods': natives_of}, open(tmp, 'w'), indent=1)
         os.replace(tmp, out); print(f'wpf_census: wrote {out}')
 
 

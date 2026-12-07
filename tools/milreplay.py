@@ -67,7 +67,7 @@ RES = dict((int(k), v) for k, v in (x.split(':') for x in """
 # render-data instructions (MilDraw*/MilPush*/MilPop, 0x3e-0x56), inside a RenderData command as {int Size; MILCMD Id} records
 RDI = dict(enumerate('''DrawLine DrawLineAnimate DrawRectangle DrawRectangleAnimate DrawRoundedRectangle DrawRoundedRectangleAnimate DrawEllipse DrawEllipseAnimate DrawGeometry DrawImage DrawImageAnimate DrawGlyphRun DrawDrawing DrawVideo DrawVideoAnimate PushClip PushOpacityMask PushOpacity PushOpacityAnimate PushTransform PushGuidelineSet PushGuidelineY1 PushGuidelineY2 PushEffect Pop'''.split(), 0x3e))
 KINDS = {1: 'version', 2: 'connect', 3: 'channel', 4: 'destroy', 5: 'batch', 6: 'syncflush', 7: 'attach', 8: 'detach',
-         9: 'notifywindow', 10: 'present'}
+         9: 'notifywindow', 10: 'present', 11: 'font'}
 # commands whose second word is not a resource handle
 NOHANDLE = {'TransportSyncFlush', 'TransportDestroyResourcesOnChannel', 'PartitionRegisterForNotifications',
             'ChannelRequestTier', 'PartitionSetVBlankSyncMode', 'PartitionNotifyPresent', 'GlyphBitmap', 'GlyphBitmapRemove'}
@@ -149,7 +149,8 @@ def replay(data, out, summary=False, hexn=0):
             elif kind == 3: c, r = struct.unpack_from('<II', p); extra = f' on connection {c}' + (f', reference channel {r}' if r else '')
             elif kind in (7, 8): w, h = struct.unpack_from('<QQ', p); extra = f' {"visual target" if w == 1 else "content"} hwnd 0x{h:x}'
             elif kind == 9: h, m = struct.unpack_from('<QQ', p); extra = f' hwnd 0x{h:x} message 0x{m:x}'
-            out.write(f'{ms:10.3f} ms  {k}{"" if kind in (1, 2, 7, 8) else f" {ch}" if kind == 3 else f" channel {ch}"}{extra}\n')
+            elif kind == 11: ptr, tr, ui = struct.unpack_from('<QII', p); extra = f' 0x{ptr:x} = {"system UI font" if ui else p[16:].split(b"\\0")[0].decode("utf-8", "replace")}' + (f' traits 0x{tr:x}' if tr else '')
+            out.write(f'{ms:10.3f} ms  {k}{"" if kind in (1, 2, 7, 8, 11) else f" {ch}" if kind == 3 else f" channel {ch}"}{extra}\n')
     out.write(f'{nrec} records, {nbatch} batches, {sum(counts.values())} commands\n')
     for n, c in counts.most_common(): out.write(f'  {c:7} {n}\n')
     if made: out.write('resources created: ' + ', '.join(f'{n} {c}' for n, c in made.most_common()) + '\n')

@@ -97,6 +97,8 @@ static void rec(uint32_t kind, uint32_t chan, const void *a, uint32_t na, const 
     }
     pthread_mutex_unlock(&g_rec);
 }
+/* a record from the engine (the font behind a glyph run, so a replay can find it again) */
+void wpfgfx_record(uint32_t kind, uint32_t ch, const void *p, uint32_t n) { rec(kind, ch, p, n, 0, 0); }
 /* for the selftest: close the recording so the next record opens DAISY_MIL_RECORD again */
 void wpfgfx_record_reset(void) { pthread_mutex_lock(&g_rec); if (g_rf) fclose(g_rf); g_rf = 0; g_rstate = 0; pthread_mutex_unlock(&g_rec); }
 

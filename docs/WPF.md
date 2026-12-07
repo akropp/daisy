@@ -139,8 +139,8 @@ halftone palettes, 16-bit PNG at full depth, GIF sub-frames.
 4. **Done offline:** renderer v1 on CoreGraphics (`w64/wpfgfx_draw.c`, section 7): visuals, transforms, clips,
    opacity, solid/linear/radial brushes, pens, rectangle/ellipse/line/path/group/combined geometry, render data, bitmaps,
    presented into the window through its DC; `tools/milrender.c` draws a recording into PNGs.
-5. **Text:** classification tables, DWrite over CoreText, minimal Line Services, glyph runs. TextBlock and Button
-   content show.
+5. **Done offline, in part:** text (section 8): classification tables, DirectWrite over CoreText, glyph runs drawn by
+   the engine. Open: line services and the itemization exports, needed when a line leaves WPF's simple path.
 6. **Images:** `MilResource_CreateCWICWrapperBitmap` and bitmap-source commands draw slice 1's pixels.
 7. Later, in order of what programs hit: effects, layered windows, Metal present, PTS/FlowDocument, encoders,
    UIA to NSAccessibility, IME, media.
@@ -166,6 +166,9 @@ Both are in (main session): `winlayer()` binds `_w_<module>_<name>` by the impor
 - `tests/wpf/milchan_test.c`: 22 arms: the transport driven as DUCE drives it, every UCE refusal, separate batches,
   handle reuse only after commit, the engine's table and bitmap ownership, notifications at WPF's offsets, event
   proxies, and the recording read back byte for byte. `python3 tools/milreplay.py --selftest`: 10 arms.
+- `tests/wpf/text_test.c`: 19 arms: classification read the way Classification.cs reads it, DirectWrite against
+  CoreText's own numbers, "Hello, World" laid out as the simple text path lays it out and drawn as a glyph run, live and
+  replayed.
 - `tests/wpf/render_test.c`: 18 arms on a Window + Grid + Button scene sent as DUCE sends it: exact colours, edges on
   pixel boundaries, opacity blends within 1, gradients, clip, transforms, a path, a bitmap, an anti-aliased rim, the
   present into the window's DC, and the recording replayed offline into a PNG identical to the live picture.
@@ -234,8 +237,67 @@ Build and run the offline tool:
       -framework CoreFoundation -framework CoreGraphics -framework ImageIO -o build/milrender
     build/milrender <recording> <prefix>
 
-Not drawn yet (skipped, never approximated as something else): glyph runs (step 5); Drawing content (DrawingGroup and
+Not drawn yet (skipped, never approximated as something else): Drawing content (DrawingGroup and
 friends); image, visual and drawing brushes; dash styles; brush RelativeTransform; Reflect/Repeat spread (drawn as
 Pad); opacity masks; effects; animations (base values are drawn); segment gap flags (gaps are stroked); 3D; DPI scale
 beyond 1:1 (one device pixel is one surface pixel); a Caps reply for the rendering tier.
+
+## 8. Text (step 5)
+
+**The path a TextBlock takes.** TextFormatterImp tries SimpleTextLine (managed) first; it falls back to FullTextLine,
+which needs PresentationNative's line services, only when a run is not "simple". Simple means: every character's
+classification flags allow the fast path (Typeface.CheckFastPathNominalGlyphs: no CharacterComplex, FastText or Ideo),
+and the font's FontFaceLayoutInfo (computed in managed code from the GSUB/GPOS tables it reads with TryGetFontTable)
+reports no default typographic features on those characters. The simple path needs exactly three native things:
+the classification tables, glyph indices and design glyph metrics from DirectWrite, and glyph runs in the
+compositor. Those are what this step provides. Whether the Mac's system font passes the GSUB check is the first thing
+the recorded run on the PC answers; if it does not, line services come first in the next step.
+
+**Classification** (`w64/wpfclass.c`, `MILGetClassificationTables`). PresentationNative's tables are not public, but
+the managed side reads only Script, ItemClass, Flags and BiDi per class (LineBreak and BreakType are for line
+services), so the classes are made from the Unicode data: one class per distinct attribute tuple, 412 of the 472
+`UnicodeClass.Max` allows, built from the Mac's own ICU (`libicucore`, opened at run time) into the plane/page table
+shape Classification.cs walks. About 90 ms at -O1 on first use (1.3 s in the sanitizer build). Fast text is limited to
+the BMP; supplementary characters, surrogates, marks, RTL and every script that needs shaping are complex.
+
+**DirectWrite** (`w64/dwrite.c`, `DWriteCreateFactory`). Factory, system collection (the Mac's families, plus "Segoe
+UI", "Segoe UI Variable*" and "Global User Interface" as the system UI font when the Mac has no such face), custom
+collections through the caller's collection/file loaders (WPF's font cache path), local font files and loader,
+families, font lists, fonts (weight/stretch/style from OS/2, localized names from the name table), font faces
+(metrics, design glyph metrics, glyph indices, font tables, files), and a text analyzer with nominal glyphs.
+- Metrics: ascent/descent/line gap by DWrite's rule (OS/2 typo metrics under USE_TYPO_METRICS, else usWinAscent/Descent
+  with the gap that keeps hhea's line spacing); underline from post, strikeout from OS/2; cap and x height from
+  CoreText, which applies a variable font's metric variations.
+- Optical size: the Mac's system font changes shape and width with point size when CoreText picks the optical size.
+  DWrite's design units are one set for all sizes and WPF lays out with them, so a font with an `opsz` axis is pinned to
+  the 12-point optical size for metrics and drawing alike (measured: the H's advance is 0.742 em at 12 pt and 0.699 em
+  at 2048 pt unpinned; pinned, layout and drawing agree to 0.0000 px).
+
+**DirectWriteForwarder's own code.** Decision: keep its IL. C++/CLI compiles the calls DirectWriteForwarder makes on
+DWrite's COM interfaces as IL `calli` with an unmanaged calling convention, which NativeAOT compiles; those calls land on
+`dwrite.c`'s vtables, and `DWriteCreateFactory` is reached through LoadLibrary/GetProcAddress, which the layer
+answers from its own table. What NativeAOT cannot compile are methods whose bodies are machine code (C++/CLI's native
+functions: the TrueType subsetter used for XPS font embedding, CRT helpers). `tools/wpf_census.py` now lists them
+("methods with machine-code bodies"). Each one netfix should either give a throwing IL body (main session: a netfix
+change) or, if one turns out to be on the window path, build from DirectWriteForwarder's MIT C++ source with clang into
+a native object daisynet links.
+
+**Glyph runs.** `MilCmdGlyphRunCreate` (74-byte packet, then glyph indices, advances and optional offsets) is kept like
+any resource; `DrawGlyphRun` draws it with CoreText from the IDWriteFont it carries (the engine releases the reference
+the managed side gave it), grayscale anti-aliased, with solid or gradient brushes. A recording keeps only the font
+pointer, so the live engine writes one font record per font (record kind 11: pointer, traits, system-UI flag,
+PostScript name) and a replay rebuilds the same font, pin included.
+
+Not yet, in order: line services (`Lo*`, the plan below) and PresentationNative's itemization exports
+(`CreateTextAnalysisSource/Sink`, `GetScriptAnalysisList`, `GetNumberSubstitutionList`) with `AnalyzeScript`; shaping
+in `GetGlyphs` (ligatures, kerning, marks, complex scripts) through CoreText runs; font fallback; font simulations;
+`GetGlyphRunOutline` / `MilGlyphRun_GetGlyphOutline` (text as geometry); the `MilGlyphCache_*` exports (they fail by
+name if a program reaches them); PTS.
+
+Line services plan (`LineServices.cs`, `LineServicesCallbacks.cs`): `LoCreateContext` keeps the managed callback table
+and context info; `LoCreateLine` fetches runs through `FetchRunRedefined` up to the paragraph end or the width, asks
+`GetGlyphsRedefined` / `GetGlyphPositions` for each, breaks at the last UAX #14 opportunity (the LineBreak class the
+classification tables already carry), and records the line; `LoQueryLineCpPpoint` / `LoQueryLinePointPcp` map between
+character positions and points; `LoDisplayLine` hands each run back through `DrawGlyphs`; break records hold the
+resume position. One line, left-to-right first; bidi and justification after.
 
