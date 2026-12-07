@@ -64,6 +64,8 @@ RES = dict((int(k), v) for k, v in (x.split(':') for x in """
 91:DRAWINGGROUP 92:GUIDELINESET 93:CACHEMODE 94:BITMAPCACHE 95:BITMAPSOURCE 96:DOUBLEBUFFEREDBITMAP
 97:D3DIMAGE 98:LAST
 """.split()))
+# render-data instructions (MilDraw*/MilPush*/MilPop, 0x3e-0x56), inside a RenderData command as {int Size; MILCMD Id} records
+RDI = dict(enumerate('''DrawLine DrawLineAnimate DrawRectangle DrawRectangleAnimate DrawRoundedRectangle DrawRoundedRectangleAnimate DrawEllipse DrawEllipseAnimate DrawGeometry DrawImage DrawImageAnimate DrawGlyphRun DrawDrawing DrawVideo DrawVideoAnimate PushClip PushOpacityMask PushOpacity PushOpacityAnimate PushTransform PushGuidelineSet PushGuidelineY1 PushGuidelineY2 PushEffect Pop'''.split(), 0x3e))
 KINDS = {1: 'version', 2: 'connect', 3: 'channel', 4: 'destroy', 5: 'batch', 6: 'syncflush', 7: 'attach', 8: 'detach',
          9: 'notifywindow', 10: 'present'}
 # commands whose second word is not a resource handle
@@ -99,6 +101,16 @@ def commands(batch):
         o += 4 + n + (4 - n % 4) % 4
 
 
+def instructions(c):
+    """the instruction names of a RenderData command (12-byte header, then records whose Size counts their 8-byte header)"""
+    o, out = 12, []
+    while o + 8 <= len(c):
+        n, i = struct.unpack_from('<iI', c, o)
+        if n < 8 or o + n > len(c): out.append(f'<record at {o} claims {n} bytes>'); break
+        out.append(RDI.get(i, f'#{i:x}')); o += n
+    return out
+
+
 def describe(c):
     t = struct.unpack_from('<I', c)[0]; name = cmdname(t); w = struct.unpack_from(f'<{len(c) // 4}I', c[:len(c) // 4 * 4])
     s = f'{name} ({len(c)} B)'
@@ -129,6 +141,7 @@ def replay(data, out, summary=False, hexn=0):
                 if not summary:
                     out.write(f'              {describe(c)}\n')
                     if hexn: out.write(f'                {c[:hexn].hex(" ")}\n')
+                    if name == 'RenderData' and instructions(c): out.write(f'                {" ".join(instructions(c))}\n')
         elif not summary:
             extra = ''
             if kind == 1: extra = f' sdk 0x{struct.unpack_from("<I", p)[0]:08x}'
@@ -168,11 +181,13 @@ def selftest():
     data = b'DAISYMIL' + struct.pack('<I', 1) + _rec(1, 0, struct.pack('<I', 0x200)) + _rec(3, 1, struct.pack('<II', 1, 0)) + _rec(5, 1, b)
     out = io.StringIO(); counts, made, live = replay(data, out)
     text = out.getvalue()
-    arm('a batch reads back as its five commands in order', [l.split()[0] for l in text.splitlines() if l.startswith('              ')] ==
+    arm('a batch reads back as its five commands in order', [l.split()[0] for l in text.splitlines() if l.startswith(' ' * 14) and l[14] != ' '] ==
         ['ChannelCreateResource', 'VisualSetOffset', 'RenderData', 'ChannelDuplicateHandle', 'ChannelDeleteResource'], text.count('\n'))
     arm('a 17-byte command (render data with 5 bytes) keeps its size and the next item stays aligned', 'RenderData (17 B) handle 2' in text, 'see text')
     arm('create, duplicate onto channel 2, delete: channel 1 has nothing alive, channel 2 keeps the duplicate',
         not live[1] and live[2] == {7: 'VISUAL'}, dict(live))
+    rd = struct.pack('<III', inv['RenderData'], 2, 48) + struct.pack('<iI', 40, 0x40) + b'\0' * 32 + struct.pack('<iI', 8, 0x56)
+    arm('render data reads as its instructions', instructions(rd) == ['DrawRectangle', 'Pop'], instructions(rd))
     arm('an unnamed command prints by number, not under another name', describe(struct.pack('<II', 0x7fff, 3)).startswith('#7fff'), describe(struct.pack('<II', 0x7fff, 3)))
     for name, bad_data in (('a file without the header', b'XXXXXXXX' + data[8:]), ('a record cut short', data[:-3]),
                            ('an item larger than its batch', data[:-4 * 4] + struct.pack('<I', 999) + data[-12:])):

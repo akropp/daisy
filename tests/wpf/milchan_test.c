@@ -2,8 +2,8 @@
    channel, resources by handle, fixed and variable-size commands, separate batches, commit, sync flush), the recorder
    read back byte for byte, the engine's handle table and bitmap ownership, notifications, and event proxies.
 
-     clang -DDAISY_MANAGED -fsanitize=address -g -O0 -I w64 tests/wpf/milchan_test.c w64/wpfgfx_chan.c w64/wpfgfx.c \
-       w64/wic.c -framework CoreFoundation -framework CoreGraphics -framework ImageIO -o build/wpf/milchan_test
+     clang -DDAISY_MANAGED -fsanitize=address -g -O0 -I w64 tests/wpf/milchan_test.c w64/wpfgfx_chan.c w64/wpfgfx_draw.c \
+       w64/wpfgfx.c w64/wic.c -framework CoreFoundation -framework CoreGraphics -framework ImageIO -o build/wpf/milchan_test
      build/wpf/milchan_test build/wpf/mil.rec && python3 tools/milreplay.py build/wpf/mil.rec */
 #include <stdarg.h>
 #include <stdint.h>
@@ -52,6 +52,7 @@ HR wpfgfx_raise_event(void *, const void *, uint32_t);
 /* the layer's own lookups this test does not link: no window gets a PostMessage, no Windows path is opened */
 void *w64_native_fn(const char *d, const char *n) { return 0; }
 int w64_hpath(const char *w, char *o, int n) { return 0; }
+void w64_argb(void *dc, int x, int y, int w, int h, const void *px, int sw, int sh, int grey) {}   /* GDI's blit: no window here */
 
 static int ok, bad;
 static void arm(const char *name, int cond, const char *fmt, ...) {

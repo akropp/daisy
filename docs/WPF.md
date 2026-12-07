@@ -136,8 +136,9 @@ halftone palettes, 16-bit PNG at full depth, GIF sub-frames.
 3. **Done offline, waiting for a recorded run:** milcore transport and recorder (`w64/wpfgfx_chan.c`, section 6). The
    program runs, its window opens empty, and `DAISY_MIL_RECORD` captures the real DUCE stream of Window + Grid +
    Button + TextBlock + Image. From here the renderer is offline work against recordings.
-4. **Renderer v1 on CoreGraphics:** visuals, transforms, clips, opacity, brushes, pens, geometry, render data.
-   Window background and Button chrome show.
+4. **Done offline:** renderer v1 on CoreGraphics (`w64/wpfgfx_draw.c`, section 7): visuals, transforms, clips,
+   opacity, solid/linear/radial brushes, pens, rectangle/ellipse/line/path/group/combined geometry, render data, bitmaps,
+   presented into the window through its DC; `tools/milrender.c` draws a recording into PNGs.
 5. **Text:** classification tables, DWrite over CoreText, minimal Line Services, glyph runs. TextBlock and Button
    content show.
 6. **Images:** `MilResource_CreateCWICWrapperBitmap` and bitmap-source commands draw slice 1's pixels.
@@ -164,7 +165,10 @@ Both are in (main session): `winlayer()` binds `_w_<module>_<name>` by the impor
   has no such function), TSF, UI Automation and pen refusals.
 - `tests/wpf/milchan_test.c`: 22 arms: the transport driven as DUCE drives it, every UCE refusal, separate batches,
   handle reuse only after commit, the engine's table and bitmap ownership, notifications at WPF's offsets, event
-  proxies, and the recording read back byte for byte. `python3 tools/milreplay.py --selftest`: 9 arms.
+  proxies, and the recording read back byte for byte. `python3 tools/milreplay.py --selftest`: 10 arms.
+- `tests/wpf/render_test.c`: 18 arms on a Window + Grid + Button scene sent as DUCE sends it: exact colours, edges on
+  pixel boundaries, opacity blends within 1, gradients, clip, transforms, a path, a bitmap, an anti-aliased rim, the
+  present into the window's DC, and the recording replayed offline into a PNG identical to the live picture.
 
 ## 6. milcore transport and recorder
 
@@ -189,8 +193,7 @@ The channel reports `ChannelMarshalTypeSameThread`. MediaContext enters interloc
 nothing waits on a notification it does not send. `MilCmdChannelRequestTier` gets no Caps reply yet: WPF keeps its
 default tier.
 
-The engine's side (`wpfgfx_engine_batch`) runs inside Commit: it keeps each handle's resource type per channel
-(duplicates included) and owns the bitmap sources; step 4's renderer grows from it.
+The engine's side (`wpfgfx_engine_batch`, now in `wpfgfx_draw.c`) runs inside Commit: section 7.
 
 **Recording.** `DAISY_MIL_RECORD=<file>` writes every committed batch plus the connection, channel, sync-flush, attach
 and present events, timestamped, in the format described at the top of `wpfgfx_chan.c`; `DAISY_MIL_RECORD_MAX` bounds
@@ -200,4 +203,39 @@ it (256 MB by default, then it stops and says so). `python3 tools/milreplay.py <
 
 Not in yet: glyph-cache and glyph-run exports (step 5), geometry utilities (`MilUtility_*`), render targets for
 `RenderTargetBitmap`, D3DImage/InteropBitmap, media (`MILMedia*`, `MilResource_SendCommandMedia`), colour contexts.
+
+## 7. The renderer (step 4)
+
+`w64/wpfgfx_draw.c` keeps the server-side resources per channel and draws each window target with CoreGraphics:
+
+- **Resources.** Create/delete/duplicate make, drop and copy handle slots. Visual and target packets update their
+  fields. Every other packet addressed to a live handle (brushes, pens, transforms, geometries, render data) is kept
+  whole as the resource's current value and read when drawn, at the managed side's byte offsets
+  (`Common/Graphics/Generated/wgx_commands.cs`, `Pack=1`).
+- **Visual tree.** Per visual: offset after transform, clip in the visual's own space, alpha as a transparency layer,
+  content (render data), then children in order. The target is cleared to its clear colour first.
+- **Render data.** `{int Size; MILCMD Id}` records as RenderData.cs writes them: DrawLine, DrawRectangle,
+  DrawRoundedRectangle, DrawEllipse, DrawGeometry, DrawImage (and their Animate forms at base values), PushClip,
+  PushOpacity, PushTransform, guideline pushes, Pop.
+- **Colour.** Brush colours arrive as scRGB floats and are turned back into sRGB bytes with WPF's own `ScRgbTosRgb`, then
+  drawn in sRGB: a `#DDDDDD` brush paints exactly 0xDD. Gradients interpolate in linear sRGB or sRGB per their
+  ColorInterpolationMode.
+- **Geometry.** Rectangle (rounded radii clamped as WPF clamps them), ellipse, line, path (figures and line, Bezier,
+  quadratic, arc and poly segments), group, combined (CoreGraphics' boolean path operations, macOS 14 and later).
+  Pens: thickness, caps, joins, miter limit (WPF's limit is over half the thickness), any brush.
+- **Present.** After each commit, every hwnd target on the channel is drawn and put into its window through
+  `GetDC` + `w64_argb`, the path GDI painting takes into the window surface.
+- **Offline.** `wpfgfx_replay` (and `tools/milrender.c`) runs a recording through the engine and writes every window
+  target as `<prefix>-<channel>-<handle>.png`. Bitmaps are left out offline: their pixels lived in the recorded run.
+
+Build and run the offline tool:
+
+    clang -O1 -DDAISY_MANAGED -I w64 tools/milrender.c w64/wpfgfx_draw.c w64/wpfgfx_chan.c w64/wpfgfx.c w64/wic.c \
+      -framework CoreFoundation -framework CoreGraphics -framework ImageIO -o build/milrender
+    build/milrender <recording> <prefix>
+
+Not drawn yet (skipped, never approximated as something else): glyph runs (step 5); Drawing content (DrawingGroup and
+friends); image, visual and drawing brushes; dash styles; brush RelativeTransform; Reflect/Repeat spread (drawn as
+Pad); opacity masks; effects; animations (base values are drawn); segment gap flags (gaps are stroked); 3D; DPI scale
+beyond 1:1 (one device pixel is one surface pixel); a Caps reply for the rendering tier.
 

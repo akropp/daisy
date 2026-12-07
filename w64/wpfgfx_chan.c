@@ -17,8 +17,8 @@
      Presented notification after every frame) only on a cross-thread channel, so it renders on its own clock here
      and nothing waits on a notification the engine does not send yet.
 
-   Committed batches go to the engine (wpfgfx_engine_batch, which keeps the server-side resource table and owns the
-   bitmap sources MilCmdBitmapSource hands over) and, when DAISY_MIL_RECORD names a file, to the recorder. A recording
+   Committed batches go to the engine (wpfgfx_draw.c: the server-side resources, drawing, presenting into the
+   window) and, when DAISY_MIL_RECORD names a file, to the recorder. A recording
    is the real command stream of a real program; tools/milreplay.py prints it, and the renderer is built against
    recordings offline.
 
@@ -62,6 +62,9 @@ static void init_locks(void) {
 }
 static void eng_lock(void) { pthread_once(&g_once, init_locks); pthread_mutex_lock(&g_eng); }
 static void eng_unlock(void) { pthread_mutex_unlock(&g_eng); }
+/* the same lock for the engine in wpfgfx_draw.c (plain functions: the W64 exports are static in a game build) */
+void wpfgfx_lock(void) { eng_lock(); }
+void wpfgfx_unlock(void) { eng_unlock(); }
 W64(wpfgfx_cor3, MilCompositionEngine_EnterCompositionEngineLock, void, void) { eng_lock(); }
 W64(wpfgfx_cor3, MilCompositionEngine_ExitCompositionEngineLock, void, void) { eng_unlock(); }
 W64(wpfgfx_cor3, MilCompositionEngine_EnterMediaSystemLock, void, void) { pthread_once(&g_once, init_locks); pthread_mutex_lock(&g_media); }
@@ -413,52 +416,6 @@ HR wpfgfx_raise_event(void *proxy, const void *b, uint32_t n) {
     return GCALL(HR, ((WINAPI64 HR (*)(edesc *, const void *, uint32_t))p->d.raise), 3, &p->d, b, n);
 }
 
-/* ---------------------------------------------------------------- the engine's side of the channel
-   For now it keeps what the renderer will need first: per channel, each handle's resource type and, for a bitmap
-   source, the IWICBitmapSource it holds. A malformed batch is reported once on stderr with its position, never
-   skipped silently. Handles duplicated onto another channel are entered there too */
-typedef struct { uint32_t type; void *bmp; } sres;
-typedef struct { sres *r; uint32_t n; } stab;
-static stab g_srv[256];
-static void bmp_release(void *p) { if (p) GCALL(uint32_t, ((WINAPI64 uint32_t (*)(void *))(*(void ***)p)[2]), 1, p); }
-static sres *slot(uint32_t ch, uint32_t h, int make) {
-    if (ch >= 256 || !h) return 0;
-    stab *t = &g_srv[ch];
-    if (h >= t->n) {
-        if (!make) return 0;
-        uint32_t n = (h + 256) & ~255u; sres *r = realloc(t->r, n * sizeof *r); if (!r) return 0;
-        memset(r + t->n, 0, (n - t->n) * sizeof *r); t->r = r; t->n = n;
-    }
-    return &t->r[h];
-}
-void wpfgfx_engine_batch(uint32_t ch, const uint8_t *p, uint32_t n) {
-    eng_lock();
-    for (uint32_t o = 0; o + 4 <= n; ) {
-        uint32_t sz; memcpy(&sz, p + o, 4);
-        if (sz < 4 || sz > n - o - 4) { fprintf(stderr, "wpfgfx: channel %u: malformed batch item at %u (size %u of %u)\n", ch, o, sz, n); break; }
-        const uint8_t *c = p + o + 4; uint32_t w[4] = {0}; memcpy(w, c, sz < 16 ? sz : 16);
-        sres *s;
-        switch (w[0]) {
-        case CMD_CREATERESOURCE: if ((s = slot(ch, w[1], 1))) { bmp_release(s->bmp); s->bmp = 0; s->type = w[2]; } break;
-        case CMD_DELETERESOURCE: if ((s = slot(ch, w[1], 0))) { bmp_release(s->bmp); s->bmp = 0; s->type = 0; } break;
-        case CMD_DUPLICATEHANDLE: { sres *a = slot(ch, w[1], 0), *b = slot(w[2], w[3], 1);
-            if (a && b) { b->type = a->type; b->bmp = a->bmp; if (b->bmp) GCALL(uint32_t, ((WINAPI64 uint32_t (*)(void *))(*(void ***)b->bmp)[1]), 1, b->bmp); } break; }
-        case CMD_BITMAPSOURCE: { void *bp; memcpy(&bp, c + 8, sizeof bp);
-            if ((s = slot(ch, w[1], 0)) && s->type) { bmp_release(s->bmp); s->bmp = bp; } else bmp_release(bp); break; }
-        }
-        o += 4 + sz + (4 - sz % 4) % 4;
-    }
-    eng_unlock();
-}
-void wpfgfx_engine_channel_gone(uint32_t ch) {
-    if (ch >= 256) return;
-    eng_lock(); stab *t = &g_srv[ch];
-    for (uint32_t i = 0; i < t->n; i++) bmp_release(t->r[i].bmp);
-    free(t->r); t->r = 0; t->n = 0; eng_unlock();
-}
-/* what the engine holds for a handle: its resource type (0: none) and bitmap source; for the renderer and the selftest */
-uint32_t wpfgfx_engine_lookup(uint32_t ch, uint32_t h, void **bmp) {
-    eng_lock(); sres *s = slot(ch, h, 0); uint32_t t = s ? s->type : 0; if (bmp) *bmp = s ? s->bmp : 0; eng_unlock(); return t;
-}
+/* the engine (wpfgfx_draw.c) keeps the server-side resources and draws them */
 uint32_t wpfgfx_channel_id(void *ch) { return ch ? ((mchan *)ch)->id : 0; }
 #endif
