@@ -63,9 +63,15 @@ namespace DAISY.Compat
         public static IntPtr GetComInterfaceForObject(object o, Type t)
         {
             if (o == null) return IntPtr.Zero;
-            if (!ComCcw.Implements(o, t.GUID)) throw new InvalidCastException();
-            return ComCcw.For(o);
+            var p = ComCcw.For(o, t.GUID); if (p == IntPtr.Zero) throw new InvalidCastException();
+            return p;
         }
+        public static object GetObjectForIUnknown(IntPtr p) => ComRcw.Borrow(p);
+        public static object GetTypedObjectForIUnknown(IntPtr p, Type t) => ComRcw.Borrow(p);
+        public static object GetUniqueObjectForIUnknown(IntPtr p) => ComRcw.Borrow(p);
+        public static int ReleaseComObject(object o) => ComRcw.Release(o);
+        public static int FinalReleaseComObject(object o) => ComRcw.Release(o);
+        public static bool IsComObject(object o) => ComRcw.IsComObject(o);
     }
 
     // A Windows program is told it runs on Windows, as it does here: its Windows code (user32, the registry, Windows paths
@@ -153,6 +159,17 @@ namespace DAISY.Compat
                 var m = x.Message.Split('\n')[0]; for (var i = x.InnerException; i != null; i = i.InnerException) m += " <- " + i.GetType().Name + ": " + i.Message.Split('\n')[0];
                 Console.Error.WriteLine($"daisy: exception {x.GetType().FullName}: {m}\n   " + string.Join("\n   ", st.Skip(4).Take(8)).Trim());
             };
+        }
+    }
+
+    // Activator.CreateInstance(typeof(SomeComClass)): the COM object, made through CoCreateInstance (Com.cs)
+    [Redirect("System.Activator", Always = true)]
+    public static class ActivatorCompat
+    {
+        public static object CreateInstance(Type t)
+        {
+            if (t != null && t.IsImport && t.IsClass && t.GUID != Guid.Empty) return ComRcw.CreateClsid(t.GUID);
+            return Activator.CreateInstance(t);
         }
     }
 }

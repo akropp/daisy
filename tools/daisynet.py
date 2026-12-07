@@ -12,7 +12,7 @@ serializers) take their non-emitting path, and a program that only works by emit
 (runtime.osx-<host>.microsoft.dotnet.ilcompiler) and, per target, the ilcompiler package and the
 microsoft.netcore.app.runtime.osx-<target> framework.
 """
-import argparse, concurrent.futures as cf, glob, os, platform, re, struct, subprocess, sys
+import argparse, concurrent.futures as cf, glob, os, platform, re, shlex, struct, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import clrmeta  # noqa: E402
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -346,7 +346,7 @@ def build(a, arch, out):
     if a.gap: return
     # Framework parts .NET 8 moved or dropped, and members a compiled program gets wrong: netfix points them at their
     # home now or at DAISY.Compat (net/compat), whose own assembly is compiled in with the program
-    nb = f'{H}/net/bin'; fwfixed = set()
+    nb = f'{H}/net/bin'; fwfixed = set(); cominit = []
     if os.path.exists(f'{nb}/netfix') and os.path.exists(f'{nb}/DAISY.Compat.dll'):
         fwork = os.path.abspath(a.work or out + '.work') + '/fixed'; os.makedirs(fwork, exist_ok=True)
         open(f'{fwork}.refs', 'w').write('\n'.join(list(refs.values()) + [x for n, x in wnames.items() if n + '.dll' not in refs] + [f'{nb}/DAISY.Compat.dll']) + '\n')
@@ -355,6 +355,8 @@ def build(a, arch, out):
         r = subprocess.run([f'{nb}/netfix', f'{fwork}.refs', fwork] + mine + fwparts, capture_output=True, text=True)
         print(r.stdout.rstrip())
         if r.returncode: sys.exit('daisynet: netfix failed: ' + r.stderr.strip()[-2000:])
+        # assemblies whose module initializer registers COM wrappers (netfix Com.cs): run at start
+        cominit = [l.split()[-1] for l in r.stdout.splitlines() if l.startswith('netfix: init ')]
         fixed = {os.path.basename(m): f'{fwork}/{os.path.basename(m)}' for m in mine if os.path.exists(f'{fwork}/{os.path.basename(m)}')}
         if os.path.basename(exe) in fixed: exe = fixed[os.path.basename(exe)]
         mine = [fixed.get(os.path.basename(m), m) for m in mine] + [f'{nb}/DAISY.Compat.dll']
@@ -407,6 +409,7 @@ def build(a, arch, out):
     # plug-ins, designers), and nothing of it may be trimmed away as unused
     rsp += [f'-r:{x}' for x in list(refs.values()) + [m for m in mine if m != exe]]
     rsp += [f'--root:{os.path.splitext(os.path.basename(m))[0]}' for m in mine]
+    rsp += [f'--initassembly:{x}' for x in cominit]
     if any(os.path.basename(m) == 'DAISY.Compat.dll' for m in mine): rsp.append('--initassembly:DAISY.Compat')   # its module initializer (exception trace) runs at start
     # created only by reflection, so compiled only if rooted: the formatter a .resources file is read with, and the
     # types it holds (Bitmap, Icon, ImageListStreamer)
@@ -431,14 +434,19 @@ def build(a, arch, out):
     wrapped = {l.split()[-1][1:] for l in r.stdout.splitlines() if l.split() and l.split()[-1].startswith('_SystemNative_')}
     rt = [private_copy(x, set(alias) | wrapped, work, arch) for x in rt]
     # -no_deduplicate: identical functions keep their own names, so a crash report or a sample names the method
-    link = ['/usr/bin/clang', '-arch', arch, '-ld_classic', '-Wl,-no_deduplicate', f'{work}/{name}.{arch}.o', '-o', out,
+    # Apple's current linker: the classic one stops on the fixups table a program with COM wrappers has
+    # ("unexpected bindingNone in ___external_CommonFixupsTable_references")
+    link = ['/usr/bin/clang', '-arch', arch, '-Wl,-no_deduplicate', f'{work}/{name}.{arch}.o', '-o', out,
             '-exported_symbols_list', f'{work}/{name}.exports'] + rt + wobjs
     for f in ('GSS', 'Cocoa', 'Metal', 'QuartzCore', 'IOSurface', 'OpenGL', 'AudioToolbox', 'GameController'): link += ['-framework', f]
     link += ["-Wl,-rpath,@executable_path", '-ldl', '-lobjc', '-lswiftCore', '-lswiftFoundation', '-lz', '-licucore',
              '-lm', '-L/usr/lib/swift', '-framework', 'CoreFoundation', '-framework', 'CryptoKit',
              '-framework', 'Foundation', '-framework', 'Security']
+    open(f'{work}/link.{arch}.sh', 'w').write(' '.join(shlex.quote(x) for x in link) + '\n')   # to re-link by hand
     r = subprocess.run(link, capture_output=True, text=True)
-    if r.returncode: sys.exit(f'daisynet: link failed for {arch}:\n' + (r.stdout + r.stderr)[-3000:])
+    if r.returncode:
+        msg = r.stdout + r.stderr; lines = [l for l in msg.splitlines() if not l.startswith('    __')]   # ld's segment map is noise
+        sys.exit(f'daisynet: link failed for {arch}:\n' + '\n'.join(lines)[-4000:])
     print(f'daisynet: {arch}: {len(mine)} program assemblies, {len(refs)} framework assemblies -> {out}')
 
 

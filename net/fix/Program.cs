@@ -64,7 +64,7 @@ static class Program
                 foreach (var m in t.Methods.Where(m => m.IsPublic && m.IsStatic)) redir[(target, m.Name == "ctor" ? ".ctor" : m.Name, m.Parameters.Count)] = (m, always);   // "ctor" stands for a constructor: newobj becomes a call that returns the object
             }
 
-        int types = 0, calls = 0, auto = 0; var left = new SortedSet<string>();
+        bool broken = false; int types = 0, calls = 0, auto = 0; var left = new SortedSet<string>(); var comWhy = new SortedSet<string>();
         Directory.CreateDirectory(outd);
         foreach (var path in mine)
         {
@@ -118,20 +118,35 @@ static class Program
                         if (ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt && ins.OpCode != OpCodes.Newobj) continue;
                         ins.OpCode = OpCodes.Call; ins.Operand = mod.ImportReference(to.m); calls++; changed = true;
                     }
+            // COM: the wrappers .NET's runtime would make while running, written as IL (Com.cs)
+            var comOnly = Environment.GetEnvironmentVariable("NETFIX_COM_ONLY");   // a test run: the COM pass on these assemblies only
+            if (compat != null && (comOnly == null || comOnly.Split(',').Contains(ad.Name.Name)))
+            {
+                var cp = new ComPass(mod, n => where.TryGetValue(n, out var h) ? mod.ImportReference(h.MainModule.GetType(n)) : throw new InvalidOperationException("netfix: no " + n), compat);
+                if (cp.Run())
+                {
+                    changed = true; comWhy.UnionWith(cp.Why);
+                    Console.WriteLine($"netfix: com {ad.Name.Name}: {cp.Interfaces} interfaces, {cp.Classes} object creations, {cp.PInvokes} P/Invokes, {cp.Unsupported} methods unsupported");
+                    if (cp.HasInit) Console.WriteLine($"netfix: init {ad.Name.Name}");
+                }
+            }
             if (changed)
             {
                 // Microsoft's framework builds are ReadyToRun (precompiled code beside the IL): the copy is IL only,
                 // which is all ilc reads; the strong-name signature no longer matches and nothing checks it
                 mod.Attributes = (mod.Attributes | ModuleAttributes.ILOnly) & ~(ModuleAttributes.ILLibrary | ModuleAttributes.StrongNameSigned);
                 mod.Write(Path.Combine(outd, Path.GetFileName(path)));
+                if (Verify.Check(Path.Combine(outd, Path.GetFileName(path))) > 0) broken = true;
             }
         }
         Console.WriteLine($"netfix: {types} type references moved, {calls} calls redirected, {auto} CharSet.Auto made Unicode");
         foreach (var l in left) Console.WriteLine($"netfix: no home for {l}");
-        return 0;
+        foreach (var l in comWhy) Console.WriteLine($"netfix: com unsupported: {l}");
+        return broken ? 3 : 0;
     }
 
     static readonly Dictionary<string, int> WinChar = new() { ["DirectorySeparatorChar"] = '\\', ["AltDirectorySeparatorChar"] = '/', ["VolumeSeparatorChar"] = ':', ["PathSeparator"] = ';' };
+    public static IEnumerable<TypeDefinition> AllTypesOf(ModuleDefinition m) => AllTypes(m.Types);
     static T Safe<T>(Func<T> f) where T : class { try { return f(); } catch (AssemblyResolutionException) { return null; } }
     static IEnumerable<TypeDefinition> AllTypes(IEnumerable<TypeDefinition> ts)
     {

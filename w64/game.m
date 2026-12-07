@@ -2,6 +2,7 @@
 #include "w64.h"
 #import <Foundation/Foundation.h>
 #import <GameController/GameController.h>
+#import <AppKit/AppKit.h>   /* the Dock tile (taskbar progress) */
 #include <AudioToolbox/AudioToolbox.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -223,4 +224,12 @@ static H uint32_t fx_make2(const void *clsid, void **o, const void *d, uint32_t 
 #define XD(DL, i) NAT(DL, "XAudio2Create", xa_create, a##i) NAT(DL, "XAudio2CreateWithVersionInfo", xa_create, b##i) NAT(DL, "#1", xa_create, c##i) NAT(DL, "CreateAudioReverb", fx_make, d##i) NAT(DL, "CreateAudioVolumeMeter", fx_make, e##i) NAT(DL, "CreateFX", fx_make2, f##i) NAT(DL, "X3DAudioInitialize", x3_init, g##i) NAT(DL, "X3DAudioCalculate", x3_calc, h##i)
 XD("XAudio2_8.dll", 8) XD("XAudio2_9.dll", 9) XD("xaudio2_9redist.dll", 9r) NAT("X3DAudio1_7.dll", "X3DAudioInitialize", x3_init, x7a) NAT("X3DAudio1_7.dll", "X3DAudioCalculate", x3_calc, x7b) NAT("XAPOFX1_5.dll", "CreateFX", fx_make2, x15)
 /* objects made by class id; 0 when the class is not one of ours */
-void *w64_game_object(const uint32_t *c) { switch (c[0]) { case 0xbcde0395: return mk(de_vt, sizeof(com)); case 0x5a508685: return mkxa(1); case 0xcac1105f: case 0x6a93130e: case 0xe48c5a3f: return mk(fx_vt, sizeof(com)); } return 0; }
+/* The taskbar button (TaskbarList: ITaskbarList, 2, 3, 4). A program's progress (a copy, a download) shows as a
+   percentage on its Dock icon, an error or a pause as "!"; tabs, thumbnail buttons and overlays have no Dock
+   counterpart and succeed. */
+static uint32_t tb_state;
+static void tb_badge(NSString *s) { [s retain]; dispatch_async(dispatch_get_main_queue(), ^{ NSApp.dockTile.badgeLabel = s; [s release]; }); }
+static H uint32_t tb_prog(com *c, void *hw, uint64_t done, uint64_t total) { if ((tb_state == 2 || tb_state & 0xc) && total) tb_badge(tb_state & 0xc ? @"!" : [NSString stringWithFormat:@"%d%%", (int)(done * 100 / total)]); return 0; }
+static H uint32_t tb_st(com *c, void *hw, uint32_t f) { tb_state = f; tb_badge(!f ? nil : f & 0xc ? @"!" : f == 1 ? @"\u2026" : nil); return 0; }
+static void *tb_vt[] = {UNK, F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(tb_prog), F(tb_st), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok)};
+void *w64_game_object(const uint32_t *c) { switch (c[0]) { case 0x56fdf344: return mk(tb_vt, sizeof(com)); case 0xbcde0395: return mk(de_vt, sizeof(com)); case 0x5a508685: return mkxa(1); case 0xcac1105f: case 0x6a93130e: case 0xe48c5a3f: return mk(fx_vt, sizeof(com)); } return 0; }

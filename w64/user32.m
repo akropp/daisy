@@ -416,7 +416,7 @@ static int test_onscreen(w64win *w) { while (w->parent) w = w->parent; NSWindow 
 w64win *w64_test_list;
 static int64_t test_rank(w64win *w) { int64_t r = (int64_t)w->rw * w->rh; if (!strcasecmp(w->cls, "SysListView32") && w->ctl && ((lview *)w->ctl)->n > 0) r += 1ll << 40; return r; }   /* a list with items first */
 static void *test_keys(void *a) {
-    const char *e = a; int ms = atoi(e); const char *p = strchr(e, ':'); usleep((useconds_t)ms * 1000);
+    const char *e = a; int ms = atoi(e); const char *p = strchr(e, ':'); usleep((useconds_t)ms * 1000); w64win *tgt = 0;   /* the window "@" chose: the program may move its focus meanwhile */
     /* "@Class" moves the focus to this program's largest visible window whose class contains Class (WinForms
        superclasses the common controls: WindowsForms10.SysListView32.app.0...); "!x/y" clicks there (client pixels) */
     while (p && *++p) {
@@ -426,16 +426,22 @@ static void *test_keys(void *a) {
             if (tries) usleep(100000);
             for (int i = 0; i < g_nw; i++) if (g_w[i] && W(g_w[i]) && strcasestr(g_w[i]->cls, c) && w_user32_IsWindowVisible(g_w[i]) && test_onscreen(g_w[i]) && (!best || test_rank(g_w[i]) > test_rank(best))) best = g_w[i];   /* the largest visible one */
             if (lst) best = w64_test_list && W(w64_test_list) && w64_test_list->ctl && ((lview *)w64_test_list->ctl)->n > 0 ? w64_test_list : 0; }   /* the list on screen with items */
-            if (best) { w64win *o = g_focus; if (o) post(o, 0x8, (uint64_t)best, 0); g_focus = best; post(best, 0x7, (uint64_t)o, 0); }
+            if (best) { w64win *o = g_focus; if (o) post(o, 0x8, (uint64_t)best, 0); g_focus = best; post(best, 0x7, (uint64_t)o, 0); tgt = best; }
             if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test focus %s -> %p (%s, rank %lld, class %s, painted %p n %d)\n", c, (void *)g_focus, best ? "found" : "not found", best ? (long long)test_rank(best) : 0ll, best ? best->cls : "", (void *)w64_test_list, w64_test_list && w64_test_list->ctl ? ((lview *)w64_test_list->ctl)->n : -1); }
         else if (*p == 's') { static uint8_t lv[88]; int n = (int)strtol(p + 1, (char **)&p, 10); memset(lv, 0, sizeof lv); *(uint32_t *)lv = 8; *(int32_t *)(lv + 4) = n; *(uint32_t *)(lv + 12) = 3; *(uint32_t *)(lv + 16) = 3;
-            w64win *f = g_focus; if (f) post(f, 0x102b, (uint64_t)n, (int64_t)lv);   /* LVM_SETITEMSTATE: selected + focused */
-            if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test select %d in %p\n", n, (void *)f); }
-        else if (*p == '!') { int x = (int)strtol(p + 1, (char **)&p, 10), y = *p == '/' ? (int)strtol(p + 1, (char **)&p, 10) : 0; w64win *f = g_focus;
+            /* the program may rebuild its list after loading (KeePass does): check the item took, else retry on the list now on screen */
+            for (int tries = 0; tries < 20; tries++) {
+                w64win *f = tgt && W(tgt) ? tgt : g_focus; if (!f) break;
+                if (tries && strcasestr(f->cls, "SysListView32")) { lview *t = f->ctl; if (W(f) && t && n < t->n && t->i[n].st & 2) break;
+                    if (w64_test_list && W(w64_test_list) && w64_test_list != f) { tgt = f = w64_test_list; g_focus = f; post(f, 0x7, 0, 0); } }
+                post(f, 0x102b, (uint64_t)n, (int64_t)lv);   /* LVM_SETITEMSTATE: selected + focused */
+                usleep(500000); }
+            if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test select %d in %p\n", n, (void *)tgt); }
+        else if (*p == '!') { int x = (int)strtol(p + 1, (char **)&p, 10), y = *p == '/' ? (int)strtol(p + 1, (char **)&p, 10) : 0; w64win *f = tgt && W(tgt) ? tgt : g_focus;
             if (f) { int64_t l = (int64_t)((uint16_t)x | (uint32_t)(uint16_t)y << 16); post(f, 0x201, 1, l); post(f, 0x202, 0, l); }
             if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test click %d,%d in %p\n", x, y, (void *)f); }
         else { unsigned vk = (unsigned)strtoul(p, (char **)&p, 0); if (!vk) break;
-            w64win *f = g_focus; if (f) { post(f, 0x100, vk, 1); post(f, 0x101, vk, (int64_t)0xc0000001); }
+            w64win *f = tgt && W(tgt) ? tgt : g_focus; if (f) { post(f, 0x100, vk, 1); post(f, 0x101, vk, (int64_t)0xc0000001); }
             if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test key 0x%x to %p\n", vk, (void *)f); }
         usleep(300000); if (*p != ',') break; }
     return 0; }
