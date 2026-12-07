@@ -27,7 +27,12 @@ t = open(sc).read().replace(src, '/install')
 import re; t = re.sub(r'[^\'" ]*/inst/' + re.escape(os.path.basename(src.rstrip('/'))), '/install', t)   # also the folder it was first unpacked into, on any Mac
 if os.path.expanduser('~') in t: sys.exit('pyslim: the build settings still name this Mac')
 open(q, 'w').write(t)
+# PYSLIM_TARGET: the same Python for the other CPU (an Intel Mac cannot run the arm64 one): the list comes from this
+# run, the files from that root; the two have the same standard library and the same extension file names
+tgt = os.path.realpath(os.environ['PYSLIM_TARGET']) if os.environ.get('PYSLIM_TARGET') else src
 for p in sorted(files):
-    q = os.path.join(out, os.path.relpath(p, src)); os.makedirs(os.path.dirname(q), exist_ok=True); shutil.copy2(p, q)
+    r = os.path.relpath(p, src); q = os.path.join(out, r); os.makedirs(os.path.dirname(q), exist_ok=True)
+    if not os.path.exists(os.path.join(tgt, r)): sys.exit(f'pyslim: {r} is missing from {tgt}')
+    shutil.copy2(os.path.join(tgt, r), q)
 os.symlink('python3.12', os.path.join(out, 'bin', 'python3'))
 print(len(files), 'files')

@@ -296,7 +296,7 @@ D="$OUT/$t"; B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1
 # a failed conversion leaves its copy of the game behind; four of them filled a 1 TB disk and the next conversion
 # could not even copy its files. On success the folder has been moved into place, so this removes nothing.
 trap 'rm -rf "$B"' EXIT
-echo "STAGE Rewriting $exe"
+[ -n "$(get managed)" ] || echo "STAGE Rewriting $exe"
 # daisy64 prints "@P <stage> <fraction>"; each stage owns a slice of the bar: rewrite 12-50, copy 50-60, compile 60-97
 known=$("$PY" -I -B -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2].lower(), ""))' "$K/kit/tools/known.json" "$exe" 2>/dev/null)   # start-up settings a known program needs
 # libraries in sub-folders (add-ins the program loads by name: "plugins", Qt "platforms"...) are built in too
@@ -383,6 +383,10 @@ if [ "$bits" = 64 ] && grep -qail 'd3d12\.dll' "$f"/*.[eE][xX][eE] "$f"/*.[dD][l
         && codesign -s - -f "$H12/conv12" >/dev/null 2>&1 && codesign -s - -f "$F12/libmetalirconverter.dylib" >/dev/null 2>&1 \
         || { echo "FAILED: could not add the Direct3D 12 shader converter"; exit 1; }
 fi
+# the program's own icon, from the .exe's resources, read now: an archive's or installer's unpacked copy ($W) is
+# removed below, and reading it after that gave every such app DAISY's icon
+ep="$f/$exe"; [ -f "$ep" ] || ep=$(find "$f" -iname "$(basename "$exe")" 2>/dev/null | head -1)
+mkdir -p "$B/$n.app/Contents/Resources"; "$PY" -I -B "$K/kit/tools/exeicon.py" "$ep" "$B/$n.app/Contents/Resources/AppIcon.icns" 2>>"$B/build-icon.log" || rm -f "$B/$n.app/Contents/Resources/AppIcon.icns"
 echo "PROGRESS 99"
 echo "STAGE Finishing"
 rm -rf "$B"/{src,bin,bin.dSYM,obj,Resources,build.log} "$K/kit/build" "$W"; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"
@@ -395,8 +399,7 @@ cd "$D" || exit 1
 # plain http:// is allowed, as it is on Windows and on the Macs these old apps came from (App Transport Security
 # refused TrackMania's master server, http://nations.trackmaniaforever.com, so the game said it was not online)
 /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$t.app/Contents/Info.plist" >/dev/null 2>&1
-# the program's own icon, from the .exe's resources; DAISY's only when it has none
-ep="$f/$exe"; [ -f "$ep" ] || ep=$(find "$f" -iname "$(basename "$exe")" 2>/dev/null | head -1)
-"$PY" -I -B "$K/kit/tools/exeicon.py" "$ep" "$t.app/Contents/Resources/AppIcon.icns" 2>>"$D/build-icon.log" || cp "$R/daisy.icns" "$t.app/Contents/Resources/AppIcon.icns" 2>/dev/null
+# the program's own icon (read before the unpacked copy was removed, above); DAISY's only when it has none
+[ -s "$t.app/Contents/Resources/AppIcon.icns" ] || cp "$R/daisy.icns" "$t.app/Contents/Resources/AppIcon.icns" 2>/dev/null
 [ -f "$t.app/Contents/Resources/AppIcon.icns" ] && /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string AppIcon' "$t.app/Contents/Info.plist" >/dev/null 2>&1
 strip -S "$t.app/Contents/MacOS/"* 2>/dev/null; install_app "$t" "$D"

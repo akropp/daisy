@@ -50,7 +50,10 @@ def modkey(m):
     """user32.dll, USER32.dll and user32 are the same import"""
     m = m.lower()
     for e in ('.dll', '.drv', '.ocx'):
-        if m.endswith(e): return m[:-len(e)]
+        if m.endswith(e): m = m[:-len(e)]; break
+    # API sets name a contract, not a DLL: Windows maps them to the DLL that implements it, as DAISY's loader does
+    if m.startswith('api-ms-win-shcore-'): return 'shcore'
+    if m.startswith('api-ms-win-core-') or m in ('kernelbase', 'ntdll'): return 'kernel32'
     return m
 
 
@@ -341,16 +344,21 @@ def build(a, arch, out):
     if a.gap: return
     # Framework parts .NET 8 moved or dropped, and members a compiled program gets wrong: netfix points them at their
     # home now or at DAISY.Compat (net/compat), whose own assembly is compiled in with the program
-    nb = f'{H}/net/bin'
+    nb = f'{H}/net/bin'; fwfixed = set()
     if os.path.exists(f'{nb}/netfix') and os.path.exists(f'{nb}/DAISY.Compat.dll'):
         fwork = os.path.abspath(a.work or out + '.work') + '/fixed'; os.makedirs(fwork, exist_ok=True)
         open(f'{fwork}.refs', 'w').write('\n'.join(list(refs.values()) + [x for n, x in wnames.items() if n + '.dll' not in refs] + [f'{nb}/DAISY.Compat.dll']) + '\n')
-        r = subprocess.run([f'{nb}/netfix', f'{fwork}.refs', fwork] + mine, capture_output=True, text=True)
+        # the Windows framework parts the program reaches go through netfix too: WinForms itself passes "Auto" strings
+        fwparts = [x for x in refs.values() if x.startswith(tuple(winfw[:1]) + (wb,))]
+        r = subprocess.run([f'{nb}/netfix', f'{fwork}.refs', fwork] + mine + fwparts, capture_output=True, text=True)
         print(r.stdout.rstrip())
         if r.returncode: sys.exit('daisynet: netfix failed: ' + r.stderr.strip()[-2000:])
         fixed = {os.path.basename(m): f'{fwork}/{os.path.basename(m)}' for m in mine if os.path.exists(f'{fwork}/{os.path.basename(m)}')}
         if os.path.basename(exe) in fixed: exe = fixed[os.path.basename(exe)]
         mine = [fixed.get(os.path.basename(m), m) for m in mine] + [f'{nb}/DAISY.Compat.dll']
+        for x in fwparts:
+            fx = f'{fwork}/{os.path.basename(x)}'
+            if os.path.exists(fx): refs[os.path.basename(x).lower()] = fx; fwfixed.add(fx)
         # a moved type can live in a Windows framework part the program never named (MutexSecurity: 
         # System.Threading.AccessControl): the closure is taken again from the rewritten assemblies
         # (and through the facades' type forwarders: mscorlib forwards MutexSecurity there)
@@ -373,7 +381,7 @@ def build(a, arch, out):
     name = os.path.splitext(os.path.basename(exe))[0]
     subs = com_stubs([wnames[n] for n in sorted(seen)], work)
     # the native functions the program and the Windows framework parts it uses import, read from their metadata
-    used = set(mine) | {x for x in refs.values() if x.startswith(tuple(winfw[:1]) + (wb,))}
+    used = set(mine) | fwfixed | {x for x in refs.values() if x.startswith(tuple(winfw[:1]) + (wb,))}
     imports = []
     for x in used:
         try: imports += clrmeta.Meta(x).imports_full()
@@ -397,6 +405,7 @@ def build(a, arch, out):
     # plug-ins, designers), and nothing of it may be trimmed away as unused
     rsp += [f'-r:{x}' for x in list(refs.values()) + [m for m in mine if m != exe]]
     rsp += [f'--root:{os.path.splitext(os.path.basename(m))[0]}' for m in mine]
+    if any(os.path.basename(m) == 'DAISY.Compat.dll' for m in mine): rsp.append('--initassembly:DAISY.Compat')   # its module initializer (exception trace) runs at start
     # created only by reflection, so compiled only if rooted: the formatter a .resources file is read with, and the
     # types it holds (Bitmap, Icon, ImageListStreamer)
     rsp += [f'--root:{x}' for x in ('System.Runtime.Serialization.Formatters', 'System.Drawing.Common', 'System.Windows.Forms')

@@ -143,6 +143,11 @@ static uint32_t regcf(const char *n) { for (int i = 0; i < g_ncf; i++) if (!strc
 U(RegisterClipboardFormatW, uint32_t, const uint16_t *n) { char b[64]; return regcf(nrw(n, b, 64)); } U(RegisterClipboardFormatA, uint32_t, const char *n) { return regcf(n); }
 U(GetClipboardFormatNameW, int, uint32_t f, uint16_t *o, int n) { if (f < 0xc200 || f >= 0xc200u + g_ncf) return 0; int i = 0; for (; g_cfn[f - 0xc200][i] && i < n - 1; i++) o[i] = g_cfn[f - 0xc200][i]; o[i] = 0; return i; }
 static void cbsync(void) { NSInteger c = [NSPasteboard generalPasteboard].changeCount; if (c != g_cbc) { g_ncb = 0; g_cbc = c; } }
+/* the window station: WinForms asks it whether the program is interactive (UOI_FLAGS, WSF_VISIBLE), and without an
+   answer refused every modal dialog ("not running in UserInteractive mode") */
+U(GetProcessWindowStation, void *, void) { return (void *)(uint64_t)0x5157; }
+U(GetUserObjectInformationW, int, void *h, int idx, void *o, uint32_t n, uint32_t *need) { if (idx == 1) { if (need) *need = 12; if (!o || n < 12) { err(122); return 0; } uint32_t *f = o; f[0] = 0; f[1] = 0; f[2] = 1; return 1; }
+    if (idx == 2 || idx == 3) { static const uint16_t nm[] = u"WinSta0"; uint32_t k = sizeof nm; if (need) *need = k; if (!o || n < k) { err(122); return 0; } memcpy(o, nm, k); return 1; } err(87); return 0; }
 U(OpenClipboard, int, void *w) { cbsync(); return 1; } U(CloseClipboard, int, void) { return 1; }
 U(EmptyClipboard, int, void) { [[NSPasteboard generalPasteboard] clearContents]; g_ncb = 0; g_cbc = [NSPasteboard generalPasteboard].changeCount; return 1; }
 static void *galloc(uint64_t n) { WINAPI64 void *(*f)(uint32_t, uint64_t) = w64_native_fn("KERNEL32.dll", "GlobalAlloc"); return f(0x42, n); } static void *glock(void *h) { WINAPI64 void *(*f)(void *) = w64_native_fn("KERNEL32.dll", "GlobalLock"); return f(h); }

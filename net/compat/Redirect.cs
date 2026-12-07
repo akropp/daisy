@@ -1,3 +1,4 @@
+using System.Linq;
 // netfix's contract with this assembly. A class marked [Redirect("Ns.Type")] holds replacements for members of that
 // Framework type: each public static method stands for the member of the same name; for an instance member its first
 // parameter is the instance. Without Always, a call is redirected only when .NET 8 lacks the member; with Always,
@@ -44,6 +45,47 @@ namespace DAISY.Compat
         public static void SetAccessControl(System.Threading.Mutex m, MutexSecurity s) { }
     }
 
+    // "Auto" strings are UTF-16 on Windows, where both the program and WinForms were written (TreeNode passes its text
+    // to the W tree control through StringToHGlobalAuto); on a Mac target they would be UTF-8
+    [Redirect("System.Runtime.InteropServices.Marshal", Always = true)]
+    public static class MarshalCompat
+    {
+        public static IntPtr StringToHGlobalAuto(string s) => System.Runtime.InteropServices.Marshal.StringToHGlobalUni(s);
+        public static IntPtr StringToCoTaskMemAuto(string s) => System.Runtime.InteropServices.Marshal.StringToCoTaskMemUni(s);
+        public static string PtrToStringAuto(IntPtr p) => System.Runtime.InteropServices.Marshal.PtrToStringUni(p);
+        public static string PtrToStringAuto(IntPtr p, int n) => System.Runtime.InteropServices.Marshal.PtrToStringUni(p, n);
+        public static IntPtr SecureStringToGlobalAllocAuto(System.Security.SecureString s) => System.Runtime.InteropServices.Marshal.SecureStringToGlobalAllocUnicode(s);
+        public static IntPtr SecureStringToCoTaskMemAuto(System.Security.SecureString s) => System.Runtime.InteropServices.Marshal.SecureStringToCoTaskMemUnicode(s);
+    }
+
+    // A Windows program is told it runs on Windows, as it does here: its Windows code (user32, the registry, Windows paths
+    // in its settings) is what DAISY provides. Told "Unix", KeePass looked for gsettings, libgcrypt and libargon2.so.
+    [Redirect("System.Environment", Always = true)]
+    public static class EnvironmentCompat
+    {
+        static readonly OperatingSystem s_os = new OperatingSystem(PlatformID.Win32NT, new Version(10, 0, 19045, 0));
+        public static OperatingSystem get_OSVersion() => s_os;
+        public static string get_NewLine() => "\r\n";
+    }
+
+    [Redirect("System.Runtime.InteropServices.RuntimeInformation", Always = true)]
+    public static class RuntimeInformationCompat
+    {
+        public static bool IsOSPlatform(System.Runtime.InteropServices.OSPlatform p) => p == System.Runtime.InteropServices.OSPlatform.Windows;
+        public static string get_OSDescription() => "Microsoft Windows 10.0.19045";
+    }
+
+    [Redirect("System.OperatingSystem", Always = true)]
+    public static class OperatingSystemCompat
+    {
+        public static bool IsWindows() => true;
+        public static bool IsWindowsVersionAtLeast(int major, int minor, int build, int revision) => new Version(10, 0, 19045, 0) >= new Version(major, minor, build, revision);
+        public static bool IsMacOS() => false; public static bool IsOSX() => false; public static bool IsLinux() => false; public static bool IsFreeBSD() => false;
+        public static bool IsMacOSVersionAtLeast(int major, int minor, int build) => false;
+        public static bool IsOSPlatform(string p) => string.Equals(p, "windows", StringComparison.OrdinalIgnoreCase);
+        public static bool IsOSPlatformVersionAtLeast(string p, int major, int minor, int build, int revision) => IsOSPlatform(p) && IsWindowsVersionAtLeast(major, minor, build, revision);
+    }
+
     // File/Directory access-control statics became extension methods on FileInfo/DirectoryInfo in .NET Core
     [Redirect("System.IO.File")]
     public static class FileCompat
@@ -82,5 +124,25 @@ namespace System.Security.Cryptography
         }
         public static void Protect(byte[] userData, MemoryProtectionScope scope) => Run(userData, true);
         public static void Unprotect(byte[] encryptedData, MemoryProtectionScope scope) => Run(encryptedData, false);
+    }
+}
+
+namespace DAISY.Compat
+{
+    // DAISY_TRACE_EXCEPTIONS=1: every exception the program throws, where it is thrown, even one the program catches and
+    // hides (a Windows program's catch-all often turns a missing piece of Windows into a blank panel). Off unless set.
+    public static class Trace
+    {
+        [System.Runtime.CompilerServices.ModuleInitializer]
+        public static void Init()
+        {
+            if (Environment.GetEnvironmentVariable("DAISY_TRACE_EXCEPTIONS") != "1") return;
+            AppDomain.CurrentDomain.FirstChanceException += (s, e) =>
+            {
+                var x = e.Exception; var st = Environment.StackTrace.Split('\n');   // the stack at the throw: this handler is called there
+                var m = x.Message.Split('\n')[0]; for (var i = x.InnerException; i != null; i = i.InnerException) m += " <- " + i.GetType().Name + ": " + i.Message.Split('\n')[0];
+                Console.Error.WriteLine($"daisy: exception {x.GetType().FullName}: {m}\n   " + string.Join("\n   ", st.Skip(4).Take(8)).Trim());
+            };
+        }
     }
 }

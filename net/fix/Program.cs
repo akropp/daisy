@@ -64,7 +64,7 @@ static class Program
                 foreach (var m in t.Methods.Where(m => m.IsPublic && m.IsStatic)) redir[(target, m.Name == "ctor" ? ".ctor" : m.Name, m.Parameters.Count)] = (m, always);   // "ctor" stands for a constructor: newobj becomes a call that returns the object
             }
 
-        int types = 0, calls = 0; var left = new SortedSet<string>();
+        int types = 0, calls = 0, auto = 0; var left = new SortedSet<string>();
         Directory.CreateDirectory(outd);
         foreach (var path in mine)
         {
@@ -79,10 +79,29 @@ static class Program
                 if (an == null) { an = new AssemblyNameReference(home.Name.Name, home.Name.Version) { PublicKeyToken = home.Name.PublicKeyToken }; mod.AssemblyReferences.Add(an); }
                 tr.Scope = an; types++; changed = true;
             }
+            // CharSet.Auto means Unicode on Windows, where the program was written: its P/Invokes send W messages and
+            // W structures. On a Mac target the compiler would marshal Auto strings as UTF-8, so a TVITEM's text
+            // reached the W tree control as UTF-8 bytes read as UTF-16. Auto becomes Unicode, and LPTStr LPWStr.
+            foreach (var t in AllTypes(mod.Types))
+            {
+                if ((t.Attributes & TypeAttributes.StringFormatMask) == TypeAttributes.AutoClass) { t.Attributes = (t.Attributes & ~TypeAttributes.StringFormatMask) | TypeAttributes.UnicodeClass; auto++; changed = true; }
+                foreach (var f in t.Fields)
+                    if (f.MarshalInfo?.NativeType == NativeType.LPTStr) { f.MarshalInfo = new MarshalInfo(NativeType.LPWStr); auto++; changed = true; }
+                    else if (f.MarshalInfo is FixedSysStringMarshalInfo) { }   // ByValTStr follows the type's CharSet, now Unicode
+                foreach (var m in t.Methods)
+                {
+                    if (m.HasPInvokeInfo && (m.PInvokeInfo.Attributes & PInvokeAttributes.CharSetMask) == PInvokeAttributes.CharSetAuto)
+                    { m.PInvokeInfo.Attributes = (m.PInvokeInfo.Attributes & ~PInvokeAttributes.CharSetMask) | PInvokeAttributes.CharSetUnicode; auto++; changed = true; }
+                    foreach (var pr in m.Parameters.Where(pr => pr.MarshalInfo?.NativeType == NativeType.LPTStr)) { pr.MarshalInfo = new MarshalInfo(NativeType.LPWStr); auto++; changed = true; }
+                    if (m.MethodReturnType.MarshalInfo?.NativeType == NativeType.LPTStr) { m.MethodReturnType.MarshalInfo = new MarshalInfo(NativeType.LPWStr); auto++; changed = true; }
+                }
+            }
             foreach (var t in AllTypes(mod.Types))
                 foreach (var m in t.Methods.Where(m => m.HasBody))
                     foreach (var ins in m.Body.Instructions)
                     {
+                        if (ins.OpCode == OpCodes.Ldsfld && ins.Operand is FieldReference fr && fr.Name == "SystemDefaultCharSize" && fr.DeclaringType.FullName == "System.Runtime.InteropServices.Marshal")
+                        { ins.OpCode = OpCodes.Ldc_I4_2; ins.Operand = null; calls++; changed = true; continue; }   // 2, as on Windows
                         if (ins.Operand is not MethodReference mr || mr is MethodDefinition || mr.DeclaringType.IsGenericInstance) continue;
                         if (mr.DeclaringType.Scope == mod) continue;
                         var key = (mr.DeclaringType.FullName, mr.Name, mr.Parameters.Count + (mr.HasThis ? 1 : 0));
@@ -96,9 +115,15 @@ static class Program
                         if (ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt && ins.OpCode != OpCodes.Newobj) continue;
                         ins.OpCode = OpCodes.Call; ins.Operand = mod.ImportReference(to.m); calls++; changed = true;
                     }
-            if (changed) mod.Write(Path.Combine(outd, Path.GetFileName(path)));
+            if (changed)
+            {
+                // Microsoft's framework builds are ReadyToRun (precompiled code beside the IL): the copy is IL only,
+                // which is all ilc reads; the strong-name signature no longer matches and nothing checks it
+                mod.Attributes = (mod.Attributes | ModuleAttributes.ILOnly) & ~(ModuleAttributes.ILLibrary | ModuleAttributes.StrongNameSigned);
+                mod.Write(Path.Combine(outd, Path.GetFileName(path)));
+            }
         }
-        Console.WriteLine($"netfix: {types} type references moved, {calls} calls redirected");
+        Console.WriteLine($"netfix: {types} type references moved, {calls} calls redirected, {auto} CharSet.Auto made Unicode");
         foreach (var l in left) Console.WriteLine($"netfix: no home for {l}");
         return 0;
     }
