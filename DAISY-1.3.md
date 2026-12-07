@@ -129,3 +129,30 @@ Each step: corpus of real Windows-only programs, one test round, results in this
 - 12-06 single-file .NET programs: daisynet unpacks the bundle (manifest v1-6, deflated entries).
 - Open: native DLLs a .NET program carries (KeePassLibC64.dll: PE loader + ms_abi bridge on Intel; arm64 needs B's
   lifting), XNA/FNA, MonoGame, Unity Mono, WPF, Section B.
+
+## Everything left for 1.3 (mapped 12-07; Owner: every Windows and Linux program onto Intel and Apple-silicon Macs)
+Status key: DONE seen on screen · WIP · OPEN.
+**A. Managed (.NET)**
+- A1 DONE KeePass (WinForms, COM, RichEdit, identity) x86_64 + arm64; .NET 8 single-file bundle.
+- A2 WIP Greenshot (40 + 203 assemblies, WinForms + WPF parts): compiles, opens its own windows; open: attribute-array
+  cast (fix built), settings writer reflection (IniValue.Write), first main window. Office export (C# dynamic) refused by name.
+- A3 OPEN reflection gaps from the compiler's own list (aotwarn.<arch>.txt): batch per app, not per crash.
+- A4 OPEN arm64 for every managed app (KeePass done) + universal default.
+- A5 OPEN XNA 4.0 -> FNA; MonoGame (DesktopGL) -> NativeAOT. A6 OPEN Unity Mono full AOT (drop W64_JIT).
+- A7 OPEN WPF: wpfgfx_cor3 / PresentationNative_cor3 rewritten (241 imports with no function today), DirectWriteForwarder.
+- A8 OPEN startup/link cost of big programs: 570 MB binary, ~11 min link; .NET 10 ILC (compact unwind, smaller
+  eh_frame, GetCallingAssembly) is the candidate shortcut.
+**B. No translation anywhere**
+- B1 OPEN Windows 64-bit native -> lifted arm64 (today x86_64 kept and run through Rosetta). B2 OPEN convert.sh default
+  arch = the Mac's chip, universal output. B3 OPEN shader tools arm64. B4 OPEN D3D shaders harvested at build time.
+  B5 OPEN remove --jit / W64_JIT. B6 OPEN Intel-only 64-bit Mac apps -> arm64.
+**C. Picking the right program (Owner 12-07: some 1.2 conversions picked the wrong .exe)**
+- C1 OPEN intake ranks from the game's own launch data first: GOG goggame-*.info playTasks, Steam/Epic manifests,
+  installer shortcuts (.lnk), Unity *_Data, Unreal *-Shipping, version-info names; launchers/updaters/crash tools last.
+- C2 OPEN the user chooses: DAISY.app lists the candidates (best first, with why) and "Choose the program…" in the
+  game's folder; convert.sh honours the choice (DAISY_EXE).
+**D. Linux programs (ELF x86-64 / arm64) -> Intel + Apple-silicon Macs**
+- D1 OPEN intake: ELF, AppImage, .deb/.rpm/.tar, Flatpak bundles. D2 OPEN the Linux layer: glibc/libstdc++ calls onto
+  libSystem, X11/Wayland onto AppKit, ALSA/Pulse onto CoreAudio, GL/Vulkan onto Metal, /proc and /sys facts.
+  D3 OPEN x86-64 ELF code lifted to arm64 with the same lifter as B1; arm64 ELF re-linked. D4 OPEN corpus + one round.
+**E. Release**: corpus round on the PC (x86_64) and the M4 (arm64), DAISY.app rebuilt, notes, identity scan — Owner's go.
