@@ -25,7 +25,8 @@ install_app() {   # install_app <title> <work folder>: the .app in $1.app moves 
     codesign -s - -f --deep "$APPS/$1.app" >/dev/null 2>&1 || codesign -s - -f "$APPS/$1.app" >/dev/null 2>&1
     echo "PROGRESS 100"; echo "DONE $APPS/$1.app"
 }
-PY="${DAISY_PY:-$R/py/$(uname -m)/bin/python3}"; export PYTHONDONTWRITEBYTECODE=1 PATH="$R/bin:/usr/bin:/bin:/usr/sbin:/sbin"   # system tools only, as on any Mac
+HOSTARCH=x86_64; [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && HOSTARCH=arm64   # the CPU, not uname -m: a Mac with a changed model identity answers a model name
+PY="${DAISY_PY:-$R/py/$HOSTARCH/bin/python3}"; export PYTHONDONTWRITEBYTECODE=1 PATH="$R/bin:/usr/bin:/bin:/usr/sbin:/sbin"   # system tools only, as on any Mac
 
 check() {
     local rc=0

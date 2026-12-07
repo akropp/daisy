@@ -15,6 +15,16 @@ microsoft.netcore.app.runtime.osx-<target> framework.
 import argparse, collections, concurrent.futures as cf, glob, os, platform, re, shlex, struct, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import clrmeta  # noqa: E402
+
+def host_chip():
+    """the chip this Mac runs: asked of the CPU, not the machine name. A Mac whose model identity was changed answers
+    platform.machine() with a model name (Mac17,15), and the compiler package was picked by that name"""
+    try:
+        r = subprocess.run(['/usr/sbin/sysctl', '-n', 'hw.optional.arm64'], capture_output=True, text=True)
+        return 'arm64' if r.stdout.strip() == '1' else 'x86_64'
+    except OSError:
+        return platform.machine()
+HOST = {'x86_64': 'osx-x64', 'arm64': 'osx-arm64'}[host_chip()]
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 VER = '8.0.34'
@@ -537,7 +547,7 @@ PINS = {
 
 def fetch(kit, arches):
     import base64, hashlib, shutil, tempfile, urllib.request, zipfile   # noqa: PLC0415
-    host = {'x86_64': 'osx-x64', 'arm64': 'osx-arm64'}[platform.machine()]
+    host = HOST
     want = {f'runtime.{host}.microsoft.dotnet.ilcompiler', WINFW, 'microsoft.netcore.app.runtime.win-x64'}
     for x in arches: want |= {f'runtime.{RID[x]}.microsoft.dotnet.ilcompiler', f'microsoft.netcore.app.runtime.{RID[x]}'}
     for (name, ver), sha in sorted(PINS.items()):
@@ -569,7 +579,7 @@ def pkg(kit, name):
 
 def build(a, arch, out):
     kit = os.path.abspath(a.kit)
-    host = {'x86_64': 'osx-x64', 'arm64': 'osx-arm64'}[platform.machine()]
+    host = HOST
     ilc = pkg(kit, f'runtime.{host}.microsoft.dotnet.ilcompiler') + '/tools/ilc'
     tgt = pkg(kit, f'runtime.{RID[arch]}.microsoft.dotnet.ilcompiler')
     fw = pkg(kit, f'microsoft.netcore.app.runtime.{RID[arch]}') + f'/runtimes/{RID[arch]}/lib/net8.0'
