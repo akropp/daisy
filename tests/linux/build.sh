@@ -6,7 +6,7 @@
 #   xstate  static-pie: fxsave/fxrstor and xsave/xrstor layouts and round trips (glibc's lazy resolver uses them)
 #   sig     static-pie: SIGSEGV retry (a used and a dead load), SIGFPE skip, kill/tgkill, sigprocmask, sigaltstack, alarm, rt_sigreturn
 #   dyn     a dynamic PIE with two shared libraries, linked at build time (versions, init order, TLS, ifunc)
-#   glibc   Debian's hello, C, C++, dlopen, SDL2, SDL2+GL, ALSA/PulseAudio and Vulkan programs, with Debian's ld.so, libc, libm, libstdc++ and libgcc_s lifted
+#   glibc   Debian's hello, C, C++, dlopen, SDL2, SDL2+GL, ALSA/PulseAudio, Vulkan, Xlib, GLX and XCB programs, with Debian's ld.so, libc, libm, libstdc++ and libgcc_s lifted
 #           (DAISY_DEBROOT: an unpacked Debian root; without it the section reports UNKNOWN, not PASS)
 # plus negative controls: a check that cannot fail proves nothing.
 # Needs: clang, ld.lld, a Python with capstone (DAISY_PY). Small: tiny compiles and tiny lifts, one at a time.
@@ -81,6 +81,10 @@ else
     mkdir -p "$W/glibc/au/usr/bin"
     clang $GF "$D/tests/linux/glibc/audioprog.c" -lasound -lpulse-simple -lpulse -lm -o "$W/glibc/au/usr/bin/audioprog"
     clang $GF "$D/tests/linux/glibc/vkprog.c" -lvulkan -o "$W/glibc/au/usr/bin/vkprog"
+    mkdir -p "$W/glibc/x/usr/bin"
+    clang $GF "$D/tests/linux/glibc/xlibprog.c" -lX11 -lXext -o "$W/glibc/x/usr/bin/xlibprog"
+    clang $GF "$D/tests/linux/glibc/glxprog.c" -lX11 -lGL -o "$W/glibc/x/usr/bin/glxprog"
+    clang $GF "$D/tests/linux/glibc/xcbprog.c" -lxcb -o "$W/glibc/x/usr/bin/xcbprog"
     gbuild() {   # gbuild <name> <elf> <package root>: one build with the kit, its wall time in seconds in $secs
         t0=$(date +%s)
         "$PY" -I -B "$D/tools/elf2mac.py" build "$2" "$W/mac-glibc-$1" --name "$1" --root "$3" --kit "$G" > "$W/build-glibc-$1.txt" 2>&1 || { tail -5 "$W/build-glibc-$1.txt"; echo "FAIL glibc $1 build"; rc=1; }
@@ -147,6 +151,17 @@ else
     # Vulkan: MoltenVK when the Mac has one; without one the program is told (VK_ERROR_INITIALIZATION_FAILED, NULL)
     gbuild vkprog "$W/glibc/au/usr/bin/vkprog" "$W/glibc/au"
     run glibc-vkprog "$W/mac-glibc-vkprog/vkprog"
+    # X11 on AppKit (the layer's own Xlib, GLX and XCB), windows kept hidden: drawing, text, Expose, a key through
+    # ConnectionNumber and poll(), XGetImage, MIT-SHM; GLX on Apple's OpenGL with glReadPixels and the swapped frame
+    export DAISY_X11_HIDDEN=1
+    for k in xlibprog glxprog xcbprog; do
+        gbuild "$k" "$W/glibc/x/usr/bin/$k" "$W/glibc/x"
+        run "glibc-$k" "$W/mac-glibc-$k/$k"
+    done
+    # negative control: an Xlib function the layer does not have stops the program and names it
+    set +e; "$W/mac-glibc-xlibprog/xlibprog" unimplemented > "$W/out-xunimpl.txt" 2>&1; st=$?; set -e
+    if [ "$st" = 79 ] && grep -q "the Mac's x11 has no XkbGetKeyboard" "$W/out-xunimpl.txt"; then echo "PASS negative control (an X11 function not carried is named)"
+    else cat "$W/out-xunimpl.txt"; echo "FAIL negative control (X11, exit $st)"; rc=1; fi
     # negative control: with no libc.so.6 in the package or the kit the link must stop and name it
     set +e; "$PY" -I -B "$D/tools/elf2mac.py" build "$GP/usr/bin/cprog" "$W/mac-glibc-nolibc" --root "$W/glibc/empty" > "$W/out-nolibc.txt" 2>&1; st=$?; set -e
     if [ "$st" != 0 ] && grep -q "libc.so.6 (for cprog)" "$W/out-nolibc.txt"; then echo "PASS negative control (no libc.so.6 is named: $(tail -1 "$W/out-nolibc.txt"))"

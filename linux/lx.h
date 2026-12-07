@@ -44,6 +44,7 @@ typedef struct lx_link {
     uint32_t nmod; const lx_mod *mods;        /* every module, program first */
     uint32_t nbridge; const lx_bridge_fn *bridge;   /* by id: the stub's system call number - LX_BRIDGE_NR */
     uint64_t vsnprintf_fn, dl_allocate_tls_fn;      /* the program's libc vsnprintf, ld.so's _dl_allocate_tls (0: none) */
+    uint64_t malloc_fn;                             /* the program's malloc: memory it will free() itself (xcb replies) */
 } lx_link;
 /* the build-set module a placed address is in (0: none); and whether ld.so maps libraries itself */
 const lx_mod *lx_mod_at(uint64_t a, uint64_t len);
@@ -62,6 +63,9 @@ uint64_t lx_guest_call(uint64_t fn, const uint64_t *args, int n);
 uint64_t lx_guest_call2(uint64_t fn, const uint64_t *args, int n, const uint64_t *fargs, int nf, uint64_t *fret);
 /* the layer's own implementation of a bridged library (lx_audio.c: ALSA, PulseAudio), by function name */
 void *lx_audio_sym(const char *lib, const char *name);
+/* memory from the program's own malloc, for what a bridged call hands it to free() (xcb's replies and events); host
+   malloc when the program has no glibc */
+void *lx_guest_malloc(uint64_t n);
 
 /* the system call instruction (lx_cpu.h): c->r[0] is the number, the arguments are rdi rsi rdx r10 r8 r9; next is
    the address after the instruction (Linux leaves it in rcx, and the flags in r11) */

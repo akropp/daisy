@@ -259,6 +259,19 @@ static int vcall(int id, const uint64_t *a, int64_t *r) {
     return 0;
 }
 
+/* ---------------------------------------------------------------- waiting */
+static struct { void *addr; uint64_t size; } shm_seg[64];
+int lx_x11_fd(void);
+int lx_x11_poll(struct pollfd *fds, int n, int timeout);
+/* poll: struct pollfd and POLLIN..POLLNVAL are Linux's. A wait that includes the X display's descriptor goes to the
+   X11 layer, which pumps the Mac's events while it waits (they are the display's input) */
+static int64_t lx_poll(struct pollfd *fds, int n, int timeout) {
+    int xfd = lx_x11_fd();
+    if (xfd >= 0) for (int k = 0; k < n; k++) if (fds[k].fd == xfd) { int r = lx_x11_poll(fds, n, timeout); return r < 0 ? -lx_errno(errno) : r; }
+    int r = poll(fds, (nfds_t)n, timeout);
+    return r < 0 ? -lx_errno(errno) : r;
+}
+
 /* ---------------------------------------------------------------- the calls */
 
 int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
@@ -338,7 +351,44 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
         case 0x5421: RET(ioctl(I(0), FIONBIO, P(2)));
         default: return -LX_ENOTTY;
         }
-    case LX_poll: RET(poll(P(0), (nfds_t)a[1], I(2)));   /* struct pollfd and POLLIN..POLLNVAL are the same */
+    case LX_poll: return lx_poll(P(0), (int)a[1], I(2));
+    case LX_select: case LX_pselect6: {
+        /* through poll: Linux's fd_set is the same bits (1024 of them, word order aside: both little-endian arrays);
+           pselect6's timeout is a timespec, select's a timeval; pselect6's signal mask is not applied */
+        int n = I(0); uint8_t *sets[3] = {P(1), P(2), P(3)}; int64_t ms = -1;
+        if (a[4]) { const int64_t *t = P(4); ms = id == LX_select ? t[0] * 1000 + t[1] / 1000 : t[0] * 1000 + t[1] / 1000000; }
+        if (n > 1024) n = 1024;
+        struct pollfd pf[1024]; int m = 0;
+        for (int fd = 0; fd < n; fd++) {
+            short ev = 0;
+            for (int s = 0; s < 3; s++) if (sets[s] && (sets[s][fd >> 3] >> (fd & 7) & 1)) ev |= s == 0 ? POLLIN : s == 1 ? POLLOUT : POLLPRI;
+            if (ev) { pf[m].fd = fd; pf[m].events = ev; pf[m].revents = 0; m++; }
+        }
+        int64_t r = lx_poll(pf, m, (int)ms);
+        if (r < 0) return r;
+        for (int s = 0; s < 3; s++) if (sets[s]) memset(sets[s], 0, (size_t)(n + 7) / 8);
+        int cnt = 0;
+        for (int k = 0; k < m; k++) {
+            int fd = pf[k].fd; short re = pf[k].revents;
+            if (sets[0] && (re & (POLLIN | POLLHUP | POLLERR))) { sets[0][fd >> 3] |= (uint8_t)(1 << (fd & 7)); cnt++; }
+            if (sets[1] && (re & POLLOUT)) { sets[1][fd >> 3] |= (uint8_t)(1 << (fd & 7)); cnt++; }
+            if (sets[2] && (re & POLLPRI)) { sets[2][fd >> 3] |= (uint8_t)(1 << (fd & 7)); cnt++; }
+        }
+        if (id == LX_select && a[4] && ms >= 0) memset(P(4), 0, 16);
+        return cnt;
+    }
+    /* SysV shared memory, for MIT-SHM (the X11 layer reads the segment as plain memory): IPC_PRIVATE segments only */
+    case LX_shmget: {
+        if (a[0]) return -LX_EINVAL;
+        uint64_t sz = (a[1] + 4095) & ~4095ull;
+        void *m = mmap(0, sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+        if (m == MAP_FAILED) return -lx_errno(errno);
+        for (int k = 0; k < 64; k++) if (!shm_seg[k].addr) { shm_seg[k].addr = m; shm_seg[k].size = sz; return k + 1; }
+        munmap(m, sz); return -28;   /* ENOSPC */
+    }
+    case LX_shmat: { int k = I(0) - 1; if (k < 0 || k >= 64 || !shm_seg[k].addr) return -LX_EINVAL; return (int64_t)(uintptr_t)shm_seg[k].addr; }
+    case LX_shmdt: return 0;
+    case LX_shmctl: { int k = I(0) - 1; if (k < 0 || k >= 64 || !shm_seg[k].addr) return -LX_EINVAL; return 0; }   /* IPC_RMID: kept until exit */
     case LX_getdents64: {
         int fd = I(0); if (fd < 0 || fd >= 1024) return -LX_EBADF;
         if (!dirs[fd]) { int d = dup(fd); if (d < 0 || !(dirs[fd] = fdopendir(d))) { if (d >= 0) close(d); return -lx_errno(errno); } }

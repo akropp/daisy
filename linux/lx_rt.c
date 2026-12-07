@@ -201,6 +201,11 @@ uint64_t lx_guest_call2(uint64_t fn, const uint64_t *args, int n, const uint64_t
     return r;
 }
 uint64_t lx_guest_call(uint64_t fn, const uint64_t *args, int n) { return lx_guest_call2(fn, args, n, 0, 0, 0); }
+void *lx_guest_malloc(uint64_t n) {
+    const lx_link *L = lx_img_desc.link;
+    if (!L || !L->malloc_fn) return malloc(n);
+    return (void *)(uintptr_t)lx_guest_call(L->malloc_fn, &n, 1);
+}
 /* the static TLS area and the thread control block glibc's code reads through fs: (variant II: blocks below tp) */
 static uint64_t make_tls(const lx_link *L) {
     uint64_t al = 64; for (uint32_t k = 0; k < L->ntls; k++) if (L->tls[k].align > al) al = L->tls[k].align;

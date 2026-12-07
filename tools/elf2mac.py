@@ -780,8 +780,9 @@ SYSCALLS = [
     ('lseek', 8, 62, D, 1), ('mmap', 9, 222, T, 1), ('mprotect', 10, 226, T, 1), ('munmap', 11, 215, T, 1),
     ('brk', 12, 214, E, 1), ('rt_sigaction', 13, 134, E, 1), ('rt_sigprocmask', 14, 135, E, 1), ('rt_sigreturn', 15, 139, E, 1),
     ('ioctl', 16, 29, T, 1), ('pread64', 17, 67, D, 1), ('pwrite64', 18, 68, D, 1), ('readv', 19, 65, D, 1),
-    ('writev', 20, 66, D, 1), ('access', 21, None, D, 1), ('pipe', 22, None, D, 1), ('select', 23, None, T, 0),
+    ('writev', 20, 66, D, 1), ('access', 21, None, D, 1), ('pipe', 22, None, D, 1), ('select', 23, None, T, 1),
     ('sched_yield', 24, 124, D, 1), ('mremap', 25, 216, E, 0), ('msync', 26, 227, T, 0), ('madvise', 28, 233, E, 1),
+    ('shmget', 29, 194, E, 1), ('shmat', 30, 196, E, 1), ('shmctl', 31, 195, E, 1), ('shmdt', 67, 197, E, 1), ('pselect6', 270, 72, T, 1),
     ('pause', 34, None, D, 1), ('alarm', 37, None, D, 1), ('dup', 32, 23, D, 1), ('dup2', 33, None, D, 1), ('nanosleep', 35, 101, D, 1), ('getpid', 39, 172, D, 1),
     ('socket', 41, 198, T, 0), ('connect', 42, 203, T, 0), ('clone', 56, 220, E, 1), ('fork', 57, None, D, 1),
     ('vfork', 58, None, D, 1), ('execve', 59, 221, E, 0), ('exit', 60, 93, D, 1), ('wait4', 61, 260, T, 1),
@@ -892,8 +893,28 @@ BRIDGES = {
     'libSDL2-2.0.so.0': dict(name='sdl2', headers=['usr/include/SDL2'], export=r'SDL_\w+', also=('libGL.so.1', 'libvulkan.so.1')),
     # OpenGL: Apple's OpenGL.framework (the context is the Mac's: SDL_GL_CreateContext makes it); glX/egl functions
     # other than their GetProcAddress have no Mac counterpart and are refused when called
-    'libGL.so.1': dict(name='gl', headers=['usr/include/KHR/khrplatform.h', 'usr/include/GL/gl.h', 'usr/include/GL/glext.h',
-                                            'usr/include/GL/glx.h'], export=r'glX?\w+', decl='GLAPI|extern'),
+    'libGL.so.1': dict(name='gl', headers=['usr/include/KHR/khrplatform.h', 'usr/include/X11/X.h', 'usr/include/X11/Xlib.h',
+                                            'usr/include/X11/Xutil.h', 'usr/include/GL/gl.h', 'usr/include/GL/glext.h',
+                                            'usr/include/GL/glx.h', 'usr/include/GL/glxext.h'], export=r'glX?\w+', decl='GLAPI|extern'),
+    # X11: the layer's own Xlib on AppKit (linux/lx_x11.c, lx_x11mac.m). extra: functions only the layer hands out
+    # (XImage's function pointers, which Xlib's macros call), with their argument classes
+    'libX11.so.6': dict(name='x11', headers=['usr/include/X11/X.h', 'usr/include/X11/Xlib.h', 'usr/include/X11/Xutil.h',
+                                              'usr/include/X11/extensions/XKBstr.h', 'usr/include/X11/XKBlib.h'], export=r'X\w+',
+                        extra={'lx_XDestroyImage': 'ip', 'lx_XGetPixel': 'ppii', 'lx_XPutPixel': 'ippip', 'lx_XSubImage': 'ppiiuu', 'lx_XAddPixel': 'ipp'}),
+    'libXext.so.6': dict(name='xext', headers=['usr/include/X11/X.h', 'usr/include/X11/Xlib.h', 'usr/include/X11/Xutil.h', 'usr/include/X11/extensions/XShm.h',
+                                                'usr/include/X11/extensions/shape.h', 'usr/include/X11/extensions/Xext.h'],
+                         export=r'XShm\w+|XShape\w+|XMissingExtension|XSetExtensionErrorHandler'),
+    # extensions a program asks about and copes without: every function answers 0 (False, NULL), XIQueryVersion BadRequest
+    'libXrender.so.1': dict(name='absent', headers=['usr/include/X11/X.h', 'usr/include/X11/Xlib.h', 'usr/include/X11/Xutil.h',
+                                                      'usr/include/X11/extensions/render.h', 'usr/include/X11/extensions/Xrender.h'],
+                            export=r'XRender\w+'),
+    'libXi.so.6': dict(name='absent', headers=['usr/include/X11/X.h', 'usr/include/X11/Xlib.h', 'usr/include/X11/extensions/XInput.h',
+                                                'usr/include/X11/extensions/XInput2.h'], export=r'XI\w+|X\w*Device\w*|XGetExtensionVersion'),
+    # XCB: the same windows, events and pixels as the Xlib above, for programs that speak XCB directly
+    'libxcb.so.1': dict(name='xcb', headers=['usr/include/xcb/xcb.h', 'usr/include/xcb/xproto.h'], export=r'xcb_\w+'),
+    'libXrandr.so.2': dict(name='absent', headers=['usr/include/X11/X.h', 'usr/include/X11/Xlib.h', 'usr/include/X11/extensions/randr.h',
+                                                    'usr/include/X11/extensions/Xrandr.h'],
+                           export=r'XRR\w+'),
     'libEGL.so.1': dict(name='egl', headers=['usr/include/KHR/khrplatform.h', 'usr/include/EGL'], export=r'egl\w+', decl='EGLAPI|extern'),
     # Vulkan: MoltenVK (or a Vulkan loader) on Metal; with none on the Mac, VkResult functions answer
     # VK_ERROR_INITIALIZATION_FAILED and the GetProcAddr calls NULL, as a Linux box without a driver does
@@ -1002,7 +1023,8 @@ C_TYPES = {'Uint8': 'b', 'Sint8': 'B', 'char': 'B', 'signed char': 'B', 'unsigne
            'int32_t': 'i', 'uint64_t': 'p', 'int64_t': 'p', 'long int': 'p', 'signed long int': 'p', 'unsigned long int': 'p',
            'long long int': 'p', 'signed long long int': 'p', 'unsigned long long int': 'p', 'signed int': 'i', 'short int': 'H',
            'unsigned short int': 'h', 'signed char': 'B', 'unsigned long long': 'p', 'bool': 'b', '_Bool': 'b',
-           'ssize_t': 'p', 'off_t': 'p', 'time_t': 'p', 'pid_t': 'i', 'uid_t': 'u', 'gid_t': 'u', 'mode_t': 'u'}
+           'ssize_t': 'p', 'off_t': 'p', 'time_t': 'p', 'pid_t': 'i', 'uid_t': 'u', 'gid_t': 'u', 'mode_t': 'u',
+           'Bool': 'i', 'Status': 'i'}   # (Xlib.h #defines these two, and preprocessor lines are not read)
 
 
 def c_api(paths, export, decl='extern'):
@@ -1024,12 +1046,17 @@ def c_api(paths, export, decl='extern'):
     # annotation macros: an all-capitals word followed by its arguments, or one that names a calling convention,
     # linkage or format (SDLCALL, DECLSPEC, GLAPIENTRY, VKAPI_CALL, SDL_PRINTF_FORMAT_STRING); a type spelled in
     # capitals (SDL_GUID, SDL_TLSID) stays
-    strip = lambda s: re.sub(r'\b[A-Z][A-Z0-9_]{3,}\s*\([^()]*\)|\b[A-Z0-9_]*(?:CALL|DECLSPEC|APIENTRY|API|ATTR|PTR|FORMAT_STRING|DEPRECATED|INLINE|MALLOC|GCC_\w+)\b', ' ', s)
+    strip = lambda s: re.sub(r'\b[A-Z][A-Z0-9_]{3,}\s*\([^()]*\)|\b[A-Z0-9_]*(?:CALL|DECLSPEC|APIENTRY|API|ATTR|PTR|FORMAT_STRING|DEPRECATED|INLINE|MALLOC|GCC_\w+)\b|\b_X[A-Z_]+\b', ' ', s)
     cbs = {n: r for r, n in re.findall(r'typedef\s+([^;{}()]*?)\(\s*(?:[A-Z_]+\s*)?\*\s*(\w+)\s*\)\s*\(', text)}
     enums = set(re.findall(r'typedef\s+enum\s*\w*\s*\{[^}]*\}\s*(\w+)\s*;', text))
     handles = set(re.findall(r'VK_DEFINE(?:_NON_DISPATCHABLE)?_HANDLE\s*\(\s*(\w+)\s*\)', text))
     structs = set(re.findall(r'typedef\s+(?:struct|union)\s*\w*\s*\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}\s*(\w+)\s*;', text))
-    alias = {n: t.strip() for t, n in re.findall(r'typedef\s+([\w\s]+?\**)\s*(?<=[\s*])(\w+)\s*;', text)}
+    # pointer typedefs written after a structure's body or in a list: } *GC;  } XkbDescRec, *XkbDescPtr;  *XOC, *XFontSet;
+    for decl in re.findall(r'\}([^;{}()]*);', text) + re.findall(r'typedef\s+[^;{}()]*;', text):
+        for n in re.findall(r'\*\s*(\w+)', decl): handles.add(n)
+    alias = {}
+    for t, n in re.findall(r'typedef\s+([\w\s]+?\**)\s*(?<=[\s*])(\w+)\s*;', text):
+        alias.setdefault(n, t.strip())   # the first: X.h's client branch (XID is unsigned long) comes before the server's
 
     def cls(t):
         t = strip(t); t = re.sub(r'\b(const|volatile|extern|static|inline|restrict|__restrict)\b', ' ', t)
@@ -1039,6 +1066,10 @@ def c_api(paths, export, decl='extern'):
         for _ in range(8):
             if t in C_TYPES: return C_TYPES[t], ''
             if t in handles: return 'p', ''
+            # xcb's small structures by value: a cookie is one 32-bit sequence number; an iterator {data, rem, index}
+            # is 16 bytes, two registers in both ABIs (Q: as a result rax:rdx -> x0:x1, as an argument two words)
+            if t.endswith('_cookie_t'): return 'u', ''
+            if t.endswith('_iterator_t'): return 'Q', ''
             if t in cbs:
                 r, _ = cls(cbs[t]) if cbs[t].strip() != t else ('p', '')
                 return ('C' if r in ('f', 'd') else 'c'), ''
@@ -1058,7 +1089,11 @@ def c_api(paths, export, decl='extern'):
         if re.search(r'\b(typedef|return|static)\b', ret) or name in out: continue
         r, why = cls(ret)
         sig, whys = [r or '?'], [why] if why else []
-        ps = [p.strip() for p in params.split(',')] if params.strip() not in ('', 'void') else []
+        ps, depth_, cur = [], 0, ''
+        for ch in params:                      # commas inside a function pointer's own parameters do not split
+            if ch == ',' and not depth_: ps.append(cur.strip()); cur = ''; continue
+            depth_ += ch == '('; depth_ -= ch == ')'; cur += ch
+        ps = ps + [cur.strip()] if params.strip() not in ('', 'void') else []
         for k, p in enumerate(ps):
             if p == '...':
                 # printf-like: the argument before is the format (SDL_PRINTF_FORMAT_STRING, or a char pointer named so)
@@ -1071,7 +1106,7 @@ def c_api(paths, export, decl='extern'):
             t = p if re.search(r'[\*\]]\s*$', p) or len(p.split()) == 1 or p in C_TYPES else re.sub(r'\s*\w+\s*(\[[^\]]*\])?$', lambda q: '*' if q.group(1) else '', p)
             c, why = cls(t)
             if why: whys.append(why)
-            sig.append(c or '?')
+            sig.append('pp' if c == 'Q' else c or '?')
         if 'va_list' in params: whys.append('va_list')
         # integers past the eighth go on the Mac's stack, packed at their natural size (lx_bridge.c); floats past v7 not
         if sum(1 for c in sig[1:] if c in 'fd') > 8: whys.append('more than 8 floating-point arguments')
@@ -1086,6 +1121,7 @@ def make_bridge(soname, spec, kit, ids, work, versions=None):
     paths = [os.path.join(r, h) for h in spec['headers'] for r in kit if os.path.exists(os.path.join(r, h))]
     if not paths: raise SystemExit(f'elf2mac: {soname} is answered by the Mac\'s {spec["name"]}, which needs its headers ({", ".join(spec["headers"])}) in the kit')
     api = c_api(paths, spec['export'], spec.get('decl', 'extern'))
+    api.update({n: (sig, '') for n, sig in spec.get('extra', {}).items()})
     if not api: raise SystemExit(f'elf2mac: {soname}: no functions read from {", ".join(paths)}')
     s = ['.text']
     for nm in sorted(api):
@@ -1458,7 +1494,7 @@ class Link:
                    f'{{{json.dumps(n)}, {json.dumps(sig)}, {json.dumps(why)}, {json.dumps(lib)}, {q(self.stub_at().get(n, 0))}}}' for n, sig, why, lib in self.bridge_ids)
                + ('{0, 0, 0, 0, 0}' if not self.bridge_ids else '') + '};',
                f'static const lx_link lx_link_desc = {{{len(self.inits)}, lx_inits, {len(self.irel)}, lx_irels, {len(self.tls)}, lx_tlsmods, {self.tls_size}ull, '
-               f'{q(self.ldso.bias) if self.ldso else 0}, {q(self.start + self.base)}, {len(self.mods)}, lx_mods, {len(self.bridge_ids)}, lx_bridge_fns, {q(self.guest_fn('vsnprintf'))}, {q(self.guest_fn('_dl_allocate_tls'))}}};']
+               f'{q(self.ldso.bias) if self.ldso else 0}, {q(self.start + self.base)}, {len(self.mods)}, lx_mods, {len(self.bridge_ids)}, lx_bridge_fns, {q(self.guest_fn('vsnprintf'))}, {q(self.guest_fn('_dl_allocate_tls'))}, {q(self.guest_fn('malloc'))}}};']
         return '\n'.join(out) + '\n'
 
     def stub_at(self):
@@ -1872,14 +1908,25 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
     for n in ('lx_rt.c', 'lx_sys.c', 'lx_sig.c', 'lx_bridge.c', 'lx_audio.c'):
         shutil.copyfile(os.path.join(H, 'linux', n), os.path.join(rt, n))
         objs.append(compile_(os.path.join(rt, n), ['-O1']))
+    # the X11 layer: its Xlib half is compiled with the kit's own X11 and GL headers (the structures programs read
+    # through Xlib's macros are those), copied apart so the kit's C library headers stay out of a Mac compile
+    xinc = os.path.join(src, 'x11inc')
+    for r in (link.roots[1:] + link.roots[:1] if link else []):
+        for sub in ('X11', 'GL', 'KHR', 'xcb'):
+            p_ = os.path.join(r, 'usr', 'include', sub)
+            if os.path.isdir(p_) and not os.path.isdir(os.path.join(xinc, sub)): shutil.copytree(p_, os.path.join(xinc, sub), symlinks=False)
+    for n in ('lx_x11.c', 'lx_x11mac.m'):
+        shutil.copyfile(os.path.join(H, 'linux', n), os.path.join(rt, n))
+        objs.append(compile_(os.path.join(rt, n), ['-O1', '-fno-objc-arc'] + (['-I', xinc] if n.endswith('.c') and os.path.isdir(xinc) else [])))
     objs.append(compile_(os.path.join(src, 'lx_image.c'), ['-O1']))
     o = os.path.join(src, 'image.o')
     r = subprocess.run(['clang', '-arch', 'arm64', '-c', 'image.s', '-o', o], cwd=src, capture_output=True, text=True)
     if r.returncode: raise SystemExit('elf2mac: image: ' + r.stderr[-1000:])
     objs.append(o)
     exe = os.path.join(out, name)
-    # AudioToolbox: the layer's ALSA and PulseAudio (lx_audio.c)
-    r = subprocess.run(['clang', '-arch', 'arm64', '-mmacosx-version-min=14.4', '-o', exe] + objs + ['-framework', 'AudioToolbox'], capture_output=True, text=True)
+    fw = []   # AudioToolbox: lx_audio.c; Cocoa, QuartzCore, CoreText, OpenGL: the X11 layer
+    for f_ in ('AudioToolbox', 'Cocoa', 'QuartzCore', 'CoreText', 'OpenGL'): fw += ['-framework', f_]
+    r = subprocess.run(['clang', '-arch', 'arm64', '-mmacosx-version-min=14.4', '-o', exe] + objs + fw, capture_output=True, text=True)
     if r.returncode: raise SystemExit('elf2mac: link: ' + r.stderr[-2000:])
     subprocess.run(['codesign', '-s', '-', '-f', exe], capture_output=True)
     print('built', exe)

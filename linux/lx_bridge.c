@@ -43,6 +43,10 @@ static const struct { const char *lib, *env, *files[3]; int64_t missing; } hosts
     {"egl", "DAISY_EGL", {"libEGL.dylib", 0, 0}, 0},
     {"alsa", "", {"self", 0, 0}, 0},
     {"pulse", "", {"self", 0, 0}, 0},
+    {"x11", "", {"self", 0, 0}, 0},     /* lx_x11.c: Xlib on AppKit */
+    {"xext", "", {"self", 0, 0}, 0},
+    {"absent", "", {"self", 0, 0}, 0},  /* RENDER, XInput2, RandR: every function answers 0 */
+    {"xcb", "", {"self", 0, 0}, 0},
 };
 #define SELF ((void *)1)
 static int host_ix(const char *lib) {
@@ -77,11 +81,22 @@ static void *open_host(const char *lib, int must) {
     }
     return done[k];
 }
+void *lx_x11_sym(const char *lib, const char *name);
+void *lx_gl_override(const char *name);
 static void *host_sym(const char *lib, const char *name, int must) {
+    if (!strcmp(lib, "gl")) {
+        /* libGL.so.1's glX functions are the X11 layer's GLX; a few GL entry points are the layer's own (framebuffer
+           0 is the GLX drawable's framebuffer object) */
+        if (!strncmp(name, "glX", 3)) return lx_x11_sym("glx", name);
+        void *o = lx_gl_override(name); if (o) return o;
+    }
     void *h = open_host(lib, must);
     if (!h) return 0;
-    return h == SELF ? lx_audio_sym(lib, name) : dlsym(h, name);
+    if (h != SELF) return dlsym(h, name);
+    return !strcmp(lib, "alsa") || !strcmp(lib, "pulse") ? lx_audio_sym(lib, name) : lx_x11_sym(lib, name);
 }
+/* a bridged function's guest address (the X11 layer fills XImage's function pointers with these) */
+uint64_t lx_bridge_stub(const char *name);
 
 /* ---------------------------------------------------------------- callbacks */
 /* fixed pools of host functions, each bound to one guest function pointer the first time it is passed. Each takes six
@@ -130,6 +145,7 @@ static const lx_bridge_fn *by_name(const char *name) {
     for (uint32_t k = 0; k < L->nbridge; k++) if (!strcmp(L->bridge[k].name, name)) return &L->bridge[k];
     return 0;
 }
+uint64_t lx_bridge_stub(const char *name) { const lx_bridge_fn *f = by_name(name); return f ? f->stub : 0; }
 /* GetProcAddress: the stub of the name, when the Mac's library has the function (a program tests for NULL to learn
    whether an extension is there); 0 otherwise */
 static uint64_t proc_address(const char *name, const char *want_lib) {
@@ -262,6 +278,14 @@ int64_t lx_bridge(cpu_t *c, uint32_t id) {
                                   sw[0], sw[1], sw[2], sw[3], sw[4], sw[5], sw[6], sw[7]);
         memcpy(&c->x[0].q[0], &r, 8); c->x[0].q[1] = 0;      /* a float result is in the low 32 bits, as in s0 */
         return 0;
+    }
+    if (f->sig[0] == 'Q') {
+        /* a 16-byte structure of integers (xcb's iterators): x0:x1 on the Mac, rax:rdx for the program */
+        typedef struct { uint64_t a, b; } two;
+        typedef two (*qfn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+        two r = ((qfn)fns[id])(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
+        c->r[2] = r.b;
+        return (int64_t)r.a;
     }
     return (int64_t)((gfn)fns[id])(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
                                    sw[0], sw[1], sw[2], sw[3], sw[4], sw[5], sw[6], sw[7]);

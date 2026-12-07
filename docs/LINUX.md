@@ -303,7 +303,7 @@ nested `a64_go` (as `a64_call64`).
 | OpenGL through GLX | contexts drawing into IOSurfaces shown on a layer | `w64/glcore.h` (shared by wgl.m and gl32.m); glXGetProcAddress -> the same generated table (`gl_gen64.h`) |
 | EGL / GLES | ANGLE on Metal (BSD) | |
 | Vulkan | MoltenVK or KosmicKrisp on Metal; SPIR-V -> MSL by SPIRV-Cross harvested at build time (B4 rule) | |
-| X11 (Xlib/xcb) | an in-process X client library on AppKit: windows = NSWindow, events from NSEvent, XImage/XPutImage -> CGImage, keysyms from key codes; no X server, no XQuartz | `win.h` window creation off the main thread (mkns) |
+| X11 (Xlib/xcb) | an in-process X client library on AppKit: windows = NSWindow, events from NSEvent, XImage/XPutImage -> CGImage, keysyms from key codes; no X server, no XQuartz. **Built 2026-12-07** (below) | `win.h` window creation off the main thread (mkns) |
 | Wayland | wl_surface -> NSWindow with a CAMetalLayer, xdg-shell -> window management, wl_seat -> input | |
 | ALSA, PulseAudio, PipeWire | AudioQueue output (and input) | the WASAPI device in `w64/game.m` |
 | OpenAL | OpenAL Soft (LGPL) built for the Mac | `runtime/openal32.c` |
@@ -368,6 +368,73 @@ Not yet: capture, ALSA's mmap and async interfaces and the mixer API, PulseAudio
 pa_stream, mainloops), PipeWire; glX/egl context functions (programs that make their own GLX/EGL contexts rather than
 SDL's), Vulkan run against MoltenVK, callbacks on a Mac library's thread delivering signals or faulting (the guest
 thread there has no signal frame), structures by value (SDL_GUID), va_list parameters.
+
+**X11 (built 2026-12-07, `linux/lx_x11.c`, `linux/lx_x11mac.m`, `linux/lx_x11.h`).** An in-process Xlib, XCB, MIT-SHM
+and GLX on AppKit, bridged like the libraries above (libX11.so.6, libxcb.so.1, libXext.so.6, libGL.so.1's glX
+functions; libXrender.so.1, libXi.so.6 and libXrandr.so.2 answer "absent": every function 0/False/NULL, XIQueryVersion
+BadRequest). Two halves, because Xlib's headers and AppKit's cannot share a file (Cursor, Picture, Region): the Xlib
+half is compiled with Debian's own X11 headers from the kit (the Display, Screen, Visual, XImage, XEvent and XFontStruct
+a program reads through Xlib's macros are those; LP64 lays them out alike), the AppKit half sees no X type.
+- One display per process, one screen, depth 24 TrueColor (pixel = 0x00RRGGBB). Drawables are pixel buffers drawn in
+  software, exactly: XFillRectangle(s), XDrawRectangle, XDrawLine(s), XDrawPoint(s), XDrawArc, XFillArc, XFillPolygon,
+  XCopyArea, XPutImage, XClearArea/XClearWindow; XDrawString and XDrawImageString with the Mac's fixed-pitch font
+  (CoreText Menlo at the XLFD's pixel size, "fixed" = 13). XGetImage reads the buffer back. A top-level window is an
+  NSWindow whose layer shows the buffer at each flush (XFlush, XSync, reading events); child windows keep their own
+  buffer and are not composited into their parent yet.
+- XImage's function pointers (which XDestroyImage, XGetPixel, XPutPixel, XSubImage are macros over) are bridge stubs
+  (`lx_XDestroyImage`...: BRIDGES `extra`), so the program calls guest-callable addresses.
+- Events: Expose, MapNotify/UnmapNotify/DestroyNotify, ConfigureNotify (moves and resizes, the buffer kept north-west),
+  KeyPress/KeyRelease (X keycode = the Mac's virtual key code + 8, a US keymap: XLookupString, XLookupKeysym,
+  XKeysymToKeycode, XkbKeycodeToKeysym, XStringToKeysym), ButtonPress/Release (wheel = buttons 4-7), MotionNotify,
+  Enter/LeaveNotify, FocusIn/Out, PropertyNotify, ClientMessage (the close button sends WM_DELETE_WINDOW when the
+  program asked for it with XSetWMProtocols; otherwise the program ends, as a window manager kills it), and XSendEvent
+  to itself. ConnectionNumber is a pipe that holds a byte while events wait; the layer's poll, select and pselect6
+  pump the Mac's events while a program waits on it.
+- Properties and atoms (the 68 predefined, the rest interned): XChangeProperty, XGetWindowProperty, XStoreName,
+  XSetWMName, Xutf8SetWMProperties, _NET_WM_NAME sets the window's title.
+- MIT-SHM: shmget/shmat/shmdt/shmctl are in the layer now (IPC_PRIVATE segments as shared anonymous memory), and
+  XShmPutImage/XShmGetImage are XPutImage/XGetImage on that memory.
+- GLX 1.4: glXChooseVisual, glXChooseFBConfig and friends answer one RGBA8/depth24/stencil8 double-buffered config;
+  a context is a CGL legacy (2.1) context on Apple's OpenGL; making it current on a drawable binds a framebuffer object
+  of the drawable's size, and glBindFramebuffer(EXT)(..., 0) binds that object (the layer overrides those two entry
+  points); glXSwapBuffers reads it back into the window's pixels.
+- XCB: connect, the setup and its screen iterator, generate_id, create/map/unmap/destroy_window with value lists,
+  change_property, intern_atom (+reply), create/change/free_gc, poly_fill_rectangle, get_image (+reply, data),
+  send_event, poll_for_event, wait_for_event, flush, get_file_descriptor, request_check; replies and events come from
+  the program's own malloc, since it frees them. The bridge now passes xcb's small structures by value (a cookie is a
+  32-bit integer; an iterator is two registers each way).
+Proven (hidden windows, DAISY_X11_HIDDEN): `xlibprog.c` (MapNotify and Expose; a 100x50 rectangle 2080c0, a red line,
+"Hello X11" in 170 dark pixels, all read back with XGetImage; its own key event woke poll() on ConnectionNumber and read
+as "A" with Shift; WM_NAME; MIT-SHM into a pixmap 00ff80; RENDER absent), `glxprog.c` (GLX 1.4 on "GL 2.1 Metal",
+cleared to 4080bf with a green quad, the same from glReadPixels and from XGetImage after glXSwapBuffers, framebuffer 0
+after the program's own), `xcbprog.c` (the same window model through XCB). Negative control: XkbGetKeyboard stops the
+program by name.
+Not yet: child windows composited into their parent (toolkits draw everything in one top-level, mostly), the
+clipboard and selections (XSetSelectionOwner, XConvertSelection to NSPasteboard), cursors (XDefineCursor answers but
+shows the Mac's arrow), XIM/XIC input methods (XOpenIM answers NULL, so programs fall back to XLookupString), Xft and
+XRender (programs ask and fall back to core drawing), the rest of XCB's requests, multiple screens, colormaps other
+than TrueColor, GC clipping and line styles, XKB, a window shown on screen proven by a test (the tests keep windows
+hidden).
+
+**What GTK 3 and Qt 5 would add (not attempted).** Both are lifted with the program (they are the program's libraries),
+so what matters is what they ask of the layer:
+- GTK 3 on X11: it draws with cairo into XRender pictures or, without RENDER, into shared-memory images (cairo's
+  xlib-xcb surfaces) - the image path works if XShm and XGetImage/XPutImage are complete; it needs XInput2 for input
+  (GDK can fall back to core events, it does when XIQueryVersion fails), XKB (gdk uses Xkb for key maps: XkbGetMap,
+  XkbGetNames, XkbSelectEvents, XkbKeycodeToKeysym - the first three are not there), XFIXES and XDamage (optional),
+  selections and the clipboard, XSettings (an atom-based protocol over properties, from a manager window), _NET_WM
+  hints honoured (maximize, fullscreen, transient), child windows composited, and fontconfig + FreeType + HarfBuzz +
+  pango (lifted, with a fonts.conf listing the Mac's font folders) plus GLib's main loop polling the display's fd
+  (works: poll is pumped). dbus (at-spi accessibility) is optional and can be absent.
+- Qt 5 on X11 (the xcb platform plugin, dlopened from plugins/platforms/libqxcb.so - the dlopen route above finds it
+  in the package): it speaks XCB only, and asks for xcb-xkb, xcb-render, xcb-shm, xcb-image, xcb-icccm, xcb-keysyms,
+  xcb-randr, xcb-xfixes, xcb-shape, xcb-sync, xcb-xinerama, xcb-xinput, xcb-glx, and xkbcommon(-x11) for key maps -
+  each its own bridged soname, mostly answerable "absent" except shm, image, icccm, keysyms and xkb, which need real
+  answers; XCB's generic reply path (xcb_wait_for_reply, xcb_send_request for extensions) and its event queue for
+  input; GLX or EGL for Qt Quick (GLX works here). Qt's own fonts go through fontconfig + FreeType (lifted).
+- Both: a theme and icon lookup (files in the package), D-Bus (absent is fine), and the selection protocol for copy and
+  paste. The likely order: XKB key maps, selections/clipboard, child-window compositing, then the xcb-* sonames for Qt.
+
 
 
 ## 7. Walls, named
