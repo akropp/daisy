@@ -481,6 +481,32 @@ static class Program
                 }
                 w.WriteLine("</Assembly>");
             }
+            // An attribute array the program casts to ("GetCustomAttributes(typeof(X), ..) as X[]", Greenshot's IniConfig):
+            // the runtime makes the X[] it returns, and unless the compiled X[] is registered as made, that copy is a
+            // different type and the cast fails. Each such X[] is asked for, in X's own assembly.
+            var attrArrays = new SortedDictionary<string, SortedSet<string>>();
+            foreach (var m in mine)
+            {
+                var an = Path.GetFileNameWithoutExtension(m); if (!prog.Contains(an)) continue;
+                var ad3 = rr.Load(an); if (ad3 == null) continue;
+                foreach (var t in AllTypes(ad3.MainModule.Types))
+                    foreach (var md in t.Methods.Where(x => x.HasBody))
+                        foreach (var ins in md.Body.Instructions)
+                            if ((ins.OpCode.Code == Code.Isinst || ins.OpCode.Code == Code.Castclass) && ins.Operand is ArrayType at && at.Rank == 1
+                                && at.ElementType.Name.EndsWith("Attribute") && Safe(() => at.ElementType.Resolve()) is TypeDefinition et)
+                            {
+                                var home = et.Module.Assembly.Name.Name;
+                                if (home == "System.Runtime" || home == "netstandard" || home == "mscorlib") home = "System.Private.CoreLib";
+                                if (!attrArrays.TryGetValue(home, out var set)) attrArrays[home] = set = new SortedSet<string>();
+                                set.Add(et.FullName.Replace('/', '+'));
+                            }
+            }
+            foreach (var (home, set) in attrArrays)
+            {
+                if (home == "System.Private.CoreLib") { foreach (var x in set) core.Add($"<Type Name=\"{System.Security.SecurityElement.Escape(x)}[]\" Dynamic=\"Required All\" />"); continue; }
+                w.WriteLine($"<Assembly Name=\"{home}\">"); foreach (var x in set) w.WriteLine($"<Type Name=\"{System.Security.SecurityElement.Escape(x)}[]\" Dynamic=\"Required All\" />"); w.WriteLine("</Assembly>");
+            }
+            Console.WriteLine($"netfix: runtime directives for {attrArrays.Values.Sum(x => x.Count)} attribute arrays the program casts to");
             w.WriteLine("<Assembly Name=\"System.Private.CoreLib\">"); foreach (var c in core) w.WriteLine(c); w.WriteLine("</Assembly>");
             w.WriteLine("</Application></Directives>");
             Console.WriteLine($"netfix: runtime directives for {n} enums -> {rdx}");
