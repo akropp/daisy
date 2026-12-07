@@ -200,27 +200,15 @@ def _head(path, n=1 << 20):
     with open(path, 'rb') as h: return h.read(n)
 
 
-def _ar(b):
-    """members of a Unix ar archive (.deb): [(name, offset, size)]"""
+def _ar_file(fh):
+    """members of a Unix ar archive read from its headers only: [(name, offset, size)]"""
     out, o = [], 8
-    while o + 60 <= len(b):
-        nm, sz = b[o:o + 16].decode('ascii', 'replace').strip().rstrip('/'), int(b[o + 48:o + 58].strip() or 0)
+    fh.seek(0, 2); end = fh.tell()
+    while o + 60 <= end:
+        fh.seek(o); h = fh.read(60)
+        nm, sz = h[:16].decode('ascii', 'replace').strip().rstrip('/'), int(h[48:58].strip() or 0)
         out.append((nm, o + 60, sz)); o += 60 + sz + (sz & 1)
     return out
-
-
-def _decomp(name, raw):
-    """a decompressing reader for a compressed stream, by name or magic"""
-    if raw[:2] == b'\x1f\x8b' or name.endswith('.gz'): return gzip.GzipFile(fileobj=io.BytesIO(raw))
-    if raw[:6] == b'\xfd7zXZ\0' or name.endswith(('.xz', '.lzma')): return lzma.LZMAFile(io.BytesIO(raw))
-    if raw[:3] == b'BZh' or name.endswith('.bz2'): return bz2.BZ2File(io.BytesIO(raw))
-    if raw[:4] == b'\x28\xb5\x2f\xfd' or name.endswith('.zst'):
-        try:
-            from compression import zstd   # Python 3.14
-            return zstd.ZstdFile(io.BytesIO(raw))
-        except ImportError:
-            return None
-    return io.BytesIO(raw)
 
 
 def _tar_names(fobj):
@@ -303,36 +291,44 @@ def identify(path):
                 if hd[:4] == b'\x7fELF':
                     found.append((os.path.relpath(p, path), 0o755 if os.access(p, os.X_OK) else 0o644, hd))
         return dict(kind='folder', path=path, candidates=_candidates(found))
+    # Only the first 64 MB are read whole: a package or AppImage can be gigabytes, and intake.py asks this of every
+    # Linux file dropped on DAISY. Archive members are listed by streaming from the file.
     b = _head(path, 64 << 20); size = os.path.getsize(path); name = os.path.basename(path).lower()
     if b[:4] == b'\x7fELF':
-        full = b if size <= len(b) else open(path, 'rb').read()
-        e = Elf(full, path); f = e.facts()
         # AppImage: type 2 marks itself "AI\x02" in e_ident and carries a squashfs right after the ELF runtime;
-        # type 1 "AI\x01" carries an ISO 9660 image
-        if full[8:11] == b'AI\x02' or (full[e.end:e.end + 4] == b'hsqs'):
-            sq = full[e.end:e.end + 96]
+        # type 1 "AI\x01" carries an ISO 9660 image. The runtime is small, so its headers are in the head; the image
+        # after it is never read here.
+        e0 = Elf(b, path, end_only=True)
+        with open(path, 'rb') as h: h.seek(e0.end); sq = h.read(96)
+        if b[8:11] == b'AI\x02' or sq[:4] == b'hsqs':
+            e = Elf(b, path); f = e.facts()
             comp = {1: 'gzip', 2: 'lzma', 3: 'lzo', 4: 'xz', 5: 'lz4', 6: 'zstd'}.get(struct.unpack_from('<H', sq, 20)[0] if len(sq) >= 22 else 0)
             return dict(kind='appimage', path=path, appimage_type=2, runtime=f, fs='squashfs', fs_offset=e.end,
                         fs_compression=comp, route='unpack squashfs at fs_offset, then AppRun / the .desktop Exec program')
-        if full[8:11] == b'AI\x01':
-            return dict(kind='appimage', path=path, appimage_type=1, runtime=f, fs='iso9660', route='unpack ISO 9660, then AppRun')
+        if b[8:11] == b'AI\x01':
+            return dict(kind='appimage', path=path, appimage_type=1, runtime=Elf(b, path).facts(), fs='iso9660',
+                        route='unpack ISO 9660, then AppRun')
+        full = b if size <= len(b) else open(path, 'rb').read()   # a plain program: its section headers sit at the end
+        e = Elf(full, path); f = e.facts()
         f['route'] = route(f)
         return dict(kind='elf', path=path, **f)
     if b[:8] == b'!<arch>\n':
-        mem = _ar(b if size <= len(b) else open(path, 'rb').read())
-        names = [m[0] for m in mem]
-        if 'debian-binary' in names:
-            full = b if size <= len(b) else open(path, 'rb').read()
+        fh = open(path, 'rb')
+        try:
+            mem = _ar_file(fh)
+            names = [m[0] for m in mem]
+            if 'debian-binary' not in names:
+                return dict(kind='ar', path=path, members=names)
             d = next((m for m in mem if m[0].startswith('data.tar')), None)
             out = dict(kind='deb', path=path, members=names, data=d[0] if d else None)
             if d:
-                r = _decomp(d[0], full[d[1]:d[1] + d[2]])
+                r = _stream(_Slice(fh, d[1], d[2]), d[0])
                 if r is None: out['note'] = 'zstd data member: needs Python 3.14 compression.zstd'
                 else:
                     files = _tar_names(r); out['candidates'] = _candidates(files); out['desktop'] = _desktop(files); out['files'] = len(files)
             c = next((m for m in mem if m[0].startswith('control.tar')), None)
             if c:
-                r = _decomp(c[0], full[c[1]:c[1] + c[2]])
+                r = _stream(_Slice(fh, c[1], c[2]), c[0])
                 if r:
                     with tarfile.open(fileobj=r, mode='r|') as t:
                         for m in t:
@@ -341,15 +337,16 @@ def identify(path):
                                     k, _, v = ln.partition(':')
                                     if k in ('Package', 'Version', 'Architecture', 'Depends'): out[k.lower()] = v.strip()
             return out
-        return dict(kind='ar', path=path, members=names)
+        finally:
+            fh.close()
     if b[:4] == b'\xed\xab\xee\xdb':
-        full = b if size <= len(b) else open(path, 'rb').read()
-        tags, po = _rpm(full)
+        tags, po = _rpm(b)                     # the headers are in the head; the payload is streamed
         out = dict(kind='rpm', path=path, **tags)
-        r = _decomp('.' + tags.get('payload_compressor', ''), full[po:])
-        if r is None: out['note'] = 'zstd payload: needs Python 3.14 compression.zstd'
-        else:
-            files = _cpio_names(r); out['candidates'] = _candidates(files); out['desktop'] = _desktop(files); out['files'] = len(files)
+        with open(path, 'rb') as fh:
+            r = _stream(_Slice(fh, po))
+            if r is None: out['note'] = 'zstd payload: needs Python 3.14 compression.zstd'
+            else:
+                files = _cpio_names(r); out['candidates'] = _candidates(files); out['desktop'] = _desktop(files); out['files'] = len(files)
         return out
     if b[:4] == b'hsqs':
         return dict(kind='snap' if name.endswith('.snap') else 'squashfs', path=path, route='unpack squashfs, then meta/snap.yaml apps')
@@ -359,12 +356,12 @@ def identify(path):
     if b[:2] == b'#!' and (b'makeself' in b[:20000].lower() or name.endswith('.run')):
         return dict(kind='makeself', path=path, route='the archive after the shell header (offset from its script), then tar')
     if b[257:262] == b'ustar' or b[:2] == b'\x1f\x8b' or b[:6] == b'\xfd7zXZ\0' or b[:3] == b'BZh' or b[:4] == b'\x28\xb5\x2f\xfd':
-        full = b if size <= len(b) else open(path, 'rb').read()
-        r = _decomp(name, full)
-        try:
-            files = _tar_names(r) if r else None
-        except tarfile.TarError:
-            files = None
+        with open(path, 'rb') as fh:
+            r = _stream(fh, name)
+            try:
+                files = _tar_names(r) if r else None
+            except (tarfile.TarError, EOFError, OSError, lzma.LZMAError):
+                files = None
         if files is not None:
             return dict(kind='tar', path=path, files=len(files), candidates=_candidates(files), desktop=_desktop(files))
     return dict(kind='unknown', path=path)

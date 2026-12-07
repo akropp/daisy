@@ -2,6 +2,9 @@
    a Linux signal frame and come back through rt_sigreturn.
    - SIGSEGV from a load through a bad pointer: the handler sees the faulting address and the exact rip, points rbx at
      good memory and returns; the load runs again and reads the good value (retry).
+   - the same with a dead load (its value never read: a `mov` whose register is overwritten next, and a `test` whose
+     flags nobody reads), as a guard-page probe does: it must still fault. The negative control runs the dead load with
+     no handler and must die by SIGSEGV.
    - SIGFPE from a division by zero: the handler moves rip past the 2-byte div and sets rax (skip).
    - kill and tgkill to itself: taken before the system call returns; registers the handler clobbers (r8, r9, xmm0)
      are back after rt_sigreturn; the signal is blocked inside its own handler; SA_ONSTACK runs on the sigaltstack.
@@ -39,7 +42,7 @@ enum { REG_R8 = 0, REG_R9 = 1, REG_RBX = 11, REG_RAX = 13, REG_RIP = 16 };
 
 void restorer(void);
 __asm__(".text\n.globl restorer\n.type restorer,@function\nrestorer:\n  mov $15, %eax\n  syscall\n  hlt\n");
-extern char fault_ip[], div_ip[];
+extern char fault_ip[], div_ip[], dead_ip[], probe_ip[];
 
 static void on(int s, void *h, u64 flags) {
     struct ksa a = {h, flags | SA_SIGINFO | SA_RESTORER, restorer, 0};
@@ -48,11 +51,11 @@ static void on(int s, void *h, u64 flags) {
 static u64 blocked_now(void) { u64 m = 0; sc(14, 0, 0, (long)&m, 8, 0, 0); return m; }
 
 static volatile int good = 1234;
-static volatile long seen_addr, seen_rip, seen_code, usr1, usr1_pid, usr1_mask, usr2, usr2_code, usr2_onstack, alrm;
+static volatile long segvs, seen_addr, seen_rip, seen_code, usr1, usr1_pid, usr1_mask, usr2, usr2_code, usr2_onstack, alrm;
 static char alt[16384];
 
 static void segv(int s, void *si, void *uc) {
-    seen_addr = (long)SI_ADDR(si); seen_rip = (long)GREG(uc, REG_RIP); seen_code = SI_CODE(si);
+    segvs++; seen_addr = (long)SI_ADDR(si); seen_rip = (long)GREG(uc, REG_RIP); seen_code = SI_CODE(si);
     if (s == SIGSEGV) GREG(uc, REG_RBX) = (u64)&good;   /* fix the pointer; returning retries the load */
 }
 static void fpe(int s, void *si, void *uc) {
@@ -73,10 +76,10 @@ void _start_c(long *sp) {
     if (sp[0] > 1) {
         /* the negative control (build.sh runs it with an argument): no handler, so the same fault must end the
            process by SIGSEGV, as on Linux; a layer that swallowed faults would print the line below */
-        /* (the value is used: the lifted code drops a load whose result is never read, fault and all) */
-        long v;
-        __asm__ volatile("mov $0xdead0000, %%ebx\n  mov (%%rbx), %%eax\n  mov %%eax, %k0" : "=r"(v) : : "rax", "rbx", "memory");
-        out("BAD the fault without a handler did not stop the program, read "); num(v); out("\n");
+        /* the load's value is never read (eax is overwritten at once): a lifter that let the C compiler drop it would
+           drop the fault too, and the line below would print */
+        __asm__ volatile("mov $0xdead0000, %%ebx\n  mov (%%rbx), %%eax\n  xor %%eax, %%eax" : : : "rax", "rbx", "memory");
+        out("BAD the dead load without a handler did not stop the program\n");
         sc(231, 1, 0, 0, 0, 0, 0);
     }
     long pid = sc(39, 0, 0, 0, 0, 0, 0), tid = sc(186, 0, 0, 0, 0, 0, 0);
@@ -90,6 +93,14 @@ void _start_c(long *sp) {
     out("segv: read "); num(v); out(", si_code "); num(seen_code); out(" (SEGV_MAPERR)\n");
     check(v == 1234 && seen_addr == 0xdead0000 && seen_rip == (long)fault_ip && seen_code == 1,
           "SIGSEGV handler saw the address and rip, fixed rbx, the load ran again");
+
+    /* dead loads: the value of the first is overwritten at once, the flags of the second are never read; both must
+       fault, and the handler's retry must then run them on good memory */
+    long n0 = segvs;
+    __asm__ volatile("mov $0xdead0000, %%ebx\n.globl dead_ip\ndead_ip:\n  mov (%%rbx), %%eax\n  xor %%eax, %%eax" : : : "rax", "rbx", "memory");
+    check(segvs == n0 + 1 && seen_rip == (long)dead_ip && seen_addr == 0xdead0000, "a dead load faults (SIGSEGV at its rip)");
+    __asm__ volatile("mov $0xdead0000, %%ebx\n.globl probe_ip\nprobe_ip:\n  testl %%eax, (%%rbx)" : : : "rbx", "cc", "memory");
+    check(segvs == n0 + 2 && seen_rip == (long)probe_ip, "a probe whose flags are dead faults too");
 
     long q;
     __asm__ volatile("mov $10, %%eax\n  xor %%edx, %%edx\n  xor %%ecx, %%ecx\n.globl div_ip\ndiv_ip:\n  div %%ecx\n  mov %%rax, %0"

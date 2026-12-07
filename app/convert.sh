@@ -268,6 +268,35 @@ src=$(du -sk "$1" | cut -f1); [ -d "$1" ] || src=$((src * 5 / 2)); [ "$src" -gt 
 ( while sleep 1; do n=$(du -sk "$W/game" 2>/dev/null | cut -f1); echo "PROGRESS $((2 + 10 * ${n:-0} / src > 11 ? 11 : 2 + 10 * ${n:-0} / src))"; done ) & mon=$!
 j=$("$PY" -I -B "$K/kit/tools/intake.py" "$1" "$W/game" 2>"$W/intake.err"); rc=$?; kill $mon 2>/dev/null; wait $mon 2>/dev/null; j=$(printf '%s\n' "$j" | tail -1)
 get() { "$PY" -I -B -c 'import json,sys; v=json.loads(sys.argv[1]).get(sys.argv[2]); print("" if v is None else v)' "$j" "$1"; }
+# a Linux program (intake.py says kind "linux", docs/LINUX.md section 8): elf2mac.py lifts it into a native program,
+# the libraries the package holds linked in at build time (--root), and the package's files ride in the app
+if [ $rc = 0 ] && [ -n "$j" ] && [ "$(get kind)" = linux ]; then
+    lf=$(get folder); lexe=$(get exe); lroute=$(get route)
+    case "$lroute" in lift-x86_64|lift-x86_64-dynamic) ;; *) echo "FAILED: $lexe is a Linux program DAISY cannot convert yet (${lroute:-unknown kind})"; exit 1;; esac
+    # elf2mac builds arm64 only so far (docs/LINUX.md 9, D3): an Intel Mac would get a program it cannot run
+    [ "$A64" = arm64 ] || { echo "FAILED: Linux programs are converted for Apple silicon Macs only so far"; exit 1; }
+    t="${DAISY_TITLE:-$(get title)}"; [ -n "$t" ] || t=$(basename "$lexe"); t=$(printf '%s' "$t" | tr -d '/:')
+    n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9' | cut -c1-24); [ -n "$n" ] || n=program
+    case "$t" in ''|.|..|-*|*/*) t="$n";; esac   # the folder below is replaced: it must be a plain child of OUT
+    D="$OUT/$t"; B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1; trap 'rm -rf "$B"' EXIT
+    echo "STAGE Rewriting $(basename "$lexe")"; echo "PROGRESS 15"
+    "$PY" -I -B "$K/kit/tools/elf2mac.py" build "$lf/$lexe" "$B/o" --name "$n" --root "$lf" > "$B/build.log" 2>&1
+    [ -x "$B/o/$n" ] || { grep -E "PROBLEM|elf2mac:|error|not lifted" "$B/build.log" | head -8; echo "FAILED: the Linux program did not build"; exit 1; }
+    echo "PROGRESS 90"; echo "STAGE Finishing"
+    A="$B/$n.app/Contents"; mkdir -p "$A/MacOS" "$A/Resources"; mv "$B/o/$n" "$A/MacOS/$n"
+    # the package's files: what the layer's path map (docs/LINUX.md 5, not built yet) will serve as /usr/share/<pkg>, /opt/<pkg>
+    rsync -a "${lf%/}/" "$A/Resources/root/" || { echo "FAILED: could not copy the package's files"; exit 1; }
+    printf '<?xml version="1.0"?><plist version="1.0"><dict/></plist>' > "$A/Info.plist"
+    for kv in "CFBundleExecutable string $n" "CFBundleIdentifier string com.nullmoth.daisy.linux.$n" "CFBundlePackageType string APPL" \
+              "CFBundleIconFile string AppIcon" "LSMinimumSystemVersion string 14.4" "LSAppNapIsDisabled bool true"; do
+        /usr/libexec/PlistBuddy -c "Add :$kv" "$A/Info.plist" >/dev/null 2>&1
+    done
+    /usr/libexec/PlistBuddy -c "Add :CFBundleName string $t" "$A/Info.plist" >/dev/null 2>&1
+    cp "$R/daisy.icns" "$A/Resources/AppIcon.icns" 2>/dev/null
+    rm -rf "$B/o" "$W"; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; cd "$D" || exit 1
+    [ "$n" = "$t" ] || mv "$n.app" "$t.app"
+    install_app "$t" "$D"; exit 0
+fi
 # a plug-in installer: what it unpacked holds VST plug-ins and no program of its own (at most its setup/uninstaller)
 if [ -d "$W/game" ]; then
     gexe=$( [ $rc = 0 ] && [ -n "$j" ] && get exe )

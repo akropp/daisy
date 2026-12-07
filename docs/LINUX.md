@@ -15,6 +15,9 @@ emulated, never translated while it runs. This note is the design and the state 
 | threads, fork, signals | `linux/lx_sig.c` (+ `LinuxLifter` in `tools/elf2mac.py`) | works (`tests/linux/thread.c`, `tests/linux/sig.c`) |
 | lift: static x86-64 ELF -> native arm64 Mac program | `tools/elf2mac.py build` | works end to end, fixed-address and static-pie |
 | build-time dynamic linker: program + DT_NEEDED libraries as one lifted image | `tools/elf2mac.py` `Link`, `build --root` | works for libraries in the package (`tests/linux/dyn`); glibc itself needs the userland kit (section 9) |
+| glibc userland: ld.so lifted as one more module (section 2a) | - | decided and measured (the 20 symbols libc takes from ld.so), not built |
+| intake hook: Linux drops routed to elf2mac, `kind: linux` | `tools/intake.py` `linux()`, `app/convert.sh` | written with selftest arms (section 8), not yet run |
+| dead loads keep their fault (precise mode) | `pe2mac/lift_a64.py` `Lifter.kept` | written with a test (`tests/linux/sig.c`), not yet run |
 | libraries onto native Mac ones, display, sound | - | designed below, not built |
 
 Proof (`tests/linux/build.sh <work>`, Apple silicon, all PASS 2026-12-07), Linux programs with no C library built by
@@ -76,7 +79,38 @@ keep the register per thread (to measure); code that uses x18 (free on Linux, re
 arm64 -> arm64 function by function; and 4 KB-aligned segments are re-spaced to 16 KB pages with every `adrp` pair
 across a moved boundary fixed. ELF relocations against libraries become Mach-O binds.
 
-## 2. Loading (lx_rt.c, then the build-time linker)
+## 2a. glibc: ld.so is lifted, not replaced (decided 2026-12-07)
+
+Measured on Debian 13's packages (libc6 2.41-12+deb13u5, libstdc++6 and libgcc-s1 14.2.0-19, hello 2.10-5; unpacked
+with `elf2mac.py unpack`): libc.so.6 takes 20 symbols from ld-linux-x86-64.so.2, libm only `_rtld_global_ro`,
+libstdc++ and libgcc_s only `__tls_get_addr`:
+
+    __libc_enable_secure __libc_stack_end __rseq_offset __rseq_size __tls_get_addr __tunable_get_val
+    __tunable_is_initialized _dl_allocate_tls _dl_allocate_tls_init _dl_argv _dl_audit_preinit _dl_audit_symbind_alt
+    _dl_catch_exception _dl_deallocate_tls _dl_find_dso_for_object _dl_rtld_di_serinfo _dl_signal_error
+    _dl_signal_exception _rtld_global _rtld_global_ro
+
+Two of them are ld.so's whole state: `_rtld_global` (the link-map list per namespace, the load lock, the static TLS
+size and the dtv slot list `pthread_create` sizes a thread's TLS from) and `_rtld_global_ro` (page size, hwcaps, the
+x86 cpu_features that libc's own ifunc resolvers read, and pointers to ld.so's functions: `_dl_open`, symbol lookup,
+`_dl_find_object`). Their layouts are glibc's private ABI and change between versions. Answering them with stubs
+from the build-time linker would mean rewriting ld.so's start-up for one glibc version: link maps, TLS slot info,
+cpu_features from cpuid, tunables. Lifting ld.so reuses glibc's own code for all of it, and for what comes after
+start-up as well (`pthread_create`'s TLS through `_dl_allocate_tls`, `dlopen`, `dl_iterate_phdr`, `_dl_find_object`
+for the unwinder). So for a glibc program:
+- ld-linux-x86-64.so.2 is one more module of the build set (it is in libc's DT_NEEDED), placed and lifted like the
+  others; the program is entered at ld.so's entry with the kernel's auxiliary vector plus AT_BASE (ld.so's address);
+  ld.so relocates itself, then the program and its libraries, at run time.
+- So the build-time linker places but does not relocate a glibc set: the image keeps the files' own bytes, and the
+  relocations are read only to find code for the lifter (function pointers in data).
+- ld.so maps each library with open/read/fstat/mmap. The Linux layer answers that for the modules of the build set
+  and nothing else: the open of a build-set library (by soname, whatever folder ld.so tries, `/etc/ld.so.cache`
+  absent) gives a descriptor on the file shipped in the app; the first mmap of it returns the module's placed address
+  (lifted code exists only there); MAP_FIXED file mappings inside it copy the file's bytes, anonymous ones zero bss;
+  mprotect and munmap inside a placed module change nothing (the pages stay read-write: code is never run from
+  them). A library outside the build set cannot be mapped (there is no code for it) and fails as a missing library.
+- Programs with no glibc (static, musl, Go, the `dyn` test) keep the build-time relocation of section 2.
+
 
 - **Static (works).** The image is mapped at its base (a hint, never MAP_FIXED; a refusal is reported), brk follows
   it (1 GB reserved), and the stack is the one a Linux kernel builds: argc, argv, envp, then the auxiliary vector
@@ -243,33 +277,55 @@ nested `a64_go` (as `a64_call64`).
 - **Licences:** glibc and OpenAL Soft are LGPL (shipped as a kit with source); SDL, ANGLE, MoltenVK, SPIRV-Cross are
   permissive.
 
-## 8. Hook into intake (to wire when intake.py's owner takes it)
+## 8. Hook into intake (written 2026-12-07, selftest arms not yet run)
 
-In `tools/intake.py`, before the Windows program search (`exes(...)`): run `elf2mac.identify(src)`. Any kind other
-than `unknown` (or a `tar`/`folder` whose `candidates` is not empty) calls `elf2mac.unpack(src, <work>/root)`, which
-returns the folder and `candidates` best first (`{path, score, why, machine, type}`, the shape of intake's own
-`{exe, score, why}`), and prints intake's JSON line with `"route": "linux"`, the package kind and `program`;
-`app/convert.sh` then calls `tools/elf2mac.py build <root>/<program> <out> --root <root>`. Unpacking uses Python's
-own tar/xz/bz2/gzip/zstd readers and a cpio/ar reader here; squashfs and ISO 9660 go through 7-Zip (`7zz`, already
-used by intake), the squashfs of an AppImage copied out from its `fs_offset` first.
+`tools/intake.py` (`linux_sniff`, `linux`), Windows rules first wherever an input could be either:
+- A file that can only be Linux, told from its first bytes (an ELF or AppImage, .deb, .rpm, snap/squashfs, makeself
+  `.run`, Flatpak by name) goes straight to `elf2mac.unpack`. A loose ELF outside Downloads/Desktop/Documents/home
+  keeps its own folder as the package (its libraries sit beside it), as a lone Windows .exe does.
+- A tarball is unpacked by `elf2mac.unpack` (Python's readers: every member, links kept inside the folder) for either
+  route; 7-Zip opened only the outer layer of a .tar.gz, so a Windows tarball found no program before. When Python
+  cannot read it (zstd before Python 3.14) the general tools run as before.
+- A tarball, zip or folder with no Windows program and an ELF program is ranked by `elf2mac.rank`; one with a Windows
+  program stays Windows even with ELF files beside it.
+- The JSON line: `kind: "linux"`, `package` (deb, rpm, tar, appimage, folder, elf, ...), `folder` (the package's root,
+  "/" when it runs), `exe` (the program's path inside it), `bits`, `machine`, `type`, `route` (elf2mac's: lift-x86_64,
+  lift-x86_64-dynamic, relink-arm64, lift-i386, refused), `title`, `needed`, `skipped`, `collisions`, and
+  `candidates: [{exe, score, why}]` best first. DAISY_EXE picks another ELF inside the package; `--check-exe` accepts
+  one; `--list` of a folder with no Windows program lists its ELF programs with `kind: "linux"`.
+- `app/convert.sh`: kind linux runs `elf2mac.py build <folder>/<exe> <out> --name <n> --root <folder>` (routes
+  lift-x86_64 and lift-x86_64-dynamic, Apple silicon only so far), puts the program in `<title>.app/Contents/MacOS`
+  and the package's files in `Contents/Resources/root`, and installs the app like a converted Windows program.
+- Not yet: the app kit (`app/build_app.sh`) does not ship `tools/elf2mac.py`, `linux/` or elf2mac's Python modules,
+  so the shipped app refuses Linux drops by name (intake works without elf2mac for every Windows input); a console
+  program in an .app has no terminal; the path map of section 5.
+- `elf2mac.identify` now streams .deb, .rpm and tarball members and reads only an AppImage's head (it read whole
+  files, gigabytes for a big package).
 
 ## 9. What remains, in order
 
 Done this round (proven above): D1 unpack and ranking; D2 threads, fork/wait4, signals; the first step of the
 build-time dynamic linker.
 
-D1 intake: (1) the hook above (intake.py's owner); (2) DAISY.app lists Linux candidates (C2); (3) a real AppImage,
+D1 intake: (1) the hook (section 8): run its selftest arms, then ship elf2mac.py and linux/ in the app kit; (2) DAISY.app lists Linux candidates (C2); (3) a real AppImage,
 snap and .rpm through `unpack` (so far a real .deb: a 50 MB static Go program, ranked first by name; the AppImage,
 snap, ISO and makeself cases are proven on images made by the selftest).
-D2 the Linux layer: (1) the userland kit (glibc, libstdc++, libgcc_s for x86-64, built from source) and what glibc
-needs from ld.so (section 2, "Not yet"), then a real gcc program linked against it through `build --root`;
+D2 the Linux layer: (1) the userland kit: Debian's own libc6, libstdc++6, libgcc-s1 (fetched and unpacked, section
+2a) with ld.so lifted: in order, (a) `Link` places a glibc set without relocating it and feeds its relocations to
+discovery, (b) the layer's open/read/mmap protocol for build-set modules, (c) entry through ld.so with AT_BASE,
+(d) Debian's `hello` (PIE, libc.so.6 only, GLIBC_2.38) through `build --root`, then a g++ program with iostream,
+pthreads and an exception (needs a program built on the PC or taken from a Debian package);
 (2) the rest of the linker: dlopen/dlsym from the built set, DT_FINI_ARRAY at exit, dl_iterate_phdr, a
 fixed-address (non-PIE) dynamic program; (3) execve (the lifted twin, `#!` scripts); (4) the SysV bridge and native
 SDL2; (5) GLX on glcore.h, ALSA/Pulse on AudioQueue, X11 subset, fontconfig; (6) the remaining system calls
 (sockets with sockaddr conversion, epoll/eventfd/timerfd/inotify on kqueue, statx, mremap, memfd, setitimer).
-Lifter (pe2mac, its owner): a load whose result is never read is dropped by the C compiler, fault and all, so a
-program that probes memory with a dead load (to touch a guard page, or to fault on purpose) does not fault; the
-signal test's control had to use the value. A volatile read for loads in precise mode would keep them.
+Lifter: a load whose result is never read was dropped by the C compiler, fault and all (a guard-page probe never
+faulted). Written 2026-12-07, not yet run: in precise mode (the default for 64-bit) every load of an instruction that
+can fault goes through a kept form (`LD32k`, `LD32ok`, ...: the loaded value is an input of an empty asm, so the load
+stays while it can still be scheduled; emitted into the generated header only in precise mode, so
+`DAISY_A64_PRECISE=0` is unchanged). `tests/linux/sig.c` gains a dead `mov` and a dead `test` that must each deliver
+SIGSEGV at their rip, and its no-handler control now uses a dead load. Not covered: accesses through a raw `MEM()`
+pointer (string fast paths, x87 80-bit, 32-byte vectors). This also applies to every 64-bit Windows lift.
 D3 code: (1) a real gcc `-static` glibc program and a Go program through `build` (no Linux toolchain on the laptop:
 build them on the PC or take distro binaries); (2) jump tables of absolute 8-byte entries in fixed-address code;
 (3) Intel: guard the arm-only builtins in `runtime/arm64/x86cpu.h` (`__builtin_arm_yield`, crc32c) and build

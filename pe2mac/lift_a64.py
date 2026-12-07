@@ -434,6 +434,22 @@ class Lifter:
             out = ['__atomic_thread_fence(__ATOMIC_RELEASE);'] + out + ['__atomic_thread_fence(__ATOMIC_ACQUIRE);']
         return out
 
+    @staticmethod
+    def kept(lines):
+        """precise mode: the instruction's guest loads in their kept form (KEEP_HELPERS, emitted into the generated
+        header). The C compiler drops a load whose value is never read, and the fault with it: a guard-page probe
+        (`mov (%rax), %eax` with eax dead, or `test %eax, (%rax)` whose flags are dead) then never faults, so a stack
+        growing into a guard page, or a program that faults on purpose to take its own SIGSEGV, runs on instead.
+        Ordered acquire loads are kept already, but their misaligned fallback is a plain memcpy, so they get the kept
+        form too. Accesses through a raw MEM() pointer (string fast paths, x87 80-bit, 32-byte vectors) are not
+        covered here."""
+        out = []
+        for ln in lines:
+            for n in KEEP_LOADS:
+                ln = ln.replace(f'{n}(M, ', f'{n}k(M, ').replace(f'{n}o(M, ', f'{n}ok(M, ')
+            out.append(ln)
+        return out
+
     # ---------- integer ----------
     def i_nop(self, i, o): return []
     i_pause = i_fwait = i_wait = i_lfence = i_prefetchnta = i_prefetcht0 = i_prefetcht1 = i_prefetcht2 = i_prefetchw = i_nop
@@ -1492,7 +1508,7 @@ class Lifter:
         # each file declares only the blocks it names: one header declaring every block was re-read by every file
         # (ScummVM: 3.7 million blocks, a 256 MB header, 3 GB and most of the time per file, about 4 hours in all)
         with open(os.path.join(outdir, f'{prefix}.h'), 'w') as f:
-            f.write(gen + '#pragma once\n' + g64 + '#include "x86cpu.h"\n')
+            f.write(gen + '#pragma once\n' + g64 + '#include "x86cpu.h"\n' + (KEEP_HELPERS if self.precise else ''))
         def decls(names): return ''.join(f'__attribute__((visibility("hidden"))) void {n}(cpu_t *c);\n' for n in sorted(names))
         named = re.compile(r'\b' + re.escape(prefix) + r'_B[0-9a-f]+\b')
         files = []
@@ -1724,6 +1740,8 @@ class Lifter:
             try:
                 lines, ends = self.insn(rva, i)
                 lines = self.ordered(i, lines, ends)
+                if self.precise and self.faults(i):
+                    lines = self.kept(lines)
             except Unlifted as e:
                 self.unimpl[str(e)].append(i.address)
                 self.vexmiss += opcode_byte(i) in (0xc4, 0xc5) and i.mnemonic not in VEX_UNOFFERED
@@ -2449,6 +2467,28 @@ ATOMIC_RMW = {'add', 'sub', 'and', 'or', 'xor', 'adc', 'sbb', 'inc', 'dec', 'neg
 # memory order (Lifter.ordered): the policies, the guest access helpers that have an ordered form (name + "o"), and
 # instructions that touch memory capstone may not list as an operand
 ORDER_POLICIES = ('tso', 'nostack', 'none')
+# precise mode (Lifter.kept): the guest load helpers, and their kept forms ("k", "ok" for the ordered ones). The empty
+# asm takes the loaded value as an input, so the load must happen even when nothing else reads the value; unlike a
+# volatile access it leaves the load free to be scheduled and merged with others that are used. The vector form goes
+# through a 16-byte vector so the value stays in a SIMD register ("w" on arm64, "x" on Intel), not two general ones.
+KEEP_LOADS = ('LD8', 'LD16', 'LD32', 'LD64', 'LDF', 'LDD', 'LDX')
+KEEP_HELPERS = r'''
+/* precise mode: guest loads that are kept even when their value is never read (lift_a64.py Lifter.kept) */
+#if defined(__aarch64__)
+#define A64_KEEPV "w"
+#else
+#define A64_KEEPV "x"
+#endif
+typedef uint64_t a64_keepv __attribute__((vector_size(16)));
+#define A64_KEEPI(name, base, T) static inline T name(uint8_t *M, greg_t a) { T v = base(M, a); __asm__ volatile("" : : "r"(v)); return v; }
+#define A64_KEEPF(name, base, T) static inline T name(uint8_t *M, greg_t a) { T v = base(M, a); __asm__ volatile("" : : A64_KEEPV(v)); return v; }
+A64_KEEPI(LD8k, LD8, uint8_t) A64_KEEPI(LD16k, LD16, uint16_t) A64_KEEPI(LD32k, LD32, uint32_t) A64_KEEPI(LD64k, LD64, uint64_t)
+A64_KEEPI(LD8ok, LD8o, uint8_t) A64_KEEPI(LD16ok, LD16o, uint16_t) A64_KEEPI(LD32ok, LD32o, uint32_t) A64_KEEPI(LD64ok, LD64o, uint64_t)
+A64_KEEPF(LDFk, LDF, float) A64_KEEPF(LDDk, LDD, double) A64_KEEPF(LDFok, LDFo, float) A64_KEEPF(LDDok, LDDo, double)
+#define A64_KEEPX(name, base) static inline void name(uint8_t *M, greg_t a, xmm_t *x) { xmm_t t; a64_keepv v; base(M, a, &t); \
+    memcpy(&v, &t, 16); __asm__ volatile("" : : A64_KEEPV(v)); memcpy(x, &v, 16); }
+A64_KEEPX(LDXk, LDX) A64_KEEPX(LDXok, LDXo)
+'''
 ORDER_HELPERS = ('LD8', 'LD16', 'LD32', 'LD64', 'LDF', 'LDD', 'LDX', 'ST8', 'ST16', 'ST32', 'ST64', 'STF', 'STD_', 'STX')
 IMPLICIT_MEM = {'xlatb', 'maskmovq', 'maskmovdqu', 'vmaskmovdqu', 'cmpxchg8b', 'cmpxchg16b', 'xsave', 'xrstor', 'fxsave',
                 'fxrstor', 'fxsave64', 'fxrstor64'}

@@ -3,7 +3,7 @@
 # Mac programs with tools/elf2mac.py, run, and checked (exit status 42, last line "done", no line with BAD):
 #   hello   static, fixed-address and static-pie: system calls, brk, mmap, fs:, files, XDG
 #   thread  static-pie: clone and clone3 threads with their own TLS, a futex join, lock xadd, fork + wait4
-#   sig     static-pie: SIGSEGV retry, SIGFPE skip, kill/tgkill, sigprocmask, sigaltstack, alarm, rt_sigreturn
+#   sig     static-pie: SIGSEGV retry (a used and a dead load), SIGFPE skip, kill/tgkill, sigprocmask, sigaltstack, alarm, rt_sigreturn
 #   dyn     a dynamic PIE with two shared libraries, linked at build time (versions, init order, TLS, ifunc)
 # plus negative controls: a check that cannot fail proves nothing.
 # Needs: clang, ld.lld, a Python with capstone (DAISY_PY). Small: tiny compiles and tiny lifts, one at a time.
@@ -33,7 +33,7 @@ for k in hello-exec hello-pie thread-pie sig-pie; do
     if [ "$k" = sig-pie ]; then run "$k" "$W/mac-$k/$k"; else run "$k" "$W/mac-$k/$k" first-arg; fi   # sig: an argument = its negative control
 done
 
-# negative control for the signal test: the same fault with no handler must end the program by SIGSEGV (139)
+# negative control for the signal test: the same fault, from a load whose value is never read, with no handler must end the program by SIGSEGV (139)
 set +e; "$W/mac-sig-pie/sig-pie" no-handler > "$W/out-sig-neg.txt" 2>&1; st=$?; set -e
 if [ "$st" = 139 ] && ! grep -q BAD "$W/out-sig-neg.txt"; then echo "PASS negative control (a fault with no handler kills: exit 139)"
 else cat "$W/out-sig-neg.txt"; echo "FAIL negative control (exit $st)"; rc=1; fi

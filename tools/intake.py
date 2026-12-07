@@ -4,7 +4,9 @@ Prints one JSON line: {folder, exe, bits, top, engine, candidates, ...}. Folders
 DAISY_EXE=<program> (absolute, or relative to the game's folder) converts that program instead of the one picked here.
 intake.py --list <folder>: the ranked programs only ({candidates, plausible}), nothing unpacked, for the app to show.
 intake.py --check-exe <folder> <program>: prints the program's path if it is a Windows program inside the folder.
-intake.py --selftest: synthetic game folders, one named arm per rule."""
+intake.py --selftest: synthetic game folders, one named arm per rule.
+Linux programs (an ELF, an AppImage, .deb, .rpm, snap, makeself .run, or a tarball/folder holding ELF programs and no
+Windows one) are unpacked and ranked by elf2mac.py; the JSON then says kind "linux" (docs/LINUX.md section 8)."""
 import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
 import sys, os, re, subprocess, json, glob, struct, shutil, zlib
 SKIP = ('unins', 'crash', 'redist', 'setup', 'vcredist', 'dxsetup', 'prereq', 'dotnet', 'launcher', 'config', 'updater', 'server', 'editor', 'helper', 'touchup', 'start_protected_game', 'easyanticheat', 'eac_', 'battleye', 'beservice', '_be.exe')
@@ -275,11 +277,80 @@ def listed(root, R, top=None, n=12):
     return r[:n]
 def chosen(folder, p):
     """DAISY_EXE: the program the user chose, absolute or relative to the game's folder. It must be inside the folder
-    (everything the game reads comes from there) and be a 32-bit or 64-bit Windows program."""
+    (everything the game reads comes from there) and be a 32-bit or 64-bit Windows program, or a Linux program (ELF):
+    a folder of Linux programs is checked here too, before intake routes it to elf2mac."""
     q = os.path.realpath(p if os.path.isabs(p) else os.path.join(folder, p)); rf = os.path.realpath(folder)
     if not q.startswith(rf + os.sep): sys.exit(f"the chosen program {p} is not inside the game's folder")
-    if not os.path.isfile(q) or not pe(q): sys.exit(f'the chosen program {p} is not a 32-bit or 64-bit Windows program')
+    if not os.path.isfile(q) or not (pe(q) or is_elf(q)): sys.exit(f'the chosen program {p} is not a 32-bit or 64-bit Windows program')
     return os.path.join(folder, os.path.relpath(q, rf))   # in the folder's own spelling, as the rules below compare paths
+# ---------------------------------------------------------------- Linux programs (docs/LINUX.md section 8)
+# elf2mac.py unpacks and ranks them; this only decides when a drop is Linux and gives its answer intake's JSON shape.
+# The Windows rules run first wherever the input could be either (a tarball, a zip, a folder): a Linux route is taken
+# only when no Windows program was found, so no Windows game changes route.
+def _elf2mac():
+    """tools/elf2mac.py, or None in a kit that does not ship it: the Windows route must not depend on it"""
+    try:
+        import elf2mac; return elf2mac
+    except ImportError: return None
+def is_elf(p):
+    try:
+        with open(p, 'rb') as h: return h.read(4) == b'\x7fELF'
+    except OSError: return False
+def linux_sniff(p):
+    """what a dropped file is, from its first bytes only: 'package' for the kinds that can only be Linux (an ELF or
+    AppImage, .deb, .rpm, snap or squashfs, makeself .run, Flatpak), 'tar' for a tarball (it may hold a Windows game),
+    '' for anything else"""
+    if os.path.isdir(p): return ''
+    try:
+        with open(p, 'rb') as h: b = h.read(20000)
+    except OSError: return ''
+    n = os.path.basename(p).lower()
+    if b[:4] in (b'\x7fELF', b'\xed\xab\xee\xdb', b'hsqs') or n.endswith(('.flatpak', '.flatpakref')): return 'package'
+    if b[:8] == b'!<arch>\n' and b[8:21] == b'debian-binary': return 'package'
+    if b[:2] == b'#!' and (b'makeself' in b.lower() or n.endswith('.run')): return 'package'
+    if b[257:262] == b'ustar' or b[:2] == b'\x1f\x8b' or b[:6] == b'\xfd7zXZ\0' or b[:3] == b'BZh' or b[:4] == b'\x28\xb5\x2f\xfd': return 'tar'
+    return ''
+def linux(src, out, sniff, need=True, res=None):
+    """a Linux program or package -> intake's JSON (folder, exe, bits, candidates with why) with kind "linux". folder
+    is the package's root (it stands for "/" when the program runs) and exe the program's path inside it, which is
+    what `elf2mac.py build <folder>/<exe> <out> --root <folder>` takes. need=False: None when there is no ELF program
+    (a tarball or folder that is neither Windows nor Linux keeps intake's own message). res: elf2mac.unpack's answer
+    when the tarball was already unpacked by it."""
+    elf2mac = _elf2mac()
+    if elf2mac is None:
+        if need: sys.exit('this DAISY cannot convert Linux programs yet (tools/elf2mac.py is not in its kit)')
+        return None
+    home = os.path.expanduser('~'); generic = ('/', home) + tuple(os.path.join(home, x) for x in ('Downloads', 'Desktop', 'Documents'))
+    if res is not None:
+        pass
+    elif sniff == 'package' and elf2mac.identify(src)['kind'] == 'elf' and os.path.dirname(os.path.abspath(src)) not in generic:
+        # a loose program: its own folder is the package (the libraries it needs sit beside it), as for a Windows .exe
+        f0 = os.path.dirname(os.path.abspath(src)); res = dict(kind='elf', root=f0, name=elf2mac._pkg_name(src, {}))
+        res.update(elf2mac.rank(f0, res['name'])); res['candidates'].sort(key=lambda c: c['path'] != os.path.relpath(os.path.abspath(src), f0))
+    elif sniff == 'package':
+        res = elf2mac.unpack(src, out)
+    else:   # a dropped folder, or what the general tools made of an archive elf2mac did not read (zip, 7z, a zstd tarball)
+        root = src if os.path.isdir(src) else out
+        if not os.path.isdir(root): return None
+        res = dict(kind='folder', root=os.path.abspath(root), name=elf2mac._pkg_name(src, {})); res.update(elf2mac.rank(root, res['name']))
+    root, C = res['root'], res['candidates']
+    if os.environ.get('DAISY_EXE', '').strip():   # the user's choice: an ELF program inside the package
+        p = os.environ['DAISY_EXE'].strip()
+        q = os.path.realpath(p if os.path.isabs(p) else os.path.join(root, p)); rr = os.path.realpath(root)
+        if not q.startswith(rr + os.sep): sys.exit(f"the chosen program {p} is not inside the package")
+        if not is_elf(q): sys.exit(f'the chosen program {p} is not a Linux program')
+        rel = os.path.relpath(q, rr); c = next((x for x in C if x['path'] == rel), None)
+        C = [dict(c or dict(path=rel, score=0, why='', machine='', type=''), why='chosen by you' + (', ' + c['why'] if c and c['why'] else ''))] + [x for x in C if x['path'] != rel]
+        print(f'intake: converting the chosen program {rel}', file=sys.stderr)
+    if not C:
+        if need: sys.exit('no Linux program found in ' + os.path.basename(src.rstrip('/')))
+        return None
+    g = os.path.join(root, C[0]['path']); facts = elf2mac.identify(g)
+    machine = facts.get('machine') or C[0].get('machine')
+    return dict(kind='linux', package=res['kind'], folder=root, exe=C[0]['path'], bits=facts.get('cls') or (32 if machine == 'i386' else 64),
+                machine=machine, type=facts.get('type'), route=facts.get('route', ''), title=res.get('name', ''), top=root,
+                needed=facts.get('needed') or [], skipped=len(res.get('skipped') or []), collisions=res.get('collisions') or [],
+                candidates=[dict(exe=c['path'], score=c['score'], why=c['why']) for c in C[:12]])
 def sections(f):
     try:
         with open(f, 'rb') as h: b = h.read(4096)
@@ -438,19 +509,89 @@ def selftest():
         say(rc == 0 and j.get('candidates') == [], '--list of a file (an installer) lists nothing', f"rc {rc}, {j}")
         p = subprocess.run([sys.executable, '-I', '-B', me, '--check-exe', hexen, 'hexen.exe'], capture_output=True, text=True, timeout=60)
         say(p.returncode == 0 and p.stdout.strip() == os.path.join(hexen, 'hexen.exe'), '--check-exe prints the program inside the folder', f'rc {p.returncode}: {p.stdout.strip()[-80:]}')
+        # Linux programs (elf2mac.py): routed only when no Windows program is there, in intake's JSON shape
+        import elf2mac as X, tarfile, io
+        def putb(rel, data):
+            q = os.path.join(T, rel); os.makedirs(os.path.dirname(q), exist_ok=True); open(q, 'wb').write(data); return q
+        def tgz(rel, files):
+            bio = io.BytesIO()
+            with tarfile.open(fileobj=bio, mode='w:gz') as t:
+                for n, d in files:
+                    ti = tarfile.TarInfo(n); ti.size = len(d); ti.mode = 0o755; t.addfile(ti, io.BytesIO(d))
+            return putb(rel, bio.getvalue())
+        static, lib = X._elf(etype=2), X._elf(etype=3, soname='libfoo.so.1')
+        data = X._tar_pack([('./usr/bin/hello', static, 0o755), ('./usr/lib/x86_64-linux-gnu/libfoo.so.1', lib, 0o644)], 'xz')
+        ctrl = X._tar_pack([('./control', b'Package: hello\nVersion: 2.10\nArchitecture: amd64\n', 0o644)], 'gz')
+        deb = putb('pkgs/hello_2.10_amd64.deb', X._ar_pack([('debian-binary', b'2.0\n'), ('control.tar.gz', ctrl), ('data.tar.xz', data)]))
+        rc, j, err = run([deb, os.path.join(T, 'out-deb')]); c = j.get('candidates') or [{}]
+        say(rc == 0 and j.get('kind') == 'linux' and j.get('package') == 'deb' and j.get('exe') == 'usr/bin/hello' and j.get('bits') == 64
+            and j.get('route') == 'lift-x86_64' and j.get('title') == 'hello' and c[0].get('exe') == 'usr/bin/hello' and c[0].get('why')
+            and os.path.isfile(os.path.join(j.get('folder', ''), 'usr/bin/hello')),
+            'Linux: a .deb is unpacked by elf2mac and its program picked (kind linux)', f"rc {rc}, {j} {err[-160:]}")
+        ldeb = putb('pkgs/libfoo1_1.0_amd64.deb', X._ar_pack([('debian-binary', b'2.0\n'), ('control.tar.gz', ctrl),
+                    ('data.tar.xz', X._tar_pack([('./usr/lib/x86_64-linux-gnu/libfoo.so.1', lib, 0o644)], 'xz'))]))
+        rc, j, err = run([ldeb, os.path.join(T, 'out-ldeb')])
+        say(rc != 0 and 'no Linux program found' in err, 'Linux: a .deb of libraries only is refused by name', f'rc {rc}: {err[-120:]}')
+        tg = tgz('pkgs/hello-2.10-linux-x86_64.tar.gz', [('hello-2.10/bin/hello', static), ('hello-2.10/share/hello.txt', b'hi')])
+        rc, j, err = run([tg, os.path.join(T, 'out-tgz')])
+        say(rc == 0 and j.get('kind') == 'linux' and j.get('package') == 'tar' and j.get('exe') == 'hello-2.10/bin/hello',
+            'Linux: a tarball with an ELF program and no Windows one goes the Linux route', f"rc {rc}, {j} {err[-160:]}")
+        _fake_pe(os.path.join(T, 'pe/wgame.exe'), size=MB)
+        tw = tgz('pkgs/wgame.tar.gz', [('WGame/wgame.exe', open(os.path.join(T, 'pe/wgame.exe'), 'rb').read()), ('WGame/tools/helper', static)])
+        rc, j, err = run([tw, os.path.join(T, 'out-tw')])
+        say(rc == 0 and j.get('kind') is None and j.get('exe') == 'wgame.exe', 'Linux: a tarball holding a Windows program stays Windows (an ELF beside it changes nothing)',
+            f"rc {rc}, kind {j.get('kind')}, exe {j.get('exe')} {err[-160:]}")
+        putb('LinuxTool/bin/lxtool', static); putb('LinuxTool/bin/lxtool-helper', static); putb('LinuxTool/lib/libfoo.so.1', lib)
+        lxf = os.path.join(T, 'LinuxTool')
+        rc, j, err = run([lxf, lxf]); c = j.get('candidates') or [{}]
+        say(rc == 0 and j.get('kind') == 'linux' and j.get('package') == 'folder' and j.get('exe') == 'bin/lxtool' and os.path.realpath(j.get('folder', '')) == os.path.realpath(lxf)
+            and 'libfoo' not in ' '.join(x.get('exe', '') for x in c), 'Linux: a dropped folder of ELF programs is ranked in place (libraries are not candidates)',
+            f"rc {rc}, {j} {err[-160:]}")
+        rc, j, err = run([lxf, lxf], exe='bin/lxtool-helper'); c = j.get('candidates') or [{}]
+        say(rc == 0 and j.get('exe') == 'bin/lxtool-helper' and c[0].get('why', '').startswith('chosen by you'), 'Linux: DAISY_EXE picks another program in the package',
+            f"rc {rc}, exe {j.get('exe')}, first {c[0]} {err[-120:]}")
+        rc, j, err = run([lxf, lxf], exe='../Hexen/hexen.exe')
+        say(rc != 0 and 'not inside' in err, 'Linux: DAISY_EXE outside the package is refused', f'rc {rc}: {err[-120:]}')
+        p = subprocess.run([sys.executable, '-I', '-B', me, '--check-exe', lxf, 'bin/lxtool'], capture_output=True, text=True, timeout=60)
+        say(p.returncode == 0 and p.stdout.strip() == os.path.join(lxf, 'bin/lxtool'), '--check-exe accepts a Linux program in a dropped folder', f'rc {p.returncode}: {p.stdout.strip()[-80:]}')
+        rc, j, err = run(['--list', lxf]); c = j.get('candidates') or [{}]
+        say(rc == 0 and j.get('kind') == 'linux' and c[0].get('exe') == 'bin/lxtool', '--list of a Linux folder lists its ELF programs', f"rc {rc}, {j}")
+        putb('Mixed/mixed.exe', open(os.path.join(T, 'pe/wgame.exe'), 'rb').read()); putb('Mixed/mixed', static)
+        rc, j, err = run([os.path.join(T, 'Mixed'), os.path.join(T, 'Mixed')])
+        say(rc == 0 and j.get('kind') is None and j.get('exe') == 'mixed.exe', 'Linux: a folder with a Windows and a Linux build stays Windows', f"rc {rc}, kind {j.get('kind')}, exe {j.get('exe')}")
+        loose = putb('Loose/lprog', X._elf(etype=3, interp='/lib64/ld-linux-x86-64.so.2', needed=['libfoo.so.1'], pie=True)); putb('Loose/libfoo.so.1', lib)
+        rc, j, err = run([loose, os.path.join(T, 'out-loose')])
+        say(rc == 0 and j.get('kind') == 'linux' and j.get('package') == 'elf' and j.get('exe') == 'lprog' and j.get('needed') == ['libfoo.so.1']
+            and os.path.realpath(j.get('folder', '')) == os.path.realpath(os.path.join(T, 'Loose')) and not os.path.exists(os.path.join(T, 'out-loose')),
+            "Linux: a loose program's own folder is its package (its libraries sit beside it), nothing is copied", f"rc {rc}, {j} {err[-160:]}")
+        say(linux_sniff(os.path.join(T, 'pe/wgame.exe')) == '' and linux_sniff(deb) == 'package' and linux_sniff(tg) == 'tar' and linux_sniff(loose) == 'package',
+            'Linux: sniffing reads the kind from the first bytes (a Windows program is not Linux)', 'pe, deb, tar.gz, ELF')
     finally: shutil.rmtree(T, ignore_errors=True)
     print(f"{'FAILED ' + str(len(bad)) if bad else 'all passed'}")
     return 1 if bad else 0
 if sys.argv[1:2] == ['--selftest']: sys.exit(selftest())
 if sys.argv[1:2] == ['--list']:   # the app's candidate list, before converting: a folder only, nothing is unpacked
     R = rank(sys.argv[2]) if os.path.isdir(sys.argv[2]) else []
+    lx = linux(sys.argv[2], None, '', need=False) if not R and os.path.isdir(sys.argv[2]) else None
+    if lx: print(json.dumps(dict(kind='linux', candidates=lx['candidates'], plausible=len(lx['candidates'])))); sys.exit(0)
     print(json.dumps(dict(candidates=listed(sys.argv[2], R), plausible=sum(c['tier'] == 2 for c in R)))); sys.exit(0)
 if sys.argv[1:2] == ['--check-exe']: print(chosen(sys.argv[2], sys.argv[3])); sys.exit(0)
 src, out = sys.argv[1], sys.argv[2]
-pick = None
+lsniff = linux_sniff(src)
+if lsniff == 'package': print(json.dumps(linux(src, out, lsniff))); sys.exit(0)
+pick = None; lres = None
 if os.path.isdir(src): out = src
 else:
-    try: unpack(src, out)
+    if lsniff == 'tar':
+        # a tarball, for either route, through Python's reader (elf2mac.unpack): every member, links kept inside the
+        # folder. 7-Zip opens only the outer layer of a .tar.gz/.tar.xz (it leaves the .tar), so a tarball of a Windows
+        # game found no program; tar(1) is the fallback when Python cannot read it (zstd before Python 3.14).
+        X = _elf2mac()
+        try: lres = X.unpack(src, out) if X else None
+        except (SystemExit, Exception) as x:   # any reader failure: the reason is printed and the general tools get their turn
+            print(f'intake: {x}; unpacking with the general tools', file=sys.stderr); shutil.rmtree(out, ignore_errors=True)
+    try:
+        if lres is None: unpack(src, out)
     except SystemExit: pass
     if not exes(out) and pe(src):   # a game's own program dropped by itself (not an installer or archive): its folder is the game
         f0 = os.path.dirname(os.path.abspath(src)); home = os.path.expanduser('~')
@@ -459,6 +600,11 @@ else:
         out, pick = f0, os.path.abspath(src)
 R = rank(out); e = [(c['score'], c['g'], c['b']) for c in R if c['tier']]
 if pick: e = [x for x in e if x[1] == pick] or [(0, pick, pe(pick))]
+dx = os.environ.get('DAISY_EXE', '').strip()
+# no Windows program: a tarball, archive or folder of Linux programs? (a chosen Windows program keeps the Windows route)
+if not e and not pick and (not dx or is_elf(dx if os.path.isabs(dx) else os.path.join(out, dx))):
+    lx = linux(src, out, lsniff, need=False, res=lres)
+    if lx: print(json.dumps(lx)); sys.exit(0)
 if os.environ.get('DAISY_EXE', '').strip():   # the user chose the program (DAISY.app's list or its Choose button)
     g0 = chosen(out, os.environ['DAISY_EXE'].strip()); e = [(0, g0, pe(g0))]
     print(f'intake: converting the chosen program {os.path.relpath(g0, out)}', file=sys.stderr)
