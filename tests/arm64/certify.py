@@ -200,7 +200,7 @@ def cases(mode):
               'cvttps2dq xmm1, xmm2', 'cvtps2pd xmm1, xmm2', 'cvtpd2ps xmm1, xmm2', 'cvtdq2pd xmm1, xmm2', 'cvttpd2dq xmm1, xmm2',
               'cvtpd2dq xmm1, xmm2', f'stmxcsr {m(32)}', f'movnti {m(32)}, eax'):
         add(t)
-    # SSE3, SSSE3, SSE4.1 and crc32/pcmpgtq: what a64_cpuid advertises
+    # SSE3, SSSE3, SSE4.1 and SSE4.2: what a64_cpuid advertises
     for op in ('haddps hsubps haddpd hsubpd addsubps addsubpd pshufb pmaddubsw pmulhrsw phaddw phaddd phaddsw phsubw phsubd '
                'phsubsw pabsb pabsw pabsd psignb psignw psignd pmaxsb pmaxsd pmaxuw pmaxud pminsb pminsd pminuw pminud '
                'pcmpeqq pcmpgtq pmuldq movsldup movshdup phminposuw').split():
@@ -215,13 +215,33 @@ def cases(mode):
               'roundps xmm1, xmm2, 0', 'roundps xmm1, xmm2, 1', 'roundpd xmm1, xmm2, 2',
               'roundpd xmm1, xmm2, 3', 'roundss xmm1, xmm2, 0', 'roundsd xmm1, xmm2, 3', 'roundps xmm1, xmm2, 4',
               'mpsadbw xmm1, xmm2, 5', 'dpps xmm1, xmm2, 0xf1', 'dppd xmm1, xmm2, 0x31', 'crc32 eax, bl', 'crc32 eax, bx', 'crc32 eax, ebx',
-              f'crc32 eax, {m(32)}', f'movntdqa {xm}'):
+              f'crc32 eax, {m(32)}', f'crc32 eax, {m(8)}', f'crc32 eax, {m(16)}', f'movntdqa {xm}'):
         add(t)
+    # SSE4.2 string compares: every element format x aggregation x polarity (64 imm8 values per instruction), imm bit 6
+    # (index / mask selection) both ways for every format and aggregation, register operands; a spread of the same
+    # with the second operand in memory. The states (adj 'pcmpstr') make strings that match: a small alphabet, zero
+    # terminators at chosen elements, a's prefix copied into b, and explicit lengths around 0, 8 and 16 of both signs
+    for mn in ('pcmpistri', 'pcmpistrm', 'pcmpestri', 'pcmpestrm'):
+        for k in range(64):
+            add(f'{mn} xmm1, xmm2, {k | ((k >> 4 ^ k >> 2) & 1) << 6:#x}', 0, 'pcmpstr')
+        for k in (0x00, 0x0c, 0x44, 0x1a, 0x39, 0x47, 0x74, 0x2d, 0x0e, 0x7b):
+            add(f'{mn} xmm1, {m(128)}, {k:#x}', 0, 'pcmpstr')
     # ptest: the manual clears OF SF AF PF; Rosetta leaves them as they were, so only ZF and CF are compared
     add('ptest xmm1, xmm2', 0x894); add(f'ptest {xm}', 0x894)
     if mode == 64:
-        for t in ('pinsrq xmm1, rax, 1', 'pextrq rax, xmm1, 1', 'crc32 rax, rbx'):
+        for t in ('pinsrq xmm1, rax, 1', 'pextrq rax, xmm1, 1', 'crc32 rax, rbx', 'crc32 rax, bl', f'crc32 rax, {m(64)}', f'crc32 rax, {m(8)}'):
             add(t)
+        # pcmpestri/pcmpestrm with REX.W read their lengths from rax and rdx (the assembler has no spelling for it):
+        # 66 48 0f 3a 61/60 ca ib = xmm1, xmm2; 66 48 0f 3a 61/60 4b 08 ib = xmm1, [rbx + 8]
+        for op in (0x61, 0x60):
+            for k in (0x00, 0x0c, 0x18, 0x4d, 0x36, 0x71):
+                add(f'.byte 0x66, 0x48, 0x0f, 0x3a, {op:#x}, 0xca, {k:#x}', 0, 'pcmpstr')
+            add(f'.byte 0x66, 0x48, 0x0f, 0x3a, {op:#x}, 0x4b, 0x08, 0x0c', 0, 'pcmpstr')
+        # the VEX forms (offered with AVX): the same operation; vpcmpXstrm also clears the upper half of ymm0
+        for mn in ('vpcmpistri', 'vpcmpistrm', 'vpcmpestri', 'vpcmpestrm'):
+            for k in (0x00, 0x0c, 0x58, 0x3d):
+                add(f'{mn} xmm1, xmm2, {k:#x}', 0, 'pcmpstr')
+            add(f'{mn} xmm1, xmmword ptr [rbx + 8], 0x0c', 0, 'pcmpstr')
     if mode == 64:
         for t in ('movq xmm1, rax', 'movq rax, xmm1', 'cvtsi2ss xmm1, rax', 'cvtsi2sd xmm1, rax', 'cvtss2si rax, xmm1',
                   'cvttss2si rax, xmm1', 'cvtsd2si rax, xmm1', 'cvttsd2si rax, xmm1', 'movnti qword ptr [rbx + 8], rax',
@@ -371,6 +391,28 @@ def xval(rnd, s):
     return bytes(rnd.getrandbits(8) for _ in range(16))
 
 
+# pcmpXstrX states: alphabets small enough that elements match (signed and unsigned bytes and words differ on the
+# third); explicit lengths in and past 0..16 of both signs, INT_MIN, and 64-bit values whose low half says otherwise
+PCMP_ALPHA = (b'ab', b'abcz', bytes((1, 0x7f, 0x80, 0xff, 0x41)), b'aAzZ09')
+PCMP_LEN = (0, 1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 100, -1, -3, -8, -9, -16, -17, 0x7fffffff, 0x80000000,
+            0xfffffffffffffffd, 0x8000000000000000, 0x100000003, 0xffffffff00000005)
+
+
+def pcmpstr_vals(rnd, s):
+    al = PCMP_ALPHA[s % 4]
+    a = bytearray(rnd.choice(al) for _ in range(16)); b = bytearray(rnd.choice(al) for _ in range(16))
+    if s % 4 == 3:
+        a[:6] = b'azAZ09'   # three ranges, for the range aggregation
+    za = (None, 2, 6, 0, 11, None, 4, 15)[s % 8]          # a zero byte and its word: the end of an implicit string
+    zb = (None, None, 9, 14, 1, 0, None, 7)[s * 3 % 8]
+    if s % 2:   # b holds a's first elements at j (cut off where b ends: a partial match at the end)
+        k = za if za else 4; j = rnd.randrange(16); n = min(k, 16 - j); b[j:j + n] = a[:n]
+    for v, z in ((a, za), (b, zb)):
+        if z is not None:
+            v[z] = 0; v[z ^ 1] = 0
+    return bytes(a), bytes(b), rnd.choice(PCMP_LEN), rnd.choice(PCMP_LEN)
+
+
 def states(mode, adj, rnd, taddr=0):
     B = BUF[mode]
     mask = 0xffffffff if mode == 32 else 0xffffffffffffffff
@@ -408,6 +450,10 @@ def states(mode, adj, rnd, taddr=0):
         if adj == 'equal' and s % 2:
             r[2] = r[0]   # the destination (rdx) equal to the comparand (rax), so the exchange happens
         x = [xval(rnd, s + k) for k in range(16)]
+        if adj == 'pcmpstr':   # xmm1 and xmm2 (and the same at [rbx + 8]) are the strings; rax and rdx the lengths
+            x[1], x[2], la, lb = pcmpstr_vals(rnd, s)
+            r[0], r[2] = la & mask, lb & mask
+            mem[136:152] = x[2]
         if adj == 'shcount':
             x[2] = struct.pack('<Q', s * 3 % 70) + x[2][8:]   # shift counts below and past the lane width
         if mode == 32:

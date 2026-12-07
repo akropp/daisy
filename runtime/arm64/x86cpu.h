@@ -56,7 +56,12 @@ void a64_trap(cpu_t *c, greg_t addr, int kind) __attribute__((noreturn));
 #ifdef GUEST64
 /* the block map of a lifted 64-bit module: guest addresses are full 64-bit (the image's own base) */
 typedef struct { uint64_t orig; void (*fn)(cpu_t *); } a64_entry64;
-typedef struct { uint64_t base; uint32_t count, novex; const a64_entry64 *map; } a64_mod64;   /* novex: a VEX instruction was not lifted */
+/* a function's argument kinds as the lifter read them (lift_a64.py arg_kinds), for entries from native code (w64/a64entry.h):
+   bits 0-7 = argument k is floating point, bits 8-15 = argument k's kind was seen. Only functions with a floating point
+   argument are listed, sorted by address */
+typedef struct { uint64_t orig; uint32_t kinds; } a64_sig64;
+typedef struct { uint64_t base; uint32_t count, novex; const a64_entry64 *map;   /* novex: a VEX instruction was not lifted */
+                 uint32_t nsig; const a64_sig64 *sig; } a64_mod64;
 #endif
 void a64_cpuid(cpu_t *c);
 uint64_t a64_rdtsc(void);
@@ -351,3 +356,75 @@ static inline float  sse_roundf(float x, int imm, uint32_t mx)  { int m = imm & 
     return m == 0 ? __builtin_roundevenf(x) : m == 1 ? floorf(x) : m == 2 ? ceilf(x) : truncf(x); }
 static inline double sse_roundd(double x, int imm, uint32_t mx) { int m = imm & 4 ? (int)(mx >> 13 & 3) : imm & 3;
     return m == 0 ? __builtin_roundeven(x) : m == 1 ? floor(x) : m == 2 ? ceil(x) : trunc(x); }
+
+/* ---------------------------------------------------------------- SSE4.2 string compares
+   pcmpestri, pcmpestrm, pcmpistri and pcmpistrm, from the Intel manual's definition (vol. 2B "PCMPESTRI" and section
+   4.1, "imm8 control byte"). a is the first operand (xmm1), b the second (xmm2/m128). imm8: bits 0-1 the elements
+   (unsigned bytes, unsigned words, signed bytes, signed words), bits 2-3 the aggregation (equal any, ranges, equal each,
+   equal ordered), bits 4-5 the polarity (+, -, masked +, masked -), bit 6 the most significant index instead of the
+   least (the i forms) or a byte/word mask instead of a bit mask (the m forms). The lifter passes imm8 as a constant, so
+   the compiler drops every branch that does not apply. */
+static inline int s42_n(int imm) { return imm & 1 ? 8 : 16; }
+static inline int s42_el(const xmm_t *x, int k, int imm) {
+    switch (imm & 3) { case 0: return x->b[k]; case 1: return x->w[k]; case 2: return x->sb[k]; default: return x->sw[k]; }
+}
+/* an implicit length: the index of the first zero element, else every element is valid */
+static inline int s42_ilen(const xmm_t *x, int imm) {
+    int n = s42_n(imm);
+    for (int k = 0; k < n; k++) if (!s42_el(x, k, imm)) return k;
+    return n;
+}
+/* an explicit length (eax/edx, or rax/rdx with REX.W): the absolute value, saturated to the element count. The
+   unsigned negation keeps INT_MIN defined (its absolute value saturates like any other large one) */
+static inline int s42_elen(int64_t v, int imm) {
+    uint64_t u = v < 0 ? 0 - (uint64_t)v : (uint64_t)v; int n = s42_n(imm);
+    return u > (uint64_t)n ? n : (int)u;
+}
+/* IntRes2, one bit per element of b; *fl gets the flags as the manual defines them: CF = IntRes2 is not 0, ZF = b
+   has an invalid element, SF = a has an invalid element, OF = IntRes2 bit 0, AF = PF = 0. An element past an
+   operand's length is invalid, and the manual's override table decides each comparison that involves one:
+     equal any, ranges: false if either element is invalid
+     equal each: true if both are invalid, false if one is
+     equal ordered: true if a's element is invalid (the needle ended), else false if b's is */
+static inline uint32_t s42_cmp(const xmm_t *a, const xmm_t *b, int la, int lb, int imm, uint32_t *fl) {
+    int n = s42_n(imm), agg = imm >> 2 & 3; uint32_t r = 0;
+    for (int j = 0; j < n; j++) {
+        int bit = 0;
+        if (agg == 0) {
+            if (j < lb) for (int i = 0; i < la; i++) if (s42_el(b, j, imm) == s42_el(a, i, imm)) { bit = 1; break; }
+        } else if (agg == 1) {
+            /* a holds pairs (low, high); a pair with an invalid bound matches nothing */
+            if (j < lb) { int v = s42_el(b, j, imm);
+                for (int i = 0; i + 1 < la; i += 2) if (s42_el(a, i, imm) <= v && v <= s42_el(a, i + 1, imm)) { bit = 1; break; } }
+        } else if (agg == 2) {
+            bit = j >= la && j >= lb ? 1 : j >= la || j >= lb ? 0 : s42_el(a, j, imm) == s42_el(b, j, imm);
+        } else {
+            /* a starts at b[j]: element i of a against element i + j of b, as far as b goes (a match that runs off
+               the end of b counts, which is how a substring search finds a candidate split across two loads) */
+            bit = 1;
+            for (int i = 0; i + j < n && i < la && bit; i++) bit = i + j < lb && s42_el(a, i, imm) == s42_el(b, i + j, imm);
+        }
+        r |= (uint32_t)bit << j;
+    }
+    uint32_t all = (1u << n) - 1;
+    switch (imm >> 4 & 3) {
+    case 1: r ^= all; break;                    /* negate every bit */
+    case 3: r ^= (1u << lb) - 1; break;         /* negate only the bits of b's valid elements (lb <= 16) */
+    default: break;
+    }
+    *fl = (r ? FL_CF : 0) | (lb < n ? FL_ZF : 0) | (la < n ? FL_SF : 0) | (r & 1 ? FL_OF : 0);
+    return r;
+}
+/* the i forms' ecx: the least (or, with imm bit 6, the most) significant set bit, or the element count when none is */
+static inline uint32_t s42_index(uint32_t r, int imm) {
+    if (!r) return (uint32_t)s42_n(imm);
+    return imm & 0x40 ? 31u - (uint32_t)__builtin_clz(r) : (uint32_t)__builtin_ctz(r);
+}
+/* the m forms' xmm0: IntRes2 zero-extended, or (imm bit 6) each bit widened to a whole byte or word */
+static inline xmm_t s42_mask(uint32_t r, int imm) {
+    xmm_t m; memset(&m, 0, sizeof m);
+    if (!(imm & 0x40)) { m.w[0] = (uint16_t)r; return m; }
+    if (imm & 1) { for (int k = 0; k < 8; k++) m.w[k] = r >> k & 1 ? 0xffffu : 0; }
+    else { for (int k = 0; k < 16; k++) m.b[k] = r >> k & 1 ? 0xffu : 0; }
+    return m;
+}

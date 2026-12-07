@@ -19,7 +19,7 @@ static void wdone(void *u, AudioQueueRef q, AudioQueueBufferRef b) { wout *o = u
 #define WM(n, r, ...) W64(winmm, n, r, __VA_ARGS__)
 WM(waveOutOpen, uint32_t, wout **o, uint32_t dev, const uint16_t *f, uint64_t cb, uint64_t inst, uint32_t fl) {
     uint32_t tag = f[0], ch = f[1], rate = *(uint32_t *)(f + 2), al = f[6], bits = f[7]; if (tag == 0xfffe) tag = f[12]; if (tag != 1 && tag != 3) return 32; AudioStreamBasicDescription d = {rate, kAudioFormatLinearPCM, (tag == 3 ? kAudioFormatFlagIsFloat : bits > 8 ? kAudioFormatFlagIsSignedInteger : 0) | kAudioFormatFlagIsPacked, al, 1, al, ch, bits, 0}; if (fl & 1) return 0;
-    wout *w = calloc(1, sizeof *w); w->cb = cb; w->inst = inst; w->mode = fl & 0x70000; if (AudioQueueNewOutput(&d, wdone, w, NULL, NULL, 0, &w->q)) { free(w); return 32; } AudioQueueStart(w->q, NULL); *o = w; fprintf(stderr, "winmm: sound out %u Hz, %u channels, %u bits\n", rate, ch, bits); if (w->mode == 0x30000) ((WINAPI64 void (*)(void *, uint32_t, uint64_t, uint64_t, uint64_t))cb)(w, 0x3bb, inst, 0, 0); return 0; }
+    wout *w = calloc(1, sizeof *w); w->cb = cb; w->inst = inst; w->mode = fl & 0x70000; if (AudioQueueNewOutput(&d, wdone, w, NULL, NULL, 0, &w->q)) { free(w); return 32; } AudioQueueStart(w->q, NULL); *o = w; fprintf(stderr, "winmm: sound out %u Hz, %u channels, %u bits\n", rate, ch, bits); if (w->mode == 0x30000) ((WINAPI64 void (*)(void *, uint32_t, uint64_t, uint64_t, uint64_t))A64_FN(cb))(w, 0x3bb, inst, 0, 0); return 0; }
 WM(waveOutPrepareHeader, uint32_t, void *o, uint8_t *h, uint32_t n) { h[24] |= 2; return 0; }
 WM(waveOutUnprepareHeader, uint32_t, void *o, uint8_t *h, uint32_t n) { if (h[24] & 0x10) return 33; h[24] &= ~2; return 0; }
 static uint64_t g_sound; static int g_loud;

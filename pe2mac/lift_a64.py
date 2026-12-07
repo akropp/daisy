@@ -1267,7 +1267,7 @@ class Lifter:
     def i_pextrw(self, i, o):
         return [self.wr(o[0], f'{self.xr(o[1])}.w[{o[2].imm & 7}]')]
 
-    # ---------- SSE3, SSSE3, SSE4.1 (and crc32/pcmpgtq of SSE4.2): the x86-64-v2 baseline Rosetta offers. Programs built
+    # ---------- SSE3, SSSE3, SSE4.1 and SSE4.2: the x86-64-v2 baseline Rosetta offers. Programs built
     # for it use these without asking cpuid (Chocolate Doom stopped at movddup), so a64_cpuid advertises what is here.
     def xn(self, k):
         """an SSE register named by number (an implicit operand: xmm0 of blendv)"""
@@ -1406,6 +1406,33 @@ class Lifter:
     def i_crc32(self, i, o):
         n = o[1].size; fn = {1: 'b', 2: 'h', 4: 'w', 8: 'd'}[n]
         return [self.wr(o[0], f'__builtin_arm_crc32c{fn}((uint32_t){self.rd(o[0], 4)}, {self.rd(o[1], n)})')]
+    # SSE4.2 string compares: the comparison, the index, the mask and the flags are s42_* in runtime/arm64/x86cpu.h,
+    # written from the manual's definition. The Microsoft C runtime's string functions (strrchr, strstr) run them
+    # whenever cpuid offers SSE4.2, which it also takes AVX to mean.
+    def pcmpstr(self, i, o, explicit, index):
+        imm = o[2].imm & 0xff
+        pre, s = self.xsrc(o[1]); d = self.xr(o[0])
+        if explicit:
+            # the lengths are eax and edx, or rax and rdx with REX.W / VEX.W (a 32-bit length ignores the upper half)
+            w = 8 if self.bits == 64 and rex_w(i) else 4
+            ln = lambda r: f's42_elen((int64_t)({ST[w]}){self.rd(self.acc(w, r))}, {imm})'   # noqa: E731
+            la, lb = ln('a'), ln('d')
+        else:
+            la, lb = f's42_ilen(&{d}, {imm})', f's42_ilen(&{s}, {imm})'
+        body = [f'uint32_t f_, r_ = s42_cmp(&{d}, &{s}, {la}, {lb}, {imm}, &f_);']
+        if index:
+            body.append(self.wr(Reg('ecx', 4), f's42_index(r_, {imm})'))   # a 32-bit write: rcx's upper half is cleared
+        else:
+            # the mask goes to xmm0 whatever the operands are; the VEX form clears the rest of ymm0
+            body.append(f'{self.xn(0)} = s42_mask(r_, {imm});')
+            if opcode_byte(i) in (0xc4, 0xc5): body.append('c->yh[0] = (xmm_t){0};')
+        return ['{'] + pre + body + [self.raw('f_'), '}']
+    def i_pcmpistri(self, i, o): return self.pcmpstr(i, o, False, True)
+    def i_pcmpistrm(self, i, o): return self.pcmpstr(i, o, False, False)
+    def i_pcmpestri(self, i, o): return self.pcmpstr(i, o, True, True)
+    def i_pcmpestrm(self, i, o): return self.pcmpstr(i, o, True, False)
+    # some disassemblers spell the REX.W forms with a q
+    i_pcmpestriq, i_pcmpestrmq = i_pcmpestri, i_pcmpestrm
 
     # ---------- emission ----------
 
@@ -1447,10 +1474,108 @@ class Lifter:
                 f.write(gen + f'#include "{prefix}.h"\n' + decls(self.B(r) for r in order) + 'static const a64_entry64 map[] = {\n')
                 for r in order:
                     f.write(f'    {{{r + pe.base:#x}ull, {self.B(r)}}},\n')
-                f.write(f'}};\nconst a64_mod64 {prefix}_mod = {{{pe.base:#x}ull, {len(order)}u, {int(self.vexmiss > 0)}u, map}};\n')
+                # the argument kinds of each function that takes floating point arguments (arg_kinds): a native caller
+                # puts those in d registers, and an entry from native code (w64/a64entry.h) needs their positions
+                sigs = self.callback_sigs()
+                f.write('};\nstatic const a64_sig64 sig[] = {\n' + ''.join(f'    {{{r + pe.base:#x}ull, {k:#x}u}},\n' for r, k in sigs) +
+                        '    {0, 0}\n')
+                f.write(f'}};\nconst a64_mod64 {prefix}_mod = {{{pe.base:#x}ull, {len(order)}u, {int(self.vexmiss > 0)}u, map, {len(sigs)}u, sig}};\n')
         files.append(os.path.join(outdir, f'{prefix}_map.c'))
         self.stats = dict(blocks=len(order), instructions=len(ins), shards=len(files) - 1)
         return files
+
+    # ---------- argument kinds (64-bit): what a native caller of a program function needs to know
+    def callback_sigs(self):
+        """[(rva, kinds)] for every entry that reads a floating point argument, sorted. DAISY_A64_SIGS=0 leaves the
+        table empty (every entry from native code then takes integers, as before)"""
+        if os.environ.get('DAISY_A64_SIGS', '1') == '0':
+            return []
+        out = []
+        for r in sorted(self.rw.entries):
+            if r in self.rw.insns:
+                fp, seen = self.arg_kinds(r)
+                if fp:
+                    out.append((r, fp | seen << 8))
+        return out
+
+    def arg_kinds(self, start, limit=24):
+        """(fp, seen): bit masks over the Windows argument positions 0-7 of the function at start, read from its first
+        instructions (straight-line code, through direct jmps such as an incremental-link thunk, up to the first other
+        branch). Position k < 4 is floating point when xmm<k> is read before it is written and its integer twin
+        (rcx, rdx, r8, r9) is not; seen when either is read. Positions 4-7 by the first access to their stack slot
+        ([rsp + 40 + 8 (k - 4)] at entry, followed through push and sub/add rsp): a load into an xmm register is
+        floating point, a load into a general register (or cvtsi2sd's integer source) is an integer. An argument the
+        start never reads is not seen and counts as an integer.
+        A guess from the callee's side, used only where the caller's type is not known: the fault path and
+        a64_cbm(p, A64_CB_SIG). The cases that fool it: a floating point argument the function never reads (the
+        following ones then shift), or an integer argument's xmm twin read for another reason; zero idioms and the
+        merging scalar writes (cvtsi2sd xmm1, eax keeps xmm1's upper half, which is not a use) are not counted."""
+        ins, base = self.rw.insns, self.pe.base
+        gst, xst = [0] * 4, [0] * 4          # 0 undecided, 1 read first, 2 written first
+        sst = [0] * 4                         # stack positions 4-7: 0 undecided, 1 integer, 2 floating point, 3 written
+        delta, stack = 0, True                # rsp below its value at entry, and whether that is still known
+        r, n = start, 0
+        while n < limit and r in ins:
+            i = ins[r]; n += 1
+            m = flow_mn(i.mnemonic)
+            try:
+                rd, wr = i.regs_access(); ops = list(i.operands)
+            except Exception:   # capstone cannot say: stop here, with what is known
+                break
+            dst = ops[0] if ops else None
+            dreg = dst.reg if dst is not None and dst.type == X.X86_OP_REG else None
+            src2 = ops[1:3] if m.startswith('v') and len(ops) == 3 else ops[:2]   # the two inputs of a zero idiom
+            zero = (m in ZERO_IDIOM and len(src2) == 2 and all(o.type == X.X86_OP_REG for o in src2) and src2[0].reg == src2[1].reg)
+            merge = (m in XMERGE and dreg is not None and not any(o.type == X.X86_OP_REG and o.reg == dreg for o in ops[1:]))
+            reads = set() if zero else {self.reg(x) for x in rd if not (merge and x == dreg)}
+            writes = {self.reg(x) for x in wr}
+            for nm in reads:
+                k = self.argpos(nm)
+                if k is None: continue
+                st = xst if k[0] == 'x' else gst
+                if not st[k[1]]: st[k[1]] = 1
+            for nm in writes:
+                k = self.argpos(nm)
+                if k is None: continue
+                st = xst if k[0] == 'x' else gst
+                if not st[k[1]]: st[k[1]] = 2
+            if stack:
+                for j, o in enumerate(ops):
+                    if o.type != X.X86_OP_MEM or not o.mem.base or self.reg(o.mem.base) != 'rsp' or o.mem.index: continue
+                    off = o.mem.disp - delta
+                    if off < 40 or off >= 72 or off % 8: continue
+                    p = (off - 40) // 8
+                    if sst[p]: continue
+                    if j == 0 and len(ops) > 1: sst[p] = 3                      # stored to first: not an argument read
+                    elif dreg is not None and self.reg(dreg)[:3] in ('xmm', 'ymm') and not m.startswith(('cvtsi2', 'vcvtsi2')):
+                        sst[p] = 2
+                    else:
+                        sst[p] = 1
+                if m == 'push': delta += 8
+                elif m in ('sub', 'add') and dreg is not None and self.reg(dreg) == 'rsp' and ops[1].type == X.X86_OP_IMM:
+                    delta += ops[1].imm if m == 'sub' else -ops[1].imm
+                elif 'rsp' in writes and m not in ('call',): stack = False
+            if m == 'jmp' and ops and ops[0].type == X.X86_OP_IMM and ops[0].imm - base in ins:
+                r = ops[0].imm - base; continue
+            if self.flow(i):
+                break
+            r += i.size
+        fp = seen = 0
+        for k in range(4):
+            if xst[k] == 1 and gst[k] != 1: fp |= 1 << k
+            if xst[k] == 1 or gst[k] == 1: seen |= 1 << k
+        for p in range(4):
+            if sst[p] == 2: fp |= 1 << (4 + p)
+            if sst[p] in (1, 2): seen |= 1 << (4 + p)
+        return fp, seen
+
+    def argpos(self, nm):
+        """('g', k) for the integer register of argument k (any width), ('x', k) for xmm<k>/ymm<k>, k < 4; else None"""
+        if nm in self.names and self.names[nm][0] in ('rcx', 'rdx', 'r8', 'r9'):
+            return ('g', ('rcx', 'rdx', 'r8', 'r9').index(self.names[nm][0]))
+        if nm[:3] in ('xmm', 'ymm') and nm[3:].isdigit() and int(nm[3:]) < 4:
+            return ('x', int(nm[3:]))
+        return None
 
     NO_ACCESS = ('lea', 'nop', 'prefetch', 'prefetchw', 'prefetcht0', 'prefetcht1', 'prefetcht2', 'prefetchnta')
 
@@ -1478,6 +1603,8 @@ class Lifter:
                 out.add(self.names[n][0])
             elif n[:3] in ('xmm', 'ymm'):
                 out.add('xmm' + n[3:])
+        if i.mnemonic in PCMPSTR:
+            out |= {'flags', self.CX} if 'stri' in i.mnemonic else {'flags', 'xmm0'}
         return out
 
     def xmm_regs(self, start):
@@ -1492,6 +1619,7 @@ class Lifter:
                 return None
             for x in rd: n = self.reg(x); used |= {'xmm' + n[3:]} if n[:3] in ('xmm', 'ymm') else set()
             for x in wr: n = self.reg(x); wrote |= {'xmm' + n[3:]} if n[:3] in ('xmm', 'ymm') else set()
+            if i.mnemonic in PCMPSTR and 'strm' in i.mnemonic: wrote.add('xmm0')
             if self.flow(i) or nxt in self.blocks or nxt not in ins: break
             r = nxt
         return used | wrote, wrote
@@ -1558,11 +1686,11 @@ class Lifter:
                 lines, ends = self.insn(rva, i)
             except Unlifted as e:
                 self.unimpl[str(e)].append(i.address)
-                self.vexmiss += (opcode_byte(i) in (0xc4, 0xc5) and i.mnemonic not in VEX_UNOFFERED) or i.mnemonic in SSE42_STR
+                self.vexmiss += opcode_byte(i) in (0xc4, 0xc5) and i.mnemonic not in VEX_UNOFFERED
                 lines, ends = stop, True
             except (KeyError, IndexError, AttributeError, ValueError, TypeError) as e:
                 self.unimpl[f'{i.mnemonic}:{type(e).__name__}'].append(i.address)
-                self.vexmiss += (opcode_byte(i) in (0xc4, 0xc5) and i.mnemonic not in VEX_UNOFFERED) or i.mnemonic in SSE42_STR
+                self.vexmiss += opcode_byte(i) in (0xc4, 0xc5) and i.mnemonic not in VEX_UNOFFERED
                 lines, ends = stop, True
             out += ['    ' + ln for ln in lines]
             if ends:
@@ -2289,14 +2417,20 @@ NOT_NDS = {'pshufd', 'pshuflw', 'pshufhw', 'roundps', 'roundpd', 'pextrb', 'pext
 # immediates whose upper-half bits sit higher at 256 bits (one bit per element, or a second 3-bit field)
 IMM_HI = {'blendps': 4, 'blendpd': 2, 'shufpd': 2, 'mpsadbw': 3, 'pblendd': 4, 'permilpdi': 2}
 # VEX instructions of features a64_cpuid does not offer: a program never runs them, so leaving them unlifted does not
-# turn AVX off (AES, PCLMUL, F16C, GFNI, AVX-VNNI, AVX-IFMA, SSE4.2 strings)
+# turn AVX off (AES, PCLMUL, F16C, GFNI, AVX-VNNI, AVX-IFMA). The SSE4.2 string compares are lifted (pcmpstr), VEX
+# forms included, so they no longer turn AVX off: the Microsoft C runtime takes AVX to mean SSE4.2 as well.
 VEX_UNOFFERED = {'vaesenc', 'vaesenclast', 'vaesdec', 'vaesdeclast', 'vaesimc', 'vaeskeygenassist', 'vpclmulqdq', 'vcvtph2ps',
                  'vcvtps2ph', 'vgf2p8affineqb', 'vgf2p8affineinvqb', 'vgf2p8mulb', 'vpdpbusd', 'vpdpbusds', 'vpdpwssd', 'vpdpwssds',
-                 'vpmadd52luq', 'vpmadd52huq', 'vpcmpestri', 'vpcmpestrm', 'vpcmpistri', 'vpcmpistrm'}
-# SSE4.2 string compares are not lifted and cpuid leaves sse4.2 off, but a program's runtime takes AVX to mean sse4.2
-# too (the Microsoft C runtime's strrchr runs pcmpistri once AVX is offered: sqlite3 hung there), so one of these
-# left unlifted turns AVX off for the image like an unlifted VEX instruction
-SSE42_STR = {'pcmpestri', 'pcmpestrm', 'pcmpistri', 'pcmpistrm'}
+                 'vpmadd52luq', 'vpmadd52huq'}
+# same-register forms whose result does not depend on the register (arg_kinds: not a read of an argument)
+ZERO_IDIOM = {'xor', 'sub', 'sbb', 'pxor', 'xorps', 'xorpd', 'psubb', 'psubw', 'psubd', 'psubq', 'vpxor', 'vxorps', 'vxorpd',
+              'pcmpeqb', 'pcmpeqw', 'pcmpeqd', 'vpcmpeqb', 'vpcmpeqw', 'vpcmpeqd'}
+# scalar writes that keep the rest of their destination register: the old value is not a use of the argument there
+XMERGE = {'cvtsi2sd', 'cvtsi2ss', 'cvtss2sd', 'cvtsd2ss', 'sqrtss', 'sqrtsd', 'rcpss', 'rsqrtss', 'roundss', 'roundsd',
+          'movss', 'movsd', 'movlps', 'movhps', 'movlpd', 'movhpd', 'pinsrb', 'pinsrw', 'pinsrd', 'pinsrq', 'insertps'}
+# what the string compares write besides their operands: capstone may not list these, and the block's register
+# locals and precise fault state must count them as written
+PCMPSTR = {f'{v}pcmp{e}str{k}{q}' for v in ('', 'v') for e in 'ei' for k in 'im' for q in ('', 'q')}
 LEGACY_PREFIX = {0x66, 0x67, 0xf2, 0xf3, 0x2e, 0x36, 0x3e, 0x26, 0x64, 0x65, 0xf0}
 
 
@@ -2306,6 +2440,16 @@ def opcode_byte(i):
     while k < len(b) - 1 and b[k] in LEGACY_PREFIX:
         k += 1
     return b[k]
+
+
+def rex_w(i):
+    """REX.W or VEX.W of a 64-bit mode instruction (pcmpestri/pcmpestrm then read their lengths from rax and rdx)"""
+    b = bytes(i.bytes); k = 0
+    while k < len(b) - 1 and b[k] in LEGACY_PREFIX:
+        k += 1
+    if b[k] == 0xc4: return k + 2 < len(b) and bool(b[k + 2] & 0x80)
+    if b[k] == 0xc5: return False
+    return 0x40 <= b[k] <= 0x4f and bool(b[k] & 8)
 
 
 for _op, _f in (('vbroadcastss', 'd'), ('vbroadcastsd', 'q'), ('vpbroadcastb', 'b'), ('vpbroadcastw', 'w'), ('vpbroadcastd', 'd'), ('vpbroadcastq', 'q')):

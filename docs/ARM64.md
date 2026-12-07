@@ -130,7 +130,7 @@ answer, and a deliberately changed line must be caught. Programs named `win*` op
 compares what was built, on a Mac with a display. `wingui32` is `win32.exe` built with the full 32-bit window layer.
 
 `tests/arm64/certify.py <work>` is the instruction certifier: 2,063 instruction forms (every width and operand kind
-the lifter handles: integer, flags, string, stack, SSE/SSE2, x87, and every branch: jcc, jmp, loop, jecxz/jrcxz, call,
+the lifter handles: integer, flags, string, stack, SSE/SSE2 to SSE4.2, AVX/AVX2/FMA/BMI, x87, and every branch: jcc, jmp, loop, jecxz/jrcxz, call,
 indirect jumps and calls, ret), 16 register, flag, xmm, x87 and memory states each, run as x86 code (Rosetta) and as
 lifted arm64 code. Every general register, the defined flags, DF, every xmm register, MXCSR's control bits, 512 bytes
 of memory, the x87 stack (top, tags, values, the control word, C0-C3 where the manual defines them) and, for a branch,
@@ -140,15 +140,35 @@ x87 register must each be caught. Not covered: cpuid/rdtsc and MXCSR exception f
 Intel manual (cmpxchg's CF/PF/AF/SF/OF) the certifier says it did not compare them. An Intel Mac would be the better
 truth.
 
+The SSE4.2 string compares (`pcmpestri`, `pcmpestrm`, `pcmpistri`, `pcmpistrm`, legacy and VEX, and the REX.W forms
+that read their lengths from rax/rdx) are certified at every imm8 element format x aggregation x polarity, with bit 6
+both ways, against states built to match (a small alphabet, terminators at chosen elements, a needle copied into the
+haystack, explicit lengths around 0, 8 and 16 of both signs). They are lifted through `s42_*` in
+`runtime/arm64/x86cpu.h`, written from the manual's definition, so `a64_cpuid` offers SSE4.2 and an image that uses
+them keeps AVX.
+
+`tests/arm64/cbcall.py <work>` checks entries into the program from native code: three Windows x64 callbacks (int
+and double arguments, two of them on the stack, an integer and a double result) are lifted and called by native arm64
+functions through a typed entry, an entry made from the lifter's reading of the function, and the fault fallback.
+Each must give the right value, the direct entries must take no fault, and the integer-only entry (the old behaviour)
+must come out wrong.
+
 `tests/arm64/speed.py <work> <bench dir>` times `con32`/`con64` and `con32.c` built with `-DBENCH` (its kernels in a
 loop) natively for arm64, natively for x86-64 under Rosetta, through the DAISY x86-64 path and through the arm64 path:
 medians of 5 runs, every variant must print the same.
 
 ## 6. Next
 
-1. **Callbacks the runtime stores** (a window class's procedure, a pointer in a structure) still reach the program
-   through the fault path, which costs a signal per call; typed callback parameters no longer do. Floating point
-   arguments to a callback are not passed on either path.
+1. **Entries from native code** (`w64/a64entry.h`): a program function our code calls is swapped first for a
+   native entry slot (`a64_cbm`), which saves x0-x7 and d0-d7, puts each in its Windows position, runs the lifted
+   function and returns rax in x0 and xmm0 in d0. Which positions are floating point comes from the callback's C type
+   (typed parameters, `A64_FN`) or, where the runtime does not know the type, from the lifter
+   (`lift_a64.py arg_kinds`: an xmm argument register read before it is written while its integer twin is not, or a
+   stack argument loaded into an xmm register; a table per module, `a64_mod64.sig`). A pointer called without
+   conversion still faults; the fallback now passes floating point arguments by the lifter's table. Left: that table
+   is a guess from the callee's side (a floating point argument the function never reads shifts the ones after it),
+   and a native call with more than eight integer or eight floating point arguments loses the ones on the arm64
+   stack.
 2. **Speed**: a native-to-program callback costs about 190 ns (bench64 1.96 s against 0.46 s without callbacks).
    Registers across blocks go through `cpu_t`; passing them as arguments with `preserve_none` would keep them in arm64
    registers across tail calls, and block merging would remove most dispatches.
