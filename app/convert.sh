@@ -315,6 +315,7 @@ if [ -n "$managed" ]; then
     NK="${DAISY_NETKIT:-$K/net}"; M="$B/$n.app/Contents/MacOS"; mkdir -p "$M" "$B/$n.app/Contents/Resources" "$B/data"
     echo "STAGE Copying program files"; rsync -a "${f%/}/" "$B/data/" || { echo "FAILED: could not copy the program files"; exit 1; }
     echo "PROGRESS 20"; echo "STAGE Compiling $asm for the Mac"
+    ulimit -n 4096 2>/dev/null   # the compiler reads every assembly of the program and of the framework
     # IL has no processor of its own: the app is built for both (Intel and Apple silicon) unless DAISY_ARCH says one
     "$PY" -I -B "$K/kit/tools/daisynet.py" --fetch --kit "$NK" --exe "$B/data/$asm" --out "$M/$n" --arch "${DAISY_ARCH:-universal}" --work "$B/net" > "$B/build.log" 2>&1
     rc=$?; [ "$rc" -gt 128 ] && echo "the compiler was stopped by signal $((rc - 128)) (out of memory, or a crash)" >> "$B/build.log"

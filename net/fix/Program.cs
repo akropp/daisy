@@ -12,6 +12,7 @@ using System.IO;
 using System.Linq;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
+using Mono.Cecil.Rocks;
 
 sealed class Resolver : IAssemblyResolver
 {
@@ -23,10 +24,12 @@ sealed class Resolver : IAssemblyResolver
         if (_loaded.TryGetValue(name, out var a)) return a;
         a = null;
         if (_paths.TryGetValue(name, out var p))
-            try { a = AssemblyDefinition.ReadAssembly(p, new ReaderParameters { AssemblyResolver = this, ReadingMode = ReadingMode.Deferred }); }
+            // read from memory: a program with many assemblies (Greenshot's plug-ins) ran out of open files
+            try { a = AssemblyDefinition.ReadAssembly(new MemoryStream(File.ReadAllBytes(p)), new ReaderParameters { AssemblyResolver = this, ReadingMode = ReadingMode.Deferred }); }
             catch (BadImageFormatException) { }
         return _loaded[name] = a;
     }
+    public void Add(string name, string path) { _paths[name] = path; _loaded.Remove(name); }
     public AssemblyDefinition Resolve(AssemblyNameReference n) => Load(n.Name);
     public AssemblyDefinition Resolve(AssemblyNameReference n, ReaderParameters p) => Load(n.Name);
     public void Dispose() { foreach (var a in _loaded.Values) a?.Dispose(); }
@@ -34,6 +37,51 @@ sealed class Resolver : IAssemblyResolver
 
 static class Program
 {
+    static readonly List<string> attrDropped = new();
+    static readonly List<string> attrKept = new();
+    static readonly List<string> attrQualified = new();
+    static bool HasAssembly(string tn)
+    {
+        int depth = 0;
+        foreach (var ch in tn) { if (ch == '[') depth++; else if (ch == ']') depth--; else if (ch == ',' && depth == 0) return true; }
+        return false;
+    }
+    // whether an assembly-qualified type name points into an assembly the build has (no assembly = this one or the core)
+    static bool TypeNameBuilds(string tn, Resolver res)
+    {
+        int depth = 0, cut = -1;
+        for (int i = 0; i < tn.Length && cut < 0; i++)
+        {
+            if (tn[i] == '[') depth++; else if (tn[i] == ']') depth--;
+            else if (tn[i] == ',' && depth == 0) cut = i;
+        }
+        if (cut < 0) return true;
+        var an = tn.Substring(cut + 1).Split(',')[0].Trim();
+        return an.Length == 0 || res.Load(an) != null;
+    }
+    static readonly Dictionary<string, TypeDefinition> attrCache = new();
+    static TypeDefinition AttrRes(TypeReference t)
+    {
+        if (t == null) return null;
+        var key = t.FullName + "|" + t.Scope?.Name;
+        if (!attrCache.TryGetValue(key, out var d)) attrCache[key] = d = Safe(() => t.Resolve());
+        return d;
+    }
+    // any DynamicallyAccessedMembers annotation on the attribute's members: what makes the compiler run its dataflow
+    static bool Annotated(TypeDefinition t)
+    {
+        static bool Dam(ICustomAttributeProvider p) => p.HasCustomAttributes && p.CustomAttributes.Any(c => c.AttributeType.Name == "DynamicallyAccessedMembersAttribute");
+        for (var x = t; x != null; x = AttrRes(x.BaseType))
+            if (x.Properties.Any(Dam) || x.Fields.Any(Dam) || x.Methods.Any(m => m.Parameters.Any(Dam))) return true;
+        return false;
+    }
+    static readonly Dictionary<string, TypeDefinition> dumpCache = new();
+    static TypeDefinition DumpRes(TypeReference t)
+    {
+        var key = t.FullName + "|" + t.Scope?.Name;
+        if (!dumpCache.TryGetValue(key, out var d)) dumpCache[key] = d = Safe(() => t.Resolve());
+        return d;
+    }
     static int Main(string[] a)
     {
         if (a.Length < 3) { Console.Error.WriteLine("usage: netfix <refs.txt> <out dir> <assembly>..."); return 2; }
@@ -66,19 +114,168 @@ static class Program
 
         bool broken = false; int types = 0, calls = 0, auto = 0; var left = new SortedSet<string>(); var comWhy = new SortedSet<string>();
         Directory.CreateDirectory(outd);
+        // a Framework type with no home in .NET 8 (System.Web.HttpContext, which log4net's ASP.NET parts derive from) or
+        // in an assembly the program does not ship (Office's, for a plug-in): an empty placeholder in DAISY.Missing, so the
+        // program compiles; its members are missing, and a use of them fails by name at run time
+        var missing = new SortedDictionary<string, bool>();   // full name -> value type (an enum)
+        var later = new List<(AssemblyDefinition ad, string path, bool init, string why)>();
+        var missIface = new HashSet<string>(); var missMembers = new List<MethodReference>();
+        var missFields = new Dictionary<string, (FieldReference f, bool stat)>();   // fields of placeholders, static by the opcode that reads them
         foreach (var path in mine)
         {
             var ad = res.Load(Path.GetFileNameWithoutExtension(path));
             if (ad == null) continue;
             var mod = ad.MainModule; bool changed = false;
+            // A C++/CLI assembly's module initializer starts the Windows C runtime (LanguageSupport.Initialize loads
+            // api-ms-win-crt-*). NativeAOT runs every module initializer at start, so WPF's DirectWriteForwarder
+            // aborted Greenshot before its first window. The native half it would start is not in the program: the
+            // initializer keeps only what DAISY added to it (COM wrapper registration).
+            var crt = mod.Types.FirstOrDefault(t => t.FullName == "<CrtImplementationDetails>.LanguageSupport") ?? mod.GetType("<CrtImplementationDetails>.LanguageSupport");
+            var modcc = mod.GetType("<Module>")?.Methods.FirstOrDefault(x => x.IsConstructor && x.IsStatic && x.HasBody);
+            if (crt != null && modcc != null)
+            {
+                modcc.Body.Instructions.Clear(); modcc.Body.ExceptionHandlers.Clear(); modcc.Body.Variables.Clear();
+                modcc.Body.GetILProcessor().Emit(OpCodes.Ret); changed = true;
+                Console.WriteLine($"netfix: {ad.Name.Name}: C++/CLI runtime start-up removed");
+            }
             foreach (var tr in mod.GetTypeReferences().ToList())
             {
                 if (tr.DeclaringType != null || Safe(() => tr.Resolve()) != null) continue;
-                if (!where.TryGetValue(tr.FullName, out var home)) { left.Add($"{tr.Scope.Name}: {tr.FullName}"); continue; }
+                if (!where.TryGetValue(tr.FullName, out var home))
+                {
+                    left.Add($"{tr.Scope.Name}: {tr.FullName}");
+                    if (tr.Scope is AssemblyNameReference && !string.IsNullOrEmpty(tr.Name))
+                    {
+                        var ph = mod.AssemblyReferences.FirstOrDefault(x => x.Name == "DAISY.Missing");
+                        if (ph == null) { ph = new AssemblyNameReference("DAISY.Missing", new Version(1, 0, 0, 0)); mod.AssemblyReferences.Add(ph); }
+                        missing[tr.FullName] = (missing.TryGetValue(tr.FullName, out var v) && v) || tr.IsValueType; tr.Scope = ph; changed = true;
+                    }
+                    continue;
+                }
                 var an = mod.AssemblyReferences.FirstOrDefault(x => x.Name == home.Name.Name);
                 if (an == null) { an = new AssemblyNameReference(home.Name.Name, home.Name.Version) { PublicKeyToken = home.Name.PublicKeyToken }; mod.AssemblyReferences.Add(an); }
                 tr.Scope = an; types++; changed = true;
             }
+            // typeof(...) inside attributes ([Editor(typeof(...))], [TypeConverter(typeof(...))]) is a type name of its own:
+            // moved or given a placeholder the same way (ilc's attribute dataflow stopped on one it could not load)
+            TypeReference FixTypeArg(TypeReference t)
+            {
+                if (t == null || t is TypeSpecification || t.DeclaringType != null || Safe(() => t.Resolve()) != null) return t;
+                if (where.TryGetValue(t.FullName, out var h))
+                {
+                    var an = mod.AssemblyReferences.FirstOrDefault(x => x.Name == h.Name.Name);
+                    if (an == null) { an = new AssemblyNameReference(h.Name.Name, h.Name.Version) { PublicKeyToken = h.Name.PublicKeyToken }; mod.AssemblyReferences.Add(an); }
+                    return new TypeReference(t.Namespace, t.Name, mod, an, t.IsValueType);
+                }
+                var ph = mod.AssemblyReferences.FirstOrDefault(x => x.Name == "DAISY.Missing");
+                if (ph == null) { ph = new AssemblyNameReference("DAISY.Missing", new Version(1, 0, 0, 0)); mod.AssemblyReferences.Add(ph); }
+                if (!missing.ContainsKey(t.FullName)) missing[t.FullName] = false;
+                return new TypeReference(t.Namespace, t.Name, mod, ph, false);
+            }
+            CustomAttributeArgument FixArg(CustomAttributeArgument x)
+            {
+                if (x.Value is TypeReference tv) { var n = FixTypeArg(tv); if (n != tv) { changed = true; return new CustomAttributeArgument(x.Type, n); } }
+                if (x.Value is CustomAttributeArgument[] arr) { var na = arr.Select(FixArg).ToArray(); return new CustomAttributeArgument(x.Type, na); }
+                if (x.Value is CustomAttributeArgument inner) return new CustomAttributeArgument(x.Type, FixArg(inner));
+                return x;
+            }
+            IEnumerable<ICustomAttributeProvider> Providers()
+            {
+                yield return ad; yield return mod;
+                foreach (var t in AllTypes(mod.Types))
+                {
+                    yield return t;
+                    foreach (var m in t.Methods) { yield return m; foreach (var pr in m.Parameters) yield return pr; yield return m.MethodReturnType; }
+                    foreach (var f in t.Fields) yield return f; foreach (var pp in t.Properties) yield return pp; foreach (var e in t.Events) yield return e;
+                }
+            }
+            bool dump = Environment.GetEnvironmentVariable("NETFIX_ATTRDUMP") != null;   // a test run: attributes this cannot resolve
+            foreach (var pv in Providers())
+                if (pv.HasCustomAttributes)
+                    foreach (var ca in pv.CustomAttributes)
+                    {
+                        try
+                        {
+                            if (dump)
+                            {
+                                // the compiler's attribute dataflow looks a named property up on the attribute type itself
+                                var at = DumpRes(ca.AttributeType);
+                                if (at == null) Console.WriteLine($"netfix: attr type unresolved {ca.AttributeType.FullName}");
+                                else foreach (var np in ca.Properties)
+                                    if (!at.Properties.Any(q => q.Name == np.Name)) Console.WriteLine($"netfix: attr prop on base {ca.AttributeType.FullName}.{np.Name}");
+                                foreach (var x in ca.ConstructorArguments.Concat(ca.Properties.Select(q => q.Argument)).Concat(ca.Fields.Select(q => q.Argument)))
+                                    if (x.Value is TypeReference tv && DumpRes(tv) == null) Console.WriteLine($"netfix: attr typeof unresolved {tv.FullName} in {ca.AttributeType.Name}");
+                            }
+                            // The compiler's attribute dataflow looks a named property up on the attribute type itself and
+                            // dereferences it, so a property the type does not declare (one .NET 8 dropped, or one declared
+                            // on a base class) stops the whole build with a null reference. A property missing from the
+                            // whole hierarchy would fail at run time anyway; one on a base is kept unless the attribute
+                            // carries dataflow annotations, the only case the compiler walks.
+                            // A type named by string ("Type, Assembly") in a parameter the compiler's dataflow follows
+                            // (Editor, Designer, TypeConverter, ...) is looked up at compile time; one in an assembly that is
+                            // not in the build (System.Design, the WinForms designers) stopped the build with a null
+                            // reference. Those name design-time types a running program never loads: the name goes.
+                            var cdef = Safe(() => ca.Constructor.Resolve());
+                            if (cdef != null)
+                                for (int i = 0; i < ca.ConstructorArguments.Count && i < cdef.Parameters.Count; i++)
+                                    if (ca.ConstructorArguments[i].Value is string tn && cdef.Parameters[i].HasCustomAttributes
+                                        && cdef.Parameters[i].CustomAttributes.Any(c => c.AttributeType.Name == "DynamicallyAccessedMembersAttribute"))
+                                    {
+                                        // A name with no assembly is looked up from the calling module, and on a type's
+                                        // attribute there is none: the compiler dereferences null. The name gets the
+                                        // assembly that defines it (this one, as the runtime would look first), or goes.
+                                        string nn = tn;
+                                        if (!TypeNameBuilds(tn, res)) nn = null;
+                                        else if (!HasAssembly(tn)) nn = mod.GetType(tn.Replace('+', '/')) != null ? $"{tn}, {ad.Name.Name}" : null;
+                                        if (nn == tn) continue;
+                                        if (nn == null) attrDropped.Add($"{ca.AttributeType.Name}(\"{tn.Split(',')[0]}\")"); else attrQualified.Add(tn);
+                                        ca.ConstructorArguments[i] = new CustomAttributeArgument(ca.ConstructorArguments[i].Type, nn); changed = true;
+                                    }
+                            var atd = AttrRes(ca.AttributeType);
+                            // an attribute from an assembly that is gone becomes a DAISY.Missing placeholder, which has no
+                            // properties: a named property on it is the same missing-property failure
+                            if (atd == null && ca.HasProperties)
+                            {
+                                foreach (var np in ca.Properties) attrDropped.Add($"{ca.AttributeType.Name}.{np.Name}");
+                                ca.Properties.Clear(); changed = true;
+                            }
+                            if (atd != null && ca.HasProperties)
+                                for (int i = ca.Properties.Count - 1; i >= 0; i--)
+                                {
+                                    var pn = ca.Properties[i].Name;
+                                    // a getter-only property here (one re-declared over a base setter) is the same failure: no setter to follow
+                                    if (atd.Properties.Any(q => q.Name == pn && q.SetMethod != null)) continue;
+                                    bool onBase = false;
+                                    for (var bt = AttrRes(atd.BaseType); bt != null && !onBase; bt = AttrRes(bt.BaseType)) onBase = bt.Properties.Any(q => q.Name == pn);
+                                    if (onBase && !Annotated(atd)) { attrKept.Add($"{ca.AttributeType.Name}.{pn}"); continue; }
+                                    attrDropped.Add($"{ca.AttributeType.Name}.{pn}"); ca.Properties.RemoveAt(i); changed = true;
+                                }
+                            // a placeholder an attribute's constructor takes is an enum (the only other kind a blob can
+                            // hold): the compiler reads its value by the enum's underlying type, and a class there is
+                            // an invalid image
+                            foreach (var cp in ca.Constructor.Parameters)
+                            {
+                                var pt = cp.ParameterType is ArrayType arr ? arr.ElementType : cp.ParameterType;
+                                if (pt.Scope is AssemblyNameReference ps && ps.Name == "DAISY.Missing") missing[pt.FullName] = true;
+                            }
+                            for (int i = 0; i < ca.ConstructorArguments.Count; i++) ca.ConstructorArguments[i] = FixArg(ca.ConstructorArguments[i]);
+                            for (int i = 0; i < ca.Properties.Count; i++) ca.Properties[i] = new CustomAttributeNamedArgument(ca.Properties[i].Name, FixArg(ca.Properties[i].Argument));
+                            for (int i = 0; i < ca.Fields.Count; i++) ca.Fields[i] = new CustomAttributeNamedArgument(ca.Fields[i].Name, FixArg(ca.Fields[i].Argument));
+                        }
+                        catch (Exception e) when (e is ResolutionException || e is AssemblyResolutionException) { }   // a blob Cecil cannot read stays as it is
+                    }
+            foreach (var t in AllTypes(mod.Types))
+                foreach (var ii in t.Interfaces) if (ii.InterfaceType.Scope is AssemblyNameReference sn && sn.Name == "DAISY.Missing") missIface.Add(ii.InterfaceType.FullName);
+            foreach (var mr in mod.GetMemberReferences().OfType<MethodReference>())
+                if (mr.DeclaringType is TypeReference dt0 && (dt0 is GenericInstanceType gi ? gi.ElementType : dt0) is TypeReference dt && !(dt is TypeSpecification) && dt.Scope is AssemblyNameReference sn2 && sn2.Name == "DAISY.Missing") missMembers.Add(mr);   // a member of Foo`1<T> is declared on Foo`1
+            foreach (var t in AllTypes(mod.Types))
+                foreach (var m in t.Methods.Where(m => m.HasBody))
+                    foreach (var ins in m.Body.Instructions)
+                        if (ins.Operand is FieldReference fr && !(fr.DeclaringType is TypeSpecification) && fr.DeclaringType.Scope is AssemblyNameReference fs && fs.Name == "DAISY.Missing")
+                        {
+                            bool st = ins.OpCode.Code is Code.Ldsfld or Code.Stsfld or Code.Ldsflda;
+                            missFields[fr.DeclaringType.FullName + "::" + fr.Name] = (fr, st);
+                        }
             // CharSet.Auto means Unicode on Windows, where the program was written: its P/Invokes send W messages and
             // W structures. On a Mac target the compiler would marshal Auto strings as UTF-8, so a TVITEM's text
             // reached the W tree control as UTF-8 bytes read as UTF-16. Auto becomes Unicode, and LPTStr LPWStr.
@@ -119,6 +316,7 @@ static class Program
                         ins.OpCode = OpCodes.Call; ins.Operand = mod.ImportReference(to.m); calls++; changed = true;
                     }
             // COM: the wrappers .NET's runtime would make while running, written as IL (Com.cs)
+            bool hasInit = false;
             var comOnly = Environment.GetEnvironmentVariable("NETFIX_COM_ONLY");   // a test run: the COM pass on these assemblies only
             if (compat != null && (comOnly == null || comOnly.Split(',').Contains(ad.Name.Name)))
             {
@@ -127,7 +325,7 @@ static class Program
                 {
                     changed = true; comWhy.UnionWith(cp.Why);
                     Console.WriteLine($"netfix: com {ad.Name.Name}: {cp.Interfaces} interfaces, {cp.Classes} object creations, {cp.PInvokes} P/Invokes, {cp.Unsupported} methods unsupported");
-                    if (cp.HasInit) Console.WriteLine($"netfix: init {ad.Name.Name}");
+                    hasInit = cp.HasInit;
                 }
             }
             if (changed)
@@ -135,19 +333,119 @@ static class Program
                 // Microsoft's framework builds are ReadyToRun (precompiled code beside the IL): the copy is IL only,
                 // which is all ilc reads; the strong-name signature no longer matches and nothing checks it
                 mod.Attributes = (mod.Attributes | ModuleAttributes.ILOnly) & ~(ModuleAttributes.ILLibrary | ModuleAttributes.StrongNameSigned);
-                mod.Write(Path.Combine(outd, Path.GetFileName(path)));
+                // an assembly that cannot be written back (a default value typed by an enum of an assembly the program does
+                // not ship: Office's, for a plug-in that needs Office) is left as the program shipped it
+                // code inserted into a body (COM calls, redirects) can push a short branch past its one-byte reach, which
+                // Cecil writes wrapped (a jump to IL_ffffff8f in DirectoryServices): every branch is made long and then
+                // shortened again only where it fits
+                foreach (var t in AllTypes(mod.Types))
+                    foreach (var m in t.Methods.Where(m => m.HasBody)) { m.Body.SimplifyMacros(); m.Body.OptimizeMacros(); }
+                try { mod.Write(Path.Combine(outd, Path.GetFileName(path))); }
+                catch (Exception e) when (e is ResolutionException || e is AssemblyResolutionException)
+                {   // most often an enum that is now a placeholder: written again once DAISY.Missing exists to resolve it
+                    File.Delete(Path.Combine(outd, Path.GetFileName(path))); later.Add((ad, path, hasInit, e.Message)); continue;
+                }
                 if (Verify.Check(Path.Combine(outd, Path.GetFileName(path))) > 0) broken = true;
+                if (hasInit) Console.WriteLine($"netfix: init {ad.Name.Name}");   // after the write: a copy left as shipped has no initializer
             }
+        }
+        if (attrQualified.Count > 0) Console.WriteLine($"netfix: attribute type names given their assembly {attrQualified.Count}: {string.Join(", ", attrQualified.Distinct().Take(12))}");
+        if (attrKept.Count > 0) Console.WriteLine($"netfix: attribute properties on a base, kept {attrKept.Count}: {string.Join(", ", attrKept.Distinct().Take(30))}");
+        if (attrDropped.Count > 0) Console.WriteLine($"netfix: attribute properties the compiler cannot find, dropped {attrDropped.Count}: {string.Join(", ", attrDropped.Distinct().Take(30))}");
+        if (missing.Count > 0)
+        {
+            var ma = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("DAISY.Missing", new Version(1, 0, 0, 0)), "DAISY.Missing", new ModuleParameters { Kind = ModuleKind.Dll, AssemblyResolver = res });
+            var mm = ma.MainModule;
+            var vt = mm.ImportReference(new TypeReference("System", "Enum", mm, mm.TypeSystem.CoreLibrary));
+            var defs = new Dictionary<string, TypeDefinition>();
+            foreach (var (name, isVt) in missing)
+            {
+                int dot = name.LastIndexOf('.'); bool itf = missIface.Contains(name);
+                var td = itf ? new TypeDefinition(dot < 0 ? "" : name[..dot], dot < 0 ? name : name[(dot + 1)..], TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract)
+                             : new TypeDefinition(dot < 0 ? "" : name[..dot], dot < 0 ? name : name[(dot + 1)..], TypeAttributes.Public | (isVt ? TypeAttributes.Sealed : 0), isVt ? vt : mm.TypeSystem.Object);
+                // a generic type gone with its assembly (WinRT's IAsyncOperation`1) keeps its arity, so Foo`1<int> still names it
+                int tick = name.LastIndexOf('`');
+                if (tick > 0 && int.TryParse(name[(tick + 1)..], out var arity)) for (int g = 0; g < arity; g++) td.GenericParameters.Add(new GenericParameter("T" + g, td));
+                if (isVt && !itf) td.Fields.Add(new FieldDefinition("value__", FieldAttributes.Public | FieldAttributes.SpecialName | FieldAttributes.RTSpecialName, mm.TypeSystem.Int32));
+                mm.Types.Add(td); defs[name] = td;
+            }
+            // the members the program uses: an interface's are abstract (classes implementing it name them), a class's throw
+            TypeDefinition curTd = null; MethodDefinition curMd = null;   // the placeholder whose members are being written: its T0.. stand for !0..
+            TypeReference Map(TypeReference t) => t switch
+            {
+                ByReferenceType b => new ByReferenceType(Map(b.ElementType)),
+                ArrayType a => new ArrayType(Map(a.ElementType), a.Rank),
+                PointerType p => new PointerType(Map(p.ElementType)),
+                GenericParameter mp when mp.Type == GenericParameterType.Method && curMd != null && mp.Position < curMd.GenericParameters.Count => curMd.GenericParameters[mp.Position],
+                GenericParameter gp when gp.Type == GenericParameterType.Type && curTd != null && gp.Position < curTd.GenericParameters.Count => curTd.GenericParameters[gp.Position],
+                GenericInstanceType g => MapGeneric(g),
+                _ when t.Scope is AssemblyNameReference n && n.Name == "DAISY.Missing" && defs.TryGetValue(t.FullName, out var d) => d,
+                _ => mm.ImportReference(t)
+            };
+            TypeReference MapGeneric(GenericInstanceType g)
+            {
+                var n = new GenericInstanceType(Map(g.ElementType));
+                foreach (var x in g.GenericArguments) n.GenericArguments.Add(Map(x));
+                return n;
+            }
+            var mme = new MethodReference(".ctor", mm.TypeSystem.Void, new TypeReference("System", "MissingMethodException", mm, mm.TypeSystem.CoreLibrary)) { HasThis = true };
+            var seen = new HashSet<string>();
+            foreach (var mr in missMembers)
+            {
+                var dtn = mr.DeclaringType.GetElementType().FullName;
+                if (!defs.TryGetValue(dtn, out var td) || !seen.Add(dtn + "::" + mr.Name + "(" + string.Join(",", mr.Parameters.Select(x => x.ParameterType.FullName)) + ")" + mr.ReturnType.FullName)) continue;
+                try
+                {
+                    curTd = td;
+                    bool ctor = mr.Name == ".ctor"; if (td.IsInterface && (ctor || !mr.HasThis)) continue;
+                    var attrs = MethodAttributes.Public | MethodAttributes.HideBySig | (ctor ? MethodAttributes.SpecialName | MethodAttributes.RTSpecialName : 0) | (mr.HasThis ? 0 : MethodAttributes.Static)
+                              | (td.IsInterface ? MethodAttributes.Virtual | MethodAttributes.Abstract | MethodAttributes.NewSlot : 0);
+                    var md = new MethodDefinition(mr.Name, attrs, mm.TypeSystem.Void);
+                    // a generic method keeps its arity: its !!0.. are this definition's own parameters
+                    for (int g = 0; g < mr.GenericParameters.Count; g++) md.GenericParameters.Add(new GenericParameter("M" + g, md));
+                    curMd = md; md.ReturnType = Map(mr.ReturnType);
+                    foreach (var pr in mr.Parameters) md.Parameters.Add(new ParameterDefinition(Map(pr.ParameterType)));
+                    td.Methods.Add(md);
+                    if (!td.IsInterface) { var il = md.Body.GetILProcessor(); il.Emit(OpCodes.Ldstr, td.FullName + "::" + mr.Name + " (not in .NET 8)"); il.Emit(OpCodes.Newobj, new MethodReference(".ctor", mm.TypeSystem.Void, mme.DeclaringType) { HasThis = true, Parameters = { new ParameterDefinition(mm.TypeSystem.String) } }); il.Emit(OpCodes.Throw); }
+                }
+                catch (Exception e) when (e is ResolutionException || e is AssemblyResolutionException || e is InvalidOperationException) { }
+            }
+            foreach (var td in defs.Values.Where(d => !d.IsInterface && !d.IsValueType && !d.Methods.Any(m => m.IsConstructor && !m.IsStatic)))
+            {   // a default constructor, so a class deriving from the placeholder (log4net's AspNet appenders) compiles
+                var c = new MethodDefinition(".ctor", MethodAttributes.Family | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, mm.TypeSystem.Void);
+                var il = c.Body.GetILProcessor(); il.Emit(OpCodes.Ldarg_0); il.Emit(OpCodes.Call, new MethodReference(".ctor", mm.TypeSystem.Void, mm.TypeSystem.Object) { HasThis = true }); il.Emit(OpCodes.Ret); td.Methods.Add(c);
+            }
+            foreach (var (fr, st) in missFields.Values)
+                if (defs.TryGetValue(fr.DeclaringType.FullName, out var ftd) && !ftd.Fields.Any(x => x.Name == fr.Name))
+                {   // a field the program reads off a type that is gone holds its default: there is nothing to fill it from
+                    curTd = ftd;
+                    try { ftd.Fields.Add(new FieldDefinition(fr.Name, FieldAttributes.Public | (st ? FieldAttributes.Static : 0), Map(fr.FieldType))); }
+                    catch (Exception e) when (e is ResolutionException || e is AssemblyResolutionException || e is InvalidOperationException) { }
+                }
+            mm.Attributes |= ModuleAttributes.ILOnly;
+            ma.Write(Path.Combine(outd, "DAISY.Missing.dll"));
+            res.Add("DAISY.Missing", Path.Combine(outd, "DAISY.Missing.dll"));
+            Console.WriteLine($"netfix: placeholders {missing.Count} in DAISY.Missing");
+        }
+        foreach (var (lad, lpath, linit, why) in later)
+        {
+            var o = Path.Combine(outd, Path.GetFileName(lpath));
+            try { lad.MainModule.Write(o); }
+            catch (Exception e) when (e is ResolutionException || e is AssemblyResolutionException)
+            { File.Delete(o); Console.WriteLine($"netfix: {lad.Name.Name} left as shipped: {e.Message}"); continue; }
+            if (Verify.Check(o) > 0) broken = true;
+            if (linit) Console.WriteLine($"netfix: init {lad.Name.Name}");
         }
         Console.WriteLine($"netfix: {types} type references moved, {calls} calls redirected, {auto} CharSet.Auto made Unicode");
         foreach (var l in left) Console.WriteLine($"netfix: no home for {l}");
         foreach (var l in comWhy) Console.WriteLine($"netfix: com unsupported: {l}");
+        LinkCheck.Run(paths, outd, mine, outd.TrimEnd('/') + ".linkcheck.txt");
         return broken ? 3 : 0;
     }
 
     static readonly Dictionary<string, int> WinChar = new() { ["DirectorySeparatorChar"] = '\\', ["AltDirectorySeparatorChar"] = '/', ["VolumeSeparatorChar"] = ':', ["PathSeparator"] = ';' };
     public static IEnumerable<TypeDefinition> AllTypesOf(ModuleDefinition m) => AllTypes(m.Types);
-    static T Safe<T>(Func<T> f) where T : class { try { return f(); } catch (AssemblyResolutionException) { return null; } }
+    static T Safe<T>(Func<T> f) where T : class { try { return f(); } catch (Exception e) when (e is AssemblyResolutionException || e is ResolutionException) { return null; } }
     static IEnumerable<TypeDefinition> AllTypes(IEnumerable<TypeDefinition> ts)
     {
         foreach (var t in ts) { yield return t; foreach (var n in AllTypes(t.NestedTypes)) yield return n; }

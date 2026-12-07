@@ -26,7 +26,10 @@ sealed class ComPass
     readonly TypeDefinition rcw, ccw;
     readonly List<Action<ILProcessor>> init = new();
     public int Interfaces, Classes, PInvokes, Unsupported;
-    public bool HasInit => init.Count > 0;
+    // a module that already has an initializer is C++/CLI (its CRT start-up, which cannot run here): its wrappers register
+    // when that initializer runs, and the assembly is not listed to run at start
+    bool ownInit;
+    public bool HasInit => init.Count > 0 && !ownInit;
     public readonly SortedSet<string> Why = new();
 
     public ComPass(ModuleDefinition m, Func<string, TypeReference> fwType, AssemblyDefinition compat)
@@ -46,7 +49,7 @@ sealed class ComPass
     }
     public static bool IsComIface(TypeDefinition t) => t != null && t.IsInterface && t.IsImport && GuidOf(t) != null;
     public static bool IsComClass(TypeDefinition t) => t != null && t.IsClass && !t.IsInterface && t.IsImport && GuidOf(t) != null;
-    static TypeDefinition Res(TypeReference t) { try { return t.Resolve(); } catch (AssemblyResolutionException) { return null; } }
+    static TypeDefinition Res(TypeReference t) { try { return t.Resolve(); } catch (Exception e) when (e is AssemblyResolutionException || e is ResolutionException) { return null; } }
 
     // ---- what a parameter becomes on the native side
     P Classify(TypeReference type, MarshalInfo mi, bool isOut, bool com, bool unicode)
@@ -404,9 +407,13 @@ sealed class ComPass
         foreach (var t in all.Where(IsComIface).Concat(ext))
         {
             int kind = IfaceKind(t); int baseSlot = kind == 1 ? 3 : kind == 3 ? 6 : kind == 2 ? -1 : 7;
-            Rcw(t, baseSlot); Ccw(t, baseSlot); Interfaces++;
+            // an interface naming types of an assembly the program does not ship (Office's, for a plug-in that needs Office
+            // installed) gets no wrappers: its methods stay as the program wrote them and fail by name if called
+            try { Rcw(t, baseSlot); Ccw(t, baseSlot); Interfaces++; }
+            catch (Exception e) when (e is AssemblyResolutionException || e is ResolutionException) { Why.Add($"{t.FullName}: {e.Message}"); Unsupported++; }
         }
-        foreach (var t in all) foreach (var m in t.Methods.Where(m => m.HasPInvokeInfo).ToList()) PInvoke(m);
+        foreach (var t in all) foreach (var m in t.Methods.Where(m => m.HasPInvokeInfo).ToList())
+            try { PInvoke(m); } catch (Exception e) when (e is AssemblyResolutionException || e is ResolutionException) { Why.Add($"{m.FullName}: {e.Message}"); }
         // the program's code: new ComClass(), casts to a COM class
         var create = H(rcw, "Create"); var createId = H(rcw, "CreateClsid"); TypeReference cobj = null;
         foreach (var t in all)
@@ -441,6 +448,7 @@ sealed class ComPass
             var il = reg.Body.GetILProcessor();
             foreach (var a in init) a(il);
             il.Emit(OpCodes.Ret);
+            ownInit = cctor != null;
             if (cctor == null)
             {
                 cctor = new MethodDefinition(".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, mod.TypeSystem.Void);

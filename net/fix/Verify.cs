@@ -2,6 +2,8 @@
 // locals and the stand-alone signatures its calli instructions name. A broken method is named here instead of ilc's
 // "Read out of bounds" with no name.
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Collections.Immutable;
 using System.IO;
 using System.Reflection.Metadata;
@@ -85,16 +87,27 @@ static class Verify
                     if (!body.LocalSignature.IsNil) md.GetStandaloneSignature(body.LocalSignature).DecodeLocalSignature(np, null);
                     foreach (var er in body.ExceptionRegions) { if (er.TryOffset + er.TryLength > body.Size || er.HandlerOffset + er.HandlerLength > body.Size) throw new BadImageFormatException("exception region past the body"); }
                     var il = body.GetILReader();
+                    // every branch must land on an instruction: a jump into the middle of one (or past the end) is what a
+                    // rewrite that drops an instruction a branch still names leaves behind, and the compiler's feature
+                    // switch pass reads past its arrays on it
+                    var starts = new HashSet<int>(); var targets = new List<int>();
                     while (il.RemainingBytes > 0)
                     {
+                        starts.Add(il.Offset);
                         int op = il.ReadByte(); if (op == 0xFE) op = 0xFE00 | il.ReadByte();
                         switch (op)
                         {
                             case 0x29: { var h = MetadataTokens.EntityHandle(il.ReadInt32()); md.GetStandaloneSignature((StandaloneSignatureHandle)h).DecodeMethodSignature(np, null); break; }   // calli
-                            case 0x45: { int n = il.ReadInt32(); il.Offset += 4 * n; break; }   // switch
+                            case 0x45: { int n = il.ReadInt32(); int[] d = new int[n]; for (int k = 0; k < n; k++) d[k] = il.ReadInt32(); foreach (var x in d) targets.Add(il.Offset + x); break; }   // switch
+                            case >= 0x2B and <= 0x37: case 0xDE: { int d = il.ReadSByte(); targets.Add(il.Offset + d); break; }
+                            case >= 0x38 and <= 0x44: case 0xDD: { int d = il.ReadInt32(); targets.Add(il.Offset + d); break; }
                             default: il.Offset += OperandSize(op); break;
                         }
                     }
+                    foreach (var t in targets) if (!starts.Contains(t)) throw new BadImageFormatException($"branch to IL_{t:x4}, not an instruction");
+                    foreach (var er in body.ExceptionRegions)
+                        foreach (var o in new[] { er.TryOffset, er.TryOffset + er.TryLength, er.HandlerOffset, er.HandlerOffset + er.HandlerLength })
+                            if (o != body.Size && !starts.Contains(o)) Console.WriteLine($"netfix: note {Path.GetFileName(path)} {mn}: exception region edge IL_{o:x4} is not an instruction start (size {body.Size}, nearest {starts.Where(x => x < o).DefaultIfEmpty(0).Max():x4})");
                 }
                 catch (Exception e) when (e is BadImageFormatException || e is InvalidCastException || e is ArgumentException)
                 { if (bad++ < 20) Console.WriteLine($"netfix: BROKEN {Path.GetFileName(path)} {mn}: {e.Message}"); }

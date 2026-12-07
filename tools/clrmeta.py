@@ -13,7 +13,9 @@ import struct, sys
 # 2/4 = fixed bytes, 's' string, 'g' guid, 'b' blob, ('t', n) index into table n, ('c', tag bits, tables) coded index
 HDC = ('c', 2, (0x02, 0x01, 0x1b))                  # TypeDefOrRef
 HC = ('c', 2, (0x04, 0x08, 0x17))                    # HasConstant
-HCA = ('c', 5, tuple(range(22)))                     # HasCustomAttribute (22 kinds; only its width matters here)
+# HasCustomAttribute: the 22 tables ECMA-335 II.24.2.6 names (not table ids 0-21: that list held CustomAttribute
+# itself, so 2,048 attributes made the column 4 bytes wide and every table after it was misread)
+HCA = ('c', 5, (0x06, 0x04, 0x01, 0x02, 0x08, 0x09, 0x0a, 0x00, 0x0e, 0x17, 0x14, 0x11, 0x1a, 0x1b, 0x20, 0x23, 0x26, 0x27, 0x28, 0x2a, 0x2c, 0x2b))
 HFM = ('c', 1, (0x04, 0x08))                         # HasFieldMarshal
 HDS = ('c', 2, (0x02, 0x06, 0x20))                   # HasDeclSecurity
 MRP = ('c', 3, (0x02, 0x01, 0x1a, 0x06, 0x1b))       # MemberRefParent
@@ -62,6 +64,7 @@ class Meta:
         valid = struct.unpack_from('<Q', d, t + 8)[0]; p = t + 24; self.rows = {}
         for i in range(64):
             if valid >> i & 1: self.rows[i] = struct.unpack_from('<I', d, p)[0]; p += 4
+        if hs & 0x40: p += 4   # HeapSizes "extra data": four more bytes before the tables
         self.tab = {}
         for i in range(64):
             if i not in self.rows: continue

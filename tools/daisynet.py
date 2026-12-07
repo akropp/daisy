@@ -212,6 +212,7 @@ def ilonly(x):
 def cppcli(x):
     """C++/CLI: its module initializer starts Microsoft's C runtime (WPF's DirectWriteForwarder). Its header flags look
     like a ReadyToRun image's, so it is told by what it imports."""
+    if ilonly(x): return False   # a C++/CLI image is never IL-only (log4net P/Invokes libc for Mono and is plain IL)
     try: return any(CRT.match(modkey(m)) for m, _ in clrmeta.Meta(x).imports())
     except (ValueError, struct.error, IndexError, KeyError): return False
 
@@ -231,8 +232,11 @@ def gap(mine, refs):
     def find(asm, t, depth=0):   # (Meta, TypeDef row) defining t, through forwarders; None if nowhere
         m = meta(asm)
         if m is None or depth > 8: return None
-        if t in m.types(): return m, m.types()[t]
-        fw = m.forwards(); outer = t.split('/')[0]
+        try: types, fw = m.types(), m.forwards()
+        except (ValueError, struct.error, IndexError, KeyError) as e:   # an assembly this reader cannot read: named, then left out of the gap
+            print(f'daisynet: gap: cannot read {asm}: {e}'); metas[asm.lower()] = None; return None
+        if t in types: return m, types[t]
+        outer = t.split('/')[0]
         return find(fw.get(t) or fw.get(outer), t, depth + 1) if (fw.get(t) or fw.get(outer)) else None
     def has(asm, t, member):
         for _ in range(16):
@@ -279,7 +283,9 @@ def com_stubs(asms, work):
         bad = {}
         for t, nm, size, sig in m.callers(rows, names):
             # ilc stubs a body only when 0 is a value of its return type: void, a number, a bool, a pointer
-            if size <= 160 and sig and sig.split(' ', 1)[0] in STUBBABLE: bad.setdefault(t, set()).add(sig)
+            # a signature naming a nested type ("MS.Win32.UnsafeNativeMethods/IOleDropTarget") is looked up by ilc across
+            # assemblies and fails (WPF keeps a copy of that class in several): left to the COM pass instead
+            if size <= 160 and sig and sig.split(' ', 1)[0] in STUBBABLE and '/' not in sig: bad.setdefault(t, set()).add(sig)
             else: big.append(f'{t}.{nm} ({size} bytes{"" if sig else ", signature not written"})')
         if not bad: continue
         out.append(f'  <assembly fullname="{os.path.splitext(os.path.basename(x))[0]}">')
@@ -354,10 +360,18 @@ def build(a, arch, out):
     # framework assemblies: the compiler's own copies (System.Private.*) win over the runtime pack's
     refs = {}
     winfw = glob.glob(f'{kit}/{WINFW}/*/runtimes/win-x64/lib/net8.0')
+    winfw_files = set(glob.glob(winfw[0] + '/*.dll')) if winfw else set()
+    def ntypes(x):
+        try: return clrmeta.Meta(x).rows.get(0x02, 0)
+        except (ValueError, struct.error, IndexError, KeyError): return 0
     for d in winfw[:1] + [fw, tgt + '/framework', tgt + '/sdk']:
         for x in glob.glob(d + '/*.dll'):
             if d in winfw and clr(x) and (not ilonly(x) or cppcli(x)): continue   # C++/CLI: see cppcli
-            refs[os.path.basename(x).lower()] = x
+            k = os.path.basename(x).lower()
+            # the same name in two packs: the copy that defines the types wins (the compiler's WindowsBase.dll is a
+            # shell of forwarders; WPF's is WindowsBase itself)
+            if k in refs and refs[k] in winfw_files and ntypes(x) < ntypes(refs[k]): continue
+            refs[k] = x
     wb = f'{kit}/microsoft.netcore.app.runtime.win-x64/{VER}/runtimes/win-x64/lib/net8.0'
     for x in WINBUILD:
         if os.path.exists(f'{wb}/{x}.dll'): refs[x.lower() + '.dll'] = f'{wb}/{x}.dll'
@@ -398,14 +412,19 @@ def build(a, arch, out):
         open(f'{fwork}.refs', 'w').write('\n'.join(list(refs.values()) + [x for n, x in wnames.items() if n + '.dll' not in refs] + [f'{nb}/DAISY.Compat.dll']) + '\n')
         # the Windows framework parts the program reaches go through netfix too: WinForms itself passes "Auto" strings
         fwparts = [x for x in refs.values() if x.startswith(tuple(winfw[:1]) + (wb,))]
+        if os.path.exists(f'{fwork}/DAISY.Missing.dll'): os.remove(f'{fwork}/DAISY.Missing.dll')   # an earlier run's
         r = subprocess.run([f'{nb}/netfix', f'{fwork}.refs', fwork] + mine + fwparts, capture_output=True, text=True)
         print(r.stdout.rstrip())
         if r.returncode: sys.exit('daisynet: netfix failed: ' + r.stderr.strip()[-2000:])
+        # DAISY_CHECK_ONLY: stop after the rewrite and its link check (about a minute), before the compiler (several):
+        # the whole list of references that will not resolve, to fix in one batch
+        if os.environ.get('DAISY_CHECK_ONLY'): sys.exit(0)
         # assemblies whose module initializer registers COM wrappers (netfix Com.cs): run at start
         cominit = [l.split()[-1] for l in r.stdout.splitlines() if l.startswith('netfix: init ')]
         fixed = {os.path.basename(m): f'{fwork}/{os.path.basename(m)}' for m in mine if os.path.exists(f'{fwork}/{os.path.basename(m)}')}
         if os.path.basename(exe) in fixed: exe = fixed[os.path.basename(exe)]
         mine = [fixed.get(os.path.basename(m), m) for m in mine] + [f'{nb}/DAISY.Compat.dll']
+        if os.path.exists(f'{fwork}/DAISY.Missing.dll'): mine.append(f'{fwork}/DAISY.Missing.dll')   # netfix's placeholders
         for x in fwparts:
             fx = f'{fwork}/{os.path.basename(x)}'
             if os.path.exists(fx): refs[os.path.basename(x).lower()] = fx; fwfixed.add(fx)
@@ -470,6 +489,10 @@ def build(a, arch, out):
     rsp += [f'--root:{os.path.splitext(os.path.basename(refs[n + ".dll"]))[0]}' for n in sorted(named) if n + '.dll' in refs]
     open(f'{work}/{name}.{arch}.rsp', 'w').write('\n'.join(rsp) + '\n')
     r = subprocess.run([ilc, f'@{work}/{name}.{arch}.rsp'], capture_output=True, text=True)
+    if r.returncode and 'IL1013' in r.stdout + r.stderr and any('comstubs.xml' in x for x in rsp):
+        print('daisynet: ilc could not read the COM stub list; building without it')
+        rsp = [x for x in rsp if 'comstubs.xml' not in x]; open(f'{work}/{name}.{arch}.rsp', 'w').write('\n'.join(rsp) + '\n')
+        r = subprocess.run([ilc, f'@{work}/{name}.{arch}.rsp'], capture_output=True, text=True)
     errs = [l for l in (r.stdout + r.stderr).splitlines() if ' error ' in l or l.startswith('Error')]
     if r.returncode: sys.exit(f'daisynet: ilc failed ({r.returncode}) for {arch}:\n' + '\n'.join(errs[:20] or (r.stdout + r.stderr).splitlines()[-20:]))
     sdk, fwn = tgt + '/sdk', tgt + '/framework'
