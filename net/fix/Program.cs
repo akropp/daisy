@@ -138,6 +138,28 @@ static class Program
                 modcc.Body.GetILProcessor().Emit(OpCodes.Ret); changed = true;
                 Console.WriteLine($"netfix: {ad.Name.Name}: C++/CLI runtime start-up removed");
             }
+            // MonoGame's DesktopGL build finds SDL2 and OpenAL with FuncLoader.LoadLibraryExt, which builds paths from
+            // Assembly.Location and AppDomain.BaseDirectory. In a DAISY program both answer the program's Windows folder
+            // (C:\daisy), which dlopen cannot read, and its last try (a bare name) depends on the working folder. The
+            // libraries sit beside the Mac program (daisynet), so the method becomes one call to DAISY.Compat's loader.
+            // A call inside the same assembly is not reached by redirects, hence a body of its own.
+            if (ad.Name.Name == "MonoGame.Framework" && compat != null)
+            {
+                var loader = compat.MainModule.GetType("DAISY.Compat.NativeLibs")?.Methods.FirstOrDefault(x => x.Name == "Load" && x.IsStatic && x.Parameters.Count == 1);
+                int nl = 0;
+                if (loader != null)
+                    foreach (var t in AllTypes(mod.Types).Where(y => y.Name == "FuncLoader"))
+                        foreach (var md in t.Methods.Where(x => x.Name == "LoadLibraryExt" && x.IsStatic && x.HasBody && x.Parameters.Count == 1
+                                                             && x.Parameters[0].ParameterType.FullName == "System.String" && x.ReturnType.FullName == "System.IntPtr"))
+                        {
+                            md.Body.Instructions.Clear(); md.Body.ExceptionHandlers.Clear(); md.Body.Variables.Clear();
+                            var lp = md.Body.GetILProcessor();
+                            lp.Emit(OpCodes.Ldarg_0); lp.Emit(OpCodes.Call, mod.ImportReference(loader)); lp.Emit(OpCodes.Ret);
+                            nl++; changed = true;
+                        }
+                Console.WriteLine(nl > 0 ? $"netfix: {ad.Name.Name}: {nl} native library loader(s) look beside the Mac program"
+                                         : $"netfix: {ad.Name.Name}: no FuncLoader.LoadLibraryExt(string) found; SDL2 and OpenAL load as MonoGame wrote it");
+            }
             foreach (var tr in mod.GetTypeReferences().ToList())
             {
                 if (tr.DeclaringType != null || Safe(() => tr.Resolve()) != null) continue;

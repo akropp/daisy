@@ -1,0 +1,88 @@
+# DAISY for .NET games: XNA 4.0, FNA and MonoGame
+
+DAISY-1.3.md map item A5. A game built on XNA 4.0 or MonoGame goes through the same managed route as every .NET
+program (tools/daisynet.py: netfix rewrites the IL, NativeAOT compiles it, w64 is linked in), with one extra step:
+the game framework it was built on, which is Windows-only, is swapped for its Mac-capable twin before compiling.
+Nothing is translated or interpreted while the game runs.
+
+## State
+
+| piece | file | state |
+|---|---|---|
+| tell XNA / FNA / MonoGame WindowsDX / DesktopGL apart | `tools/daisynet.py` `game_route` | written, selftest arms (synthetic metadata) |
+| XNA references onto FNA, Xbox Live onto FNA.NetStub, the rest placeholders | netfix's existing rule + `apply_route` (FNA listed as a home) | written; not yet run on a real game |
+| what FNA lacks, listed before compiling | `xna_gap` (printed by daisynet) | written |
+| FNA's generic content readers compiled in | `xnb_rdxml` -> `xnb.rd.xml` | written, selftest arms |
+| MonoGame WindowsDX -> DesktopGL of the same version | `pick_monogame`, `apply_route` | written, selftest arms |
+| MonoGame's SDL2/OpenAL loader looks beside the Mac program | `net/fix/Program.cs` (FuncLoader rule), `net/compat/NativeLibs.cs` | written; not compiled here |
+| native libraries beside the program, both chips checked | `native_plan`, `place_natives` | written, selftest arms |
+| the game kit, built from source | `tools/fnalibs.sh` | written; not run here |
+
+## Which route
+
+Read from the assemblies' own metadata (names, versions, references), in this order:
+
+1. `MonoGame.Framework.dll` in the folder: its references name the build. SharpDX -> **WindowsDX**: the DesktopGL
+   build of the same version replaces it and SharpDX*.dll leave; if the game's own code references SharpDX, the
+   program is refused by name (Direct3D calls of its own cannot move to OpenGL by a swap). OpenTK -> WindowsGL,
+   refused (no DesktopGL line to swap in). Neither -> **DesktopGL**: kept as shipped (games ship modified MonoGame
+   builds), only the native libraries are added. Before 3.7: refused (SDL came through a Mono dllmap then).
+2. `FNA.dll` in the folder -> **FNA game**: its own FNA.dll is kept (the version it was tested with).
+3. Any assembly referencing `Microsoft.Xna.Framework*` -> **XNA**. Version 4.0 only (FNA is XNA 4.0); XNA 3.x is
+   refused by name. XNA's own files, if the game ships them, leave the build.
+
+## XNA -> FNA
+
+netfix already moves a type reference that resolves nowhere to the assembly in the build that defines a type of that
+full name (`where`, Program.cs). XNA's assemblies are never in the build, so listing the kit's `FNA.dll` and
+`FNA.NetStub.dll` as homes (the `.refs` file daisynet writes, before DAISY.Compat) moves every reference to
+Microsoft.Xna.Framework, .Game, .Graphics, .Xact, .Input.Touch, .Storage, .Video onto FNA and .GamerServices / .Net
+onto FNA.NetStub, by full type name. Avatar and anything else in neither become DAISY.Missing placeholders and fail by
+name if used; daisynet prints that list (`XNA types FNA does not have`) before compiling.
+
+Content: `.xnb` files are read unchanged. FNA strips XNA's assembly names from type-reader names. Its generic readers
+are made with MakeGenericType, which a compiled program can only do for instantiations compiled in: daisynet writes
+`xnb.rd.xml` with Array/List/Nullable readers over the common value types (primitives, Vector2/3/4, Color, Matrix,
+Rectangle, ...), each reader over object (the shared code every reference type uses), and EnumReader over each of the
+program's enums (at most 400). Only names FNA.dll defines are written (ilc stops on a directive it cannot resolve).
+
+Paths: FNA reads content through its title location, AppDomain.BaseDirectory, which netfix already answers with
+C:\daisy (the game's data folder) and w64's System.Native path layer opens. FNA's video (Theorafile tf_fopen) opens
+its file from native code, which does not read Windows paths: check it on the first game with video.
+
+## Native libraries
+
+| route | files beside the Mac program (Contents/MacOS) | how the game reaches them |
+|---|---|---|
+| XNA, FNA | libSDL2-2.0.0.dylib, libFNA3D.0.dylib, libFAudio.0.dylib, libtheorafile.dylib, plus links libSDL2.dylib, libFNA3D.dylib, libFAudio.dylib | FNA's DllImport("SDL2"/"FNA3D"/"FAudio"/"libtheorafile"): not in the direct P/Invoke list (w64 has none of them), so the runtime loads them on first call; its search looks in the executable's folder and tries lib<name>.dylib. The versioned names are what FNA.dll.config maps to on macOS, for FNA builds whose resolver reads it |
+| MonoGame | the names its NuGet package uses (libSDL2-2.0.0.dylib, libopenal.1.dylib, ...) | MonoGame's FuncLoader (dlopen + dlsym), whose LoadLibraryExt netfix replaces with `DAISY.Compat.NativeLibs.Load`: the executable's folder, then Contents/Frameworks, then the system search |
+
+Each library has install name `@rpath/<name>` and `@loader_path` on its search path, so FNA3D and FAudio find SDL2
+beside them. daisynet refuses a library without code for the chip being built, and drops those DllImport names from
+the "imports DAISY has no function for" report.
+
+## The kit: tools/fnalibs.sh
+
+Built from source into `<kit>/fnalibs` (daisynet looks in `--kit`/fnalibs; `--fnalibs` or `DAISY_FNALIBS` override):
+SDL2 (`SDL2_TAG`, default release-2.30.10), FNA (`FNA_TAG`, default 24.12) with FNA3D, FAudio and Theorafile from its
+own submodules at that tag (so the native half matches the FNA.dll), FNA.dll from FNA.Core.csproj and FNA.NetStub.dll
+with `dotnet build`, OpenAL Soft (`OPENAL_TAG`, default 1.23.1), and MonoGame DesktopGL's managed assembly from its
+NuGet package for each of `MONOGAME_VERSIONS` (SHA-512 recorded on first fetch in `<kit>/fnalibs-monogame.sha512`,
+checked after). MonoGame's natives are ours (SDL2 and OpenAL Soft), under the package's file names. Every dylib is
+universal (x86_64 + arm64), stripped, ad-hoc signed, and checked for build-machine paths (built with
+`-ffile-prefix-map`). VERSIONS.txt records each tag and commit; LICENSES/ holds every licence.
+
+Licences: FNA, FNA.NetStub, MonoGame MS-PL; SDL2, FNA3D, FAudio, Theorafile, MojoShader zlib; libogg, libvorbis,
+libtheora BSD-3-Clause; OpenAL Soft LGPL-2.0-or-later (a separate library loaded at run time).
+
+## Open
+
+- First real round: an XNA 4.0 game, an FNA game, a MonoGame WindowsDX 3.8 game, on x86_64 and arm64.
+- The pins in fnalibs.sh (FNA 24.12, SDL2 2.30.10, OpenAL Soft 1.23.1) are chosen, not yet fetched: the script
+  refuses a tag that does not exist and lists the latest. FNA.NetStub has no tags: pin `NETSTUB_REF` to a commit.
+- SDL3 line: FNA 25.x and FNA3D's SDL_GPU driver draw through Metal directly; this kit builds the SDL2 line (FNA3D
+  over OpenGL on the Mac). Moving to SDL3 = SDL3 in fnalibs.sh, `BUILD_SDL3=ON`, and "SDL3" in FNA_NATIVES.
+- Content readers over a game's own structs (ReflectiveReader<T> for value types) are not in xnb.rd.xml; the
+  compiler's warning list (aotwarn.<arch>.txt) and the first run name them.
+- Theorafile's tf_fopen with a Windows path (video), see Paths.
+- XNA games that reach Windows through the window handle (Form.FromHandle(Window.Handle)) get an SDL window there.

@@ -306,6 +306,222 @@ STUBBABLE = {'System.Void', 'System.Boolean', 'System.Char', 'System.SByte', 'Sy
 def xmlq(v): return v.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
 
 
+# XNA 4.0, MonoGame and FNA games. XNA's assemblies are Windows-only (Direct3D 9, XACT, mixed-mode C++/CLI) and are never
+# compiled: FNA (MS-PL) is the same API in one assembly, so every XNA type reference moves onto FNA.dll by name through
+# netfix's ordinary rule (a reference that does not resolve where it says is pointed at the assembly in the build that
+# defines the type). What FNA leaves out is Xbox Live: FNA.NetStub (MS-PL) is XNA's GamerServices and Net namespaces as
+# stubs, so a game that creates a GamerServicesComponent starts instead of failing in its constructor; anything in
+# neither (Avatar) becomes a DAISY.Missing placeholder and fails by name if used. Content (.xnb) is read unchanged by
+# FNA; XACT banks play through FAudio. MonoGame's WindowsDX build is Direct3D 11 through SharpDX: it is swapped for the
+# DesktopGL build of the same version, which has the same API. The native libraries (SDL2, FNA3D, FAudio, Theorafile for
+# FNA; SDL2 and OpenAL for MonoGame) are built from source by tools/fnalibs.sh into the kit and placed beside the Mac
+# program, where the .NET runtime's own library search finds them.
+XNA_PREFIX = 'microsoft.xna.framework'
+# FNA's DllImport names -> the file each is built as. The file names are the ones FNA.dll.config maps to on macOS
+# (FNA's own resolver reads it when a game ships one); the plain lib<name>.dylib alias is what the runtime's default
+# search tries for an unmapped DllImport("SDL2").
+FNA_NATIVES = {'SDL2': 'libSDL2-2.0.0.dylib', 'FNA3D': 'libFNA3D.0.dylib', 'FAudio': 'libFAudio.0.dylib',
+               'libtheorafile': 'libtheorafile.dylib'}
+# value types an XNA game's content holds in generic containers (List<Vector3>, int[], Nullable<Color>); FNA makes
+# the reader for each with MakeGenericType, which a compiled program can only do for instantiations compiled in
+XNB_VALUES = ['System.Boolean', 'System.Byte', 'System.SByte', 'System.Int16', 'System.UInt16', 'System.Int32',
+              'System.UInt32', 'System.Int64', 'System.UInt64', 'System.Single', 'System.Double', 'System.Char',
+              'System.Decimal', 'System.DateTime', 'System.TimeSpan',
+              'Microsoft.Xna.Framework.Vector2', 'Microsoft.Xna.Framework.Vector3', 'Microsoft.Xna.Framework.Vector4',
+              'Microsoft.Xna.Framework.Color', 'Microsoft.Xna.Framework.Matrix', 'Microsoft.Xna.Framework.Quaternion',
+              'Microsoft.Xna.Framework.Rectangle', 'Microsoft.Xna.Framework.Point', 'Microsoft.Xna.Framework.Plane',
+              'Microsoft.Xna.Framework.Ray', 'Microsoft.Xna.Framework.BoundingBox', 'Microsoft.Xna.Framework.BoundingSphere']
+XNB_READERS = ['Microsoft.Xna.Framework.Content.ArrayReader`1', 'Microsoft.Xna.Framework.Content.ListReader`1',
+               'Microsoft.Xna.Framework.Content.NullableReader`1']
+
+
+def asm_info(x):
+    """(name, 'a.b.c.d', [(ref name, 'a.b.c.d')]) of an assembly, or None if it cannot be read."""
+    try:
+        m = clrmeta.Meta(x); r = m.row(0x20, 1) if m.rows.get(0x20) else None
+        return m.name(), ('.'.join(str(v) for v in r[1:5]) if r else ''), m.refs()
+    except (ValueError, struct.error, IndexError, KeyError, OSError):
+        return None
+
+
+def vtuple(v):
+    try: return tuple(int(p) for p in v.split('.'))
+    except ValueError: return ()
+
+
+def game_route(infos):
+    """Which game framework a program is built on, from its assemblies' names and references: infos is
+    {path: (name, version, [(ref, version)])}. Returns {'kind': None | 'xna' | 'fna' | 'monogame-dx' | 'monogame-gl',
+    'version', 'drop': paths that leave the build, 'why', 'refuse': a reason the program cannot take this route}."""
+    out = {'kind': None, 'version': '', 'drop': [], 'why': '', 'refuse': ''}
+    byname = {}
+    for p, (n, v, _) in infos.items(): byname.setdefault(n.lower(), []).append((p, v))
+    xna_own = {p for p, (n, _, _) in infos.items() if n.lower().startswith(XNA_PREFIX)}   # XNA's own files, if shipped
+    users = {}   # XNA assembly versions the program's assemblies were built against -> who
+    for p, (n, _, rs) in infos.items():
+        if p in xna_own: continue
+        for rn, rv in rs:
+            if rn.lower().startswith(XNA_PREFIX): users.setdefault(rv, set()).add(n)
+    mg = byname.get('monogame.framework')
+    if mg:
+        p, v = mg[0]; rs = [rn.lower() for rn, _ in infos[p][2]]
+        out.update(version=v)
+        if vtuple(v)[:2] < (3, 7):
+            out['refuse'] = f'MonoGame {v}: DesktopGL builds before 3.7 load SDL through a Mono dllmap; not supported yet'
+            return out
+        if any(r.startswith('sharpdx') for r in rs):
+            # the game's own code calling Direct3D through SharpDX cannot move to OpenGL by swapping MonoGame
+            direct = sorted({n for q, (n, _, r2) in infos.items() if q != p and not n.lower().startswith('sharpdx')
+                             and any(rn.lower().startswith('sharpdx') for rn, _ in r2)})
+            if direct:
+                out['refuse'] = 'MonoGame WindowsDX game whose own code uses SharpDX (Direct3D) directly: ' + ', '.join(direct)
+                return out
+            out.update(kind='monogame-dx', why=f'MonoGame {v} WindowsDX (Direct3D 11): the DesktopGL build of {v} takes its place')
+            out['drop'] = [p] + [q for n, lst in byname.items() if n.startswith('sharpdx') for q, _ in lst]
+        elif any(r.startswith('opentk') for r in rs):
+            out['refuse'] = f'MonoGame {v} WindowsGL (OpenTK): no DesktopGL build of that line to swap in; not supported yet'
+        else:
+            out.update(kind='monogame-gl', why=f'MonoGame {v} DesktopGL: kept, with its SDL2 and OpenAL built for the Mac')
+        return out
+    if 'fna' in byname:
+        out.update(kind='fna', version=byname['fna'][0][1], drop=sorted(xna_own),
+                   why='FNA game: its FNA.dll is kept, with FNA\'s native libraries built for the Mac')
+        return out
+    if users:
+        bad = sorted(v for v in users if vtuple(v)[:1] != (4,))
+        if bad:
+            out['refuse'] = ('XNA ' + ', '.join(bad) + ' (' + ', '.join(sorted(set().union(*(users[v] for v in bad)))) +
+                             '): FNA implements XNA 4.0 only')
+            return out
+        out.update(kind='xna', version='4.0', drop=sorted(xna_own),
+                   why='XNA 4.0 game: Microsoft.Xna.Framework.* are mapped onto FNA')
+    return out
+
+
+def pick_monogame(kitdir, version):
+    """The kit's DesktopGL MonoGame for a game's version: the same build, else the newest of the same x.y.z, else the
+    newest of the same x.y (MonoGame keeps its API within a minor line). None if the kit has none of the line."""
+    have = sorted((vtuple(os.path.basename(d)), d) for d in glob.glob(f'{kitdir}/monogame/*')
+                  if os.path.exists(f'{d}/MonoGame.Framework.dll'))
+    want = vtuple(version)
+    for n in (4, 3, 2):
+        hit = [d for v, d in have if v[:n] == want[:n]]
+        if hit: return hit[-1]
+    return None
+
+
+def xna_gap(mine, fna_paths):
+    """XNA types the program uses that FNA (and FNA.NetStub) do not define: each becomes a DAISY.Missing placeholder.
+    Returns {'Ns.Type': {users}}."""
+    have = set()
+    for x in fna_paths:
+        try: have |= set(clrmeta.Meta(x).types())
+        except (ValueError, struct.error, IndexError, KeyError, OSError): pass
+    out = {}
+    for x in mine:
+        try: m = clrmeta.Meta(x)
+        except (ValueError, struct.error, IndexError, KeyError, OSError): continue
+        for asm, t in set(m.typerefs()):
+            if asm.lower().startswith(XNA_PREFIX) and t.split('/')[0] not in have:
+                out.setdefault(t, set()).add(os.path.basename(x))
+    return out
+
+
+def xnb_rdxml(fna_types, enums, path):
+    """Runtime directives for FNA's generic content readers: each reader over each common value type, over object (the
+    shared code every reference type uses), and EnumReader over each of the program's enums. Only names FNA defines are
+    written: the compiler stops on a directive it cannot resolve. fna_types: the type names FNA.dll defines; enums:
+    [(assembly, 'Ns.Type')]. Returns the number of directives, 0 if nothing was written."""
+    vals = [v for v in XNB_VALUES if v.startswith('System.') or v in fna_types]
+    def q(t): return f'[{t},{"System.Private.CoreLib" if t.startswith("System.") else "FNA"}]'
+    lines = []
+    for r in XNB_READERS:
+        if r not in fna_types: continue
+        lines += [f'{r}[{q(v)}]' for v in vals if not (r.endswith('NullableReader`1') and v == 'System.Object')]
+        if not r.endswith('NullableReader`1'): lines.append(f'{r}[{q("System.Object")}]')
+    for r, args in (('Microsoft.Xna.Framework.Content.DictionaryReader`2', ('System.Object', 'System.Object')),
+                    ('Microsoft.Xna.Framework.Content.DictionaryReader`2', ('System.Int32', 'System.Object')),
+                    ('Microsoft.Xna.Framework.Content.ReflectiveReader`1', ('System.Object',))):
+        if r in fna_types: lines.append(f'{r}[{",".join(q(a) for a in args)}]')
+    if 'Microsoft.Xna.Framework.Content.EnumReader`1' in fna_types:
+        lines += [f'Microsoft.Xna.Framework.Content.EnumReader`1[[{t.replace("/", "+")},{a}]]' for a, t in enums]
+    if not lines: return 0
+    with open(path, 'w') as f:
+        f.write('<Directives xmlns="http://schemas.microsoft.com/netfx/2013/01/metadata"><Application>\n<Assembly Name="FNA">\n')
+        f.write(''.join(f'<Type Name="{xmlq(l)}" Dynamic="Required All" />\n' for l in lines))
+        f.write('</Assembly>\n</Application></Directives>\n')
+    return len(lines)
+
+
+def program_enums(paths, limit=400):
+    """[(assembly, 'Ns.Type')] for the non-generic enums the program's own assemblies define, at most limit (one
+    directive per kind for 316 enums once ran the compiler out of memory; one per enum is the bound here)."""
+    out = []
+    for x in paths:
+        try:
+            m = clrmeta.Meta(x); an = m.name()
+            for t, ti in m.types().items():
+                b = m.base(ti)
+                if b and b[1] == 'System.Enum' and '`' not in t and '<' not in t: out.append((an, t))
+        except (ValueError, struct.error, IndexError, KeyError, OSError): continue
+    return sorted(out)[:limit]
+
+
+def native_plan(route, kitdir):
+    """([(source file, [names it is placed under])], {module keys of the DllImports they serve}) for a game route.
+    MonoGame reaches its libraries through its own loader (FuncLoader, dlopen + dlsym), not DllImport: no keys."""
+    if route['kind'] in ('xna', 'fna'):
+        plan = []
+        for imp, f in FNA_NATIVES.items():
+            alias = [f] + ([f'lib{imp}.dylib'] if not imp.startswith('lib') and f != f'lib{imp}.dylib' else [])
+            plan.append((f'{kitdir}/osx/{f}', alias))
+        return plan, {modkey(i) for i in FNA_NATIVES}
+    if route['kind'] in ('monogame-dx', 'monogame-gl'):
+        d = pick_monogame(kitdir, route['version'])
+        return ([(x, [os.path.basename(x)]) for x in sorted(glob.glob(f'{d}/osx/*.dylib'))] if d else []), set()
+    return [], set()
+
+
+def place_natives(plan, dest, arch):
+    """Copies each library beside the Mac program under its first name, the rest as links to it; refuses one that has
+    no code for arch."""
+    import shutil   # noqa: PLC0415
+    for src, names in plan:
+        if not os.path.exists(src): sys.exit(f'daisynet: the game kit has no {src} (tools/fnalibs.sh builds it)')
+        r = subprocess.run(['lipo', '-archs', src], capture_output=True, text=True)
+        if arch not in r.stdout.split(): sys.exit(f'daisynet: {src} has no {arch} code ({r.stdout.strip() or r.stderr.strip()})')
+        dst = f'{dest}/{names[0]}'
+        if not (os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(src) and open(dst, 'rb').read() == open(src, 'rb').read()):
+            shutil.copy2(src, dst + '.tmp'); os.replace(dst + '.tmp', dst)
+        for n in names[1:]:
+            if os.path.lexists(f'{dest}/{n}'): os.remove(f'{dest}/{n}')
+            os.symlink(names[0], f'{dest}/{n}')
+    print(f'daisynet: {len(plan)} native libraries beside the program: ' + ', '.join(n[0] for _, n in plan))
+
+
+def apply_route(route, mine, mixed, kitdir):
+    """The program's assembly list for its game route: XNA's own files and a WindowsDX MonoGame leave, FNA or the DesktopGL
+    MonoGame join. Returns (mine, mixed, assemblies netfix must also see as homes for moved types)."""
+    drop = set(route['drop'])
+    mine = [m for m in mine if m not in drop]; mixed = [m for m in mixed if m not in drop]
+    homes = []
+    if route['kind'] == 'xna':
+        fna, stub = f'{kitdir}/fna/FNA.dll', f'{kitdir}/fna/FNA.NetStub.dll'
+        for x in (fna, stub):
+            if not os.path.exists(x): sys.exit(f'daisynet: the game kit has no {x} (tools/fnalibs.sh builds it)')
+        mine += [fna, stub]; homes = [fna, stub]
+    elif route['kind'] == 'fna':
+        # the game's own FNA.dll stays (its version is the one the game was tested with); it is also the home for any
+        # XNA reference a plug-in of the game still makes
+        homes = [m for m in mine if os.path.basename(m).lower() in ('fna.dll', 'fna.netstub.dll')]
+    elif route['kind'] == 'monogame-dx':
+        d = pick_monogame(kitdir, route['version'])
+        if not d: sys.exit(f'daisynet: the game kit has no DesktopGL MonoGame {route["version"]} (tools/fnalibs.sh, MONOGAME_VERSIONS)')
+        if os.path.basename(d) != route['version']: print(f'daisynet: MonoGame {route["version"]}: the kit\'s nearest DesktopGL build is {os.path.basename(d)}')
+        mine.append(f'{d}/MonoGame.Framework.dll')
+    return mine, mixed, homes
+
+
 # The compiler kit: Microsoft's NuGet packages (MIT), fetched the first time a .NET program is converted instead of
 # riding inside DAISY.app (~800 MB unpacked for both chips). Each is checked against the SHA-512 NuGet itself recorded
 # for it (the .nupkg.sha512 beside a restored package), so a changed download is refused.
@@ -385,6 +601,13 @@ def build(a, arch, out):
             if not f.lower().endswith(('.dll', '.exe')) or not clr(x): continue
             if f.lower() in refs: continue
             (mine if ilonly(x) and not cppcli(x) else mixed).append(x)
+    # XNA, MonoGame and FNA games: the framework the game was built on is swapped for its Mac-capable twin (game_route)
+    fk = os.path.abspath(getattr(a, 'fnalibs', None) or os.environ.get('DAISY_FNALIBS') or f'{kit}/fnalibs')
+    route = game_route({x: i for x in mine + mixed for i in [asm_info(x)] if i}); homes = []
+    if route['refuse']: sys.exit('daisynet: ' + route['refuse'])
+    if route['kind']:
+        print('daisynet: ' + route['why'])
+        mine, mixed, homes = apply_route(route, mine, mixed, fk)
     # Windows framework parts (WinForms, WPF, System.Drawing): only the ones the program reaches through its references.
     # A part the program never names must not come along: WPF's module initializer starts its C++ half on load.
     wnames = {os.path.splitext(os.path.basename(x))[0].lower(): x for d in winfw[:1] for x in glob.glob(d + '/*.dll')}
@@ -399,6 +622,12 @@ def build(a, arch, out):
     for n, x in wnames.items():
         if n not in seen and refs.get(n + '.dll') == x: del refs[n + '.dll']
     g = gap(mine, refs)
+    if route['kind'] in ('xna', 'fna'):
+        # XNA's assemblies are not in the build by design: what matters is what FNA lacks, each a placeholder
+        for k in [k for k in g if k.lower().startswith(XNA_PREFIX)]: del g[k]
+        xg = xna_gap([m for m in mine if m not in homes], homes)
+        print(f'daisynet: XNA types FNA does not have ({len(xg)}; each becomes a placeholder that fails by name if used)' +
+              ''.join(f'\n  {t}  <- ' + ', '.join(sorted(u)) for t, u in sorted(xg.items())))
     if g:
         print('daisynet: Framework parts .NET 8 does not have (%d):' % sum(len(v) for v in g.values()))
         for asm in sorted(g):
@@ -409,7 +638,9 @@ def build(a, arch, out):
     nb = f'{H}/net/bin'; fwfixed = set(); cominit = []
     if os.path.exists(f'{nb}/netfix') and os.path.exists(f'{nb}/DAISY.Compat.dll'):
         fwork = os.path.abspath(a.work or out + '.work') + '/fixed'; os.makedirs(fwork, exist_ok=True)
-        open(f'{fwork}.refs', 'w').write('\n'.join(list(refs.values()) + [x for n, x in wnames.items() if n + '.dll' not in refs] + [f'{nb}/DAISY.Compat.dll']) + '\n')
+        # FNA (and FNA.NetStub) are listed as homes too: an XNA type reference resolves nowhere, and netfix moves it to
+        # the listed assembly that defines a type of that full name, before DAISY.Compat
+        open(f'{fwork}.refs', 'w').write('\n'.join(list(refs.values()) + [x for n, x in wnames.items() if n + '.dll' not in refs] + homes + [f'{nb}/DAISY.Compat.dll']) + '\n')
         # the Windows framework parts the program reaches go through netfix too: WinForms itself passes "Auto" strings
         fwparts = [x for x in refs.values() if x.startswith(tuple(winfw[:1]) + (wb,))]
         if os.path.exists(f'{fwork}/DAISY.Missing.dll'): os.remove(f'{fwork}/DAISY.Missing.dll')   # an earlier run's
@@ -445,6 +676,7 @@ def build(a, arch, out):
                 if n + '.dll' in refs and refs[n + '.dll'] not in done: todo.append(refs[n + '.dll'])
                 if n in wnames and n not in seen and n + '.dll' not in refs: seen.add(n); refs[n + '.dll'] = wnames[n]; todo.append(wnames[n])
     else:
+        if route['kind'] == 'xna': sys.exit('daisynet: an XNA game needs netfix (net/build.sh) to move its references onto FNA')
         print('daisynet: no netfix/DAISY.Compat in the kit: Framework parts .NET 8 dropped stay missing')
     if mixed:
         print('daisynet: mixed-mode (C++/CLI) assemblies, left out: ' + ', '.join(os.path.basename(x) for x in mixed))
@@ -458,6 +690,8 @@ def build(a, arch, out):
         try: imports += clrmeta.Meta(x).imports_full()
         except (ValueError, struct.error, IndexError, KeyError) as e: print(f'daisynet: {os.path.basename(x)}: metadata not read ({e})')
     wobjs, alias, direct, missing = winlayer(arch, work, exe, imports)
+    natives, carried = native_plan(route, fk)
+    for k in carried & set(missing): missing.pop(k)   # SDL2, FNA3D, FAudio: libraries the app carries, not Windows'
     open(f'{work}/direct.{arch}.txt', 'w').write('\n'.join(direct) + '\n')
     if missing:
         open(f'{work}/missing.{arch}.txt', 'w').write(''.join(f'{k}!{n}\n' for k in sorted(missing) for n in sorted(missing[k])))
@@ -470,6 +704,13 @@ def build(a, arch, out):
     rsp += [f'--directpinvoke:{x}' for x in NATIVE] + [f'--directpinvokelist:{work}/direct.{arch}.txt', '--splitinit']
     if subs: rsp.append(f'--substitution:{subs}')
     if os.path.exists(f'{work}/fixed.rd.xml'): rsp.append(f'--rdxml:{work}/fixed.rd.xml')
+    if route['kind'] in ('xna', 'fna'):
+        fna = next((m for m in mine if os.path.basename(m).lower() == 'fna.dll'), None)
+        try: ft = set(clrmeta.Meta(fna).types()) if fna else set()
+        except (ValueError, struct.error, IndexError, KeyError, OSError): ft = set()
+        own = [m for m in mine if os.path.basename(m).lower() not in ('fna.dll', 'fna.netstub.dll', 'daisy.compat.dll', 'daisy.missing.dll')]
+        n = xnb_rdxml(ft, program_enums(own), f'{work}/xnb.rd.xml')
+        if n: rsp.append(f'--rdxml:{work}/xnb.rd.xml'); print(f'daisynet: {n} content reader instantiations compiled in ({work}/xnb.rd.xml)')
     # every reflection site in the program's own code the compiler cannot prove (IL2xxx trimming, IL3xxx AOT), one line
     # each instead of one per assembly: the whole list of what may fail at run time, read before running anything
     rsp += [f'--nosinglewarnassembly:{os.path.splitext(os.path.basename(m))[0]}' for m in mine if not m.endswith(('DAISY.Compat.dll', 'DAISY.Missing.dll'))]
@@ -529,6 +770,7 @@ def build(a, arch, out):
     if r.returncode:
         msg = r.stdout + r.stderr; lines = [l for l in msg.splitlines() if not l.startswith('    __')]   # ld's segment map is noise
         sys.exit(f'daisynet: link failed for {arch}:\n' + '\n'.join(lines)[-4000:])
+    if natives: place_natives(natives, os.path.dirname(os.path.abspath(out)), arch)
     print(f'daisynet: {arch}: {len(mine)} program assemblies, {len(refs)} framework assemblies -> {out}')
 
 
@@ -570,10 +812,111 @@ def unbundle(exe, outdir):
     return names
 
 
+def selftest():
+    """The game-route decisions on synthetic assembly metadata, one named arm each; everything written goes to a
+    temporary folder. Real assemblies (an XNA game, MonoGame WindowsDX) are the main build's test, not this one's."""
+    import shutil, tempfile, xml.etree.ElementTree as ET   # noqa: PLC0415
+    fails = []
+    def arm(name, ok, got=''):
+        print(('ok    ' if ok else 'FAIL  ') + name + (f'   [{got}]' if got else '')); ok or fails.append(name)
+    X4 = '4.0.0.0'
+    def xna_refs(v=X4): return [('mscorlib', X4), ('Microsoft.Xna.Framework', v), ('Microsoft.Xna.Framework.Game', v), ('Microsoft.Xna.Framework.Graphics', v)]
+    r = game_route({'/g/Game.exe': ('Game', '1.0.0.0', xna_refs()), '/g/Microsoft.Xna.Framework.dll': ('Microsoft.Xna.Framework', X4, [('mscorlib', X4)])})
+    arm('an XNA 4.0 game takes the FNA route and its shipped XNA file leaves the build', r['kind'] == 'xna' and r['drop'] == ['/g/Microsoft.Xna.Framework.dll'] and not r['refuse'], f"{r['kind']} {r['drop']}")
+    r = game_route({'/g/Game.exe': ('Game', '1.0.0.0', xna_refs('3.1.0.0'))})
+    arm('an XNA 3.1 game is refused by name (FNA is XNA 4.0)', r['kind'] is None and 'XNA 3.1.0.0' in r['refuse'] and 'Game' in r['refuse'], r['refuse'])
+    mgdx = ('MonoGame.Framework', '3.8.1.303', [('System.Runtime', '6.0.0.0'), ('SharpDX', '4.0.1.0'), ('SharpDX.Direct3D11', '4.0.1.0')])
+    sdx = ('SharpDX', '4.0.1.0', [('System.Runtime', '6.0.0.0')]); sd11 = ('SharpDX.Direct3D11', '4.0.1.0', [('SharpDX', '4.0.1.0')])
+    game = ('Game', '1.0.0.0', [('System.Runtime', '6.0.0.0'), ('MonoGame.Framework', '3.8.1.303')])
+    r = game_route({'/g/Game.dll': game, '/g/MonoGame.Framework.dll': mgdx, '/g/SharpDX.dll': sdx, '/g/SharpDX.Direct3D11.dll': sd11})
+    arm('MonoGame WindowsDX 3.8.1 swaps to DesktopGL; MonoGame and SharpDX leave the build', r['kind'] == 'monogame-dx' and r['version'] == '3.8.1.303'
+        and sorted(r['drop']) == ['/g/MonoGame.Framework.dll', '/g/SharpDX.Direct3D11.dll', '/g/SharpDX.dll'], f"{r['kind']} {sorted(r['drop'])}")
+    r = game_route({'/g/Game.dll': (game[0], game[1], game[2] + [('SharpDX.Direct3D11', '4.0.1.0')]), '/g/MonoGame.Framework.dll': mgdx, '/g/SharpDX.dll': sdx, '/g/SharpDX.Direct3D11.dll': sd11})
+    arm('a WindowsDX game whose own code calls SharpDX is refused, naming it', r['kind'] is None and r['refuse'].endswith(': Game'), r['refuse'])
+    r = game_route({'/g/Game.dll': game, '/g/MonoGame.Framework.dll': ('MonoGame.Framework', '3.8.1.303', [('System.Runtime', '6.0.0.0'), ('System.Memory', '6.0.0.0')])})
+    arm('MonoGame DesktopGL keeps its own MonoGame.Framework.dll', r['kind'] == 'monogame-gl' and r['drop'] == [], f"{r['kind']} {r['drop']}")
+    r = game_route({'/g/Game.exe': game, '/g/MonoGame.Framework.dll': ('MonoGame.Framework', '3.6.0.1625', [('mscorlib', X4), ('SharpDX', '4.0.1.0')])})
+    arm('MonoGame before 3.7 is refused by name', r['kind'] is None and r['refuse'].startswith('MonoGame 3.6.0.1625'), r['refuse'])
+    r = game_route({'/g/Game.exe': game, '/g/MonoGame.Framework.dll': ('MonoGame.Framework', '3.7.1.189', [('mscorlib', X4), ('OpenTK', '1.1.0.0')])})
+    arm('MonoGame WindowsGL (OpenTK) is refused by name', r['kind'] is None and 'OpenTK' in r['refuse'], r['refuse'])
+    r = game_route({'/g/Game.exe': ('Game', '1.0.0.0', [('mscorlib', X4), ('FNA', '24.12.0.0')]), '/g/FNA.dll': ('FNA', '24.12.0.0', [('mscorlib', X4)])})
+    arm('a game that ships FNA.dll keeps it and takes the FNA natives', r['kind'] == 'fna' and r['version'] == '24.12.0.0' and r['drop'] == [], f"{r['kind']} {r['version']}")
+    r = game_route({'/g/KeePass.exe': ('KeePass', '2.57.0.0', [('mscorlib', X4), ('System.Windows.Forms', X4), ('System.Drawing', X4)])})
+    arm('a WinForms program takes no game route (negative control)', r == {'kind': None, 'version': '', 'drop': [], 'why': '', 'refuse': ''}, str(r))
+    r = game_route({'/g/Microsoft.Xna.Framework.Game.dll': ('Microsoft.Xna.Framework.Game', X4, [('Microsoft.Xna.Framework', X4)])})
+    arm('XNA\'s own files referencing each other do not make a program an XNA game', r['kind'] is None, str(r['kind']))
+
+    t = tempfile.mkdtemp(prefix='daisynet-selftest-')
+    try:
+        for v in ('3.8.0.1641', '3.8.1.1', '3.8.1.303', '3.8.2.9999'):
+            os.makedirs(f'{t}/monogame/{v}/osx')
+            if v != '3.8.2.9999': open(f'{t}/monogame/{v}/MonoGame.Framework.dll', 'w').close()   # a folder without the assembly
+        def pm(v): return os.path.basename(pick_monogame(t, v) or '-')
+        arm('pick_monogame: the same build when the kit has it', pm('3.8.1.303') == '3.8.1.303', pm('3.8.1.303'))
+        arm('pick_monogame: else the newest of the same x.y.z', pm('3.8.1.400') == '3.8.1.303', pm('3.8.1.400'))
+        arm('pick_monogame: else the newest of the same x.y, never a folder without the assembly', pm('3.8.2.1105') == '3.8.1.303', pm('3.8.2.1105'))
+        arm('pick_monogame: none of the line -> None', pick_monogame(t, '3.7.1.189') is None, pm('3.7.1.189'))
+
+        ft = {'Microsoft.Xna.Framework.Content.ListReader`1', 'Microsoft.Xna.Framework.Content.ArrayReader`1',
+              'Microsoft.Xna.Framework.Content.EnumReader`1', 'Microsoft.Xna.Framework.Vector3'}
+        n = xnb_rdxml(ft, [('Game', 'Game.Kind'), ('Game', 'Game.Map/Tile')], f'{t}/x.rd.xml')
+        body = open(f'{t}/x.rd.xml').read() if n else ''
+        names = [e.get('Name') for e in ET.fromstring(body).iter('{http://schemas.microsoft.com/netfx/2013/01/metadata}Type')] if body else []
+        arm('xnb_rdxml: valid XML, every directive a Type with a name', n > 0 and len(names) == n, f'{n} directives, {len(names)} parsed')
+        arm('xnb_rdxml: ListReader over FNA\'s Vector3 and over object (shared code) are asked for',
+            'Microsoft.Xna.Framework.Content.ListReader`1[[Microsoft.Xna.Framework.Vector3,FNA]]' in names
+            and 'Microsoft.Xna.Framework.Content.ListReader`1[[System.Object,System.Private.CoreLib]]' in names)
+        arm('xnb_rdxml: a reader or a value type FNA does not define is never written (ilc stops on one)',
+            not any('NullableReader' in x or 'Vector4' in x or 'DictionaryReader' in x for x in names))
+        arm('xnb_rdxml: EnumReader per program enum, nested names with +', 'Microsoft.Xna.Framework.Content.EnumReader`1[[Game.Map+Tile,Game]]' in names)
+        arm('xnb_rdxml: nothing written when FNA defines no reader', xnb_rdxml(set(), [], f'{t}/y.rd.xml') == 0 and not os.path.exists(f'{t}/y.rd.xml'))
+
+        plan, keys = native_plan({'kind': 'xna', 'version': '4.0'}, t)
+        got = {os.path.basename(s): n for s, n in plan}
+        arm('native_plan: FNA\'s four libraries under FNA.dll.config\'s macOS names, plus lib<Import>.dylib',
+            got == {'libSDL2-2.0.0.dylib': ['libSDL2-2.0.0.dylib', 'libSDL2.dylib'], 'libFNA3D.0.dylib': ['libFNA3D.0.dylib', 'libFNA3D.dylib'],
+                    'libFAudio.0.dylib': ['libFAudio.0.dylib', 'libFAudio.dylib'], 'libtheorafile.dylib': ['libtheorafile.dylib']}, str(got))
+        arm('native_plan: the DllImport names they serve leave the "DAISY has no function" report',
+            keys == {modkey('SDL2'), modkey('FNA3D'), modkey('FAudio'), modkey('libtheorafile')} == {'sdl2', 'fna3d', 'faudio', 'libtheorafile'}, str(sorted(keys)))
+        arm('native_plan: a plain .NET program carries none', native_plan({'kind': None}, t) == ([], set()))
+
+        # place_natives refuses a file with no code for the chip; a real universal library is placed with its alias
+        os.makedirs(f'{t}/k/osx'); os.makedirs(f'{t}/out')
+        open(f'{t}/k/osx/libFake.dylib', 'w').write('not a library')
+        try: place_natives([(f'{t}/k/osx/libFake.dylib', ['libFake.dylib'])], f'{t}/out', 'arm64'); refused = ''
+        except SystemExit as e: refused = str(e)
+        arm('place_natives: a library without arm64 code is refused by name', 'has no arm64 code' in refused and not os.path.exists(f'{t}/out/libFake.dylib'), refused[-80:])
+        real = sorted(glob.glob('/Applications/Xcode*.app/Contents/Developer/usr/lib/libxcrun.dylib'))
+        if real:
+            shutil.copy2(real[0], f'{t}/k/osx/libSDL2-2.0.0.dylib')
+            for ar in ('x86_64', 'arm64'): place_natives([(f'{t}/k/osx/libSDL2-2.0.0.dylib', ['libSDL2-2.0.0.dylib', 'libSDL2.dylib'])], f'{t}/out', ar)
+            arm('place_natives: copied once for both chips, the alias a link to it',
+                os.path.isfile(f'{t}/out/libSDL2-2.0.0.dylib') and os.readlink(f'{t}/out/libSDL2.dylib') == 'libSDL2-2.0.0.dylib')
+        else: print('UNKNOWN place_natives positive arm: no universal library on this Mac to place')
+
+        # apply_route on files: XNA's own file leaves, the kit's FNA and FNA.NetStub join and are the homes
+        os.makedirs(f'{t}/k/fna')
+        for x in ('FNA.dll', 'FNA.NetStub.dll'): open(f'{t}/k/fna/{x}', 'w').close()
+        m2, x2, h2 = apply_route({'kind': 'xna', 'drop': ['/g/Microsoft.Xna.Framework.dll']}, ['/g/Game.exe'], ['/g/Microsoft.Xna.Framework.dll'], f'{t}/k')
+        arm('apply_route xna: FNA + FNA.NetStub compiled and listed as homes, XNA gone',
+            m2 == ['/g/Game.exe', f'{t}/k/fna/FNA.dll', f'{t}/k/fna/FNA.NetStub.dll'] and x2 == [] and h2 == m2[1:], f'{m2} {x2}')
+        try: apply_route({'kind': 'xna', 'drop': []}, ['/g/Game.exe'], [], f'{t}/none'); stopped = ''
+        except SystemExit as e: stopped = str(e)
+        arm('apply_route xna: a kit without FNA stops and names fnalibs.sh', 'fnalibs.sh' in stopped, stopped[-70:])
+        m3, _, _ = apply_route({'kind': 'monogame-dx', 'version': '3.8.1.303', 'drop': ['/g/MonoGame.Framework.dll', '/g/SharpDX.dll']},
+                               ['/g/Game.dll', '/g/MonoGame.Framework.dll', '/g/SharpDX.dll'], [], t)
+        arm('apply_route monogame-dx: the kit\'s DesktopGL MonoGame of that version replaces the game\'s', m3 == ['/g/Game.dll', f'{t}/monogame/3.8.1.303/MonoGame.Framework.dll'], str(m3))
+    finally:
+        shutil.rmtree(t, ignore_errors=True)
+    print(f'daisynet selftest: {len(fails)} failed' + (': ' + '; '.join(fails) if fails else ''))
+    return 1 if fails else 0
+
+
 def main():
+    if sys.argv[1:2] == ['--selftest']: sys.exit(selftest())
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--kit', required=True); ap.add_argument('--exe', required=True); ap.add_argument('--out', required=True)
-    ap.add_argument('--arch', default='universal', choices=['x86_64', 'arm64', 'universal']); ap.add_argument('--work'); ap.add_argument('--fetch', action='store_true', help='download the compiler kit into --kit if it is missing'); ap.add_argument('--gap', action='store_true', help='only report what the program uses that .NET 8 lacks')
+    ap.add_argument('--arch', default='universal', choices=['x86_64', 'arm64', 'universal']); ap.add_argument('--work'); ap.add_argument('--fetch', action='store_true', help='download the compiler kit into --kit if it is missing'); ap.add_argument('--gap', action='store_true', help='only report what the program uses that .NET 8 lacks'); ap.add_argument('--fnalibs', help='the game kit tools/fnalibs.sh made (default <kit>/fnalibs, or DAISY_FNALIBS)')
     a = ap.parse_args()
     if not clr(a.exe):
         # a single-file program: its assemblies come out of the bundle, the program's own one is named after the exe
