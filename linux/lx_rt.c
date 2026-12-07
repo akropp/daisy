@@ -145,21 +145,62 @@ static void stub(cpu_t *c, int k) {
 /* a Mac library calling a guest function (a callback the program registered): this thread's registers are the
    program's at the bridged call that registered or triggers it, so they are saved, the function runs below the
    caller's frame (past its red zone) with a stub as its return address, and everything comes back after */
-uint64_t lx_guest_call(uint64_t fn, const uint64_t *args, int n) {
+/* ---------------------------------------------------------------- threads a Mac library made (SDL's audio and timer
+   threads): the first callback on one gets a guest thread of its own - registers, a stack, and TLS. The TLS is
+   glibc's: _dl_allocate_tls (ld.so's, lifted) is run on a zeroed provisional block (malloc's per-thread state reads as
+   "none yet", so it makes its own), and the result gets the header pthread_create would give it (self pointers, the
+   main thread's stack and pointer guards, which every frame of the program compares against). Its signals stay
+   blocked: the layer delivers to the program's own threads. */
+static cpu_t *main_cpu;
+static lx_thread *foreign_thread(void) {
+    lx_thread *t = calloc(1, sizeof *t);
+    lx_cpu *lc = aligned_alloc(64, (sizeof(lx_cpu) + 63) & ~(size_t)63); memset(lc, 0, sizeof *lc);
+    cpu_t *c = &lc->c;
+    c->mxcsr = 0x1f80; c->fcw = 0x37f; for (int k = 0; k < 8; k++) c->ftag[k] = 1;
+    c->fop = FOP(F_RAW, 2); c->fres = 0x202 & FL_ARITH;
+    size_t ssz = 1 << 20;
+    uint8_t *st = mmap(0, ssz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    uint8_t *prov = mmap(0, 256 << 10, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (st == MAP_FAILED || prov == MAP_FAILED) { perror("linux: a thread for a callback"); _exit(70); }
+    c->r[4] = (uint64_t)(uintptr_t)st + ssz - 64;
+    uint64_t *mtcb = main_cpu && main_cpu->fsbase ? (uint64_t *)(uintptr_t)main_cpu->fsbase : 0;
+    uint64_t tp = (uint64_t)(uintptr_t)prov + (192 << 10);
+    uint64_t *tcb = (uint64_t *)(uintptr_t)tp;
+    tcb[0] = tp; tcb[2] = tp; if (mtcb) { tcb[5] = mtcb[5]; tcb[6] = mtcb[6]; }
+    c->fsbase = tp;
+    t->c = c; t->mask = ~0ull; t->tid = (int)(0x40000000 | (uintptr_t)t >> 4);
+    lx_self = t;
+    const lx_link *L = lx_img_desc.link;
+    if (L && L->dl_allocate_tls_fn) {
+        uint64_t z = 0, r = lx_guest_call(L->dl_allocate_tls_fn, &z, 1);
+        if (r) {
+            uint64_t *n = (uint64_t *)(uintptr_t)r;
+            n[0] = r; n[2] = r; if (mtcb) { n[5] = mtcb[5]; n[6] = mtcb[6]; }
+            c->fsbase = r;
+        }
+    }
+    return t;
+}
+
+uint64_t lx_guest_call2(uint64_t fn, const uint64_t *args, int n, const uint64_t *fargs, int nf, uint64_t *fret) {
     lx_thread *t = lx_self;
-    if (!t) { fprintf(stderr, "linux: a callback into the program on a thread it did not create (not carried yet)\n"); fflush(0); _exit(78); }
+    if (!t) t = foreign_thread();
     cpu_t *c = t->c; cpu_t save; memcpy(&save, c, sizeof save);
     static const int gpr[6] = {7, 6, 2, 1, 8, 9};               /* rdi rsi rdx rcx r8 r9 */
     for (int k = 0; k < n && k < 6; k++) c->r[gpr[k]] = args[k];
+    for (int k = 0; k < nf && k < 8; k++) { c->x[k].q[0] = fargs[k]; c->x[k].q[1] = 0; }
+    c->r[0] = (uint64_t)(nf < 8 ? nf : 8);                       /* al: vector registers used, for a variadic callee */
     c->r[4] = (c->r[4] - 256) & ~15ull;
     push(c, LX_STUB(LX_STUB_HOST_RET)); c->eip = fn;
     jmp_buf jb, *prev = t->host_ret; t->host_ret = &jb;
     if (!_setjmp(jb)) a64_go(c);
     t->host_ret = prev;
     uint64_t r = c->r[0];
+    if (fret) *fret = c->x[0].q[0];
     memcpy(c, &save, sizeof save);
     return r;
 }
+uint64_t lx_guest_call(uint64_t fn, const uint64_t *args, int n) { return lx_guest_call2(fn, args, n, 0, 0, 0); }
 /* the static TLS area and the thread control block glibc's code reads through fs: (variant II: blocks below tp) */
 static uint64_t make_tls(const lx_link *L) {
     uint64_t al = 64; for (uint32_t k = 0; k < L->ntls; k++) if (L->tls[k].align > al) al = L->tls[k].align;
@@ -228,6 +269,7 @@ int main(int argc, char **argv) {
     for (int k = 0; k < 8; k++) c->ftag[k] = 1;
     c->fop = FOP(F_RAW, 2); c->fres = 0x202 & FL_ARITH;
     c->eip = d->entry;
+    main_cpu = c;
     if (LX_GLIBC()) {
         /* a glibc set: ld.so starts the process as on Linux. The kernel would have mapped the program and ld.so (both
            are in the image); AT_BASE names ld.so, AT_PHDR/AT_ENTRY the program. No vDSO is offered (no

@@ -889,8 +889,20 @@ PROG_AT = LX_BASE + (64 << 20)
 # the FNA kit ($DAISY_FNALIBS/osx), then the usual folders; env: a variable naming the file directly.
 LX_BRIDGE_NR = 0x4c580000
 BRIDGES = {
-    'libSDL2-2.0.so.0': dict(name='sdl2', headers='usr/include/SDL2', export=r'SDL_\w+', env='DAISY_SDL2',
-                             host=('libSDL2-2.0.0.dylib', 'libSDL2.dylib')),
+    'libSDL2-2.0.so.0': dict(name='sdl2', headers=['usr/include/SDL2'], export=r'SDL_\w+', also=('libGL.so.1', 'libvulkan.so.1')),
+    # OpenGL: Apple's OpenGL.framework (the context is the Mac's: SDL_GL_CreateContext makes it); glX/egl functions
+    # other than their GetProcAddress have no Mac counterpart and are refused when called
+    'libGL.so.1': dict(name='gl', headers=['usr/include/KHR/khrplatform.h', 'usr/include/GL/gl.h', 'usr/include/GL/glext.h',
+                                            'usr/include/GL/glx.h'], export=r'glX?\w+', decl='GLAPI|extern'),
+    'libEGL.so.1': dict(name='egl', headers=['usr/include/KHR/khrplatform.h', 'usr/include/EGL'], export=r'egl\w+', decl='EGLAPI|extern'),
+    # Vulkan: MoltenVK (or a Vulkan loader) on Metal; with none on the Mac, VkResult functions answer
+    # VK_ERROR_INITIALIZATION_FAILED and the GetProcAddr calls NULL, as a Linux box without a driver does
+    'libvulkan.so.1': dict(name='vulkan', headers=['usr/include/vulkan/vk_platform.h', 'usr/include/vulkan/vulkan_core.h'],
+                           export=r'vk\w+', decl='VKAPI_ATTR|extern'),
+    # sound: the layer's own ALSA and PulseAudio (simple API) on AudioQueue (linux/lx_audio.c)
+    'libasound.so.2': dict(name='alsa', headers=['usr/include/alsa'], export=r'snd_\w+'),
+    'libpulse-simple.so.0': dict(name='pulse', headers=['usr/include/pulse/sample.h', 'usr/include/pulse/def.h', 'usr/include/pulse/simple.h'], export=r'pa_simple_\w+'),
+    'libpulse.so.0': dict(name='pulse', headers=['usr/include/pulse/sample.h', 'usr/include/pulse/def.h', 'usr/include/pulse/error.h'], export=r'pa_\w+'),
 }
 
 
@@ -987,70 +999,94 @@ C_TYPES = {'Uint8': 'b', 'Sint8': 'B', 'char': 'B', 'signed char': 'B', 'unsigne
            'Uint64': 'p', 'Sint64': 'p', 'size_t': 'p', 'long': 'p', 'unsigned long': 'p', 'long long': 'p',
            'unsigned long long': 'p', 'intptr_t': 'p', 'uintptr_t': 'p', 'ptrdiff_t': 'p', 'float': 'f', 'double': 'd',
            'void': 'v', 'wchar_t': 'i', 'uint8_t': 'b', 'int8_t': 'B', 'uint16_t': 'h', 'int16_t': 'H', 'uint32_t': 'u',
-           'int32_t': 'i', 'uint64_t': 'p', 'int64_t': 'p'}
+           'int32_t': 'i', 'uint64_t': 'p', 'int64_t': 'p', 'long int': 'p', 'signed long int': 'p', 'unsigned long int': 'p',
+           'long long int': 'p', 'signed long long int': 'p', 'unsigned long long int': 'p', 'signed int': 'i', 'short int': 'H',
+           'unsigned short int': 'h', 'signed char': 'B', 'unsigned long long': 'p', 'bool': 'b', '_Bool': 'b',
+           'ssize_t': 'p', 'off_t': 'p', 'time_t': 'p', 'pid_t': 'i', 'uid_t': 'u', 'gid_t': 'u', 'mode_t': 'u'}
 
 
-def c_api(hdir, export):
-    """{name: (signature, why)} for every function the headers in hdir declare whose name matches export: signature is
-    the return class then one class per argument; why says what the bridge cannot carry ('' when it can). Headers are
-    read as data: comments dropped, typedefs collected (aliases, enums are int, function pointer types are callbacks,
-    structures by value are refused), then each `extern ... name(params);`."""
+def c_api(paths, export, decl='extern'):
+    """{name: (signature, why)} for every function the headers declare (paths: header files or folders of them) whose
+    name matches export: signature is the return class then one class per argument; why says what the bridge cannot
+    carry ('' when it can). Headers are read as data: comments and preprocessor lines dropped (both sides of an #if
+    stay, so prototypes behind GL_GLEXT_PROTOTYPES count), typedefs collected (aliases, enums are int, Vulkan handles
+    and pointer types are 64-bit, function pointer types are callbacks with their own return class, structures by
+    value are refused), then each prototype: `[decl] type name(params) [ATTRIBUTE(...)];` (decl: extern, GLAPI,
+    VKAPI_ATTR; ALSA writes none). A printf-like variadic (a format string, then ...) becomes F. (the layer formats it
+    with the program's own vsnprintf); scanf-like ones and va_list are refused."""
     text = ''
-    for fn in sorted(os.listdir(hdir)):
-        if fn.endswith('.h'): text += open(os.path.join(hdir, fn), encoding='latin-1').read() + '\n'
+    for p in paths:
+        fs = [os.path.join(p, f) for f in sorted(os.listdir(p)) if f.endswith('.h')] if os.path.isdir(p) else [p]
+        for f in fs: text += open(f, encoding='latin-1').read() + '\n'
     text = re.sub(r'/\*.*?\*/', ' ', text, flags=re.S); text = re.sub(r'//[^\n]*', ' ', text)
     text = re.sub(r'\\\n', ' ', text)
     text = re.sub(r'^\s*#[^\n]*', ' ', text, flags=re.M)
-    # annotation macros (SDL_PRINTF_FORMAT_STRING, SDL_OUT_BYTECAP(n), SDLCALL, DECLSPEC, ...): all-capitals words
-    # (an all-capitals word followed by its arguments, or one that names a calling convention, linkage or format; a
-    # type spelled in capitals, SDL_GUID or SDL_TLSID, stays)
-    strip = lambda s: re.sub(r'\b[A-Z][A-Z0-9_]{3,}\s*\([^()]*\)|\b[A-Z0-9_]*(?:CALL|DECLSPEC|APIENTRY|API|ATTR|PTR|FORMAT_STRING|DEPRECATED|INLINE|MALLOC)\b', ' ', s)
-    cbs = set(re.findall(r'typedef\s[^;{}]*?\(\s*(?:[A-Z_]+\s*)?\*\s*(\w+)\s*\)\s*\(', text))
+    # annotation macros: an all-capitals word followed by its arguments, or one that names a calling convention,
+    # linkage or format (SDLCALL, DECLSPEC, GLAPIENTRY, VKAPI_CALL, SDL_PRINTF_FORMAT_STRING); a type spelled in
+    # capitals (SDL_GUID, SDL_TLSID) stays
+    strip = lambda s: re.sub(r'\b[A-Z][A-Z0-9_]{3,}\s*\([^()]*\)|\b[A-Z0-9_]*(?:CALL|DECLSPEC|APIENTRY|API|ATTR|PTR|FORMAT_STRING|DEPRECATED|INLINE|MALLOC|GCC_\w+)\b', ' ', s)
+    cbs = {n: r for r, n in re.findall(r'typedef\s+([^;{}()]*?)\(\s*(?:[A-Z_]+\s*)?\*\s*(\w+)\s*\)\s*\(', text)}
     enums = set(re.findall(r'typedef\s+enum\s*\w*\s*\{[^}]*\}\s*(\w+)\s*;', text))
+    handles = set(re.findall(r'VK_DEFINE(?:_NON_DISPATCHABLE)?_HANDLE\s*\(\s*(\w+)\s*\)', text))
     structs = set(re.findall(r'typedef\s+(?:struct|union)\s*\w*\s*\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}\s*(\w+)\s*;', text))
-    alias = {n: t.strip() for t, n in re.findall(r'typedef\s+((?:const\s+|unsigned\s+|signed\s+|struct\s+|enum\s+)?\w+(?:\s+\w+)??\s*\**)\s*(?<=[\s*])(\w+)\s*;', text)}
+    alias = {n: t.strip() for t, n in re.findall(r'typedef\s+([\w\s]+?\**)\s*(?<=[\s*])(\w+)\s*;', text)}
 
     def cls(t):
         t = strip(t); t = re.sub(r'\b(const|volatile|extern|static|inline|restrict|__restrict)\b', ' ', t)
         if '*' in t or '[' in t: return 'p', ''
-        t = ' '.join(t.replace('struct ', ' ').replace('enum ', ' ').split())
+        kw = lambda x: ' '.join(re.sub(r'\b(struct|enum|union)\s+', ' ', x).split())   # whole words: GLenum stays GLenum
+        t = kw(t)
         for _ in range(8):
             if t in C_TYPES: return C_TYPES[t], ''
-            if t in cbs: return 'c', ''
+            if t in handles: return 'p', ''
+            if t in cbs:
+                r, _ = cls(cbs[t]) if cbs[t].strip() != t else ('p', '')
+                return ('C' if r in ('f', 'd') else 'c'), ''
             if t in enums: return 'i', ''
             if t in structs: return None, f'{t} by value'
             if t in alias:
                 a = alias[t]
                 if '*' in a: return 'p', ''
-                t = ' '.join(a.replace('struct ', ' ').replace('enum ', ' ').split()); continue
+                t = kw(a); continue
             break
         return None, f'type {t}'
 
     out = {}
-    for m in re.finditer(r'extern\s+([^;{}()]*?)\b(' + export + r')\s*\(([^;{}]*?)\)\s*(?:[A-Z_]+\s*\([^()]*\)\s*)*;', text, re.S):
+    pat = r'(?:^|[;}])\s*(?:(?:' + decl + r')\s+)?([^;{}()#=]*?)\b(' + export + r')\s*\(([^;{}]*?)\)\s*(?:[A-Z_]+(?:\s*\([^()]*\))?\s*)*;'
+    for m in re.finditer(pat, text, re.S | re.M):
         ret, name, params = m.group(1), m.group(2), m.group(3)
+        if re.search(r'\b(typedef|return|static)\b', ret) or name in out: continue
         r, why = cls(ret)
         sig, whys = [r or '?'], [why] if why else []
         ps = [p.strip() for p in params.split(',')] if params.strip() not in ('', 'void') else []
-        for p in ps:
-            if p == '...': whys.append('variadic'); continue
+        for k, p in enumerate(ps):
+            if p == '...':
+                # printf-like: the argument before is the format (SDL_PRINTF_FORMAT_STRING, or a char pointer named so)
+                if k and sig[-1] == 'p' and 'SCANF' not in params and re.search(r'char\s*\*\s*\w*(fmt|format)\w*\s*$', ps[k - 1]):
+                    sig[-1] = 'F'; sig.append('.')
+                else: whys.append('variadic')
+                continue
             p = strip(p).strip()
             if '(' in p: sig.append('c'); continue               # a function pointer written out in place
             t = p if re.search(r'[\*\]]\s*$', p) or len(p.split()) == 1 or p in C_TYPES else re.sub(r'\s*\w+\s*(\[[^\]]*\])?$', lambda q: '*' if q.group(1) else '', p)
             c, why = cls(t)
             if why: whys.append(why)
             sig.append(c or '?')
-        if sum(1 for c in sig[1:] if c in 'fd') > 8 or sum(1 for c in sig[1:] if c not in 'fd') > 8: whys.append('more than 8 arguments of a kind')
-        out[name] = (''.join(sig), '; '.join(whys))
+        if 'va_list' in params: whys.append('va_list')
+        # integers past the eighth go on the Mac's stack, packed at their natural size (lx_bridge.c); floats past v7 not
+        if sum(1 for c in sig[1:] if c in 'fd') > 8: whys.append('more than 8 floating-point arguments')
+        if sum(1 for c in sig[1:] if c not in 'fd.') > 16: whys.append('more than 16 integer arguments')
+        out[name] = (''.join(sig), '; '.join(dict.fromkeys(whys)))
     return out
 
 
-def make_bridge(soname, spec, kit, ids, work):
+def make_bridge(soname, spec, kit, ids, work, versions=None):
     """the stub library for a bridged soname: one exported function per name in the headers, each a system call the
-    layer answers (LX_BRIDGE_NR + id). ids: the running list of (name, signature, why, library index) it appends to."""
-    hdir = next((os.path.join(r, spec['headers']) for r in kit if os.path.isdir(os.path.join(r, spec['headers']))), None)
-    if not hdir: raise SystemExit(f'elf2mac: {soname} is answered by the Mac\'s {spec["name"]}, which needs its headers ({spec["headers"]}) in the kit')
-    api = c_api(hdir, spec['export'])
+    layer answers (LX_BRIDGE_NR + id). ids: the running list of (name, signature, why, library) it appends to."""
+    paths = [os.path.join(r, h) for h in spec['headers'] for r in kit if os.path.exists(os.path.join(r, h))]
+    if not paths: raise SystemExit(f'elf2mac: {soname} is answered by the Mac\'s {spec["name"]}, which needs its headers ({", ".join(spec["headers"])}) in the kit')
+    api = c_api(paths, spec['export'], spec.get('decl', 'extern'))
+    if not api: raise SystemExit(f'elf2mac: {soname}: no functions read from {", ".join(paths)}')
     s = ['.text']
     for nm in sorted(api):
         k = len(ids); ids.append((nm, api[nm][0], api[nm][1], spec['name']))
@@ -1058,8 +1094,20 @@ def make_bridge(soname, spec, kit, ids, work):
     os.makedirs(work, exist_ok=True)
     asm, obj, so = (os.path.join(work, soname + x) for x in ('.s', '.o', ''))
     open(asm, 'w').write('\n'.join(s) + '\n')
+    # the symbol versions the program's references ask for (ALSA_0.9, PULSE_0, ...): each name in its node, the rest
+    # in a last one, so ld.so finds every version it checks for and binds each reference by name and version
+    vs = []
+    if versions:
+        script = os.path.join(work, soname + '.map')
+        nodes = {}
+        for nm, ver in versions.items():
+            if nm in api: nodes.setdefault(ver, []).append(nm)
+        for ver in {v for v in versions.values()} - set(nodes): nodes[ver] = []
+        open(script, 'w').write(''.join(f'{v} {{ global: {" ".join(n + ";" for n in sorted(ns))} }};\n' for v, ns in sorted(nodes.items()))
+                                + 'LX_BRIDGE { global: *; };\n')
+        vs = ['--version-script', script]
     for cmd in (['clang', '-target', 'x86_64-linux-gnu', '-c', asm, '-o', obj],
-                [shutil.which('ld.lld') or 'ld.lld', '-shared', '-soname', soname, '--hash-style=both', '-o', so, obj]):
+                [shutil.which('ld.lld') or 'ld.lld', '-shared', '-soname', soname, '--hash-style=both', '-o', so, obj] + vs):
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode: raise SystemExit(f'elf2mac: bridge {soname}: {r.stderr[-1500:]}')
     return so, len(api), sum(1 for v in api.values() if v[1])
@@ -1161,12 +1209,17 @@ class Link:
             if bridges and n in BRIDGES:
                 # answered by the Mac's own library: a stub of the same soname, never the package's file (its code
                 # would need X11, ALSA, PulseAudio, a GPU driver: the things the Mac has its own of)
-                p, nfun, nref = make_bridge(n, BRIDGES[n], self.roots, self.bridge_ids, os.path.join(self.work, 'bridge'))
+                want = {}
+                for m in self.mods:                  # what each loaded module asks of this soname, by version
+                    for k, (nm, val, sz, typ, bind, shn) in enumerate(m.syms):
+                        vi = m.versym[k] & 0x7fff
+                        if not shn and vi in m.vneed and m.vneed[vi][0] == n: want[nm] = m.vneed[vi][1]
+                p, nfun, nref = make_bridge(n, BRIDGES[n], self.roots, self.bridge_ids, os.path.join(self.work, 'bridge'), want)
                 self.bridged.append((n, BRIDGES[n]['name'], nfun, nref))
             else:
                 p = self._find(n, by)
             if not p: return None
-            lib = Module(p, open(p, 'rb').read()); lib.dlopened = dl; lib.bridge = n in BRIDGES and bridges
+            lib = Module(p, open(p, 'rb').read()); lib.dlopened = dl; lib.bridge = n in BRIDGES and bridges; lib.bridge_name = n
             byname[n] = lib; byname[lib.name] = lib; self.mods.append(lib)
             return lib
 
@@ -1191,6 +1244,13 @@ class Link:
             lib = add(os.path.basename(n), self.exe, True)
             if lib: self.dlopened.append((lib.name, why)); closure()
             elif why == 'asked for': self.missing.append((n, '--dlopen'))
+        # what a bridged library hands out by name at run time (SDL_GL_GetProcAddress, SDL's Vulkan loader): their stubs
+        # are placed with the program even when nothing loads them (a stub needs no relocation), so a pointer to one
+        # is callable
+        for n in [x for m in list(self.mods) if getattr(m, 'bridge', False) for x in BRIDGES[m.bridge_name].get('also', ())]:
+            if n in byname or not bridges: continue
+            try: add(n, self.exe)
+            except SystemExit as ex: self.problems.setdefault('bridge not added', []).append(f'{n}: {ex}')
         if self.missing:
             kit = [n for n, _ in self.missing if n.startswith(GLIBC_SET)]
             raise SystemExit('elf2mac: libraries not found in the package: ' + ', '.join(f'{n} (for {w})' for n, w in self.missing)
@@ -1393,12 +1453,26 @@ class Link:
                    f'{{{json.dumps(m.name)}, {json.dumps(os.path.basename(m.path))}, {f"lx_file_{k}" if self.shipped(m) else "0"}, '
                    f'{len(m.e.b) if self.shipped(m) else 0}ull, {q(m.lo + m.bias)}, {q(m.hi + m.bias)}}}' for k, m in enumerate(self.mods)) + '};',
                # the bridged functions by id (LX_BRIDGE_NR + id): name, argument classes, why one cannot be carried
+               # and each one's stub address, which the GetProcAddress calls hand out
                'static const lx_bridge_fn lx_bridge_fns[] = {' + ', '.join(
-                   f'{{{json.dumps(n)}, {json.dumps(sig)}, {json.dumps(why)}, {json.dumps(lib)}}}' for n, sig, why, lib in self.bridge_ids)
-               + ('{0, 0, 0, 0}' if not self.bridge_ids else '') + '};',
+                   f'{{{json.dumps(n)}, {json.dumps(sig)}, {json.dumps(why)}, {json.dumps(lib)}, {q(self.stub_at().get(n, 0))}}}' for n, sig, why, lib in self.bridge_ids)
+               + ('{0, 0, 0, 0, 0}' if not self.bridge_ids else '') + '};',
                f'static const lx_link lx_link_desc = {{{len(self.inits)}, lx_inits, {len(self.irel)}, lx_irels, {len(self.tls)}, lx_tlsmods, {self.tls_size}ull, '
-               f'{q(self.ldso.bias) if self.ldso else 0}, {q(self.start + self.base)}, {len(self.mods)}, lx_mods, {len(self.bridge_ids)}, lx_bridge_fns}};']
+               f'{q(self.ldso.bias) if self.ldso else 0}, {q(self.start + self.base)}, {len(self.mods)}, lx_mods, {len(self.bridge_ids)}, lx_bridge_fns, {q(self.guest_fn('vsnprintf'))}, {q(self.guest_fn('_dl_allocate_tls'))}}};']
         return '\n'.join(out) + '\n'
+
+    def stub_at(self):
+        """name -> guest address of every bridged stub function"""
+        if not hasattr(self, '_stubs'):
+            self._stubs = {nm: val + m.bias for m in self.mods if getattr(m, 'bridge', False)
+                           for nm, val, sz, typ, bind, shn in m.syms if shn and typ == 2}
+        return self._stubs
+
+    def guest_fn(self, name):
+        """the guest address the global scope gives name (0: none): libc's vsnprintf formats a bridged printf-like
+        call; ld.so's _dl_allocate_tls makes TLS for a thread a Mac library created"""
+        hit = self.lookup(name) if self.ldso else None
+        return hit[1] + hit[0].bias if hit else 0
 
     def units(self):
         """(prefix, modules, cacheable): each kit library in its slot is lifted on its own (the same code for every
@@ -1795,7 +1869,7 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
     # link order is address order in __text: the markers bracket the lifted code
     objs = [compile_(os.path.join(src, 'lx_lift_begin.c'), ['-O1'])] + lifted + [compile_(os.path.join(src, 'lx_lift_end.c'), ['-O1'])]
     rt = os.path.join(src, 'rt'); os.makedirs(rt)
-    for n in ('lx_rt.c', 'lx_sys.c', 'lx_sig.c', 'lx_bridge.c'):
+    for n in ('lx_rt.c', 'lx_sys.c', 'lx_sig.c', 'lx_bridge.c', 'lx_audio.c'):
         shutil.copyfile(os.path.join(H, 'linux', n), os.path.join(rt, n))
         objs.append(compile_(os.path.join(rt, n), ['-O1']))
     objs.append(compile_(os.path.join(src, 'lx_image.c'), ['-O1']))
@@ -1804,7 +1878,8 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
     if r.returncode: raise SystemExit('elf2mac: image: ' + r.stderr[-1000:])
     objs.append(o)
     exe = os.path.join(out, name)
-    r = subprocess.run(['clang', '-arch', 'arm64', '-mmacosx-version-min=14.4', '-o', exe] + objs, capture_output=True, text=True)
+    # AudioToolbox: the layer's ALSA and PulseAudio (lx_audio.c)
+    r = subprocess.run(['clang', '-arch', 'arm64', '-mmacosx-version-min=14.4', '-o', exe] + objs + ['-framework', 'AudioToolbox'], capture_output=True, text=True)
     if r.returncode: raise SystemExit('elf2mac: link: ' + r.stderr[-2000:])
     subprocess.run(['codesign', '-s', '-', '-f', exe], capture_output=True)
     print('built', exe)

@@ -327,11 +327,48 @@ against Debian's libsdl2-dev: the Mac's SDL 2.32 (Homebrew's sdl2-compat in this
 opens a window, the Metal renderer clears it to 0x2080c0 and fills a rectangle, SDL_RenderReadPixels reads
 ff2080c0 and ffff1000 back, float scale arguments and float results through pointers round-trip, and an event watch
 (a callback from the Mac's SDL into lifted code) runs once; SDL_SetError (variadic) stops with its name.
-Not yet: libGL/libEGL (SDL_GL_GetProcAddress and glXGetProcAddress return Mac function pointers the guest cannot call:
-they need stub addresses, the same table generated from GL headers), libvulkan (MoltenVK: the same, for
-vkGet*ProcAddr), ALSA/PulseAudio (no Mac library has their API: an implementation on AudioQueue, not a pass-through),
-callbacks on threads the Mac library creates (SDL's audio and timer threads: they need a guest thread context and
-TLS), callbacks with float arguments, variadic functions (printf-like ones can be formatted by the layer).
+**Second round (2026-12-07).**
+- *GL, EGL, Vulkan.* libGL.so.1 (Debian's libgl-dev headers: gl.h, glext.h, glx.h, khrplatform.h; 3,027 functions)
+  goes to Apple's OpenGL.framework; the context is the Mac's (SDL_GL_CreateContext makes it; DAISY's own GL layer in
+  `w64/` serves WGL programs and is not needed under SDL). libEGL.so.1 (157) and libvulkan.so.1 (vulkan_core.h, 670;
+  `VK_DEFINE_HANDLE` types are 64-bit) are bridged the same way, Vulkan to MoltenVK or a Vulkan loader when the Mac has
+  one. Every stub's guest address is in the table (`lx_bridge_fn.stub`), so SDL_GL_GetProcAddress, glXGetProcAddress
+  (ARB), eglGetProcAddress, vkGetInstanceProcAddr/vkGetDeviceProcAddr and SDL_Vulkan_GetVkGetInstanceProcAddr hand
+  out pointers the program can call, and NULL for a name the Mac's library lacks (glSpecializeShader on Apple's GL 2.1).
+  Bridging SDL2 places the GL and Vulkan stubs too (a stub needs no relocation, so it works whether or not ld.so loaded
+  its library). With no Vulkan on the Mac, VkResult functions answer VK_ERROR_INITIALIZATION_FAILED and the
+  GetProcAddr calls NULL, as a Linux box without a driver does. Integer arguments past the eighth go on the Mac's
+  stack packed at their natural size (Apple's rule; glTexImage2D has nine), and stub libraries get the symbol
+  versions the program asks for (ALSA_0.9, PULSE_0). Proven: `sdlgl.c` (GL 2.1 Metal on Apple M1 Pro) clears a
+  framebuffer object to (0.2, 0.4, 0.6) and draws a red triangle; glReadPixels reads 336699ff and ff0000ff; the
+  framebuffer functions came only from SDL_GL_GetProcAddress, glClearColor from glXGetProcAddressARB, glGetString from
+  eglGetProcAddress. `vkprog.c` on this Mac (no MoltenVK installed): told "no driver", not stopped; the MoltenVK path is
+  wired, not yet run.
+- *Callbacks on the Mac library's threads.* The first callback on a thread the program did not create gets a guest
+  thread there (`foreign_thread`, lx_rt.c): registers, a 1 MB stack, and glibc TLS made by ld.so's own
+  `_dl_allocate_tls` run on a zeroed provisional block, given pthread_create's header (self pointers, the main
+  thread's stack and pointer guards). SDL_AudioSpec's callback (inside the structure) is swapped for a trampoline.
+  Proven in `sdlprog.c`: SDL's audio callback ran 37 times in 400 ms on its own thread, with the userdata and the
+  4,096-byte length SDL promised, writing errno (TLS); a timer callback ran its 5 times on SDL's timer thread.
+- *Floating-point callbacks and printf-like calls.* Trampolines take six integer and eight floating-point arguments
+  (arm64 keeps the two kinds in their own registers, so one shape receives any callback) and come in two pools, integer
+  and floating-point results. Not proven by a test: no function in these libraries takes a callback with float
+  arguments. A printf-like variadic (a format, then ...) is formatted by the program's own vsnprintf, from a SysV va_list
+  built from the registers and stack the caller left, and the Mac function gets "%s" and the text through a variadic
+  prototype (Apple's ABI puts variadic arguments on the stack): SDL_SetError("code %d, %s, %.2f, %lx", ...) reads back
+  "code 42, text, 2.50, beef", SDL_Log prints. scanf-like functions and va_list parameters stay refused.
+- *ALSA and PulseAudio* (`linux/lx_audio.c`): the PCM playback API (snd_pcm_open, set_params, the hw_params set,
+  writei, delay, avail, state, drain, drop, recover, close, snd_strerror) and the simple API (pa_simple_new, write,
+  drain, flush, get_latency, free; pa_strerror) on one AudioQueue per stream: a ring the program's writes fill (a full
+  ring blocks the write), three period buffers the queue's thread refills, U8/S16/S32/float32, 1-8 channels.
+  DAISY_AUDIO_MUTE plays at volume 0, DAISY_AUDIO_LOG prints each stream's numbers at close. Proven (`audioprog.c`,
+  muted): ALSA 48 kHz stereo S16, 24,000 frames written and 24,000 played, the queue seen running; Pulse 44.1 kHz mono
+  float32, 11,025 written and played. Capture answers an error (not carried yet).
+Not yet: capture, ALSA's mmap and async interfaces and the mixer API, PulseAudio's full asynchronous API (pa_context,
+pa_stream, mainloops), PipeWire; glX/egl context functions (programs that make their own GLX/EGL contexts rather than
+SDL's), Vulkan run against MoltenVK, callbacks on a Mac library's thread delivering signals or faulting (the guest
+thread there has no signal frame), structures by value (SDL_GUID), va_list parameters.
+
 
 ## 7. Walls, named
 

@@ -24,7 +24,7 @@ typedef struct {
 typedef struct lx_chunk { uint64_t off, size; const uint8_t *bytes; } lx_chunk;   /* off: from base */
 /* a function of a library the Mac's own answers (tools/elf2mac.py BRIDGES): its name, the argument classes (return
    first; linux/lx_bridge.c), why it cannot be carried ("" when it can), and which Mac library */
-typedef struct lx_bridge_fn { const char *name, *sig, *why, *lib; } lx_bridge_fn;
+typedef struct lx_bridge_fn { const char *name, *sig, *why, *lib; uint64_t stub; } lx_bridge_fn;   /* stub: its guest address */
 #define LX_BRIDGE_NR 0x4c580000ull
 
 /* a program linked with its libraries at build time (tools/elf2mac.py link): what ld.so would do at start-up, done
@@ -43,6 +43,7 @@ typedef struct lx_link {
                                                  process's first instruction; ldso_base 0: the runtime does the above */
     uint32_t nmod; const lx_mod *mods;        /* every module, program first */
     uint32_t nbridge; const lx_bridge_fn *bridge;   /* by id: the stub's system call number - LX_BRIDGE_NR */
+    uint64_t vsnprintf_fn, dl_allocate_tls_fn;      /* the program's libc vsnprintf, ld.so's _dl_allocate_tls (0: none) */
 } lx_link;
 /* the build-set module a placed address is in (0: none); and whether ld.so maps libraries itself */
 const lx_mod *lx_mod_at(uint64_t a, uint64_t len);
@@ -57,6 +58,10 @@ extern const lx_image lx_img_desc;
    function on this thread's registers and stack until it returns, then gives back rax */
 int64_t lx_bridge(cpu_t *c, uint32_t id);
 uint64_t lx_guest_call(uint64_t fn, const uint64_t *args, int n);
+/* the same with floating-point arguments (xmm0-7 low 64 bits) and both results: rax, and xmm0's low 64 bits in *fret */
+uint64_t lx_guest_call2(uint64_t fn, const uint64_t *args, int n, const uint64_t *fargs, int nf, uint64_t *fret);
+/* the layer's own implementation of a bridged library (lx_audio.c: ALSA, PulseAudio), by function name */
+void *lx_audio_sym(const char *lib, const char *name);
 
 /* the system call instruction (lx_cpu.h): c->r[0] is the number, the arguments are rdi rsi rdx r10 r8 r9; next is
    the address after the instruction (Linux leaves it in rcx, and the flags in r11) */

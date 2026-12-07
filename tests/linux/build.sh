@@ -6,7 +6,7 @@
 #   xstate  static-pie: fxsave/fxrstor and xsave/xrstor layouts and round trips (glibc's lazy resolver uses them)
 #   sig     static-pie: SIGSEGV retry (a used and a dead load), SIGFPE skip, kill/tgkill, sigprocmask, sigaltstack, alarm, rt_sigreturn
 #   dyn     a dynamic PIE with two shared libraries, linked at build time (versions, init order, TLS, ifunc)
-#   glibc   Debian's hello, C, C++, dlopen and SDL2 programs, with Debian's ld.so, libc, libm, libstdc++ and libgcc_s lifted
+#   glibc   Debian's hello, C, C++, dlopen, SDL2, SDL2+GL, ALSA/PulseAudio and Vulkan programs, with Debian's ld.so, libc, libm, libstdc++ and libgcc_s lifted
 #           (DAISY_DEBROOT: an unpacked Debian root; without it the section reports UNKNOWN, not PASS)
 # plus negative controls: a check that cannot fail proves nothing.
 # Needs: clang, ld.lld, a Python with capstone (DAISY_PY). Small: tiny compiles and tiny lifts, one at a time.
@@ -77,6 +77,10 @@ else
     clang $GF -fPIC -shared "$D/tests/linux/glibc/plug.c" -o "$GP/usr/lib/libplug.so"
     clang $GF "$D/tests/linux/glibc/dlprog.c" -o "$GP/usr/bin/dlprog"
     clang $GF -I"$G/usr/include/SDL2" -D_REENTRANT "$D/tests/linux/glibc/sdlprog.c" -lSDL2 -o "$W/glibc/sdl/usr/bin/sdlprog"
+    clang $GF -I"$G/usr/include/SDL2" -D_REENTRANT "$D/tests/linux/glibc/sdlgl.c" -lSDL2 -lGL -lEGL -o "$W/glibc/sdl/usr/bin/sdlgl"
+    mkdir -p "$W/glibc/au/usr/bin"
+    clang $GF "$D/tests/linux/glibc/audioprog.c" -lasound -lpulse-simple -lpulse -lm -o "$W/glibc/au/usr/bin/audioprog"
+    clang $GF "$D/tests/linux/glibc/vkprog.c" -lvulkan -o "$W/glibc/au/usr/bin/vkprog"
     gbuild() {   # gbuild <name> <elf> <package root>: one build with the kit, its wall time in seconds in $secs
         t0=$(date +%s)
         "$PY" -I -B "$D/tools/elf2mac.py" build "$2" "$W/mac-glibc-$1" --name "$1" --root "$3" --kit "$G" > "$W/build-glibc-$1.txt" 2>&1 || { tail -5 "$W/build-glibc-$1.txt"; echo "FAIL glibc $1 build"; rc=1; }
@@ -117,13 +121,32 @@ else
     # C++: iostream, std::thread, an exception (libstdc++, libm, libgcc_s lifted into the cache the first time)
     gbuild cxxprog "$GP/usr/bin/cxxprog" "$GP"
     run glibc-cxxprog "$W/mac-glibc-cxxprog/cxxprog" first-arg
-    # SDL2 against Debian's libsdl2-dev, answered by the Mac's SDL2 (the FNA kit's, or $DAISY_SDL2, or Homebrew's)
+    # SDL2 against Debian's libsdl2-dev, answered by the Mac's SDL2 (the FNA kit's, or $DAISY_SDL2, or Homebrew's):
+    # renderer pixels, float arguments, an event watch, SDL_Log/SDL_SetError formatted by the program's vsnprintf,
+    # the audio callback on SDL's audio thread and a timer on its timer thread (muted)
+    export DAISY_AUDIO_MUTE=1
     gbuild sdlprog "$W/glibc/sdl/usr/bin/sdlprog" "$W/glibc/sdl"
     run glibc-sdlprog "$W/mac-glibc-sdlprog/sdlprog"
-    # negative control: a call the bridge cannot carry (variadic SDL_SetError) stops the program and names it
-    set +e; "$W/mac-glibc-sdlprog/sdlprog" variadic > "$W/out-sdlvar.txt" 2>&1; st=$?; set -e
-    if [ "$st" = 79 ] && grep -q "SDL_SetError is not carried to the Mac's sdl2 (variadic)" "$W/out-sdlvar.txt"; then echo "PASS negative control (an uncarried bridged call is named)"
-    else cat "$W/out-sdlvar.txt"; echo "FAIL negative control (variadic, exit $st)"; rc=1; fi
+    # negative control: a call the bridge cannot carry (SDL_sscanf, scanf-like) stops the program and names it
+    set +e; "$W/mac-glibc-sdlprog/sdlprog" scanf > "$W/out-sdlvar.txt" 2>&1; st=$?; set -e
+    if [ "$st" = 79 ] && grep -q "SDL_sscanf is not carried to the Mac's sdl2 (variadic)" "$W/out-sdlvar.txt"; then echo "PASS negative control (an uncarried bridged call is named)"
+    else cat "$W/out-sdlvar.txt"; echo "FAIL negative control (scanf, exit $st)"; rc=1; fi
+    # SDL2 + OpenGL: Apple's OpenGL through the stub tables SDL_GL_GetProcAddress, glXGetProcAddressARB and
+    # eglGetProcAddress hand out; a triangle in a framebuffer object, read back with glReadPixels
+    gbuild sdlgl "$W/glibc/sdl/usr/bin/sdlgl" "$W/glibc/sdl"
+    run glibc-sdlgl "$W/mac-glibc-sdlgl/sdlgl"
+    # ALSA and PulseAudio (simple API) on AudioQueue: every frame written is played (the queue's own count)
+    gbuild audioprog "$W/glibc/au/usr/bin/audioprog" "$W/glibc/au"
+    DAISY_AUDIO_LOG=1 run glibc-audioprog "$W/mac-glibc-audioprog/audioprog"
+    set +e; DAISY_AUDIO_LOG=1 "$W/mac-glibc-audioprog/audioprog" > /dev/null 2> "$W/out-audiolog.txt"; set -e
+    cat "$W/out-audiolog.txt"
+    if grep -q "alsa closed: 48000 Hz, 2 channels, 16-bit, frames written 24000, played 24000, .* queue seen running 1" "$W/out-audiolog.txt" \
+       && grep -q "pulse closed: 44100 Hz, 1 channels, 32-bit float, frames written 11025, played 11025, .* queue seen running 1" "$W/out-audiolog.txt" \
+       && ! grep -q "version information" "$W/out-audiolog.txt"
+    then echo "PASS audio queue state (every frame written was played, both streams)"; else echo "FAIL audio queue state"; rc=1; fi
+    # Vulkan: MoltenVK when the Mac has one; without one the program is told (VK_ERROR_INITIALIZATION_FAILED, NULL)
+    gbuild vkprog "$W/glibc/au/usr/bin/vkprog" "$W/glibc/au"
+    run glibc-vkprog "$W/mac-glibc-vkprog/vkprog"
     # negative control: with no libc.so.6 in the package or the kit the link must stop and name it
     set +e; "$PY" -I -B "$D/tools/elf2mac.py" build "$GP/usr/bin/cprog" "$W/mac-glibc-nolibc" --root "$W/glibc/empty" > "$W/out-nolibc.txt" 2>&1; st=$?; set -e
     if [ "$st" != 0 ] && grep -q "libc.so.6 (for cprog)" "$W/out-nolibc.txt"; then echo "PASS negative control (no libc.so.6 is named: $(tail -1 "$W/out-nolibc.txt"))"
