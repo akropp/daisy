@@ -12,7 +12,7 @@ serializers) take their non-emitting path, and a program that only works by emit
 (runtime.osx-<host>.microsoft.dotnet.ilcompiler) and, per target, the ilcompiler package and the
 microsoft.netcore.app.runtime.osx-<target> framework.
 """
-import argparse, concurrent.futures as cf, glob, os, platform, re, shlex, struct, subprocess, sys
+import argparse, collections, concurrent.futures as cf, glob, os, platform, re, shlex, struct, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import clrmeta  # noqa: E402
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -413,7 +413,9 @@ def build(a, arch, out):
         # the Windows framework parts the program reaches go through netfix too: WinForms itself passes "Auto" strings
         fwparts = [x for x in refs.values() if x.startswith(tuple(winfw[:1]) + (wb,))]
         if os.path.exists(f'{fwork}/DAISY.Missing.dll'): os.remove(f'{fwork}/DAISY.Missing.dll')   # an earlier run's
-        r = subprocess.run([f'{nb}/netfix', f'{fwork}.refs', fwork] + mine + fwparts, capture_output=True, text=True)
+        # runtime directives for the program's enums (E[], List<E>, ...) its settings code makes by reflection
+        nenv = dict(os.environ, NETFIX_RDXML=f'{fwork}.rd.xml', NETFIX_PROGRAM=';'.join(os.path.splitext(os.path.basename(m))[0] for m in mine))
+        r = subprocess.run([f'{nb}/netfix', f'{fwork}.refs', fwork] + mine + fwparts, capture_output=True, text=True, env=nenv)
         print(r.stdout.rstrip())
         if r.returncode: sys.exit('daisynet: netfix failed: ' + r.stderr.strip()[-2000:])
         # DAISY_CHECK_ONLY: stop after the rewrite and its link check (about a minute), before the compiler (several):
@@ -467,6 +469,10 @@ def build(a, arch, out):
                                              'System.Private.TypeLoader', 'System.Private.Reflection.Execution')]
     rsp += [f'--directpinvoke:{x}' for x in NATIVE] + [f'--directpinvokelist:{work}/direct.{arch}.txt', '--splitinit']
     if subs: rsp.append(f'--substitution:{subs}')
+    if os.path.exists(f'{work}/fixed.rd.xml'): rsp.append(f'--rdxml:{work}/fixed.rd.xml')
+    # every reflection site in the program's own code the compiler cannot prove (IL2xxx trimming, IL3xxx AOT), one line
+    # each instead of one per assembly: the whole list of what may fail at run time, read before running anything
+    rsp += [f'--nosinglewarnassembly:{os.path.splitext(os.path.basename(m))[0]}' for m in mine if not m.endswith(('DAISY.Compat.dll', 'DAISY.Missing.dll'))]
     rsp += [f'--feature:{x}' for x in FEATURES] + [f'--runtimeknob:{x}' for x in FEATURES]
     rsp += [f'--runtimeknob:RUNTIME_IDENTIFIER={RID[arch]}', '--stacktracedata', '--scanreflection', '--resilient',
             '--singlewarn', '--generateunmanagedentrypoints:System.Private.CoreLib']
@@ -494,6 +500,11 @@ def build(a, arch, out):
         print('daisynet: ilc could not read the COM stub list; building without it')
         rsp = [x for x in rsp if 'comstubs.xml' not in x]; open(f'{work}/{name}.{arch}.rsp', 'w').write('\n'.join(rsp) + '\n')
         r = subprocess.run([ilc, f'@{work}/{name}.{arch}.rsp'], capture_output=True, text=True)
+    warns = [l for l in (r.stdout + r.stderr).splitlines() if re.search(r'warning IL[23]\d{3}', l)]
+    open(f'{work}/aotwarn.{arch}.txt', 'w').write('\n'.join(warns) + '\n')
+    if warns:
+        codes = collections.Counter(re.search(r'warning (IL\d+)', l).group(1) for l in warns)
+        print(f'daisynet: {len(warns)} reflection sites the compiler could not prove ({", ".join(f"{c} {k}" for k, c in codes.most_common(6))}) -> {work}/aotwarn.{arch}.txt')
     errs = [l for l in (r.stdout + r.stderr).splitlines() if ' error ' in l or l.startswith('Error')]
     if r.returncode: sys.exit(f'daisynet: ilc failed ({r.returncode}) for {arch}:\n' + '\n'.join(errs[:20] or (r.stdout + r.stderr).splitlines()[-20:]))
     sdk, fwn = tgt + '/sdk', tgt + '/framework'

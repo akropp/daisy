@@ -439,7 +439,52 @@ static class Program
         Console.WriteLine($"netfix: {types} type references moved, {calls} calls redirected, {auto} CharSet.Auto made Unicode");
         foreach (var l in left) Console.WriteLine($"netfix: no home for {l}");
         foreach (var l in comWhy) Console.WriteLine($"netfix: com unsupported: {l}");
+        // NETFIX_DUMP=Type::Method: the IL of that method as the program shipped it (to read what a failing path calls)
+        var dumpm = Environment.GetEnvironmentVariable("NETFIX_DUMP");
+        if (dumpm != null)
+            foreach (var m in mine)
+            {
+                var dad = Safe(() => res.Load(Path.GetFileNameWithoutExtension(m))); if (dad == null) continue;
+                foreach (var t in AllTypes(dad.MainModule.Types))
+                    foreach (var md in t.Methods.Where(x => x.HasBody && (t.FullName + "::" + x.Name) == dumpm))
+                    {
+                        Console.WriteLine($"netfix: dump {dad.Name.Name} {dumpm}");
+                        foreach (var ins in md.Body.Instructions) Console.WriteLine("  " + ins);
+                    }
+            }
         LinkCheck.Run(paths, outd, mine, outd.TrimEnd('/') + ".linkcheck.txt");
+        // Settings code (Greenshot's IniConfig, most .NET apps' option binders) builds E[] and List<E>
+        // for its enums at run time; a compiled program has only the types the compiler saw made. NETFIX_RDXML: a
+        // runtime-directives file asking for them, for every enum of the program's own assemblies (NETFIX_PROGRAM).
+        var rdx = Environment.GetEnvironmentVariable("NETFIX_RDXML");
+        if (rdx != null)
+        {
+            var prog = new HashSet<string>((Environment.GetEnvironmentVariable("NETFIX_PROGRAM") ?? "").Split(';'), StringComparer.OrdinalIgnoreCase);
+            var core = new List<string>(); int n = 0;
+            using var w = new StreamWriter(rdx);
+            w.WriteLine("<Directives xmlns=\"http://schemas.microsoft.com/netfx/2013/01/metadata\"><Application>");
+            using var rr = new Resolver(new Dictionary<string, string>(paths, StringComparer.OrdinalIgnoreCase));
+            foreach (var m in mine)
+            {
+                var an = Path.GetFileNameWithoutExtension(m); if (!prog.Contains(an)) continue;
+                var ad2 = rr.Load(an); if (ad2 == null) continue;
+                var enums = AllTypes(ad2.MainModule.Types).Where(t => t.IsEnum && (t.IsPublic || t.IsNestedPublic) && !t.HasGenericParameters && !t.FullName.Contains('<')).ToList();   // settings expose public enums; E[] and List<E> are what reflection made (a directive per kind for all 316 enums ran the compiler out of memory)
+                if (enums.Count == 0) continue;
+                w.WriteLine($"<Assembly Name=\"{an}\">");
+                foreach (var e in enums)
+                {
+                    var nm = e.FullName.Replace('/', '+');
+                    w.WriteLine($"<Type Name=\"{System.Security.SecurityElement.Escape(nm)}[]\" Dynamic=\"Required All\" />");
+                    var q = System.Security.SecurityElement.Escape($"[{nm},{an}]");
+                    core.Add($"<Type Name=\"System.Collections.Generic.List`1[{q}]\" Dynamic=\"Required All\" />");
+                    n++;
+                }
+                w.WriteLine("</Assembly>");
+            }
+            w.WriteLine("<Assembly Name=\"System.Private.CoreLib\">"); foreach (var c in core) w.WriteLine(c); w.WriteLine("</Assembly>");
+            w.WriteLine("</Application></Directives>");
+            Console.WriteLine($"netfix: runtime directives for {n} enums -> {rdx}");
+        }
         return broken ? 3 : 0;
     }
 
