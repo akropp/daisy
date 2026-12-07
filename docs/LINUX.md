@@ -137,10 +137,26 @@ for the unwinder). So for a glibc program:
   destructor run by libgcc_s's unwinder) passes; its lift is program + libstdc++ + libm + libgcc_s + libc + ld.so,
   ~498,000 instructions, 6.7 minutes, 820 MB. `rdsspq`/`incsspq` (CET shadow-stack hints libgcc's unwinder runs) are
   NOPs, as on a CPU without CET.
-- Not yet for a glibc set: lazy binding (LD_BIND_NOW stands in), dlopen of anything outside the build set (by design
-  it fails as missing; libraries a program dlopens by name must be added to the build set: not wired), the vDSO, and
-  the time: every glibc program re-lifts all of libc. One lift of libc shared by every program of a package (and
-  cached by the file's hash) is the next step for speed.
+- Superseded 2026-12-07 (second round): LD_BIND_NOW is gone (the lifter has fxsave/fxrstor/xsave/xrstor, and each lazy
+  PLT slot's first target is a seed), dlopen works for libraries the build finds, and libc is lifted once (below).
+- **The lift cache.** A glibc set's kit libraries (`KIT_SLOTS`: ld.so, libc, libm, libgcc_s, libstdc++, libpthread, ...)
+  sit at fixed slots from LX_BASE, the same address in every program, and each is lifted as its own unit with all its
+  exports as seeds (complete for any program); the program and the package's own libraries are one more unit after
+  the slots (PROG_AT, +64 MB). Calls between units go through GOTs and PLTs, so through `a64_go`, which now searches
+  every unit's block map (`lx_img_desc.maps`). A unit's compiled objects are kept in `DAISY_LIFT_CACHE` (default
+  `~/Library/Caches/DAISY/linux-lift`) under a key of the library's bytes, its slot, and a fingerprint of the lifter,
+  the runtime headers, the seeding code, clang's version and flags; an entry is written whole or not at all. The
+  image is written per module (`lx_chunk`), so the gaps between slots cost nothing in the program. Measured: libc
+  whole is 329,160 instructions (286 s lifted and compiled, 900 MB); ld.so 35,535 (31 s); the first glibc program
+  320 s; the second (Debian's hello) 3.3 s and 216 MB.
+- **dlopen.** The build adds to the build set every library the program may dlopen that the package or kit holds:
+  `lib*.so*` names in the program's and the package's own libraries' strings and in its settings files (.desktop,
+  .conf, .ini, .cfg, .json, .xml), and `--dlopen a.so,b.so`; each is placed, shipped and lifted with every export as a
+  seed (dlsym). ld.so's dlopen then opens, maps, relocates and initialises it through the layer as at start-up; a
+  library not in the set fails with ld.so's own "cannot open shared object file" (`tests/linux/glibc/dlprog.c`).
+- **--kit.** The userland kit (Debian's packages unpacked) is a second folder searched after the package's.
+- Not yet: libraries named only at run time (computed names, plugin folders listed with readdir), the vDSO.
+
 
 
 - **Static (works).** The image is mapped at its base (a hint, never MAP_FIXED; a refusal is reported), brk follows
@@ -282,7 +298,7 @@ nested `a64_go` (as `a64_call64`).
 
 | Linux | onto | reuse in DAISY |
 |---|---|---|
-| **SDL2 / SDL3 / SDL 1.2** (most Linux games) | a native arm64+x86_64 Mac SDL2 (zlib licence) in the app, through the SysV bridge; SDL 1.2 via sdl12-compat; the program's own libSDL2.so is not lifted | SDL structs are the same on every platform for one version (SDL_SysWMinfo excepted); SDL_RWops and audio/thread callbacks bridge both ways |
+| **SDL2 / SDL3 / SDL 1.2** (most Linux games) | a native arm64+x86_64 Mac SDL2 (zlib licence) in the app, through the SysV bridge; SDL 1.2 via sdl12-compat; the program's own libSDL2.so is not lifted | SDL structs are the same on every platform for one version (SDL_SysWMinfo excepted); SDL_RWops and audio/thread callbacks bridge both ways. **SDL2 works (2026-12-07)**, below |
 | GLFW, GLUT | native Mac builds, same way | |
 | OpenGL through GLX | contexts drawing into IOSurfaces shown on a layer | `w64/glcore.h` (shared by wgl.m and gl32.m); glXGetProcAddress -> the same generated table (`gl_gen64.h`) |
 | EGL / GLES | ANGLE on Metal (BSD) | |
@@ -294,6 +310,28 @@ nested `a64_go` (as `a64_call64`).
 | evdev/udev gamepads | GameController.framework, through SDL's own Mac backend | |
 | fontconfig + FreeType | lifted with the program, with a generated fonts.conf listing /System/Library/Fonts, /Library/Fonts, ~/Library/Fonts | |
 | GTK 3/4, Qt 5/6 | lifted with the program onto the X11 layer first; native Mac Qt (same version) later | |
+
+**The bridge (built 2026-12-07, `BRIDGES` in tools/elf2mac.py, `linux/lx_bridge.c`).** A bridged soname is never the
+package's file: the build generates a stub library of that soname (clang + ld.lld) exporting every function the C
+headers in the kit declare (`c_api`: Debian's libsdl2-dev, 877 SDL functions), each `mov eax, LX_BRIDGE_NR + id;
+syscall; ret`. ld.so loads it as any library; `lx_syscall` sends the number to `lx_bridge`, which calls the Mac
+function of that name (dlsym on the Mac library: `$DAISY_SDL2`, beside the program, `../Frameworks`,
+`$DAISY_FNALIBS/osx` from tools/fnalibs.sh, then /opt/homebrew/lib and /usr/local/lib) with the arguments moved by
+their class: integers and pointers from rdi rsi rdx rcx r8 r9 and the stack to x0-x7, float/double from xmm0-7 to
+v0-7, narrow integers extended (SysV leaves their upper bits undefined, Apple's ABI does not), function pointers
+replaced by host trampolines that run the guest function through `lx_guest_call` (the thread's registers saved, the
+function run below the caller's frame with a stub return address, the registers restored). Pointers pass as they are:
+the program's memory is the process's. Variadic functions, structures by value (SDL_GUID) and va_list are refused by
+name at build time (34 of 877) and stop the program by name if called. Proven by `tests/linux/glibc/sdlprog.c` built
+against Debian's libsdl2-dev: the Mac's SDL 2.32 (Homebrew's sdl2-compat in this run; the FNA kit's SDL2 when present)
+opens a window, the Metal renderer clears it to 0x2080c0 and fills a rectangle, SDL_RenderReadPixels reads
+ff2080c0 and ffff1000 back, float scale arguments and float results through pointers round-trip, and an event watch
+(a callback from the Mac's SDL into lifted code) runs once; SDL_SetError (variadic) stops with its name.
+Not yet: libGL/libEGL (SDL_GL_GetProcAddress and glXGetProcAddress return Mac function pointers the guest cannot call:
+they need stub addresses, the same table generated from GL headers), libvulkan (MoltenVK: the same, for
+vkGet*ProcAddr), ALSA/PulseAudio (no Mac library has their API: an implementation on AudioQueue, not a pass-through),
+callbacks on threads the Mac library creates (SDL's audio and timer threads: they need a guest thread context and
+TLS), callbacks with float arguments, variadic functions (printf-like ones can be formatted by the layer).
 
 ## 7. Walls, named
 
@@ -341,12 +379,13 @@ build-time dynamic linker; glibc with ld.so lifted (section 2a, steps (a)-(d)).
 D1 intake: (1) the hook (section 8): run its selftest arms, then ship elf2mac.py and linux/ in the app kit; (2) DAISY.app lists Linux candidates (C2); (3) a real AppImage,
 snap and .rpm through `unpack` (so far a real .deb: a 50 MB static Go program, ranked first by name; the AppImage,
 snap, ISO and makeself cases are proven on images made by the selftest).
-D2 the Linux layer: (1) the userland kit: done 2026-12-07 for steps (a)-(d) (section 2a: Debian's hello, a C and a
-C++ program). Left in it, in order: (1a) libraries a program dlopens (by DT_NEEDED of a plugin, or names in its
-strings) joined to the build set, so ld.so's dlopen finds them; (1b) lift libc once per package (or cached by hash)
-instead of once per program; (1c) lazy binding without LD_BIND_NOW (fxsave/xsave in the lifter, or the PLT entries
-seeded); (1d) the kit itself: where Debian's packages come from when a .deb/AppImage does not carry glibc (fetched
-and pinned by version, or shipped with DAISY), and its licence notes;
+D2 the Linux layer: (1) the userland kit: done 2026-12-07 (section 2a: Debian's hello, C, C++; lazy binding through
+the lifted fxsave resolver; dlopen of libraries the build finds; libc lifted once into the lift cache; `--kit`). Left in
+it: (1a) where the kit comes from when a package does not carry glibc (Debian's packages fetched and pinned by version,
+or shipped with DAISY) and its licence notes; (1b) libraries named only at run time; (1c) the app kit: elf2mac,
+linux/ and a prebuilt lift cache shipped so a user's first glibc program does not wait five minutes for libc;
+(1d) the bridge beyond SDL2 (section 6): GL/EGL and Vulkan get-proc-address tables, ALSA/PulseAudio on AudioQueue,
+callbacks on the Mac library's own threads, callbacks with float arguments, printf-like variadic calls;
 (2) the rest of the linker: dlopen/dlsym from the built set, DT_FINI_ARRAY at exit, dl_iterate_phdr, a
 fixed-address (non-PIE) dynamic program; (3) execve (the lifted twin, `#!` scripts); (4) the SysV bridge and native
 SDL2; (5) GLX on glcore.h, ALSA/Pulse on AudioQueue, X11 subset, fontconfig; (6) the remaining system calls

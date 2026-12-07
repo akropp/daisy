@@ -18,7 +18,14 @@ typedef struct {
     uint32_t phnum, phent;
     const char *name;                /* the program's name: the per-program folders under ~/Library */
     const struct lx_link *link;      /* the libraries linked in at build time, or 0 for a static program */
+    uint32_t nchunk; const struct lx_chunk *chunks;   /* the image's bytes, module by module */
+    uint32_t nmap; const a64_mod64 *const *maps;      /* the lifted units' block maps (the program's, each kit library's) */
 } lx_image;
+typedef struct lx_chunk { uint64_t off, size; const uint8_t *bytes; } lx_chunk;   /* off: from base */
+/* a function of a library the Mac's own answers (tools/elf2mac.py BRIDGES): its name, the argument classes (return
+   first; linux/lx_bridge.c), why it cannot be carried ("" when it can), and which Mac library */
+typedef struct lx_bridge_fn { const char *name, *sig, *why, *lib; } lx_bridge_fn;
+#define LX_BRIDGE_NR 0x4c580000ull
 
 /* a program linked with its libraries at build time (tools/elf2mac.py link): what ld.so would do at start-up, done
    by the runtime from tables. Addresses are final (after the move). */
@@ -35,6 +42,7 @@ typedef struct lx_link {
     uint64_t ldso_base, ldso_entry;           /* a glibc set (docs/LINUX.md 2a): ld.so's load bias (AT_BASE) and the
                                                  process's first instruction; ldso_base 0: the runtime does the above */
     uint32_t nmod; const lx_mod *mods;        /* every module, program first */
+    uint32_t nbridge; const lx_bridge_fn *bridge;   /* by id: the stub's system call number - LX_BRIDGE_NR */
 } lx_link;
 /* the build-set module a placed address is in (0: none); and whether ld.so maps libraries itself */
 const lx_mod *lx_mod_at(uint64_t a, uint64_t len);
@@ -42,11 +50,13 @@ const lx_mod *lx_mod_at(uint64_t a, uint64_t len);
 /* guest addresses that are runtime functions, not lifted code (a64_go calls them): __tls_get_addr, and the step that
    runs the next start-up function. Far from any image (images start at LX_BASE, 1 TB). */
 #define LX_STUB_BASE 0xfff00000000ull
-enum { LX_STUB_TLS_GET_ADDR, LX_STUB_INIT_NEXT, LX_STUB_IREL_DONE, LX_NSTUB };
+enum { LX_STUB_TLS_GET_ADDR, LX_STUB_INIT_NEXT, LX_STUB_IREL_DONE, LX_STUB_HOST_RET, LX_NSTUB };
 #define LX_STUB(k) (LX_STUB_BASE + 16ull * (k))
 extern const lx_image lx_img_desc;
-extern const uint8_t lx_img_bytes[];
-extern const a64_mod64 lxa_mod;      /* the lifter's block map (prefix "lxa") */
+/* a bridged call (linux/lx_bridge.c), and a call from the Mac side into lifted code (a callback): runs the guest
+   function on this thread's registers and stack until it returns, then gives back rax */
+int64_t lx_bridge(cpu_t *c, uint32_t id);
+uint64_t lx_guest_call(uint64_t fn, const uint64_t *args, int n);
 
 /* the system call instruction (lx_cpu.h): c->r[0] is the number, the arguments are rdi rsi rdx r10 r8 r9; next is
    the address after the instruction (Linux leaves it in rcx, and the flags in r11) */
@@ -75,6 +85,7 @@ typedef struct lx_thread {
     uint64_t ss_sp, ss_size;         /* sigaltstack */
     uint64_t clear_tid;              /* CLONE_CHILD_CLEARTID / set_tid_address: zeroed and woken at exit */
     uint64_t sys_next;               /* the address after the syscall being served (a clone child starts there) */
+    jmp_buf *host_ret;               /* lx_guest_call in progress: where its guest function's return lands */
     struct lx_thread *next;
 } lx_thread;
 extern __thread lx_thread *lx_self;

@@ -3,9 +3,10 @@
 # Mac programs with tools/elf2mac.py, run, and checked (exit status 42, last line "done", no line with BAD):
 #   hello   static, fixed-address and static-pie: system calls, brk, mmap, fs:, files, XDG
 #   thread  static-pie: clone and clone3 threads with their own TLS, a futex join, lock xadd, fork + wait4
+#   xstate  static-pie: fxsave/fxrstor and xsave/xrstor layouts and round trips (glibc's lazy resolver uses them)
 #   sig     static-pie: SIGSEGV retry (a used and a dead load), SIGFPE skip, kill/tgkill, sigprocmask, sigaltstack, alarm, rt_sigreturn
 #   dyn     a dynamic PIE with two shared libraries, linked at build time (versions, init order, TLS, ifunc)
-#   glibc   Debian's hello, a C and a C++ program, with Debian's ld.so, libc, libm, libstdc++ and libgcc_s lifted
+#   glibc   Debian's hello, C, C++, dlopen and SDL2 programs, with Debian's ld.so, libc, libm, libstdc++ and libgcc_s lifted
 #           (DAISY_DEBROOT: an unpacked Debian root; without it the section reports UNKNOWN, not PASS)
 # plus negative controls: a check that cannot fail proves nothing.
 # Needs: clang, ld.lld, a Python with capstone (DAISY_PY). Small: tiny compiles and tiny lifts, one at a time.
@@ -25,11 +26,11 @@ run() {   # run <name> <mac program> [args]: the common check
 
 clang $CF -fno-pic -c "$D/tests/linux/hello.c" -o "$W/hello-exec.o"
 "$LLD" -static -o "$W/hello-exec" "$W/hello-exec.o"
-for t in hello thread sig; do
+for t in hello thread sig xstate; do
     clang $CF -fPIE -c "$D/tests/linux/$t.c" -o "$W/$t-pie.o"
     "$LLD" -static -pie --no-dynamic-linker -o "$W/$t-pie" "$W/$t-pie.o"
 done
-for k in hello-exec hello-pie thread-pie sig-pie; do
+for k in hello-exec hello-pie thread-pie sig-pie xstate-pie; do
     "$PY" -I -B "$D/tools/elf2mac.py" identify "$W/$k"; echo
     "$PY" -I -B "$D/tools/elf2mac.py" build "$W/$k" "$W/mac-$k" --name "$k"
     if [ "$k" = sig-pie ]; then run "$k" "$W/mac-$k/$k"; else run "$k" "$W/mac-$k/$k" first-arg; fi   # sig: an argument = its negative control
@@ -59,16 +60,39 @@ if [ "$st" != 0 ] && grep -q "libb.so (for liba.so)" "$W/out-nolib.txt"; then ec
 else cat "$W/out-nolib.txt"; echo "FAIL negative control (missing library, exit $st)"; rc=1; fi
 
 # glibc (docs/LINUX.md 2a): Debian's own ld.so, libc, libm, libstdc++ and libgcc_s lifted with the program; ld.so
-# maps, relocates and starts everything at run time. Needs an unpacked Debian root (libc6, libstdc++6, libgcc-s1, hello;
-# libc6-dev, libstdc++-14-dev, libgcc-14-dev, linux-libc-dev for the compiles) named by DAISY_DEBROOT. Each lift is
-# the whole reachable libc (~230,000 instructions, a few minutes): one at a time.
+# maps, relocates (lazily, as on Linux) and starts everything at run time. Needs an unpacked Debian root (libc6,
+# libstdc++6, libgcc-s1, hello, libsdl2-2.0-0; libc6-dev, libstdc++-14-dev, libgcc-14-dev, linux-libc-dev, libsdl2-dev
+# for the compiles) named by DAISY_DEBROOT, given to elf2mac as the userland kit (--kit). Each kit library is lifted
+# once into the lift cache (DAISY_LIFT_CACHE, here a folder of the work folder unless set): the first build lifts libc
+# whole (a few minutes), every later one reuses it - the second build's time is printed.
 G="${DAISY_DEBROOT:-}"
 if [ -z "$G" ] || [ ! -e "$G/usr/lib/x86_64-linux-gnu/libc.so.6" ]; then
     echo "UNKNOWN glibc: no Debian root (set DAISY_DEBROOT to an unpacked libc6/libstdc++6/hello root)"
 else
-    mkdir -p "$W/glibc/pkg/usr/bin" "$W/glibc/empty"
-    # Debian's hello 2.10 as shipped: exactly what Linux prints, and its exit status
-    "$PY" -I -B "$D/tools/elf2mac.py" build "$G/usr/bin/hello" "$W/mac-glibc-hello" --name hello --root "$G" > "$W/build-glibc-hello.txt" 2>&1 || { tail -5 "$W/build-glibc-hello.txt"; echo "FAIL glibc hello build"; rc=1; }
+    export DAISY_LIFT_CACHE="${DAISY_LIFT_CACHE:-$W/liftcache}"
+    GP="$W/glibc/pkg"; mkdir -p "$GP/usr/bin" "$GP/usr/lib" "$W/glibc/sdl/usr/bin" "$W/glibc/empty"
+    GF="-target x86_64-linux-gnu --sysroot=$G -fuse-ld=lld -O1"
+    clang $GF -pthread "$D/tests/linux/glibc/cprog.c" -o "$GP/usr/bin/cprog"
+    clang++ $GF -pthread "$D/tests/linux/glibc/cxxprog.cpp" -o "$GP/usr/bin/cxxprog"
+    clang $GF -fPIC -shared "$D/tests/linux/glibc/plug.c" -o "$GP/usr/lib/libplug.so"
+    clang $GF "$D/tests/linux/glibc/dlprog.c" -o "$GP/usr/bin/dlprog"
+    clang $GF -I"$G/usr/include/SDL2" -D_REENTRANT "$D/tests/linux/glibc/sdlprog.c" -lSDL2 -o "$W/glibc/sdl/usr/bin/sdlprog"
+    gbuild() {   # gbuild <name> <elf> <package root>: one build with the kit, its wall time in seconds in $secs
+        t0=$(date +%s)
+        "$PY" -I -B "$D/tools/elf2mac.py" build "$2" "$W/mac-glibc-$1" --name "$1" --root "$3" --kit "$G" > "$W/build-glibc-$1.txt" 2>&1 || { tail -5 "$W/build-glibc-$1.txt"; echo "FAIL glibc $1 build"; rc=1; }
+        secs=$(( $(date +%s) - t0 )); grep -E "cache|dlopen:|bridged:" "$W/build-glibc-$1.txt" || true
+    }
+    # the C program first: it lifts libc and ld.so into the cache
+    gbuild cprog "$GP/usr/bin/cprog" "$GP"; first=$secs
+    run glibc-cprog "$W/mac-glibc-cprog/cprog" first-arg
+    # lazy binding, as Debian's programs are linked: ld.so says "(lazy)" and resolves each PLT slot on its first call
+    # through its fxsave resolver; the negative control: with LD_BIND_NOW it must not say so
+    set +e; lz=$(LD_DEBUG=reloc "$W/mac-glibc-cprog/cprog" 2>&1 >/dev/null | grep -c "cprog (lazy)"); nz=$(LD_BIND_NOW=1 LD_DEBUG=reloc "$W/mac-glibc-cprog/cprog" 2>&1 >/dev/null | grep -c "(lazy)"); set -e
+    if [ "$lz" -ge 1 ] && [ "$nz" = 0 ]; then echo "PASS glibc lazy binding (and LD_BIND_NOW turns it off: negative control)"; else echo "FAIL glibc lazy binding ($lz, $nz)"; rc=1; fi
+    # Debian's hello 2.10 as shipped, built second: libc and ld.so come from the cache
+    gbuild hello "$G/usr/bin/hello" "$G"
+    echo "second glibc build: $secs s (the first, which lifted libc and ld.so: $first s)"
+    if grep -q "libc.so.6: lifted code from the cache" "$W/build-glibc-hello.txt"; then echo "PASS lift cache (libc reused)"; else echo "FAIL lift cache"; rc=1; fi
     H="$W/mac-glibc-hello/hello"
     set +e; out=$("$H" 2>&1); st=$?; set -e
     echo "$out"; echo "exit $st"
@@ -87,17 +111,21 @@ else
     set +e; LD_PRELOAD=libnotinbuild.so.1 "$H" > "$W/out-preload.txt" 2>&1; st=$?; set -e
     if [ "$st" = 0 ] && grep -q "libnotinbuild.so.1' from LD_PRELOAD cannot be preloaded" "$W/out-preload.txt" && grep -qx "Hello, world!" "$W/out-preload.txt"
     then echo "PASS negative control (a library outside the build set is missing to ld.so)"; else cat "$W/out-preload.txt"; echo "FAIL negative control (preload, exit $st)"; rc=1; fi
-    # a C program (printf, malloc/free, pthread_create/join, TLS) and a C++ one (iostream, std::thread, an exception),
-    # built for glibc with Debian's headers, crt files and libraries
-    GF="-target x86_64-linux-gnu --sysroot=$G -fuse-ld=lld -O1 -pthread"
-    clang $GF "$D/tests/linux/glibc/cprog.c" -o "$W/glibc/pkg/usr/bin/cprog"
-    clang++ $GF "$D/tests/linux/glibc/cxxprog.cpp" -o "$W/glibc/pkg/usr/bin/cxxprog"
-    for k in cprog cxxprog; do
-        "$PY" -I -B "$D/tools/elf2mac.py" build "$W/glibc/pkg/usr/bin/$k" "$W/mac-glibc-$k" --name "$k" --root "$G" > "$W/build-glibc-$k.txt" 2>&1 || { tail -5 "$W/build-glibc-$k.txt"; echo "FAIL glibc $k build"; rc=1; }
-        run "glibc-$k" "$W/mac-glibc-$k/$k" first-arg
-    done
-    # negative control: with no libc.so.6 in the root the link must stop and name it
-    set +e; "$PY" -I -B "$D/tools/elf2mac.py" build "$W/glibc/pkg/usr/bin/cprog" "$W/mac-glibc-nolibc" --root "$W/glibc/empty" > "$W/out-nolibc.txt" 2>&1; st=$?; set -e
+    # dlopen of a plugin the program names only in its strings (the program also asks for one that is not there)
+    gbuild dlprog "$GP/usr/bin/dlprog" "$GP"
+    run glibc-dlprog "$W/mac-glibc-dlprog/dlprog" first-arg
+    # C++: iostream, std::thread, an exception (libstdc++, libm, libgcc_s lifted into the cache the first time)
+    gbuild cxxprog "$GP/usr/bin/cxxprog" "$GP"
+    run glibc-cxxprog "$W/mac-glibc-cxxprog/cxxprog" first-arg
+    # SDL2 against Debian's libsdl2-dev, answered by the Mac's SDL2 (the FNA kit's, or $DAISY_SDL2, or Homebrew's)
+    gbuild sdlprog "$W/glibc/sdl/usr/bin/sdlprog" "$W/glibc/sdl"
+    run glibc-sdlprog "$W/mac-glibc-sdlprog/sdlprog"
+    # negative control: a call the bridge cannot carry (variadic SDL_SetError) stops the program and names it
+    set +e; "$W/mac-glibc-sdlprog/sdlprog" variadic > "$W/out-sdlvar.txt" 2>&1; st=$?; set -e
+    if [ "$st" = 79 ] && grep -q "SDL_SetError is not carried to the Mac's sdl2 (variadic)" "$W/out-sdlvar.txt"; then echo "PASS negative control (an uncarried bridged call is named)"
+    else cat "$W/out-sdlvar.txt"; echo "FAIL negative control (variadic, exit $st)"; rc=1; fi
+    # negative control: with no libc.so.6 in the package or the kit the link must stop and name it
+    set +e; "$PY" -I -B "$D/tools/elf2mac.py" build "$GP/usr/bin/cprog" "$W/mac-glibc-nolibc" --root "$W/glibc/empty" > "$W/out-nolibc.txt" 2>&1; st=$?; set -e
     if [ "$st" != 0 ] && grep -q "libc.so.6 (for cprog)" "$W/out-nolibc.txt"; then echo "PASS negative control (no libc.so.6 is named: $(tail -1 "$W/out-nolibc.txt"))"
     else cat "$W/out-nolibc.txt"; echo "FAIL negative control (no libc, exit $st)"; rc=1; fi
 fi

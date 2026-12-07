@@ -486,6 +486,13 @@ static int restartable(int id) {
 
 int lx_syscall(cpu_t *c, uint64_t next) {
     uint64_t nr = c->r[0];
+    if (nr - LX_BRIDGE_NR < 0x10000) {
+        /* a bridged library's stub (mov eax, LX_BRIDGE_NR + id; syscall; ret): the Mac's own function; rcx and r11
+           are caller-saved in the SysV ABI, so the instruction's clobbering them changes nothing for the caller */
+        lx_self->sys_next = next;
+        c->r[0] = (uint64_t)lx_bridge(c, (uint32_t)(nr - LX_BRIDGE_NR)); c->r[1] = next; c->r[11] = 0x246;
+        return 0;
+    }
     const uint64_t a[6] = {c->r[7], c->r[6], c->r[2], c->r[10], c->r[8], c->r[9]};
     int id = nr < LX_X64_COUNT ? lx_x64_ids[nr] : -1;
     lx_thread *t = lx_self;

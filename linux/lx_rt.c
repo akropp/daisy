@@ -33,15 +33,22 @@ static void stub(cpu_t *c, int k);
 void a64_go(cpu_t *c) {
     /* a signal waiting for this thread is taken here, where every register is in cpu_t (docs/LINUX.md section 4) */
     if (__builtin_expect(lx_sig_flag, 0)) lx_check(c);
-    /* the block map is sorted by guest address */
-    const a64_entry64 *m = lxa_mod.map; uint32_t lo = 0, hi = lxa_mod.count; uint64_t a = c->eip;
-    while (lo < hi) { uint32_t k = (lo + hi) / 2; if (m[k].orig < a) lo = k + 1; else hi = k; }
-    if (lo < lxa_mod.count && m[lo].orig == a) MUSTTAIL return m[lo].fn(c);
+    /* each lifted unit's block map is sorted by guest address; a unit covers one span (the program with its package's
+       libraries, or one kit library in its slot), so the first map whose span holds the address is the one */
+    uint64_t a = c->eip; const a64_entry64 *m = 0; uint32_t lo = 0, cnt = 0;
+    for (uint32_t u = 0; u < lx_img_desc.nmap; u++) {
+        const a64_mod64 *d = lx_img_desc.maps[u];
+        if (!d->count || a < d->map[0].orig || (a > d->map[d->count - 1].orig && a - d->map[d->count - 1].orig >= (1u << 20))) continue;
+        m = d->map; cnt = d->count; lo = 0; uint32_t hi = cnt;
+        while (lo < hi) { uint32_t k = (lo + hi) / 2; if (m[k].orig < a) lo = k + 1; else hi = k; }
+        break;
+    }
+    if (m && lo < cnt && m[lo].orig == a) MUSTTAIL return m[lo].fn(c);
     /* a runtime function at a guest address (__tls_get_addr, the start-up steps): it does its work and returns */
     if (a - LX_STUB_BASE < 16ull * LX_NSTUB && !(a & 15)) { stub(c, (int)((a - LX_STUB_BASE) / 16)); MUSTTAIL return a64_go(c); }
     /* inside a block: a signal handler returned to the faulting instruction (or the one after it). The block that
        starts before it jumps there from its resume table, or stops the program if the address is not a resume point */
-    if (lo && a - m[lo - 1].orig < (1u << 20)) { LX_RESUME(c) = a; MUSTTAIL return m[lo - 1].fn(c); }
+    if (m && lo && a - m[lo - 1].orig < (1u << 20)) { LX_RESUME(c) = a; MUSTTAIL return m[lo - 1].fn(c); }
     no_code(c, a);
 }
 
@@ -131,7 +138,27 @@ static void stub(cpu_t *c, int k) {
     }
     case LX_STUB_IREL_DONE: *(uint64_t *)(uintptr_t)L->irel[irel_k][0] = c->r[0]; irel_k++; start_step(c); return;
     case LX_STUB_INIT_NEXT: start_step(c); return;
+    case LX_STUB_HOST_RET: _longjmp(*lx_self->host_ret, 1);   /* a callback's guest function returned: back to the Mac caller */
     }
+}
+
+/* a Mac library calling a guest function (a callback the program registered): this thread's registers are the
+   program's at the bridged call that registered or triggers it, so they are saved, the function runs below the
+   caller's frame (past its red zone) with a stub as its return address, and everything comes back after */
+uint64_t lx_guest_call(uint64_t fn, const uint64_t *args, int n) {
+    lx_thread *t = lx_self;
+    if (!t) { fprintf(stderr, "linux: a callback into the program on a thread it did not create (not carried yet)\n"); fflush(0); _exit(78); }
+    cpu_t *c = t->c; cpu_t save; memcpy(&save, c, sizeof save);
+    static const int gpr[6] = {7, 6, 2, 1, 8, 9};               /* rdi rsi rdx rcx r8 r9 */
+    for (int k = 0; k < n && k < 6; k++) c->r[gpr[k]] = args[k];
+    c->r[4] = (c->r[4] - 256) & ~15ull;
+    push(c, LX_STUB(LX_STUB_HOST_RET)); c->eip = fn;
+    jmp_buf jb, *prev = t->host_ret; t->host_ret = &jb;
+    if (!_setjmp(jb)) a64_go(c);
+    t->host_ret = prev;
+    uint64_t r = c->r[0];
+    memcpy(c, &save, sizeof save);
+    return r;
 }
 /* the static TLS area and the thread control block glibc's code reads through fs: (variant II: blocks below tp) */
 static uint64_t make_tls(const lx_link *L) {
@@ -156,10 +183,6 @@ int main(int argc, char **argv) {
     const lx_image *d = &lx_img_desc;
     uint32_t n = sizeof lx_exe; if (_NSGetExecutablePath(lx_exe, &n)) lx_exe[0] = 0;
     xdg(d->name);
-    /* a glibc set binds every PLT slot at start-up, as the build-time linker does for other programs: a lazy slot
-       holds its PLT entry's second instruction until first called (no block starts there), and ld.so's lazy resolver
-       saves the registers with fxsave/xsave, which the lifter does not offer */
-    if (LX_GLIBC()) setenv("LD_BIND_NOW", "1", 0);
 
     /* the image, then the brk heap right after it (Linux puts brk past the end of .bss). A hint, never MAP_FIXED:
        a fixed mapping would silently replace whatever is there already, so a refusal is reported instead */
@@ -169,7 +192,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "linux: cannot map the program at %#llx (got %p)\n", (unsigned long long)d->base, p);
         return 70;
     }
-    memcpy(p, lx_img_bytes, d->size);
+    for (uint32_t k = 0; k < d->nchunk; k++) memcpy((uint8_t *)p + d->chunks[k].off, d->chunks[k].bytes, d->chunks[k].size);
     lx_brk_lo = lx_brk_cur = d->base + isz; lx_brk_hi = lx_brk_lo + heap;
 
     /* the stack: strings at the top, then 16 random bytes, the auxiliary vector, envp, argv, argc (System V ABI 3.4.1) */

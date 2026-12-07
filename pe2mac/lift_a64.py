@@ -1063,6 +1063,66 @@ class Lifter:
         a = self.ea(o[0])
         return self.fenv(i, o, False) + [f'{{ {self.A} ea = {a} + 28; for (int k = 0; k < 8; k++) ST(k) = f80_load(MEM(ea + 10 * k)); }}']
 
+    # ---------- fxsave/fxrstor, xsave/xrstor: the whole x87 + SSE (+ AVX) state, as a lazy-binding resolver or a
+    # context switch saves it (glibc's _dl_runtime_resolve_fxsave/_xsave). The 512-byte legacy area: fcw, fsw, abridged
+    # tag (bit k: physical register k in use), fop and the instruction/data pointers (0), mxcsr and its mask, st(0)-st(7)
+    # as 80-bit values 16 bytes apart from offset 32, xmm0-15 from 160. xsave adds the header at 512 (XSTATE_BV) and the
+    # ymm upper halves at 576. An xmm register the block keeps in a local is read from it, and a restore writes both
+    # the local and cpu_t (capstone does not list these registers as operands).
+    def xstate_x87(self, ea, save):
+        if save:
+            return [f'{{ uint8_t tw = 0; for (int k = 0; k < 8; k++) tw |= (c->ftag[k] ? 0 : 1) << k;',
+                    f'ST16(M, {ea}, c->fcw); ST16(M, {ea} + 2, fsw_read(c)); ST8(M, {ea} + 4, tw); ST8(M, {ea} + 5, 0); ST16(M, {ea} + 6, 0);',
+                    f'ST64(M, {ea} + 8, 0); ST64(M, {ea} + 16, 0);',
+                    f'for (int k = 0; k < 8; k++) {{ memset(MEM({ea} + 32 + 16 * k), 0, 16); f80_store(MEM({ea} + 32 + 16 * k), ST(k)); }} }}']
+        return [f'{{ c->fcw = LD16(M, {ea}); uint16_t sw = LD16(M, {ea} + 2); c->fsw = sw & 0xc7ffu; c->top = (sw >> 11) & 7;',
+                f'uint8_t tw = LD8(M, {ea} + 4); for (int k = 0; k < 8; k++) c->ftag[k] = !((tw >> k) & 1);',
+                f'for (int k = 0; k < 8; k++) ST(k) = f80_load(MEM({ea} + 32 + 16 * k)); }}']
+
+    def xstate_sse(self, ea, save, mx=True):
+        n = 16 if self.bits == 64 else 8
+        out = []
+        if mx: out.append(f'ST32(M, {ea} + 24, c->mxcsr); ST32(M, {ea} + 28, 0xffbfu);' if save else f'c->mxcsr = LD32(M, {ea} + 24);')
+        for k in range(n):
+            loc = f'a64x{k}' if f'xmm{k}' in getattr(self, 'xloc', ()) else None
+            if save: out.append(f'STX(M, {ea} + {160 + 16 * k}, &{loc or f"c->x[{k}]"});')
+            else: out.append(f'LDX(M, {ea} + {160 + 16 * k}, &c->x[{k}]);' + (f' {loc} = c->x[{k}];' if loc else ''))
+        return out
+
+    def i_fxsave(self, i, o):
+        a = self.ea(o[0])
+        return [f'{{ {self.A} fxa = {a};'] + self.xstate_x87('fxa', True) + self.xstate_sse('fxa', True) + ['}']
+    i_fxsave64 = i_fxsave
+
+    def i_fxrstor(self, i, o):
+        a = self.ea(o[0])
+        return [f'{{ {self.A} fxa = {a};'] + self.xstate_x87('fxa', False) + self.xstate_sse('fxa', False) + ['}']
+    i_fxrstor64 = i_fxrstor
+
+    def xsave_mask(self):
+        # the components asked for (edx:eax), within those this CPU has: x87, SSE, AVX
+        return f'(({self.rd(Reg("eax", 4))} | ((uint64_t){self.rd(Reg("edx", 4))} << 32)) & 7u)'
+
+    def i_xsave(self, i, o):
+        a = self.ea(o[0]); n = 16 if self.bits == 64 else 8
+        return [f'{{ {self.A} fxa = {a}; uint64_t rfbm = {self.xsave_mask()};', 'if (rfbm & 1) {'] + self.xstate_x87('fxa', True) + \
+               ['}', 'if (rfbm & 6) { ST32(M, fxa + 24, c->mxcsr); ST32(M, fxa + 28, 0xffbfu); }', 'if (rfbm & 2) {'] + \
+               self.xstate_sse('fxa', True, mx=False) + \
+               ['}', f'if (rfbm & 4) for (int k = 0; k < {n}; k++) STX(M, fxa + 576 + 16 * k, &c->yh[k]);',
+                'ST64(M, fxa + 512, LD64(M, fxa + 512) | rfbm); }']
+    i_xsave64 = i_xsave
+
+    def i_xrstor(self, i, o):
+        a = self.ea(o[0]); n = 16 if self.bits == 64 else 8
+        init_sse = [f'c->x[{k}] = (xmm_t){{0}};' + (f' a64x{k} = c->x[{k}];' if f'xmm{k}' in getattr(self, 'xloc', ()) else '') for k in range(n)]
+        return [f'{{ {self.A} fxa = {a}; uint64_t rfbm = {self.xsave_mask()}, bv = LD64(M, fxa + 512);',
+                'if (rfbm & 1) { if (bv & 1) {'] + self.xstate_x87('fxa', False) + \
+               ['} else { c->fcw = 0x37f; c->fsw = 0; c->top = 0; memset(c->ftag, 1, 8); } }',
+                'if (rfbm & 6) c->mxcsr = LD32(M, fxa + 24);', 'if (rfbm & 2) { if (bv & 2) {'] + \
+               self.xstate_sse('fxa', False, mx=False) + ['} else {'] + init_sse + ['} }',
+                f'if (rfbm & 4) for (int k = 0; k < {n}; k++) {{ if (bv & 4) LDX(M, fxa + 576 + 16 * k, &c->yh[k]); else c->yh[k] = (xmm_t){{0}}; }} }}']
+    i_xrstor64 = i_xrstor
+
     # ---------- SSE ----------
     def xsrc(self, op, size=16):
         """(prelude, C name of an xmm_t holding the operand)"""

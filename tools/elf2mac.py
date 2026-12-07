@@ -7,7 +7,8 @@
                                                 becomes a folder (its Linux "/"); one JSON line: the folder, what was
                                                 refused, and the programs in it best first ({path, score, why})
   elf2mac.py rank <folder> [name]               the programs in an unpacked folder, best first
-  elf2mac.py build <elf> <out folder> [--name N] [--arch arm64] [--root <package folder>]
+  elf2mac.py build <elf> <out folder> [--name N] [--arch arm64] [--root <package folder>] [--kit <userland folder>]
+                    [--dlopen libA.so.1,libB.so] [--no-cache]
                                                 an x86-64 Linux program -> a native arm64 Mac program (a dynamic one
                                                 linked at build time with its DT_NEEDED libraries from --root): its code
                                                 lifted by pe2mac/lift_a64.py (the same lifter as the Windows 64-bit
@@ -19,7 +20,7 @@
 Nothing here runs the program's code at build time, and nothing translates at run time: the program's x86-64 code
 becomes C, compiled once by clang into the Mac program."""
 import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
-import os, io, re, json, struct, stat, subprocess, tarfile, gzip, bz2, lzma, shutil, tempfile
+import os, io, re, json, hashlib, time, struct, stat, subprocess, tarfile, gzip, bz2, lzma, shutil, tempfile
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # ================================================================ ELF
@@ -874,9 +875,23 @@ RUNTIME_SYMS = {'__tls_get_addr': 0}
 LX_STUB_BASE = 0xfff00000000
 LIBDIRS = ('lib/x86_64-linux-gnu', 'usr/lib/x86_64-linux-gnu', 'lib64', 'usr/lib64', 'lib', 'usr/lib', 'usr/local/lib')
 GLIBC_SET = ('libc.so', 'libm.so', 'libpthread.so', 'libdl.so', 'librt.so', 'ld-linux', 'libstdc++.so', 'libgcc_s.so')
-# what ld.so finds in libc by name at run time, not through a relocation (glibc 2.41 rtld.c and dl-minimal.c: the early
-# init call, and the malloc family it switches to once libc is relocated), so no relocation names them as code
-GLIBC_BYNAME = {'__libc_early_init', 'malloc', 'calloc', 'realloc', 'free', '__libc_freeres'}
+# a glibc set's userland libraries sit in fixed slots (name, MB), the same address in every program, so each one is
+# lifted once and its compiled code reused (the lift cache, LIFT_CACHE): lifted code holds its guest addresses. The
+# program and the package's own libraries go after the slots.
+KIT_SLOTS = (('ld-linux-x86-64.so.2', 4), ('libc.so.6', 8), ('libm.so.6', 4), ('libgcc_s.so.1', 2), ('libstdc++.so.6', 8),
+             ('libpthread.so.0', 2), ('libdl.so.2', 2), ('librt.so.1', 2), ('libresolv.so.2', 2), ('libutil.so.1', 2),
+             ('libanl.so.1', 2), ('libmvec.so.1', 4), ('libnss_files.so.2', 2), ('libnss_dns.so.2', 2))
+PROG_AT = LX_BASE + (64 << 20)
+# libraries answered by the Mac's own (docs/LINUX.md 6): the program's calls go to a generated stub library of the same
+# soname whose every function is `mov eax, LX_BRIDGE_NR + id; syscall; ret`; linux/lx_bridge.c calls the Mac
+# function of that name with the SysV x86-64 arguments moved to the arm64 ones, by the classes read from the C headers
+# the package was built against (in the kit). host: the Mac library's file names, looked for beside the program, in
+# the FNA kit ($DAISY_FNALIBS/osx), then the usual folders; env: a variable naming the file directly.
+LX_BRIDGE_NR = 0x4c580000
+BRIDGES = {
+    'libSDL2-2.0.so.0': dict(name='sdl2', headers='usr/include/SDL2', export=r'SDL_\w+', env='DAISY_SDL2',
+                             host=('libSDL2-2.0.0.dylib', 'libSDL2.dylib')),
+}
 
 
 def eh_targets(e):
@@ -963,6 +978,93 @@ def eh_targets(e):
     return out
 
 
+# ---------------------------------------------------------------- bridges to the Mac's own libraries
+# argument classes (linux/lx_bridge.c): p 64-bit or pointer, i/u 32-bit signed/unsigned, B/b 8-bit, H/h 16-bit (each
+# extended: SysV leaves the upper bits of a narrow argument undefined, Apple's arm64 ABI wants them extended), f float,
+# d double, c a callback (a guest function pointer, given to the Mac library as a host trampoline); v void (returns)
+C_TYPES = {'Uint8': 'b', 'Sint8': 'B', 'char': 'B', 'signed char': 'B', 'unsigned char': 'b', 'Uint16': 'h', 'Sint16': 'H',
+           'short': 'H', 'unsigned short': 'h', 'Uint32': 'u', 'unsigned int': 'u', 'unsigned': 'u', 'Sint32': 'i', 'int': 'i',
+           'Uint64': 'p', 'Sint64': 'p', 'size_t': 'p', 'long': 'p', 'unsigned long': 'p', 'long long': 'p',
+           'unsigned long long': 'p', 'intptr_t': 'p', 'uintptr_t': 'p', 'ptrdiff_t': 'p', 'float': 'f', 'double': 'd',
+           'void': 'v', 'wchar_t': 'i', 'uint8_t': 'b', 'int8_t': 'B', 'uint16_t': 'h', 'int16_t': 'H', 'uint32_t': 'u',
+           'int32_t': 'i', 'uint64_t': 'p', 'int64_t': 'p'}
+
+
+def c_api(hdir, export):
+    """{name: (signature, why)} for every function the headers in hdir declare whose name matches export: signature is
+    the return class then one class per argument; why says what the bridge cannot carry ('' when it can). Headers are
+    read as data: comments dropped, typedefs collected (aliases, enums are int, function pointer types are callbacks,
+    structures by value are refused), then each `extern ... name(params);`."""
+    text = ''
+    for fn in sorted(os.listdir(hdir)):
+        if fn.endswith('.h'): text += open(os.path.join(hdir, fn), encoding='latin-1').read() + '\n'
+    text = re.sub(r'/\*.*?\*/', ' ', text, flags=re.S); text = re.sub(r'//[^\n]*', ' ', text)
+    text = re.sub(r'\\\n', ' ', text)
+    text = re.sub(r'^\s*#[^\n]*', ' ', text, flags=re.M)
+    # annotation macros (SDL_PRINTF_FORMAT_STRING, SDL_OUT_BYTECAP(n), SDLCALL, DECLSPEC, ...): all-capitals words
+    # (an all-capitals word followed by its arguments, or one that names a calling convention, linkage or format; a
+    # type spelled in capitals, SDL_GUID or SDL_TLSID, stays)
+    strip = lambda s: re.sub(r'\b[A-Z][A-Z0-9_]{3,}\s*\([^()]*\)|\b[A-Z0-9_]*(?:CALL|DECLSPEC|APIENTRY|API|ATTR|PTR|FORMAT_STRING|DEPRECATED|INLINE|MALLOC)\b', ' ', s)
+    cbs = set(re.findall(r'typedef\s[^;{}]*?\(\s*(?:[A-Z_]+\s*)?\*\s*(\w+)\s*\)\s*\(', text))
+    enums = set(re.findall(r'typedef\s+enum\s*\w*\s*\{[^}]*\}\s*(\w+)\s*;', text))
+    structs = set(re.findall(r'typedef\s+(?:struct|union)\s*\w*\s*\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}\s*(\w+)\s*;', text))
+    alias = {n: t.strip() for t, n in re.findall(r'typedef\s+((?:const\s+|unsigned\s+|signed\s+|struct\s+|enum\s+)?\w+(?:\s+\w+)??\s*\**)\s*(?<=[\s*])(\w+)\s*;', text)}
+
+    def cls(t):
+        t = strip(t); t = re.sub(r'\b(const|volatile|extern|static|inline|restrict|__restrict)\b', ' ', t)
+        if '*' in t or '[' in t: return 'p', ''
+        t = ' '.join(t.replace('struct ', ' ').replace('enum ', ' ').split())
+        for _ in range(8):
+            if t in C_TYPES: return C_TYPES[t], ''
+            if t in cbs: return 'c', ''
+            if t in enums: return 'i', ''
+            if t in structs: return None, f'{t} by value'
+            if t in alias:
+                a = alias[t]
+                if '*' in a: return 'p', ''
+                t = ' '.join(a.replace('struct ', ' ').replace('enum ', ' ').split()); continue
+            break
+        return None, f'type {t}'
+
+    out = {}
+    for m in re.finditer(r'extern\s+([^;{}()]*?)\b(' + export + r')\s*\(([^;{}]*?)\)\s*(?:[A-Z_]+\s*\([^()]*\)\s*)*;', text, re.S):
+        ret, name, params = m.group(1), m.group(2), m.group(3)
+        r, why = cls(ret)
+        sig, whys = [r or '?'], [why] if why else []
+        ps = [p.strip() for p in params.split(',')] if params.strip() not in ('', 'void') else []
+        for p in ps:
+            if p == '...': whys.append('variadic'); continue
+            p = strip(p).strip()
+            if '(' in p: sig.append('c'); continue               # a function pointer written out in place
+            t = p if re.search(r'[\*\]]\s*$', p) or len(p.split()) == 1 or p in C_TYPES else re.sub(r'\s*\w+\s*(\[[^\]]*\])?$', lambda q: '*' if q.group(1) else '', p)
+            c, why = cls(t)
+            if why: whys.append(why)
+            sig.append(c or '?')
+        if sum(1 for c in sig[1:] if c in 'fd') > 8 or sum(1 for c in sig[1:] if c not in 'fd') > 8: whys.append('more than 8 arguments of a kind')
+        out[name] = (''.join(sig), '; '.join(whys))
+    return out
+
+
+def make_bridge(soname, spec, kit, ids, work):
+    """the stub library for a bridged soname: one exported function per name in the headers, each a system call the
+    layer answers (LX_BRIDGE_NR + id). ids: the running list of (name, signature, why, library index) it appends to."""
+    hdir = next((os.path.join(r, spec['headers']) for r in kit if os.path.isdir(os.path.join(r, spec['headers']))), None)
+    if not hdir: raise SystemExit(f'elf2mac: {soname} is answered by the Mac\'s {spec["name"]}, which needs its headers ({spec["headers"]}) in the kit')
+    api = c_api(hdir, spec['export'])
+    s = ['.text']
+    for nm in sorted(api):
+        k = len(ids); ids.append((nm, api[nm][0], api[nm][1], spec['name']))
+        s += [f'.globl {nm}', f'.type {nm},@function', f'{nm}:', f'  movl ${LX_BRIDGE_NR + k:#x}, %eax', '  syscall', '  ret']
+    os.makedirs(work, exist_ok=True)
+    asm, obj, so = (os.path.join(work, soname + x) for x in ('.s', '.o', ''))
+    open(asm, 'w').write('\n'.join(s) + '\n')
+    for cmd in (['clang', '-target', 'x86_64-linux-gnu', '-c', asm, '-o', obj],
+                [shutil.which('ld.lld') or 'ld.lld', '-shared', '-soname', soname, '--hash-style=both', '-o', so, obj]):
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode: raise SystemExit(f'elf2mac: bridge {soname}: {r.stderr[-1500:]}')
+    return so, len(api), sum(1 for v in api.values() if v[1])
+
+
 class Module:
     """one ELF in the link: where it lands (bias = final address - its own vaddr) and its symbols with versions"""
 
@@ -1040,24 +1142,55 @@ class Module:
 class Link:
     """the program and its libraries as one image, laid out the way ElfImage lays out one ELF (Disc64's view)"""
 
-    def __init__(self, exe, root=None):
+    def __init__(self, exe, root=None, kit=None, dlopen=(), work=None, bridges=True):
         data = open(exe, 'rb').read()
         self.exe = Module(exe, data); self.elf = self.exe.e; self.path = exe
         if self.elf.type != 3: raise SystemExit(f'{exe}: a dynamic program linked at a fixed address (not PIE): not in this step')
+        # the package's folder (its "/"), then the userland kit (Debian's libc6, libstdc++6, ... unpacked), searched in
+        # that order: a package that ships its own copy of a library keeps it
         self.root = os.path.realpath(root or os.path.dirname(exe))
+        self.roots = [self.root] + ([os.path.realpath(kit)] if kit else [])
         self.problems, self.missing = {}, []
         self.mods = [self.exe]; byname = {}
+        self.bridge_ids, self.bridged = [], []
+        self.work = work or tempfile.mkdtemp(prefix='elf2mac-')
         self._index()
         k = 0
-        while k < len(self.mods):            # breadth first: the global scope's order, as ld.so searches it
-            m = self.mods[k]; k += 1
-            m.deps = []
-            for n in m.e.needed:
-                if n in byname: m.deps.append(byname[n]); continue
-                p = self._find(n, m)
-                if not p: self.missing.append((n, m.name)); continue
-                lib = Module(p, open(p, 'rb').read()); byname[n] = lib; byname[lib.name] = lib
-                self.mods.append(lib); m.deps.append(lib)
+
+        def add(n, by, dl=False):
+            if bridges and n in BRIDGES:
+                # answered by the Mac's own library: a stub of the same soname, never the package's file (its code
+                # would need X11, ALSA, PulseAudio, a GPU driver: the things the Mac has its own of)
+                p, nfun, nref = make_bridge(n, BRIDGES[n], self.roots, self.bridge_ids, os.path.join(self.work, 'bridge'))
+                self.bridged.append((n, BRIDGES[n]['name'], nfun, nref))
+            else:
+                p = self._find(n, by)
+            if not p: return None
+            lib = Module(p, open(p, 'rb').read()); lib.dlopened = dl; lib.bridge = n in BRIDGES and bridges
+            byname[n] = lib; byname[lib.name] = lib; self.mods.append(lib)
+            return lib
+
+        def closure():
+            nonlocal k
+            while k < len(self.mods):            # breadth first: the global scope's order, as ld.so searches it
+                m = self.mods[k]; k += 1
+                m.deps = []
+                for n in m.e.needed:
+                    if n in byname: m.deps.append(byname[n]); continue
+                    lib = add(n, m)
+                    if not lib: self.missing.append((n, m.name)); continue
+                    m.deps.append(lib)
+        closure()
+        # libraries the program may dlopen: named on the command line, or found in the program's and its own
+        # libraries' strings and the package's settings files, and present in the package. ld.so's dlopen then finds
+        # them through the layer like the others (each is placed, shipped and lifted with every export as a seed,
+        # since dlsym can return any of them)
+        self.dlopened = []
+        for n, why in [(n, 'asked for') for n in dlopen] + self._dlopen_names():
+            if n in byname: continue
+            lib = add(os.path.basename(n), self.exe, True)
+            if lib: self.dlopened.append((lib.name, why)); closure()
+            elif why == 'asked for': self.missing.append((n, '--dlopen'))
         if self.missing:
             kit = [n for n, _ in self.missing if n.startswith(GLIBC_SET)]
             raise SystemExit('elf2mac: libraries not found in the package: ' + ', '.join(f'{n} (for {w})' for n, w in self.missing)
@@ -1068,9 +1201,14 @@ class Link:
         # own, for whatever version the package ships.
         self.ldso = next((m for m in self.mods if m.name.startswith('ld-linux')), None)
         if self.ldso is self.exe: raise SystemExit(f'{exe}: this is ld.so itself, not a program')
-        # layout: the program at LX_BASE, each library after it on a 2 MB boundary (16 KB Mac pages inside)
-        at = LX_BASE
+        # layout: the program at LX_BASE, each library after it on a 2 MB boundary (16 KB Mac pages inside). A glibc
+        # set's kit libraries go to their fixed slots and the program after them (KIT_SLOTS, the lift cache)
+        at, slots, sa = (PROG_AT if self.ldso else LX_BASE), {}, LX_BASE
+        for nm, mb in KIT_SLOTS: slots[nm] = (sa, mb << 20); sa += mb << 20
         for m in self.mods:
+            m.slot = None
+            if self.ldso and m.name in slots and m is not self.exe and m.hi - m.lo <= slots[m.name][1] and not getattr(m, 'bridge', False):
+                m.slot = slots[m.name][0]; m.bias = m.slot - m.lo; continue
             m.bias = at - m.lo; at = (at + (m.hi - m.lo) + 0x1fffff) & ~0x1fffff
         self.base, self.size, self.is64 = LX_BASE, at - LX_BASE, True
         self.img = bytearray(self.size)
@@ -1118,12 +1256,11 @@ class Link:
             self.inits += m.arr(DT_INIT_ARRAY, DT_INIT_ARRAYSZ, self.img, self.base)
         self.init_order = [m.name for m in order if m is not self.exe]
         for m in self.mods:
-            # every function a module defines is a seed - except a glibc set's libraries, where only what some
-            # relocation binds to is (libc exports ~3,000 functions; a program reaches a small part of them, and the
-            # rest are found from these by descent). ld.so looks a few up by name itself (GLIBC_BYNAME).
-            lib = self.ldso and m is not self.exe and m is not self.ldso
+            # every function a module defines is a seed: a kit library is lifted once for every program that will use
+            # it (so it must hold all it exports, not what this program reaches), a dlopened one answers dlsym, and ld.so
+            # looks some of libc's up by name (__libc_early_init, the malloc family)
             for nm, val, sz, typ, bind, shn in list(m.e.symbols('.symtab')) + m.syms:
-                if typ in (2, 10) and val and shn and (not lib or nm in GLIBC_BYNAME): self.seeds.add(val + m.bias - self.base)
+                if typ in (2, 10) and val and shn: self.seeds.add(val + m.bias - self.base)
             self.seeds.update(t + m.bias - self.base for t in eh_targets(m.e))
             for t, s_ in ((DT_INIT_ARRAY, DT_INIT_ARRAYSZ), (DT_FINI_ARRAY, DT_FINI_ARRAYSZ), (DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ)):
                 self.seeds.update(v - self.base for v in m.arr(t, s_, self.img, self.base))
@@ -1137,9 +1274,29 @@ class Link:
 
     def _index(self):
         self.files = {}
+        for r in self.roots:
+            for top, _, files in os.walk(r):
+                for fn in files:
+                    if '.so' in fn: self.files.setdefault(fn, []).append(os.path.join(top, fn))
+
+    def _dlopen_names(self):
+        """(name, why) of library names the program could dlopen: lib*.so* strings in the program and the package's
+        own libraries, and in the package's settings files (.desktop, .conf, .ini, .cfg, .json, .xml), that name a file
+        in the package or the kit"""
+        pat = re.compile(rb'(?<![\w.+-])(lib[\w+-][\w.+-]*?\.so(?:\.[0-9]+)*)(?![\w.+-])')
+        out, seen = [], set()
+        texts = [(m.e.b, m.name) for m in self.mods if not m.name.startswith(GLIBC_SET) and not getattr(m, 'bridge', False)]
         for top, _, files in os.walk(self.root):
             for fn in files:
-                if '.so' in fn: self.files.setdefault(fn, []).append(os.path.join(top, fn))
+                p = os.path.join(top, fn)
+                if fn.endswith(('.desktop', '.conf', '.ini', '.cfg', '.json', '.xml')) and os.path.isfile(p) and os.path.getsize(p) < (1 << 20):
+                    texts.append((open(p, 'rb').read(), os.path.relpath(p, self.root)))
+        for b, where in texts:
+            for n in pat.findall(b):
+                n = n.decode()
+                if n in seen or not (self.files.get(n) or n in BRIDGES): continue
+                seen.add(n); out.append((n, f'named in {where}'))
+        return out
 
     def _find(self, name, by):
         """a DT_NEEDED name -> a file in the package: run paths ($ORIGIN), beside the program, the library folders"""
@@ -1147,11 +1304,11 @@ class Link:
         for rp in by.e.runpath:
             for d in (rp or '').split(':'):
                 if d: dirs.append(d.replace('$ORIGIN', os.path.dirname(by.path)).replace('${ORIGIN}', os.path.dirname(by.path)))
-        dirs += [os.path.dirname(by.path), os.path.dirname(self.path)] + [os.path.join(self.root, d) for d in LIBDIRS]
+        dirs += [os.path.dirname(by.path), os.path.dirname(self.path)] + [os.path.join(r, d) for r in self.roots for d in LIBDIRS]
         for d in dirs:
             if not d.startswith('/'): d = os.path.join(self.root, d)
             p = os.path.join(d, name)
-            if os.path.isfile(p) and os.path.realpath(p).startswith(self.root): return p
+            if os.path.isfile(p) and any(os.path.realpath(p).startswith(r) for r in self.roots): return p
         hits = [p for p in self.files.get(name, []) if os.path.isfile(p)]
         return hits[0] if hits else None
 
@@ -1182,6 +1339,10 @@ class Link:
                     if not only_seeds: self.irel.append((P, m.bias + add))
                     self.seeds.add(m.bias + add - self.base); continue
                 if t == 0: continue
+                if t == 7 and only_seeds:
+                    # lazy binding: until its first call a PLT slot holds its own PLT entry's second instruction (push
+                    # n; jmp PLT0), which ld.so moves by the bias; that is where the first call goes
+                    self.seeds.add(struct.unpack_from('<Q', self.img, P - self.base)[0] + m.bias - self.base)
                 S, dm, sz, typ = 0, m, 0, 0
                 if si:
                     nm, val, ssz, styp, bind, shn = m.syms[si]
@@ -1231,9 +1392,21 @@ class Link:
                'static const lx_mod lx_mods[] = {' + ', '.join(
                    f'{{{json.dumps(m.name)}, {json.dumps(os.path.basename(m.path))}, {f"lx_file_{k}" if self.shipped(m) else "0"}, '
                    f'{len(m.e.b) if self.shipped(m) else 0}ull, {q(m.lo + m.bias)}, {q(m.hi + m.bias)}}}' for k, m in enumerate(self.mods)) + '};',
+               # the bridged functions by id (LX_BRIDGE_NR + id): name, argument classes, why one cannot be carried
+               'static const lx_bridge_fn lx_bridge_fns[] = {' + ', '.join(
+                   f'{{{json.dumps(n)}, {json.dumps(sig)}, {json.dumps(why)}, {json.dumps(lib)}}}' for n, sig, why, lib in self.bridge_ids)
+               + ('{0, 0, 0, 0}' if not self.bridge_ids else '') + '};',
                f'static const lx_link lx_link_desc = {{{len(self.inits)}, lx_inits, {len(self.irel)}, lx_irels, {len(self.tls)}, lx_tlsmods, {self.tls_size}ull, '
-               f'{q(self.ldso.bias) if self.ldso else 0}, {q(self.start + self.base)}, {len(self.mods)}, lx_mods}};']
+               f'{q(self.ldso.bias) if self.ldso else 0}, {q(self.start + self.base)}, {len(self.mods)}, lx_mods, {len(self.bridge_ids)}, lx_bridge_fns}};']
         return '\n'.join(out) + '\n'
+
+    def units(self):
+        """(prefix, modules, cacheable): each kit library in its slot is lifted on its own (the same code for every
+        program: cacheable); the program and the package's libraries are one unit"""
+        out = [('lxa', [m for m in self.mods if m.slot is None], False)]
+        for m in self.mods:
+            if m.slot is not None: out.append((f'lk_{hashlib.sha256(m.e.b).hexdigest()[:16]}', [m], True))
+        return out
 
     def shipped(self, m):
         """a library ld.so opens and maps at run time (a glibc set's; the program and ld.so are the kernel's to map)"""
@@ -1252,7 +1425,7 @@ def lift_classes():
         """code discovery for an ELF: the same recursive descent and jump-table reading as a 64-bit PE, seeded from
         the ELF's entry point, its function symbols, and every pointer into code its relocations or data hold"""
 
-        def __init__(self, path, base):
+        def __init__(self, path, base, only=None):
             linked = isinstance(path, Link)
             self.pe = path if linked else ElfImage(path); self.elf = self.pe.elf
             self.cs = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64); self.cs.detail = True
@@ -1263,7 +1436,13 @@ def lift_classes():
             if linked:
                 # the program and its libraries, already laid out and relocated at LX_BASE by Link
                 self.seeds = set(path.seeds)
-                for k, v in path.problems.items(): self.problems[k] = list(v)
+                if only:
+                    # one unit of the link (a kit library lifted on its own, or the program with its package's
+                    # libraries): its code and seeds only. Calls between units go through GOTs and PLTs, so through
+                    # a64_go, never straight from one unit's code into another's
+                    inside = lambda a: any(lo <= a < hi for lo, hi in only)
+                    self.code = [(a, b) for a, b in self.code if inside(a)]
+                    self.seeds = {x for x in self.seeds if inside(x)}
             else:
                 self.relocate(base)
 
@@ -1317,6 +1496,7 @@ def lift_classes():
             for s in sorted(self.seeds):
                 self.entries.add(s); self.decode(s)
             super().discover()
+            self.entries = {e for e in self.entries if e in self.insns}   # (the program's entry, from another unit)
             self.stats['seeds'] = len(self.seeds)
 
         def jump_tables(self):
@@ -1496,59 +1676,129 @@ def lift_classes():
     return DiscElf, LinuxLifter
 
 
-def build(elf, out, name=None, arch='arm64', root=None):
+LIFT_CACHE = os.environ.get('DAISY_LIFT_CACHE') or os.path.expanduser('~/Library/Caches/DAISY/linux-lift')
+CFLAGS_LIFT = ['-O2', '-fno-strict-aliasing']
+
+
+def lift_fingerprint():
+    """what lifted code depends on besides the library's own bytes: the lifter, the headers the C includes, the code
+    that finds and seeds it here, the compiler and its flags. A change to any of them is a different cache key."""
+    import inspect
+    h = hashlib.sha256()
+    for p in [os.path.join(H, 'pe2mac', 'lift_a64.py'), os.path.join(H, 'linux', 'lx_cpu.h')] + \
+             sorted(os.path.join(H, 'runtime', 'arm64', f) for f in os.listdir(os.path.join(H, 'runtime', 'arm64')) if f.endswith('.h')):
+        h.update(open(p, 'rb').read())
+    for f in (lift_classes, eh_targets, Elf, Module, Link):
+        h.update(inspect.getsource(f).encode())
+    h.update(subprocess.run(['clang', '--version'], capture_output=True, text=True).stdout.encode())
+    h.update(' '.join(CFLAGS_LIFT).encode())
+    return h.hexdigest()
+
+
+def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cache=True):
     """an x86-64 Linux program -> a native Mac program at <out>/<name>: static as it is, dynamic linked at build time
-    with the libraries its DT_NEEDED names, found in root (the unpacked package; default: the program's folder)"""
+    with the libraries its DT_NEEDED names, found in root (the unpacked package; default: the program's folder) and
+    then kit (the Linux userland kit); a glibc set's kit libraries come from the lift cache when they were lifted before"""
     if arch != 'arm64':
         raise SystemExit(f'elf2mac: --arch {arch}: this slice builds arm64 (the Intel route is in docs/LINUX.md)')
     name = name or os.path.basename(elf)
     out = os.path.abspath(out); src = os.path.join(out, 'src'); shutil.rmtree(src, ignore_errors=True); os.makedirs(src)
     DiscElf, LinuxLifter = lift_classes()
     with open(elf, 'rb') as h: hd = h.read(1 << 20)
-    link = Link(elf, root) if any(p['type'] == PT_INTERP for p in Elf(hd, elf, end_only=True).phdrs) else None
+    link = Link(elf, root, kit, dlopen, work=os.path.join(src, 'work')) if any(p['type'] == PT_INTERP for p in Elf(hd, elf, end_only=True).phdrs) else None
     if link:
         print(f'linked: {", ".join(f"{m.name} at {m.bias + m.lo:#x}" for m in link.mods)}; init order {link.init_order}; '
               f'{len(link.inits)} start-up functions, {len(link.irel)} IRELATIVE, TLS {link.tls_size} bytes in {len(link.tls)} modules')
-    rw = DiscElf(link or elf, LX_BASE); rw.discover()
-    lf = LinuxLifter(rw)
-    files = lf.emit('lxa', src)
-    pe = rw.pe
-    bad = sum(len(v) for v in lf.unimpl.values())
-    print(f'{os.path.basename(elf)}: {rw.elf.kind()}, base {pe.base:#x}, {lf.stats["instructions"]} instructions in {lf.stats["blocks"]} blocks'
-          + (f', moved {rw.moved_pointers} pointers' if hasattr(rw, 'moved_pointers') else '')
-          + (f', {bad} not lifted: ' + ', '.join(f'{k} x{len(v)}' for k, v in sorted(lf.unimpl.items(), key=lambda kv: -len(kv[1]))[:8]) if bad else ''))
-    for k, v in sorted(rw.problems.items()):
-        print(f'  PROBLEM {k}: {len(v)}' + (': ' + ', '.join(map(str, v[:12])) if k == 'unresolved' or k.startswith('relocation') and link else ''))
-    open(os.path.join(src, 'image.bin'), 'wb').write(bytes(pe.img))
+        for n, why in link.dlopened: print(f'  dlopen: {n} ({why})')
+        for n, what, nfun, nref in link.bridged: print(f'  bridged: {n} -> the Mac\'s {what} ({nfun} functions, {nref} refused by name: variadic, structures by value)')
+        for k, v in sorted(link.problems.items()):
+            print(f'  PROBLEM {k}: {len(v)}: ' + ', '.join(map(str, v[:12])))
+    inc = ['-I', os.path.join(H, 'runtime', 'arm64'), '-I', os.path.join(H, 'linux')]
+    # no build-machine paths in the program (debug info and __FILE__ name the folders relative to these)
+    pm = [f'-ffile-prefix-map={out}=.', f'-ffile-prefix-map={H}=daisy']
+    cc = ['clang', '-arch', 'arm64', '-mmacosx-version-min=14.4', '-c', '-Wno-everything'] + pm + inc
+
+    def compile_(f, opt, extra=()):
+        o = f[:-2] + '.o'
+        r = subprocess.run(cc + list(extra) + opt + [f, '-o', o], capture_output=True, text=True)
+        if r.returncode: raise SystemExit(f'elf2mac: compile {os.path.basename(f)}:\n{r.stderr[-2000:]}')
+        return o
+
+    fp = lift_fingerprint() if link and cache else None
+    lifted, prefixes, pe = [], [], None
+    for prefix, mods, cacheable in (link.units() if link else [('lxa', None, False)]):
+        prefixes.append(prefix)
+        udir = os.path.join(src, prefix); os.makedirs(udir)
+        cdir = None
+        if cacheable and fp:
+            m = mods[0]
+            cdir = os.path.join(LIFT_CACHE, hashlib.sha256(f'{fp} {hashlib.sha256(m.e.b).hexdigest()} {m.slot:#x}'.encode()).hexdigest()[:32])
+            meta = os.path.join(cdir, 'unit.json')
+            if os.path.isfile(meta):
+                info = json.load(open(meta))
+                lifted += [os.path.join(cdir, f) for f in info['objects']]
+                print(f'{m.name}: lifted code from the cache ({info["instructions"]} instructions in {info["blocks"]} blocks)')
+                continue
+        t0 = time.time()
+        only = [(m.lo + m.bias - LX_BASE, m.hi + m.bias - LX_BASE) for m in mods] if link else None
+        rw = DiscElf(link or elf, LX_BASE, only=only); rw.discover()
+        pe = rw.pe
+        lf = LinuxLifter(rw)
+        files = lf.emit(prefix, udir)
+        bad = sum(len(v) for v in lf.unimpl.values())
+        what = ', '.join(m.name for m in mods) if link else os.path.basename(elf)
+        print(f'{what}: {rw.elf.kind() if not link else "unit " + prefix}, base {LX_BASE:#x}, {lf.stats["instructions"]} instructions in {lf.stats["blocks"]} blocks'
+              + (f', moved {rw.moved_pointers} pointers' if hasattr(rw, 'moved_pointers') else '')
+              + (f', {bad} not lifted: ' + ', '.join(f'{k} x{len(v)}' for k, v in sorted(lf.unimpl.items(), key=lambda kv: -len(kv[1]))[:8]) if bad else ''))
+        for k, v in sorted(rw.problems.items()):
+            if link and (k == 'unresolved' or k.startswith('relocation')): continue   # the link's, printed once above
+            print(f'  PROBLEM {k}: {len(v)}')
+        objs = [compile_(f, CFLAGS_LIFT, ['-I', udir]) for f in files]
+        print(f'  {prefix}: lifted and compiled in {time.time() - t0:.0f} s')
+        if cdir:
+            # stored whole or not at all: a half-written entry would be taken for a good one by the next build
+            tmp = cdir + f'.tmp{os.getpid()}'; shutil.rmtree(tmp, ignore_errors=True); os.makedirs(tmp)
+            for o in objs: shutil.copyfile(o, os.path.join(tmp, os.path.basename(o)))
+            json.dump(dict(module=mods[0].name, objects=[os.path.basename(o) for o in objs], instructions=lf.stats['instructions'],
+                           blocks=lf.stats['blocks']), open(os.path.join(tmp, 'unit.json'), 'w'))
+            shutil.rmtree(cdir, ignore_errors=True); os.makedirs(os.path.dirname(cdir), exist_ok=True); os.replace(tmp, cdir)
+        lifted += objs
+    if pe is None: pe = link
+    img = link.img if link else pe.img
+    # the image as chunks (each module's own span; the slots between them stay unmapped zero pages at run time)
+    chunks = [(m.lo + m.bias - LX_BASE, m.hi - m.lo) for m in link.mods] if link else [(0, pe.size)]
     with open(os.path.join(src, 'image.s'), 'w') as f:
-        f.write('.section __DATA,__lximg\n.p2align 14\n.globl _lx_img_bytes\n_lx_img_bytes:\n.incbin "image.bin"\n')
+        for k, (o, n) in enumerate(chunks):
+            open(os.path.join(src, f'image{k}.bin'), 'wb').write(bytes(img[o:o + n]))
+            f.write(f'.section __DATA,__lximg\n.p2align 14\n.globl _lx_chunk_{k}\n_lx_chunk_{k}:\n.incbin "image{k}.bin"\n')
         for k, m in enumerate(link.mods if link else ()):
             if not link.shipped(m): continue
             shutil.copyfile(m.path, os.path.join(src, f'file{k}.so'))
             f.write(f'.section __TEXT,__lxfiles\n.p2align 4\n.globl _lx_file_{k}\n_lx_file_{k}:\n.incbin "file{k}.so"\n')
-    phnum, phent = rw.elf.phnum, rw.elf.phentsize
+    e = link.elf if link else pe.elf
+    entry = (link.entry if link else pe.entry) + LX_BASE
+    phdr = link.phdr if link else pe.phdr
     nm = json.dumps(name)
+    size = link.size if link else pe.size
     with open(os.path.join(src, 'lx_image.c'), 'w') as f:
         f.write('/* generated by tools/elf2mac.py - do not edit */\n#include "lx.h"\n' + (link.c_tables() if link else '') +
-                f'const lx_image lx_img_desc = {{{pe.base:#x}ull, {pe.size:#x}ull, {pe.entry + pe.base:#x}ull, '
-                f'{(pe.phdr + pe.base) if pe.phdr is not None else 0:#x}ull, {phnum}, {phent}, {nm}' + (', &lx_link_desc' if link else '') + '};\n')
-    inc = ['-I', os.path.join(H, 'runtime', 'arm64'), '-I', os.path.join(H, 'linux'), '-I', src]
-    # no build-machine paths in the program (debug info and __FILE__ name the folders relative to these)
-    pm = [f'-ffile-prefix-map={out}=.', f'-ffile-prefix-map={H}=daisy']
-    cc = ['clang', '-arch', 'arm64', '-mmacosx-version-min=14.4', '-c', '-Wno-everything'] + pm + inc
-    objs = []
-    for nm in ('lx_lift_begin', 'lx_lift_end'):
-        with open(os.path.join(src, nm + '.c'), 'w') as f:
-            f.write(f'__attribute__((used, noinline)) void {nm}(void) {{ __asm__ volatile(""); }}\n')
+                ''.join(f'extern const uint8_t lx_chunk_{k}[];\n' for k in range(len(chunks))) +
+                'static const lx_chunk lx_chunks[] = {' + ', '.join(f'{{{o:#x}ull, {n:#x}ull, lx_chunk_{k}}}' for k, (o, n) in enumerate(chunks)) + '};\n' +
+                ''.join(f'extern const a64_mod64 {p}_mod;\n' for p in prefixes) +
+                'static const a64_mod64 *const lx_maps[] = {' + ', '.join(f'&{p}_mod' for p in prefixes) + '};\n' +
+                f'const lx_image lx_img_desc = {{{LX_BASE:#x}ull, {size:#x}ull, {entry:#x}ull, '
+                f'{(phdr + LX_BASE) if phdr is not None else 0:#x}ull, {e.phnum}, {e.phentsize}, {nm}, ' + ('&lx_link_desc' if link else '0') +
+                f', {len(chunks)}, lx_chunks, {len(prefixes)}, lx_maps}};\n')
+    for nm_ in ('lx_lift_begin', 'lx_lift_end'):
+        with open(os.path.join(src, nm_ + '.c'), 'w') as f:
+            f.write(f'__attribute__((used, noinline)) void {nm_}(void) {{ __asm__ volatile(""); }}\n')
     # link order is address order in __text: the markers bracket the lifted code
-    jobs = [(os.path.join(src, 'lx_lift_begin.c'), ['-O1'])] + [(f, ['-O2', '-fno-strict-aliasing']) for f in files] + \
-           [(os.path.join(src, 'lx_lift_end.c'), ['-O1'])] + \
-           [(os.path.join(src, 'lx_image.c'), ['-O1'])] + [(os.path.join(H, 'linux', n), ['-O1']) for n in ('lx_rt.c', 'lx_sys.c', 'lx_sig.c')]
-    for f, opt in jobs:
-        o = os.path.join(src, os.path.basename(f)[:-2] + '.o')
-        r = subprocess.run(cc + opt + [f, '-o', o], capture_output=True, text=True)
-        if r.returncode: raise SystemExit(f'elf2mac: compile {os.path.basename(f)}:\n{r.stderr[-2000:]}')
-        objs.append(o)
+    objs = [compile_(os.path.join(src, 'lx_lift_begin.c'), ['-O1'])] + lifted + [compile_(os.path.join(src, 'lx_lift_end.c'), ['-O1'])]
+    rt = os.path.join(src, 'rt'); os.makedirs(rt)
+    for n in ('lx_rt.c', 'lx_sys.c', 'lx_sig.c', 'lx_bridge.c'):
+        shutil.copyfile(os.path.join(H, 'linux', n), os.path.join(rt, n))
+        objs.append(compile_(os.path.join(rt, n), ['-O1']))
+    objs.append(compile_(os.path.join(src, 'lx_image.c'), ['-O1']))
     o = os.path.join(src, 'image.o')
     r = subprocess.run(['clang', '-arch', 'arm64', '-c', 'image.s', '-o', o], cwd=src, capture_output=True, text=True)
     if r.returncode: raise SystemExit('elf2mac: image: ' + r.stderr[-1000:])
@@ -1903,7 +2153,8 @@ def main():
         print(json.dumps(identify(a[1]))); return 0
     if a[0] == 'build' and len(a) >= 3:
         opt = lambda k, dflt=None: a[a.index(k) + 1] if k in a else dflt
-        build(a[1], a[2], opt('--name'), opt('--arch', 'arm64'), opt('--root')); return 0
+        build(a[1], a[2], opt('--name'), opt('--arch', 'arm64'), opt('--root'), opt('--kit'),
+              [n for n in (opt('--dlopen') or '').split(',') if n], '--no-cache' not in a); return 0
     print(__doc__); return 2
 
 
