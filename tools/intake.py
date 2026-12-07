@@ -90,17 +90,32 @@ def clr(x):   # a .NET assembly: its PE has a CLR runtime header (data directory
         o = struct.unpack_from('<I', d, 0x3c)[0] + 24; dd = o + (112 if struct.unpack_from('<H', d, o)[0] == 0x20b else 96)
         return struct.unpack_from('<I', d, dd + 14 * 8)[0] != 0
     except Exception: return False
-# .NET and Unity Mono programs compile their code while running (a JIT); DAISY rewrites code ahead of time, so the app
-# it made started and did nothing (HandBrake). Say so instead.
+# .NET programs are compiled ahead of time from their IL into a Mac program (daisynet.py: NativeAOT, no JIT at run time).
+# Only a program that is IL throughout: a mixed-mode C++/CLI exe (Unreal 3's Moonbase Alpha) is native code with a
+# little IL beside it and goes the native route like any program.
 def netbundle(x):   # a single-file .NET app: the apphost carries the bundle marker (SHA-256 of ".net core bundle")
     try:
-        with open(x, 'rb') as h: return bytes.fromhex('8b1202b96a612038727b930214d7a03213f5b9e6efae3318ee3b2dce24b36aae') in h.read(8 << 20)
+        with open(x, 'rb') as h: return bytes.fromhex('8b1202b96a612038727b930214d7a03213f5b9e6efae3318ee3b2dce24b36aae') in h.read(256 << 20)
     except Exception: return False
-if clr(g) or os.path.exists(os.path.splitext(g)[0] + '.runtimeconfig.json') or os.path.exists(f + '/hostfxr.dll') \
-        or clr(os.path.splitext(g)[0] + '.dll') or netbundle(g):
-    sys.exit(f'{os.path.basename(g)} is a .NET program, which makes its code while it runs; DAISY cannot rewrite it ahead of time')
+def ilonly(x):      # COMIMAGE_FLAGS_ILONLY or IL_LIBRARY (ReadyToRun) in the CLR header
+    try:
+        with open(x, 'rb') as h: d = h.read()
+        o = struct.unpack_from('<I', d, 0x3c)[0] + 24; pe = o - 24
+        rva = struct.unpack_from('<I', d, o + (112 if struct.unpack_from('<H', d, o)[0] == 0x20b else 96) + 14 * 8)[0]
+        so = o + struct.unpack_from('<H', d, pe + 20)[0]
+        for i in range(struct.unpack_from('<H', d, pe + 6)[0]):
+            vs, va, rs, ro = struct.unpack_from('<IIII', d, so + 40 * i + 8)
+            if rva and va <= rva < va + max(vs, rs): return bool(struct.unpack_from('<I', d, rva - va + ro + 16)[0] & 5)
+    except Exception: pass
+    return False
+managed, asm = '', ''
+if clr(g):
+    if ilonly(g): managed, asm = 'net', os.path.basename(g)
+elif clr(os.path.splitext(g)[0] + '.dll'):   # .NET Core 3-9: a native launcher (apphost) beside the program's IL
+    managed, asm = 'net', os.path.basename(os.path.splitext(g)[0] + '.dll')
+elif netbundle(g): managed, asm = 'bundle', os.path.basename(g)   # .NET 5-9 single file: daisynet unpacks it
 if os.path.exists(f + '/UnityPlayer.dll') and not os.path.exists(f + '/GameAssembly.dll') and os.path.isdir(f + '/MonoBleedingEdge'):
-    sys.exit(f'{os.path.basename(g)} is a Unity Mono game, which makes its code while it runs; DAISY cannot rewrite it ahead of time')
+    sys.exit(f'{os.path.basename(g)} is a Unity Mono game; this version of DAISY does not compile Unity Mono games yet')
 # A 32-bit program its own launcher script starts from a sub-folder (AssaultCube's assaultcube.bat at the top runs
 # "bin_win32\\ac_client.exe"): the game runs from the script's folder and reads its data from there ("could not find
 # core textures ... run AssaultCube from the parent of the bin directory"). That folder becomes the game's, so its
@@ -113,7 +128,7 @@ if b == 32:
         except OSError: continue
         if rel.lower().replace(os.sep, '\\') in txt: f = top = r0; break
 if f.replace('\\', '/').endswith('Binaries/Win64'): top = os.path.dirname(os.path.dirname(os.path.dirname(f))); eng = 'Unreal'
-elif os.path.exists(f + '/UnityPlayer.dll'): eng = 'Unity IL2CPP' if os.path.exists(f + '/GameAssembly.dll') else 'Unity Mono (makes code while running: not supported)'
+elif os.path.exists(f + '/UnityPlayer.dll'): eng = 'Unity IL2CPP' if os.path.exists(f + '/GameAssembly.dll') else 'Unity Mono'
 # DirectX helper libraries (D3DX, D3DCompiler, XInput, X3DAudio, XAudio2, XACT) are not part of Windows: a game's
 # installer carries Microsoft's redistributable cabinets and runs DXSETUP, which DAISY skips. A library the program
 # imports that is missing beside it is taken out of the game's own cabinet for its CPU (TrackMania Nations Forever:
@@ -145,4 +160,4 @@ if want and shutil.which('7zz'):
             if d[:-4] in os.path.basename(c).lower() and subprocess.run(['7zz', 'e', '-y', '-ssc-', '-o' + f, c, d], capture_output=True).returncode == 0 \
                     and os.path.exists(os.path.join(f, d)):
                 print(f'intake: {d} taken from the game\'s {os.path.basename(c)}', file=sys.stderr); break
-print(json.dumps(dict(folder=f, exe=os.path.basename(g), bits=b, top=top, engine=eng, anticheat=anticheat.found(top), offline=bool(anticheat.found(top)))))
+print(json.dumps(dict(folder=f, exe=os.path.basename(g), bits=b, top=top, engine=eng or ('.NET' if managed else ''), managed=managed, asm=asm, anticheat=anticheat.found(top), offline=bool(anticheat.found(top)))))

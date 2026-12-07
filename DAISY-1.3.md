@@ -78,3 +78,23 @@ Each step: corpus of real Windows-only programs, one test round, results in this
   mini (exit 0, no Rosetta, no JIT). w64.h W64_LIFTED (= arm64 and not managed) marks code for lifted programs only;
   crt.c keeps a per-thread SSE status on managed arm64; gap.c gets an arm64 host fiber switch (x19-x30, d8-d15, sp);
   managed.c names the SEH entry points a .NET program never reaches (abort with a message if it does).
+- 12-06 intake + DAISY.app route: intake.py no longer refuses .NET. An IL-only exe (Framework), a .NET Core apphost
+  beside its IL dll, or a single-file bundle -> "managed" in intake's JSON; a mixed C++/CLI exe (Moonbase Alpha, UE3)
+  keeps the native route it took on 11-28 (the old refusal had broken it). convert.sh: managed -> program files beside
+  the Mac program in Contents/MacOS, daisynet --fetch builds it. The compiler kit is NOT in DAISY.app (~800 MB): daisynet
+  downloads Microsoft's NuGet packages once into ~/Library/Application Support/DAISY/net, each checked against a pinned
+  SHA-512. Unity Mono still refused (step 5), by name.
+- 12-06 first real Windows-only app, KeePass 2.57 (net 2/4 WinForms): ilc stops, "Failed to load type ContextMenu".
+  daisynet --gap (clrmeta typerefs/memberrefs/forwarders, followed through .NET 8's facades and base types) lists 15:
+  WinForms Menu/MenuItem/ContextMenu/Control.ContextMenu (dropped after Framework), MutexSecurity/FileIOPermission/
+  CodeAccessPermission (moved out of mscorlib), ProtectedMemory (gone), File.Get/SetAccessControl (now extensions).
+  Positive control: wf.exe 0. Answer = the Framework compatibility layer, two parts in net/:
+  * net/fix (netfix, Mono.Cecil, NativeAOT universal Mac tool): an unresolvable type ref -> the framework assembly that
+    defines it now; a call to a missing member -> DAISY.Compat's [Redirect] replacement; Always redirects for members
+    wrong in a compiled program (Assembly.Location is "" under NativeAOT -> the IL file beside the Mac program).
+  * net/compat (DAISY.Compat.dll, own code): Framework menus on real HMENUs (SetMenu -> Mac menu bar, TrackPopupMenuEx
+    TPM_RETURNCMD, WM_INITMENUPOPUP Popup + refill, shortcuts by message filter), Form.Menu, Control/NotifyIcon
+    .ContextMenu, ProtectedMemory (per-process AES key), File/Directory access control.
+  Still to add the same way: StatusBar, ToolBar, DataGrid (Framework-only controls); Windows builds of Registry and the
+  other Windows-only framework parts (the osx ones throw PlatformNotSupported; the win ones call advapi32 -> w64);
+  BinaryFormatter feature switch; backslash paths.

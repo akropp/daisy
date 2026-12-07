@@ -346,6 +346,9 @@ static void *w64_module_(const char *name) {
     unsigned long n; const w64_native *r = (void *)getsectiondata((void *)&_mh_execute_header, "__DATA", "w64nat", &n);
     for (unsigned long i = 0; i < n / sizeof *r; i++) if (!strcasecmp(r[i].dll, b)) return (void *)r[i].dll;
     if (!strcasecmp(b, "combase.dll")) return (void *)"combase.dll";   /* C++/WinRT opens it by name for RoGetActivationFactory (see find_native) */
+    /* RichEdit: its window classes (RichEdit20W, RICHEDIT50W) are DAISY's own controls, registered with the others; a
+       program, and .NET's RichTextBox, loads the DLL by name first and stops if that fails */
+    if (!strcasecmp(b, "msftedit.dll") || !strcasecmp(b, "riched20.dll") || !strcasecmp(b, "riched32.dll")) return (void *)"user32.dll";
     if (!strcasecmp(b, "security.dll")) return (void *)"secur32.dll"; if (!strcasecmp(b, "shfolder.dll")) return (void *)"shell32.dll";
     if (!strncasecmp(b, "api-ms-win-crt", 14) || !strcasecmp(b, "ucrtbase.dll")) return (void *)"msvcrt.dll";
     if (!strncasecmp(b, "api-ms-win-core", 15) || !strcasecmp(b, "ntdll.dll") || !strcasecmp(b, "kernelbase.dll")) return (void *)"KERNEL32.dll";

@@ -219,9 +219,55 @@ class Meta:
             out.append((self.s(self.row(0x1a, scope)[0]), self.s(name)))
         return out
 
+    def imports_full(self):   # (module, name, ImplMap flags): NoMangle 1, CharSet bits 6 (Ansi 2, Unicode 4, Auto 6)
+        return [(self.s(self.row(0x1a, sc)[0]), self.s(nm), fl) for fl, _, nm, sc in (self.row(0x1c, i) for i in range(1, self.rows.get(0x1c, 0) + 1))]
+
     def refs(self):
         return [(self.s(r[6]), f'{r[0]}.{r[1]}.{r[2]}.{r[3]}') for r in (self.row(0x23, i) for i in range(1, self.rows.get(0x23, 0) + 1))]
 
+
+    # what this assembly defines and forwards, and what it uses from others: the API gap a program has against the
+    # framework it is compiled with (daisynet's gap report)
+    def name(self):
+        return self.s(self.row(0x20, 1)[7]) if self.rows.get(0x20) else ''
+
+    def _scope(self, i):   # the assembly a TypeRef resolves through; a nested TypeRef follows its outer type
+        r = self.row(0x01, i)
+        while r[0] & 3 == 3 and r[0] >> 2: r = self.row(0x01, r[0] >> 2)
+        return self.s(self.row(0x23, r[0] >> 2)[6]) if r[0] & 3 == 2 and r[0] >> 2 else None
+
+    def typerefs(self):   # [(assembly, 'Ns.Type'), ...]
+        return [(a, self.typename(1, i)) for i in range(1, self.rows.get(0x01, 0) + 1) for a in [self._scope(i)] if a]
+
+    def types(self):   # {'Ns.Type': TypeDef row}
+        if not hasattr(self, '_types'): self._types = {self.typename(0, i): i for i in range(1, self.rows.get(0x02, 0) + 1)}
+        return self._types
+
+    def forwards(self):   # {'Ns.Type': assembly} for types this assembly forwards elsewhere
+        out = {}
+        for i in range(1, self.rows.get(0x27, 0) + 1):
+            r = self.row(0x27, i)
+            if r[4] & 3 == 1: out[(self.s(r[3]) + '.' if self.s(r[3]) else '') + self.s(r[2])] = self.s(self.row(0x23, r[4] >> 2)[6])
+        return out
+
+    def members(self, ti):   # names of the methods and fields TypeDef ti declares
+        n2 = self.rows[0x02]; r = self.row(0x02, ti); nx = self.row(0x02, ti + 1) if ti < n2 else None
+        fe = nx[4] if nx else self.rows.get(0x04, 0) + 1; me = nx[5] if nx else self.rows.get(0x06, 0) + 1
+        return {self.s(self.row(0x04, k)[1]) for k in range(r[4], fe)} | {self.s(self.row(0x06, k)[3]) for k in range(r[5], me)}
+
+    def base(self, ti):   # (assembly or None for this one, 'Ns.Type') of TypeDef ti's base type
+        e = self.row(0x02, ti)[3]; tag, i = e & 3, e >> 2
+        if not i or tag == 2: return None
+        return (None, self.typename(0, i)) if tag == 0 else (self._scope(i), self.typename(1, i))
+
+    def memberrefs(self):   # [(assembly, 'Ns.Type', member)] for members of other assemblies' non-generic types
+        out = []
+        for i in range(1, self.rows.get(0x0a, 0) + 1):
+            par, nm, _ = self.row(0x0a, i)
+            if par & 7 == 1 and par >> 3:
+                a = self._scope(par >> 3)
+                if a: out.append((a, self.typename(1, par >> 3), self.s(nm)))
+        return out
 
 if __name__ == '__main__':
     a = sys.argv[1:]; refs = a[:1] == ['--refs']; a = a[1:] if refs else a

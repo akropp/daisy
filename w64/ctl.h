@@ -150,6 +150,41 @@ static void imdraw(iml *l, int i, gdc *d, int x, int y, int w, int h, int grey) 
 IL(Draw, int, iml *l, int i, gdc *d, int x, int y, uint32_t f) { imdraw(l, i, d, x, y, 0, 0, 0); return 1; } IL(DrawEx, int, iml *l, int i, gdc *d, int x, int y, int w, int h, uint32_t b, uint32_t c, uint32_t f) { imdraw(l, i, d, x, y, w, h, 0); return 1; }
 IL(DrawIndirect, int, uint8_t *p) { imdraw(P64(p, 8), I32(p, 16), P64(p, 24), I32(p, 32), I32(p, 36), I32(p, 40), I32(p, 44), 0); return 1; }
 IL(BeginDrag, int, iml *l, int i, int x, int y) { return 1; } IL(EndDrag, void, void) {} IL(DragEnter, int, void *w, int x, int y) { return 1; } IL(DragLeave, int, void *w) { return 1; } IL(DragMove, int, int x, int y) { return 1; } IL(DragShowNolock, int, int f) { return 1; } IL(SetOverlayImage, int, iml *l, int i, int o) { return 1; } IL(Duplicate, void *, iml *l) { return l; }
+/* ImageList_Read: an ImageListStreamer (a .NET Framework program's resources keep every designer ImageList this way).
+   The stream holds ILHEAD, then the images as one bitmap file laid out 4 per row, then the mask bitmap if ILC_MASK.
+   Each image becomes a 32-bit image of its own: its alpha from a 32-bit source, otherwise from the mask (bit set =
+   transparent). The stream is the caller's IStream: Read is slot 3 of its table. */
+typedef int (*stm_read)(void *, void *, uint32_t, uint32_t *);
+static int stm_get(void *s, void *b, uint32_t n) { uint32_t got = 0; return s && ((stm_read)(*(void ***)s)[3])(s, b, n, &got) == 0 && got == n; }
+static uint8_t *stm_bmp(void *s, int32_t *w, int32_t *h, int *bpp, uint32_t **pal, int *stride) {
+    uint8_t fh[14]; if (!stm_get(s, fh, 14) || fh[0] != 'B' || fh[1] != 'M') return 0;
+    uint32_t sz, off; memcpy(&sz, fh + 2, 4); memcpy(&off, fh + 10, 4); if (sz < 54 || sz > (64u << 20) || off < 54 || off > sz) return 0;
+    uint8_t *d = malloc(sz); if (!d) return 0; memcpy(d, fh, 14); if (!stm_get(s, d + 14, sz - 14)) { free(d); return 0; }
+    uint32_t hs; memcpy(&hs, d + 14, 4); memcpy(w, d + 18, 4); memcpy(h, d + 22, 4); uint16_t b; memcpy(&b, d + 28, 2); *bpp = b;
+    *pal = (uint32_t *)(d + 14 + hs); *stride = ((*w * b + 31) / 32) * 4; memmove(d, d + off, sz - off); return d; }
+static uint32_t bmp_px(const uint8_t *d, int bpp, const uint32_t *pal, int stride, int h, int x, int y) {
+    const uint8_t *r = d + (size_t)(h > 0 ? h - 1 - y : y) * stride;   /* bottom-up unless the height is negative */
+    switch (bpp) { case 1: return pal[r[x >> 3] >> (7 - (x & 7)) & 1]; case 4: return pal[r[x >> 1] >> (x & 1 ? 0 : 4) & 15]; case 8: return pal[r[x]];
+                   case 24: return r[3 * x] | r[3 * x + 1] << 8 | r[3 * x + 2] << 16 | 0xff000000u; case 32: { uint32_t v; memcpy(&v, r + 4 * x, 4); return v; } }
+    return 0; }
+IL(Read, void *, void *s) {
+    uint8_t hd[28]; if (!stm_get(s, hd, 28) || hd[0] != 'I' || hd[1] != 'L') return 0;
+    int n = hd[4] | hd[5] << 8, cx = hd[10] | hd[11] << 8, cy = hd[12] | hd[13] << 8, fl = hd[18] | hd[19] << 8;
+    int32_t w, h, mw = 0, mh = 0; int bpp, mbpp = 0, st, mst = 0; uint32_t *pal, *mpal = 0; uint8_t *img = stm_bmp(s, &w, &h, &bpp, &pal, &st), *msk = 0;
+    if (!img) return 0; if (fl & 1) msk = stm_bmp(s, &mw, &mh, &mbpp, &mpal, &mst);
+    iml *l = w_comctl32_ImageList_Create(cx, cy, 0x20 | (fl & 1), n, 4); int ah = h < 0 ? -h : h, amh = mh < 0 ? -mh : mh;
+    for (int i = 0; i < n; i++) {
+        gobj *o = imnew(cx, cy); uint32_t *px = o->px;
+        int ox = (i % 4) * cx, oy = (i / 4) * cy;
+        for (int y = 0; y < cy; y++) for (int x = 0; x < cx; x++) {
+            uint32_t c = ox + x < w && oy + y < ah ? bmp_px(img, bpp, pal, st, h, ox + x, oy + y) : 0;
+            if (bpp != 32) c = (c & 0xffffff) | (msk && ox + x < mw && oy + y < amh && (bmp_px(msk, mbpp, mpal, mst, mh, ox + x, oy + y) & 0xffffff) ? 0 : 0xff000000u);
+            px[y * cx + x] = c; }
+        imadd(l, o); }
+    free(img); free(msk); return l; }
+IL(Write, int, iml *l, void *s) { (void)l; (void)s; return 0; }   /* writing an ImageListStreamer back out: not built yet */
+IL(WriteEx, uint32_t, iml *l, uint32_t f, void *s) { (void)l; (void)f; (void)s; return 0x80004001; }
+
 /* ---- toolbar */
 static gobj *rbitmap(void *m, const uint16_t *id); static gobj *tb_rbitmap(void *m, const uint16_t *id) { return rbitmap(m, id); }
 typedef struct { int img, cmd; uint8_t st, sty; int64_t data; uint16_t *s; int w; } tbb;

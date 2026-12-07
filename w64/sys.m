@@ -44,7 +44,13 @@ W64(advapi32, CryptReleaseContext, int, void *h, uint32_t f) { return 1; }
 W64(bcrypt, BCryptGenRandom, uint32_t, void *h, void *p, uint32_t n, uint32_t f) { arc4random_buf(p, n); return 0; }
 static void appdata(void) { char p[1024]; if (w64_hpath("C:\\daisy\\AppData", p, 1024)) mkdir(p, 0755); }
 W64(shell32, SHGetFolderPathA, uint32_t, void *w, int id, void *t, uint32_t f, char *o) { appdata(); strcpy(o, "C:\\daisy\\AppData"); return 0; }
-W64(shell32, SHGetFolderPathW, uint32_t, void *w, int id, void *t, uint32_t f, uint16_t *o) { appdata(); n2w("C:\\daisy\\AppData", o, 260); return 0; }
+#ifdef DAISY_MANAGED
+static const char *appdir(void) { static char p[1024]; if (!p[0]) { w64_hpath("C:\\daisy\\AppData", p, 1024); char r[1024]; if (realpath(p, r)) snprintf(p, 1024, "%s", r); } return p; }
+#define APPDATA appdir()
+#else
+#define APPDATA "C:\\daisy\\AppData"
+#endif
+W64(shell32, SHGetFolderPathW, uint32_t, void *w, int id, void *t, uint32_t f, uint16_t *o) { appdata(); n2w(APPDATA, o, 260); return 0; }
 W64(shell32, SHGetSpecialFolderPathW, int, void *w, uint16_t *o, int id, int mk) { return w_shell32_SHGetFolderPathW(w, id, 0, 0, o) == 0; }
 W64(shell32, SHGetSpecialFolderPathA, int, void *w, char *o, int id, int mk) { return w_shell32_SHGetFolderPathA(w, id, 0, 0, o) == 0; }
 W64(shell32, CommandLineToArgvW, uint16_t **, const uint16_t *c, int *n) { uint16_t **v = calloc(66, 8); int k = 0; while (*c && k < 64) { while (*c == ' ') c++; if (!*c) break; int q = 0; uint16_t *o = malloc(2 * 1024), *p = o; while (*c && (q || *c != ' ') && p - o < 1023) { if (*c == '"') q = !q; else *p++ = *c; c++; } *p = 0; v[k++] = o; } *n = k; return v; }
@@ -77,7 +83,7 @@ W64(Secur32, InitSecurityInterfaceW, void *, void) { return w_Secur32_InitSecuri
 W64(shlwapi, PathIsRelativeA, int, const char *p) { return !(p[0] && p[1] == ':') && p[0] != '\\'; }
 W64(shlwapi, PathIsRelativeW, int, const uint16_t *p) { return !(p[0] && p[1] == ':') && p[0] != '\\'; }
 W64(shlwapi, PathIsUNCW, int, const uint16_t *p) { return p[0] == '\\' && p[1] == '\\'; }
-W64(shell32, SHGetKnownFolderPath, uint32_t, void *g, uint32_t f, void *t, uint16_t **o) { appdata(); *o = malloc(64); n2w("C:\\daisy\\AppData", *o, 32); return 0; }
+W64(shell32, SHGetKnownFolderPath, uint32_t, void *g, uint32_t f, void *t, uint16_t **o) { appdata(); *o = malloc(2048); n2w(APPDATA, *o, 1024); return 0; }
 W64(shell32, ExtractIconW, void *, void *h, void *f, uint32_t i) { return 0; }
 W64(shell32, ShellExecuteW, int64_t, void *w, void *o, void *f, void *p, void *d, int s) { return 2; }
 W64(ole32, CoInitialize, uint32_t, void *r) { return 0; }

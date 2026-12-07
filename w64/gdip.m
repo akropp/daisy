@@ -1289,4 +1289,70 @@ W64(gdiplus, GdipGetNearestColor, int, gg *g, uint32_t *c) { CHK(g, K_G); (void)
 W64(gdiplus, GdipCreateHalftonePalette, void *, void) { return 0; }
 W64(gdiplus, GdipComment, int, gg *g, uint32_t n, const uint8_t *d) { CHK(g, K_G); (void)n; (void)d; return Ok; }
 W64(gdiplus, GdipGraphicsSetAbort, int, gg *g, void *a) { CHK(g, K_G); (void)a; return Ok; }
+
+/* ---- images: validation (System.Drawing calls it on every image it reads; ours are decoded up front), cached bitmaps */
+W64(gdiplus, GdipImageForceValidation, int, gimg *m) { CHK(m, K_IMG); return Ok; }
+enum { K_CBMP = 0x67706780, K_ITER, K_CAP };
+typedef struct { uint32_t kind; gimg *img; } gcbmp;
+W64(gdiplus, GdipCreateCachedBitmap, int, gimg *b, gg *g, gcbmp **o) { CHK(b, K_IMG); CHK(g, K_G); OUT(o); gimg *c = 0; int r = w_gdiplus_GdipCloneImage(b, &c); if (r) return r; gcbmp *x = mk(sizeof *x, K_CBMP); x->img = c; *o = x; return Ok; }
+W64(gdiplus, GdipDeleteCachedBitmap, int, gcbmp *c) { CHK(c, K_CBMP); w_gdiplus_GdipDisposeImage(c->img); c->kind = 0; free(c); return Ok; }
+W64(gdiplus, GdipDrawCachedBitmap, int, gg *g, gcbmp *c, int x, int y) { CHK(c, K_CBMP); return w_gdiplus_GdipDrawImageI(g, c->img, x, y); }
+
+/* ---- path iterators: subpaths (a start point to the next), runs of one segment type, and marker sections */
+typedef struct { uint32_t kind; int n, sub, typ, mark; PF *pt; uint8_t *ty; } giter;
+W64(gdiplus, GdipCreatePathIter, int, giter **o, gpath *p) { OUT(o); if (p && p->kind != K_PATH) return InvalidParameter; giter *it = mk(sizeof *it, K_ITER); if (p && p->n) { it->n = p->n; it->pt = malloc(sizeof *it->pt * p->n); it->ty = malloc(p->n); memcpy(it->pt, p->pt, sizeof *it->pt * p->n); memcpy(it->ty, p->ty, p->n); } *o = it; return Ok; }
+W64(gdiplus, GdipDeletePathIter, int, giter *it) { CHK(it, K_ITER); free(it->pt); free(it->ty); it->kind = 0; free(it); return Ok; }
+W64(gdiplus, GdipPathIterGetCount, int, giter *it, int *c) { CHK(it, K_ITER); OUT(c); *c = it->n; return Ok; }
+W64(gdiplus, GdipPathIterGetSubpathCount, int, giter *it, int *c) { CHK(it, K_ITER); OUT(c); int k = 0; for (int i = 0; i < it->n; i++) if ((it->ty[i] & 7) == 0) k++; *c = k; return Ok; }
+W64(gdiplus, GdipPathIterHasCurve, int, giter *it, int *b) { CHK(it, K_ITER); OUT(b); *b = 0; for (int i = 0; i < it->n; i++) if ((it->ty[i] & 7) == 3) *b = 1; return Ok; }
+W64(gdiplus, GdipPathIterRewind, int, giter *it) { CHK(it, K_ITER); it->sub = it->typ = it->mark = 0; return Ok; }
+static int sub_end(giter *it, int s) { int e = s + 1; while (e < it->n && (it->ty[e] & 7) != 0) e++; return e - 1; }
+W64(gdiplus, GdipPathIterNextSubpath, int, giter *it, int *c, int *s, int *e, int *closed) { CHK(it, K_ITER); OUT(c); if (it->sub >= it->n) { *c = 0; if (s) *s = 0; if (e) *e = 0; if (closed) *closed = 0; return Ok; } int a = it->sub, b = sub_end(it, a); *c = b - a + 1; if (s) *s = a; if (e) *e = b; if (closed) *closed = (it->ty[b] & 0x80) != 0; it->typ = a; it->sub = b + 1; return Ok; }   /* NextPathType walks the subpath just returned */
+W64(gdiplus, GdipPathIterNextSubpathPath, int, giter *it, int *c, gpath *p, int *closed) { CHK(it, K_ITER); OUT(c); int s, e; w_gdiplus_GdipPathIterNextSubpath(it, c, &s, &e, closed); if (p && p->kind == K_PATH) { p->n = 0; p->newfig = 1; for (int i = s; *c && i <= e; i++) path_put(p, it->pt[i].x, it->pt[i].y, it->ty[i]); } return Ok; }
+W64(gdiplus, GdipPathIterNextPathType, int, giter *it, int *c, uint8_t *t, int *s, int *e) { CHK(it, K_ITER); OUT(c); int lo = it->typ, end = it->sub ? it->sub - 1 : -1; if (end < 0 || lo >= end) { *c = 0; return Ok; } int k = lo + 1, ty = it->ty[k] & 7; while (k + 1 <= end && (it->ty[k + 1] & 7) == ty) k++; *c = k - lo + 1; if (t) *t = ty; if (s) *s = lo; if (e) *e = k; it->typ = k; return Ok; }
+W64(gdiplus, GdipPathIterNextMarker, int, giter *it, int *c, int *s, int *e) { CHK(it, K_ITER); OUT(c); if (it->mark >= it->n) { *c = 0; return Ok; } int a = it->mark, b = a; while (b < it->n - 1 && !(it->ty[b] & 0x20)) b++; *c = b - a + 1; if (s) *s = a; if (e) *e = b; it->mark = b + 1; return Ok; }
+W64(gdiplus, GdipPathIterNextMarkerPath, int, giter *it, int *c, gpath *p) { CHK(it, K_ITER); OUT(c); int s = 0, e = 0; w_gdiplus_GdipPathIterNextMarker(it, c, &s, &e); if (p && p->kind == K_PATH) { p->n = 0; p->newfig = 1; for (int i = s; *c && i <= e; i++) path_put(p, it->pt[i].x, it->pt[i].y, it->ty[i]); } return Ok; }
+W64(gdiplus, GdipPathIterCopyData, int, giter *it, int *c, PF *pt, uint8_t *ty, int s, int e) { CHK(it, K_ITER); OUT(c); *c = 0; if (s < 0 || e >= it->n || s > e) return Ok; for (int i = s; i <= e; i++) { if (pt) pt[i - s] = it->pt[i]; if (ty) ty[i - s] = it->ty[i]; } *c = e - s + 1; return Ok; }
+W64(gdiplus, GdipPathIterEnumerate, int, giter *it, int *c, PF *pt, uint8_t *ty, int n) { CHK(it, K_ITER); OUT(c); int k = n < it->n ? n : it->n; return w_gdiplus_GdipPathIterCopyData(it, c, pt, ty, 0, k - 1); }
+
+/* ---- custom line caps: kept with every setting a program reads back; a pen draws them as its flat end (pen.m note) */
+typedef struct { uint32_t kind; int type, base, sc, ec, join, fill; float inset, scale, h, w, mid; gpath *fp, *sp; } gcap;
+static gpath *path_dup(gpath *q) { if (!q || q->kind != K_PATH) return 0; gpath *p = path_new(q->fill); for (int i = 0; i < q->n; i++) path_put(p, q->pt[i].x, q->pt[i].y, q->ty[i]); return p; }
+W64(gdiplus, GdipCreateCustomLineCap, int, gpath *f, gpath *st, int base, float inset, gcap **o) { OUT(o); gcap *c = mk(sizeof *c, K_CAP); c->base = base; c->inset = inset; c->scale = 1; c->fp = path_dup(f); c->sp = path_dup(st); *o = c; return Ok; }
+W64(gdiplus, GdipCreateAdjustableArrowCap, int, float h, float w, int fill, gcap **o) { OUT(o); gcap *c = mk(sizeof *c, K_CAP); c->type = 1; c->h = h; c->w = w; c->fill = fill; c->base = 3; c->scale = 1; *o = c; return Ok; }
+W64(gdiplus, GdipCloneCustomLineCap, int, gcap *c, gcap **o) { CHK(c, K_CAP); OUT(o); gcap *d = mk(sizeof *d, K_CAP); *d = *c; d->fp = path_dup(c->fp); d->sp = path_dup(c->sp); *o = d; return Ok; }
+W64(gdiplus, GdipDeleteCustomLineCap, int, gcap *c) { CHK(c, K_CAP); path_free(c->fp); path_free(c->sp); c->kind = 0; free(c); return Ok; }
+W64(gdiplus, GdipGetCustomLineCapType, int, gcap *c, int *t) { CHK(c, K_CAP); OUT(t); *t = c->type; return Ok; }
+W64(gdiplus, GdipGetCustomLineCapBaseCap, int, gcap *c, int *v) { CHK(c, K_CAP); OUT(v); *v = c->base; return Ok; }
+W64(gdiplus, GdipSetCustomLineCapBaseCap, int, gcap *c, int v) { CHK(c, K_CAP); c->base = v; return Ok; }
+W64(gdiplus, GdipGetCustomLineCapBaseInset, int, gcap *c, float *v) { CHK(c, K_CAP); OUT(v); *v = c->inset; return Ok; }
+W64(gdiplus, GdipSetCustomLineCapBaseInset, int, gcap *c, float v) { CHK(c, K_CAP); c->inset = v; return Ok; }
+W64(gdiplus, GdipGetCustomLineCapStrokeCaps, int, gcap *c, int *s, int *e) { CHK(c, K_CAP); if (s) *s = c->sc; if (e) *e = c->ec; return Ok; }
+W64(gdiplus, GdipSetCustomLineCapStrokeCaps, int, gcap *c, int s, int e) { CHK(c, K_CAP); c->sc = s; c->ec = e; return Ok; }
+W64(gdiplus, GdipGetCustomLineCapStrokeJoin, int, gcap *c, int *v) { CHK(c, K_CAP); OUT(v); *v = c->join; return Ok; }
+W64(gdiplus, GdipSetCustomLineCapStrokeJoin, int, gcap *c, int v) { CHK(c, K_CAP); c->join = v; return Ok; }
+W64(gdiplus, GdipGetCustomLineCapWidthScale, int, gcap *c, float *v) { CHK(c, K_CAP); OUT(v); *v = c->scale; return Ok; }
+W64(gdiplus, GdipSetCustomLineCapWidthScale, int, gcap *c, float v) { CHK(c, K_CAP); c->scale = v; return Ok; }
+W64(gdiplus, GdipGetAdjustableArrowCapHeight, int, gcap *c, float *v) { CHK(c, K_CAP); OUT(v); *v = c->h; return Ok; }
+W64(gdiplus, GdipSetAdjustableArrowCapHeight, int, gcap *c, float v) { CHK(c, K_CAP); c->h = v; return Ok; }
+W64(gdiplus, GdipGetAdjustableArrowCapWidth, int, gcap *c, float *v) { CHK(c, K_CAP); OUT(v); *v = c->w; return Ok; }
+W64(gdiplus, GdipSetAdjustableArrowCapWidth, int, gcap *c, float v) { CHK(c, K_CAP); c->w = v; return Ok; }
+W64(gdiplus, GdipGetAdjustableArrowCapMiddleInset, int, gcap *c, float *v) { CHK(c, K_CAP); OUT(v); *v = c->mid; return Ok; }
+W64(gdiplus, GdipSetAdjustableArrowCapMiddleInset, int, gcap *c, float v) { CHK(c, K_CAP); c->mid = v; return Ok; }
+W64(gdiplus, GdipGetAdjustableArrowCapFillState, int, gcap *c, int *v) { CHK(c, K_CAP); OUT(v); *v = c->fill; return Ok; }
+W64(gdiplus, GdipSetAdjustableArrowCapFillState, int, gcap *c, int v) { CHK(c, K_CAP); c->fill = v; return Ok; }
+
+/* ---- metafiles (EMF/WMF records) and bitmaps from Win32 resources: not built yet. GDI+'s own NotImplemented status,
+   so a program that uses one fails with that name instead of drawing nothing */
+#define GNOTYET(n) W64(gdiplus, n, int, void *a) { (void)a; return NotImplemented; }
+GNOTYET(GdipCreateBitmapFromResource) GNOTYET(GdipCreateMetafileFromEmf) GNOTYET(GdipCreateMetafileFromFile)
+GNOTYET(GdipCreateMetafileFromStream) GNOTYET(GdipCreateMetafileFromWmf) GNOTYET(GdipGetHemfFromMetafile)
+GNOTYET(GdipGetMetafileHeaderFromEmf) GNOTYET(GdipGetMetafileHeaderFromFile) GNOTYET(GdipGetMetafileHeaderFromMetafile)
+GNOTYET(GdipGetMetafileHeaderFromStream) GNOTYET(GdipGetMetafileHeaderFromWmf) GNOTYET(GdipPlayMetafileRecord)
+GNOTYET(GdipRecordMetafile) GNOTYET(GdipRecordMetafileFileName) GNOTYET(GdipRecordMetafileFileNameI) GNOTYET(GdipRecordMetafileI)
+GNOTYET(GdipRecordMetafileStream) GNOTYET(GdipRecordMetafileStreamI)
+GNOTYET(GdipEnumerateMetafileDestPoint) GNOTYET(GdipEnumerateMetafileDestPointI) GNOTYET(GdipEnumerateMetafileDestPoints)
+GNOTYET(GdipEnumerateMetafileDestPointsI) GNOTYET(GdipEnumerateMetafileDestRect) GNOTYET(GdipEnumerateMetafileDestRectI)
+GNOTYET(GdipEnumerateMetafileSrcRectDestPoint) GNOTYET(GdipEnumerateMetafileSrcRectDestPointI) GNOTYET(GdipEnumerateMetafileSrcRectDestPoints)
+GNOTYET(GdipEnumerateMetafileSrcRectDestPointsI) GNOTYET(GdipEnumerateMetafileSrcRectDestRect) GNOTYET(GdipEnumerateMetafileSrcRectDestRectI)
 #endif

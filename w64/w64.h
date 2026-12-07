@@ -49,6 +49,16 @@ typedef struct { const char *dll, *name; void *fn; } w64_native;
 #define W64ALIAS(dll, dll2, nm) __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_##dll2##_##nm = {#dll2 ".dll", #nm, (void *)w_##dll##_##nm};
 void w64_seh_init(void); void w64_seh_thread(void); int w64_run(const w64_mod *m, int argc, char **argv);
 #define W64ADDRN(dll, nm, sym, n) W64ADDR(dll, nm, sym)
+#ifdef DAISY_MANAGED
+/* a function registered by table entry (W64ADDR, W64ALIAS) also gets a global pointer, p_<dll>_<name>: a .NET program
+   binds its imports at link time (daisynet) and jumps through it */
+#undef W64ADDR
+#undef W64ALIAS
+#define W64ADDR(dll, nm, sym) __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_##dll##_##nm = {#dll ".dll", #nm, (void *)(sym)}; \
+    __attribute__((weak, used)) void *const p_##dll##_##nm = (void *)(sym);
+#define W64ALIAS(dll, dll2, nm) __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_##dll2##_##nm = {#dll2 ".dll", #nm, (void *)w_##dll##_##nm}; \
+    __attribute__((weak, used)) void *const p_##dll2##_##nm = (void *)w_##dll##_##nm;
+#endif
 /* calls into the program's own code; the 32-bit build (w32.h) and arm64 (a64.h) route these through the runtime */
 #if !defined(__aarch64__) || defined(DAISY_MANAGED)
 #define WCALL(p, h, m, wp, lp) ((wndproc)(p))((void *)(h), (m), (wp), (lp))

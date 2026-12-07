@@ -25,7 +25,10 @@ TARCH = {'x86_64': 'x64', 'arm64': 'arm64'}
 # program formats numbers and dates for the user's culture
 FEATURES = ['System.Diagnostics.Tracing.EventSource.IsSupported=false',
             'System.Reflection.Metadata.MetadataUpdater.IsSupported=false',
-            'System.Resources.ResourceManager.AllowCustomResourceTypes=false',
+            # a Framework program's .resources hold its images and icons as serialized objects (System.Drawing.Bitmap),
+            # read back through BinaryFormatter as on Windows; nothing is trimmed, so the reflection it uses is all there
+            'System.Resources.ResourceManager.AllowCustomResourceTypes=true',
+            'System.Runtime.Serialization.EnableUnsafeBinaryFormatterSerialization=true',
             'System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported=false',
             'System.Runtime.InteropServices.BuiltInComInterop.IsSupported=false',
             'System.Runtime.InteropServices.EnableConsumingManagedCodeFromNativeHosting=false',
@@ -71,23 +74,31 @@ def winlayer(arch, work, exe, imports):
     # every Windows function the layer defines: _w_<dll>_<name>, global in this build
     have = {}
     r = subprocess.run(['nm', '-gU', '-arch', arch] + objs, capture_output=True, text=True)
-    for l in r.stdout.splitlines():
-        p = l.split()
-        if len(p) == 3 and p[2].startswith('_w_'):
-            dll, _, nm = p[2][3:].partition('_'); have.setdefault((dll.lower(), nm), p[2])
+    # and _p_<dll>_<name>: a pointer to one registered by table entry (W64ADDR, W64ALIAS), reached by an indirect jump
+    syms = [p[2] for p in (l.split() for l in r.stdout.splitlines()) if len(p) == 3]
+    for pre in ('_w_', '_p_'):
+        for s in syms:
+            if s.startswith(pre): dll, _, nm = s[3:].partition('_'); have.setdefault((dll.lower(), nm), s)
     alias, direct, missing, taken = [], [], {}, set()
-    for mod, nm in sorted(set(imports)):
+    for mod, nm, fl in sorted(set(imports)):
         k = modkey(mod)
         if CRT.match(k): continue
         sym = have.get((k, nm))
+        # ExactSpelling off (no NoMangle): Windows takes the A or W function for the P/Invoke's character set.
+        # Strings go as UTF-16 for Unicode, as UTF-8 for Ansi and for Auto (Auto is Ansi on a Mac target), and DAISY's
+        # A functions read UTF-8
+        if not sym and not fl & 1: sym = have.get((k, nm + ('W' if fl & 6 == 4 else 'A')))
         if not sym: missing.setdefault(k, set()).add(nm); continue
         direct.append(f'{mod}!{nm}')
         if k != mod: direct.append(f'{k}!{nm}')
         if nm not in taken: taken.add(nm); alias.append((nm, sym))
     # each imported function under its Windows name is one jump to DAISY's: a linker alias cannot point at a weak
     # definition two sources share, a jump can
-    j = 'jmp' if arch == 'x86_64' else 'b'
-    open(f'{od}/fwd.s', 'w').write('.text\n' + ''.join(f'.globl _{n}\n.p2align 2\n_{n}:\n    {j} {sym}\n' for n, sym in alias))
+    def jump(sym):
+        if not sym.startswith('_p_'): return ('jmp ' if arch == 'x86_64' else 'b ') + sym
+        if arch == 'x86_64': return f'jmpq *{sym}(%rip)'
+        return f'adrp x16, {sym}@PAGE\n    ldr x16, [x16, {sym}@PAGEOFF]\n    br x16'
+    open(f'{od}/fwd.s', 'w').write('.text\n' + ''.join(f'.globl _{n}\n.p2align 2\n_{n}:\n    {jump(sym)}\n' for n, sym in alias))
     r = subprocess.run(['/usr/bin/clang', '-arch', arch, '-c', f'{od}/fwd.s', '-o', f'{od}/fwd.o'], capture_output=True, text=True)
     if r.returncode: sys.exit('daisynet: forwarders: ' + r.stderr[-2000:])
     return objs + [f'{od}/fwd.o'], [n for n, _ in alias], direct, missing
@@ -129,7 +140,7 @@ def clr(x):
 
 def ilonly(x):
     """A mixed-mode (C++/CLI) assembly carries native code beside its IL and cannot be compiled from IL alone."""
-    with open(x, 'rb') as h: d = h.read(1 << 20)
+    with open(x, 'rb') as h: d = h.read(1 << 20); h.seek(0); f = h.read()   # the CLR header can lie past 1 MB
     o = struct.unpack_from('<I', d, 0x3c)[0] + 24
     dd = o + (112 if struct.unpack_from('<H', d, o)[0] == 0x20b else 96)
     rva = struct.unpack_from('<I', d, dd + 14 * 8)[0]
@@ -139,7 +150,7 @@ def ilonly(x):
         if va <= rva < va + max(vs, rs):
             # COMIMAGE_FLAGS_ILONLY, or IL_LIBRARY: a ReadyToRun image (Microsoft's own framework parts) clears ILONLY,
             # yet its IL is whole and its precompiled code is only a cache that ilc does not use
-            return bool(struct.unpack_from('<I', d, rva - va + ro + 16)[0] & 5)
+            return bool(struct.unpack_from('<I', f, rva - va + ro + 16)[0] & 5)
     return False
 
 
@@ -149,6 +160,47 @@ def cppcli(x):
     try: return any(CRT.match(modkey(m)) for m, _ in clrmeta.Meta(x).imports())
     except (ValueError, struct.error, IndexError, KeyError): return False
 
+
+def gap(mine, refs):
+    """Types and members the program uses that the framework it is compiled with does not have: what .NET Framework
+    had and .NET 8 dropped (WinForms' MainMenu/ContextMenu, Remoting, System.Web...). Followed through .NET 8's type
+    forwarders, and through base types for members. Returns {'Assembly': {'Ns.Type' or 'Ns.Type::member': [users]}}."""
+    metas = {}
+    def meta(asm):
+        k = asm.lower()
+        if k not in metas:
+            x = refs.get(k + '.dll') or next((m for m in mine if os.path.splitext(os.path.basename(m))[0].lower() == k), None)
+            try: metas[k] = clrmeta.Meta(x) if x else None
+            except (ValueError, struct.error, IndexError, KeyError): metas[k] = None
+        return metas[k]
+    def find(asm, t, depth=0):   # (Meta, TypeDef row) defining t, through forwarders; None if nowhere
+        m = meta(asm)
+        if m is None or depth > 8: return None
+        if t in m.types(): return m, m.types()[t]
+        fw = m.forwards(); outer = t.split('/')[0]
+        return find(fw.get(t) or fw.get(outer), t, depth + 1) if (fw.get(t) or fw.get(outer)) else None
+    def has(asm, t, member):
+        for _ in range(16):
+            r = find(asm, t)
+            if not r: return False
+            m, ti = r
+            if member in m.members(ti): return True
+            b = m.base(ti)
+            if not b: return False
+            asm, t = (b[0] or m.name()), b[1]
+        return False
+    out = {}
+    for x in mine:
+        try: m = clrmeta.Meta(x)
+        except (ValueError, struct.error, IndexError, KeyError): continue
+        me = os.path.basename(x)
+        for asm, t in set(m.typerefs()):
+            if meta(asm) is None: out.setdefault(asm, {}).setdefault('(whole assembly)', set()).add(me)
+            elif not find(asm, t): out.setdefault(asm, {}).setdefault(t, set()).add(me)
+        for asm, t, mb in set(m.memberrefs()):
+            if meta(asm) is not None and find(asm, t) and not has(asm, t, mb):
+                out.setdefault(asm, {}).setdefault(f'{t}::{mb}', set()).add(me)
+    return out
 
 def com_stubs(asms, work):
     """Windows framework calls this compiler cannot make: a P/Invoke that passes or returns a COM interface or an
@@ -193,6 +245,44 @@ STUBBABLE = {'System.Void', 'System.Boolean', 'System.Char', 'System.SByte', 'Sy
 def xmlq(v): return v.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
 
 
+# The compiler kit: Microsoft's NuGet packages (MIT), fetched the first time a .NET program is converted instead of
+# riding inside DAISY.app (~800 MB unpacked for both chips). Each is checked against the SHA-512 NuGet itself recorded
+# for it (the .nupkg.sha512 beside a restored package), so a changed download is refused.
+PINS = {
+    ('runtime.osx-arm64.microsoft.dotnet.ilcompiler', VER): 'R7Ns0+QMm2Q2dH+R05Y5RpV4LPtHApmX9FKLJNX7UiP49Tlu0LI75BQ7R0oN5hFE16Ntxg3+33CChLE1qDdVew==',
+    ('runtime.osx-x64.microsoft.dotnet.ilcompiler', VER): 'aPlKnVitchQ2q0v4S8Euj/8kMjXgNlWxAMhWlsOkYu5uQNDW6DYdXPmeZpryCEfOMwXXltoruxpEXgLyASU4sw==',
+    ('microsoft.netcore.app.runtime.osx-arm64', VER): 'sIkwzozTM7sgX0uiDAubEOV2uKhe6Svf37krfofbzOvmcuMmWWO/Sc5exX6oBNV+mmtrQ3N+E08stqPRKLPd6w==',
+    ('microsoft.netcore.app.runtime.osx-x64', VER): 'Ix0hP3yVFnNmnKrJ/HvSlQs5bR4QDK79NFrjylSmknXCbKoe39xUJ78Hdg7ya7koJqeRbiBgz5brc+IowQpCAg==',
+    (WINFW, '8.0.22'): 'rZlxI5FLK0PBLPIkHsoYKK1YoOpV2kYwnTcrZKyy73bDio+WWuc8fFPEBss9yDjr/Hwpkfg7qB9Og/M5yev+4A==',
+}
+
+
+def fetch(kit, arches):
+    import base64, hashlib, shutil, tempfile, urllib.request, zipfile   # noqa: PLC0415
+    host = {'x86_64': 'osx-x64', 'arm64': 'osx-arm64'}[platform.machine()]
+    want = {f'runtime.{host}.microsoft.dotnet.ilcompiler', WINFW}
+    for x in arches: want |= {f'runtime.{RID[x]}.microsoft.dotnet.ilcompiler', f'microsoft.netcore.app.runtime.{RID[x]}'}
+    for (name, ver), sha in sorted(PINS.items()):
+        if name not in want or os.path.isdir(f'{kit}/{name}/{ver}'): continue
+        url = f'https://api.nuget.org/v3-flatcontainer/{name}/{ver}/{name}.{ver}.nupkg'
+        print(f'daisynet: fetching {name} {ver}', flush=True)
+        os.makedirs(f'{kit}/{name}', exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=f'{kit}/{name}') as t:
+            z = f'{t}/p.nupkg'
+            try:
+                with urllib.request.urlopen(url, timeout=60) as r, open(z, 'wb') as o: shutil.copyfileobj(r, o, 1 << 20)
+            except OSError as e: sys.exit(f'daisynet: could not download {name} {ver}: {e}')
+            h = hashlib.sha512()
+            with open(z, 'rb') as f:
+                for b in iter(lambda: f.read(1 << 20), b''): h.update(b)
+            if base64.b64encode(h.digest()).decode() != sha: sys.exit(f'daisynet: {name} {ver} does not match its pinned SHA-512')
+            with zipfile.ZipFile(z) as zf:
+                zf.extractall(f'{t}/x')
+                for i in zf.infolist():   # zipfile drops the execute bit: the compiler and its tools need it
+                    if i.external_attr >> 16 & 0o111 or '/tools/' in '/' + i.filename: os.chmod(f'{t}/x/{i.filename}', 0o755)
+            os.replace(f'{t}/x', f'{kit}/{name}/{ver}')
+
+
 def pkg(kit, name):
     p = f'{kit}/{name}/{VER}'
     if not os.path.isdir(p): sys.exit(f'daisynet: the kit has no {name} {VER} ({p})')
@@ -234,6 +324,40 @@ def build(a, arch, out):
             if n in wnames and n not in seen: seen.add(n); todo.append(wnames[n])
     for n, x in wnames.items():
         if n not in seen and refs.get(n + '.dll') == x: del refs[n + '.dll']
+    g = gap(mine, refs)
+    if g:
+        print('daisynet: Framework parts .NET 8 does not have (%d):' % sum(len(v) for v in g.values()))
+        for asm in sorted(g):
+            for t in sorted(g[asm]): print(f'  {asm}: {t}  <- ' + ', '.join(sorted(g[asm][t])))
+    if a.gap: return
+    # Framework parts .NET 8 moved or dropped, and members a compiled program gets wrong: netfix points them at their
+    # home now or at DAISY.Compat (net/compat), whose own assembly is compiled in with the program
+    nb = f'{H}/net/bin'
+    if os.path.exists(f'{nb}/netfix') and os.path.exists(f'{nb}/DAISY.Compat.dll'):
+        fwork = os.path.abspath(a.work or out + '.work') + '/fixed'; os.makedirs(fwork, exist_ok=True)
+        open(f'{fwork}.refs', 'w').write('\n'.join(list(refs.values()) + [x for n, x in wnames.items() if n + '.dll' not in refs] + [f'{nb}/DAISY.Compat.dll']) + '\n')
+        r = subprocess.run([f'{nb}/netfix', f'{fwork}.refs', fwork] + mine, capture_output=True, text=True)
+        print(r.stdout.rstrip())
+        if r.returncode: sys.exit('daisynet: netfix failed: ' + r.stderr.strip()[-2000:])
+        fixed = {os.path.basename(m): f'{fwork}/{os.path.basename(m)}' for m in mine if os.path.exists(f'{fwork}/{os.path.basename(m)}')}
+        if os.path.basename(exe) in fixed: exe = fixed[os.path.basename(exe)]
+        mine = [fixed.get(os.path.basename(m), m) for m in mine] + [f'{nb}/DAISY.Compat.dll']
+        # a moved type can live in a Windows framework part the program never named (MutexSecurity: 
+        # System.Threading.AccessControl): the closure is taken again from the rewritten assemblies
+        # (and through the facades' type forwarders: mscorlib forwards MutexSecurity there)
+        todo, done = list(mine), set()
+        while todo:
+            x = todo.pop()
+            if x in done: continue
+            done.add(x)
+            try: mm = clrmeta.Meta(x); rs = [n for n, _ in mm.refs()] + list(set(mm.forwards().values()))
+            except (ValueError, struct.error, IndexError, KeyError): continue
+            for n in rs:
+                n = n.lower()
+                if n + '.dll' in refs and refs[n + '.dll'] not in done: todo.append(refs[n + '.dll'])
+                if n in wnames and n not in seen and n + '.dll' not in refs: seen.add(n); refs[n + '.dll'] = wnames[n]; todo.append(wnames[n])
+    else:
+        print('daisynet: no netfix/DAISY.Compat in the kit: Framework parts .NET 8 dropped stay missing')
     if mixed:
         print('daisynet: mixed-mode (C++/CLI) assemblies, left out: ' + ', '.join(os.path.basename(x) for x in mixed))
     work = os.path.abspath(a.work or out + '.work'); os.makedirs(work, exist_ok=True)
@@ -243,7 +367,7 @@ def build(a, arch, out):
     used = set(mine) | {x for x in refs.values() if x.startswith(tuple(winfw[:1]))}
     imports = []
     for x in used:
-        try: imports += clrmeta.Meta(x).imports()
+        try: imports += clrmeta.Meta(x).imports_full()
         except (ValueError, struct.error, IndexError, KeyError) as e: print(f'daisynet: {os.path.basename(x)}: metadata not read ({e})')
     wobjs, alias, direct, missing = winlayer(arch, work, exe, imports)
     open(f'{work}/direct.{arch}.txt', 'w').write('\n'.join(direct) + '\n')
@@ -264,6 +388,17 @@ def build(a, arch, out):
     # plug-ins, designers), and nothing of it may be trimmed away as unused
     rsp += [f'-r:{x}' for x in list(refs.values()) + [m for m in mine if m != exe]]
     rsp += [f'--root:{os.path.splitext(os.path.basename(m))[0]}' for m in mine]
+    # created only by reflection, so compiled only if rooted: the formatter a .resources file is read with, and the
+    # types it holds (Bitmap, Icon, ImageListStreamer)
+    rsp += [f'--root:{x}' for x in ('System.Runtime.Serialization.Formatters', 'System.Drawing.Common', 'System.Windows.Forms')
+            if x.lower() + '.dll' in refs]
+    # a serialized object names its type's Framework assembly (mscorlib 4.0, System.Drawing 4.0): every framework
+    # assembly the program names, facades included, is kept so Assembly.Load finds it and follows its forwarders
+    named = set()
+    for m in mine:
+        try: named |= {n.lower() for n, _ in clrmeta.Meta(m).refs()}
+        except (ValueError, struct.error, IndexError, KeyError): pass
+    rsp += [f'--root:{os.path.splitext(os.path.basename(refs[n + ".dll"]))[0]}' for n in sorted(named) if n + '.dll' in refs]
     open(f'{work}/{name}.{arch}.rsp', 'w').write('\n'.join(rsp) + '\n')
     r = subprocess.run([ilc, f'@{work}/{name}.{arch}.rsp'], capture_output=True, text=True)
     errs = [l for l in (r.stdout + r.stderr).splitlines() if ' error ' in l or l.startswith('Error')]
@@ -287,11 +422,12 @@ def build(a, arch, out):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--kit', required=True); ap.add_argument('--exe', required=True); ap.add_argument('--out', required=True)
-    ap.add_argument('--arch', default='universal', choices=['x86_64', 'arm64', 'universal']); ap.add_argument('--work')
+    ap.add_argument('--arch', default='universal', choices=['x86_64', 'arm64', 'universal']); ap.add_argument('--work'); ap.add_argument('--fetch', action='store_true', help='download the compiler kit into --kit if it is missing'); ap.add_argument('--gap', action='store_true', help='only report what the program uses that .NET 8 lacks')
     a = ap.parse_args()
     if not clr(a.exe): sys.exit(f'daisynet: {a.exe} is not a .NET program')
     if not ilonly(a.exe): sys.exit(f'daisynet: {a.exe} is mixed-mode C++/CLI: its native half goes through the native route')
     arches = ['x86_64', 'arm64'] if a.arch == 'universal' else [a.arch]
+    if a.fetch: fetch(os.path.abspath(a.kit), arches)
     if len(arches) == 1: return build(a, arches[0], a.out)
     for x in arches: build(a, x, f'{a.out}.{x}')
     r = subprocess.run(['lipo', '-create', '-output', a.out] + [f'{a.out}.{x}' for x in arches], capture_output=True, text=True)
