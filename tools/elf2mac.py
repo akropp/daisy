@@ -19,7 +19,7 @@
 Nothing here runs the program's code at build time, and nothing translates at run time: the program's x86-64 code
 becomes C, compiled once by clang into the Mac program."""
 import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
-import os, io, json, struct, stat, subprocess, tarfile, gzip, bz2, lzma, shutil, tempfile
+import os, io, re, json, struct, stat, subprocess, tarfile, gzip, bz2, lzma, shutil, tempfile
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # ================================================================ ELF
@@ -874,6 +874,93 @@ RUNTIME_SYMS = {'__tls_get_addr': 0}
 LX_STUB_BASE = 0xfff00000000
 LIBDIRS = ('lib/x86_64-linux-gnu', 'usr/lib/x86_64-linux-gnu', 'lib64', 'usr/lib64', 'lib', 'usr/lib', 'usr/local/lib')
 GLIBC_SET = ('libc.so', 'libm.so', 'libpthread.so', 'libdl.so', 'librt.so', 'ld-linux', 'libstdc++.so', 'libgcc_s.so')
+# what ld.so finds in libc by name at run time, not through a relocation (glibc 2.41 rtld.c and dl-minimal.c: the early
+# init call, and the malloc family it switches to once libc is relocated), so no relocation names them as code
+GLIBC_BYNAME = {'__libc_early_init', 'malloc', 'calloc', 'realloc', 'free', '__libc_freeres'}
+
+
+def eh_targets(e):
+    """landing pads: where the unwinder resumes a function to run a cleanup or a catch. Only the exception tables
+    (.eh_frame's FDEs and each one's LSDA call-site table) name them, so descent from calls never reaches them. Returns
+    file addresses (before the module is placed)."""
+    sec = e.section('.eh_frame')
+    if not sec or not sec['size']: return []
+    b, out = e.b, []
+
+    def uleb(o):
+        v = s = 0
+        while True:
+            x = b[o]; o += 1; v |= (x & 0x7f) << s; s += 7
+            if not x & 0x80: return v, o
+
+    def sleb(o):
+        v = s = 0
+        while True:
+            x = b[o]; o += 1; v |= (x & 0x7f) << s; s += 7
+            if not x & 0x80: return (v - (1 << s) if x & 0x40 else v), o
+
+    def ptr(o, enc, va):
+        """a DW_EH_PE-encoded value at file offset o (va: its address, for pc-relative ones)"""
+        if enc == 0xff: return None, o
+        f = enc & 0x0f
+        if f == 0x01: v, o2 = uleb(o)
+        elif f == 0x09: v, o2 = sleb(o)
+        else:
+            fmt = {0x00: '<Q', 0x02: '<H', 0x03: '<I', 0x04: '<Q', 0x0a: '<h', 0x0b: '<i', 0x0c: '<q'}.get(f)
+            if not fmt: raise ValueError(f'pointer encoding {enc:#x}')
+            v = struct.unpack_from(fmt, b, o)[0]; o2 = o + struct.calcsize(fmt)
+        if enc & 0x70 == 0x10: v += va
+        return v & (2 ** 64 - 1), o2
+
+    o0, end, va0, cies = sec['offset'], sec['offset'] + sec['size'], sec['addr'], {}
+    o = o0
+    try:
+        while o + 4 <= end:
+            ln = struct.unpack_from('<I', b, o)[0]
+            if ln == 0: break
+            if ln == 0xffffffff: return out          # 64-bit DWARF: not produced for x86-64 code
+            body, nxt = o + 4, o + 4 + ln
+            cid = struct.unpack_from('<I', b, body)[0]
+            if cid == 0:                              # CIE: the augmentation says how FDEs encode pointers and LSDA
+                p = body + 5
+                q = b.index(b'\0', p); aug = b[p:q].decode('latin-1'); p = q + 1
+                _, p = uleb(p); _, p = sleb(p); p = p + 1 if b[body + 4] == 1 else uleb(p)[1]
+                fde_enc, lsda_enc = 0, 0xff
+                if aug.startswith('z'):
+                    _, p = uleb(p)
+                    for ch in aug[1:]:
+                        if ch == 'R': fde_enc = b[p]; p += 1
+                        elif ch == 'L': lsda_enc = b[p]; p += 1
+                        elif ch == 'P': pe_ = b[p]; _, p = ptr(p + 1, pe_ & 0x7f, va0 + p + 1 - o0)
+                cies[o] = (aug, fde_enc, lsda_enc)
+            else:                                     # FDE: the function, and its LSDA if the CIE says it has one
+                cie = cies.get(body - cid)
+                if cie and 'L' in cie[0]:
+                    aug, fde_enc, lsda_enc = cie
+                    p = body + 4
+                    start, p = ptr(p, fde_enc, va0 + p - o0)
+                    _, p = ptr(p, fde_enc & 0x0f, 0)
+                    _, p = uleb(p)                    # augmentation data length
+                    lsda, _ = ptr(p, lsda_enc, va0 + p - o0)
+                    lo = e.off(lsda) if lsda else None
+                    if lo is not None:
+                        lsda_o = lo
+                        lp_enc = b[lo]; lo += 1
+                        lpstart = start
+                        if lp_enc != 0xff: lpstart, lo = ptr(lo, lp_enc, lsda + lo - lsda_o)
+                        tt_enc = b[lo]; lo += 1
+                        if tt_enc != 0xff: _, lo = uleb(lo)
+                        cs_enc = b[lo]; lo += 1
+                        cs_len, lo = uleb(lo)
+                        cs_end = lo + cs_len
+                        while lo < cs_end:
+                            _, lo = ptr(lo, cs_enc, 0); _, lo = ptr(lo, cs_enc, 0)
+                            lp, lo = ptr(lo, cs_enc, 0); _, lo = uleb(lo)
+                            if lp: out.append(lpstart + lp)
+            o = nxt
+    except (IndexError, ValueError, struct.error):
+        pass                                          # a damaged table: the pads read so far are kept
+    return out
 
 
 class Module:
@@ -975,6 +1062,12 @@ class Link:
             kit = [n for n, _ in self.missing if n.startswith(GLIBC_SET)]
             raise SystemExit('elf2mac: libraries not found in the package: ' + ', '.join(f'{n} (for {w})' for n, w in self.missing)
                              + ('; ' + ', '.join(kit) + ' come from the Linux userland kit (docs/LINUX.md D2 step 3)' if kit else ''))
+        # a glibc set (docs/LINUX.md 2a): ld.so is in the closure (libc.so.6 needs it), so it is placed and lifted
+        # like the others and does its own work at run time: the image keeps the files' bytes, and the relocations
+        # are read only to find code. libc's private interface to ld.so (_rtld_global and the rest) is then glibc's
+        # own, for whatever version the package ships.
+        self.ldso = next((m for m in self.mods if m.name.startswith('ld-linux')), None)
+        if self.ldso is self.exe: raise SystemExit(f'{exe}: this is ld.so itself, not a program')
         # layout: the program at LX_BASE, each library after it on a 2 MB boundary (16 KB Mac pages inside)
         at = LX_BASE
         for m in self.mods:
@@ -989,7 +1082,7 @@ class Link:
         # each library's below the one before, in load order; module numbers count from 1 (DTPMOD64)
         off, self.tls = 0, []
         for m in self.mods:
-            if not m.tls: continue
+            if not m.tls or self.ldso: continue     # glibc: ld.so lays out TLS itself
             al = max(m.tls['align'], 1)
             off = (off + m.tls['memsz'] + al - 1) // al * al
             m.tpoff = -off; self.tls.append(m); m.tlsmod = len(self.tls)
@@ -1018,20 +1111,28 @@ class Link:
             for dd in m.deps: visit(dd)
             order.append(m)
         visit(self.exe)
-        self.inits = self.exe.arr(DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ, self.img, self.base)
+        self.inits = self.exe.arr(DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ, self.img, self.base) if not self.ldso else []
         for m in order:
-            if m is self.exe: continue
+            if m is self.exe or self.ldso: continue    # glibc: ld.so's _dl_init runs them
             if DT_INIT in m.e.dyn: self.inits.append(m.e.dyn[DT_INIT][0] + m.bias)
             self.inits += m.arr(DT_INIT_ARRAY, DT_INIT_ARRAYSZ, self.img, self.base)
         self.init_order = [m.name for m in order if m is not self.exe]
         for m in self.mods:
+            # every function a module defines is a seed - except a glibc set's libraries, where only what some
+            # relocation binds to is (libc exports ~3,000 functions; a program reaches a small part of them, and the
+            # rest are found from these by descent). ld.so looks a few up by name itself (GLIBC_BYNAME).
+            lib = self.ldso and m is not self.exe and m is not self.ldso
             for nm, val, sz, typ, bind, shn in list(m.e.symbols('.symtab')) + m.syms:
-                if typ in (2, 10) and val and shn: self.seeds.add(val + m.bias - self.base)
+                if typ in (2, 10) and val and shn and (not lib or nm in GLIBC_BYNAME): self.seeds.add(val + m.bias - self.base)
+            self.seeds.update(t + m.bias - self.base for t in eh_targets(m.e))
             for t, s_ in ((DT_INIT_ARRAY, DT_INIT_ARRAYSZ), (DT_FINI_ARRAY, DT_FINI_ARRAYSZ), (DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ)):
                 self.seeds.update(v - self.base for v in m.arr(t, s_, self.img, self.base))
             for t in (DT_INIT, DT_FINI):
                 if t in m.e.dyn: self.seeds.add(m.e.dyn[t][0] + m.bias - self.base)
         self.seeds.add(self.entry)
+        # where the process starts: ld.so's entry for a glibc set (the kernel's auxv names the program to it)
+        self.start = self.ldso.e.entry + self.ldso.bias - self.base if self.ldso else self.entry
+        self.seeds.add(self.start)
         self.seeds = {s for s in self.seeds if any(a <= s < b for a, b in self.code)}
 
     def _index(self):
@@ -1066,21 +1167,27 @@ class Link:
         return None
 
     def _relocate(self):
-        put = lambda a, v: struct.pack_into('<Q', self.img, a - self.base, v & (2 ** 64 - 1))
+        # a glibc set is placed, not relocated (ld.so does that at run time): the same pass then only finds code - a
+        # RELATIVE target, an IRELATIVE resolver, whatever a symbol reference binds to
+        only_seeds = self.ldso is not None
+        def put(a, v):
+            if not only_seeds: struct.pack_into('<Q', self.img, a - self.base, v & (2 ** 64 - 1))
         for m in self.mods:
             for off, t, si, add in m.rela():
                 P = off + m.bias
                 if t == 8:                                         # RELATIVE (add None: RELR, the addend is in place)
                     if add is None: add = struct.unpack_from('<Q', self.img, P - self.base)[0]
                     put(P, m.bias + add); self.seeds.add(m.bias + add - self.base); continue
-                if t == 37: self.irel.append((P, m.bias + add)); self.seeds.add(m.bias + add - self.base); continue
+                if t == 37:
+                    if not only_seeds: self.irel.append((P, m.bias + add))
+                    self.seeds.add(m.bias + add - self.base); continue
                 if t == 0: continue
                 S, dm, sz, typ = 0, m, 0, 0
                 if si:
                     nm, val, ssz, styp, bind, shn = m.syms[si]
                     vi = m.versym[si] & 0x7fff
                     need = None if vi <= 1 else m.vdef.get(vi) if shn else (m.vneed.get(vi) or (None, None))[1]
-                    if nm in RUNTIME_SYMS and not shn:
+                    if nm in RUNTIME_SYMS and not shn and not only_seeds:   # with ld.so lifted, ld.so defines them
                         S = LX_STUB_BASE + 16 * RUNTIME_SYMS[nm]; dm = None
                     else:
                         hit = self.lookup(nm, need, skip=m if t == 5 else None)
@@ -1091,6 +1198,9 @@ class Link:
                         else:
                             dm, val, sz, typ = hit
                             S = val + dm.bias if typ != 6 else val    # STT_TLS values are offsets in the TLS block
+                if only_seeds:
+                    if dm is not None and typ != 6 and S: self.seeds.add(S - self.base)
+                    continue
                 if typ == 10 and t in (1, 6, 7):                     # an ifunc: the resolver runs at start-up
                     self.irel.append((P, S)); self.seeds.add(S - self.base); continue
                 if t in (1, 6, 7):
@@ -1115,8 +1225,19 @@ class Link:
                'static const lx_tlsmod lx_tlsmods[] = {' + ', '.join(
                    f'{{{q(m.tls["vaddr"] + m.bias)}, {m.tls["filesz"]}ull, {m.tls["memsz"]}ull, {max(m.tls["align"], 1)}ull, {m.tpoff}ll}}'
                    for m in self.tls) + ('{0, 0, 0, 1, 0}' if not self.tls else '') + '};',
-               f'static const lx_link lx_link_desc = {{{len(self.inits)}, lx_inits, {len(self.irel)}, lx_irels, {len(self.tls)}, lx_tlsmods, {self.tls_size}ull}};']
+               # every module's placed range; a glibc set's libraries also carry their file (embedded: image.s), which
+               # the layer gives ld.so when it opens one (linux/lx_sys.c)
+               ''.join(f'extern const uint8_t lx_file_{k}[];\n' for k, m in enumerate(self.mods) if self.shipped(m)) +
+               'static const lx_mod lx_mods[] = {' + ', '.join(
+                   f'{{{json.dumps(m.name)}, {json.dumps(os.path.basename(m.path))}, {f"lx_file_{k}" if self.shipped(m) else "0"}, '
+                   f'{len(m.e.b) if self.shipped(m) else 0}ull, {q(m.lo + m.bias)}, {q(m.hi + m.bias)}}}' for k, m in enumerate(self.mods)) + '};',
+               f'static const lx_link lx_link_desc = {{{len(self.inits)}, lx_inits, {len(self.irel)}, lx_irels, {len(self.tls)}, lx_tlsmods, {self.tls_size}ull, '
+               f'{q(self.ldso.bias) if self.ldso else 0}, {q(self.start + self.base)}, {len(self.mods)}, lx_mods}};']
         return '\n'.join(out) + '\n'
+
+    def shipped(self, m):
+        """a library ld.so opens and maps at run time (a glibc set's; the program and ld.so are the kernel's to map)"""
+        return self.ldso is not None and m is not self.exe and m is not self.ldso
 
 
 def lift_classes():
@@ -1198,6 +1319,82 @@ def lift_classes():
             super().discover()
             self.stats['seeds'] = len(self.seeds)
 
+        def jump_tables(self):
+            """Disc64's two table shapes, plus gcc's computed goto (glibc's vfprintf: `goto *(&&base + table[i])`):
+                 lea rT, [rip + T]; movsxd rX, dword ptr [rT + rI*4]; lea rB, [rip + B]; add rX, rB; jmp rX
+            the entries are relative to a label B, not to the table. An ELF has no unwind table to bound the walk, so
+            the index's width does (movzx from a byte: 256), and the walk stops at the first entry that leaves the code
+            or lands more than 64 KB from the jump (the tables sit back to back; the next one has the same meaning)."""
+            out = super().jump_tables()
+            ins, base = self.insns, self.pe.base
+            order = sorted(ins)
+            for k, r in enumerate(order):
+                i = ins[r]
+                if L.flow_mn(i.mnemonic) != 'jmp' or i.operands[0].type != X.X86_OP_REG: continue
+                jr, add, B, load, T = i.operands[0].reg, None, None, None, None
+                for j in range(k - 1, max(-1, k - 12), -1):
+                    b = ins[order[j]]; o = b.operands
+                    if b.mnemonic in ('ret', 'call') or L.flow_mn(b.mnemonic) == 'jmp': break
+                    if add is None:
+                        if b.mnemonic == 'add' and o[0].type == X.X86_OP_REG and o[0].reg == jr and o[1].type == X.X86_OP_REG: add = o[1].reg
+                    elif B is None:
+                        if b.mnemonic == 'lea' and o[0].reg == add and o[1].type == X.X86_OP_MEM and o[1].mem.base == X.X86_REG_RIP:
+                            B = b.address + b.size + o[1].mem.disp - base
+                    elif load is None:
+                        if b.mnemonic == 'movsxd' and o[0].reg == jr and o[1].type == X.X86_OP_MEM and o[1].mem.scale == 4 and not o[1].mem.disp:
+                            load = o[1].mem.base
+                    elif b.mnemonic == 'lea' and o[0].reg == load and o[1].type == X.X86_OP_MEM and o[1].mem.base == X.X86_REG_RIP:
+                        T = b.address + b.size + o[1].mem.disp - base; break
+                if T is None or T == B: continue
+                for e in range(256):
+                    if not 0 <= T + 4 * e <= len(self.pe.img) - 4: break
+                    t = (B + struct.unpack_from('<i', self.pe.img, T + 4 * e)[0]) & 0xffffffff
+                    if not self.in_code(t) or abs(t - r) > 0x10000: break
+                    out.add(t); self.cases.add(t)
+            out |= self.stride_targets()
+            return out
+
+        def stride_targets(self):
+            """glibc's SSSE3 memmove/memcpy jump to one of 16 copy loops laid out at a fixed stride, one per source
+            misalignment, with no table at all:
+                 lea r9, [rip + X]; and ecx, 0xf; shl ecx, 6; add rcx, r9; jmp rcx             (X + 64 * k)
+                 shl ecx, 5; lea r8d, [rcx + rcx*2]; lea rdx, [rip + X]; add rdx, r8; jmp rdx   (X + 96 * k)
+            The index is the low 4 bits of an address difference, so 16 targets (fewer when an `and` says so)."""
+            out, ins, base = set(), self.insns, self.pe.base
+            order = sorted(ins)
+            fam = lambda i, rg: re.sub(r'^[re]|[xlhdwb]$|[dwb]$', '', i.reg_name(rg)) if rg else ''   # rcx, ecx, cl -> c
+            for k, r in enumerate(order):
+                i = ins[r]
+                if L.flow_mn(i.mnemonic) != 'jmp' or i.operands[0].type != X.X86_OP_REG: continue
+                back = [ins[order[j]] for j in range(k - 1, max(-1, k - 8), -1)]
+                if not back or back[0].mnemonic != 'add' or back[0].operands[1].type != X.X86_OP_REG: continue
+                a0, a1 = back[0].operands[0].reg, back[0].operands[1].reg
+                if a0 != i.operands[0].reg: continue
+                B = idx = None; stride = mult = 0; n = 16
+                for j, b in enumerate(back[1:]):
+                    if b.mnemonic in ('ret', 'call') or L.flow_mn(b.mnemonic) == 'jmp': back = back[:j + 1]; break
+                for b in back[1:]:                    # the base first: the shift can come before or after its lea
+                    o = b.operands
+                    if b.mnemonic == 'lea' and o[0].type == X.X86_OP_REG and o[1].type == X.X86_OP_MEM \
+                            and o[1].mem.base == X.X86_REG_RIP and o[0].reg in (a0, a1):
+                        B = b.address + b.size + o[1].mem.disp - base; idx = a1 if o[0].reg == a0 else a0; break
+                for b in back[1:] if B is not None else ():
+                    o = b.operands
+                    if not o or o[0].type != X.X86_OP_REG: continue
+                    if fam(b, o[0].reg) == fam(i, idx):
+                        if b.mnemonic == 'lea' and o[1].type == X.X86_OP_MEM and o[1].mem.base == o[1].mem.index and o[1].mem.scale == 2 \
+                                and not o[1].mem.disp:
+                            mult = 3; idx = o[1].mem.base
+                        elif b.mnemonic == 'shl' and o[1].type == X.X86_OP_IMM and not stride: stride = 1 << o[1].imm
+                        elif b.mnemonic == 'and' and o[1].type == X.X86_OP_IMM and 0 < o[1].imm < 16: n = o[1].imm + 1
+                if B is None or not stride: continue
+                stride *= mult or 1
+                for e in range(n):
+                    t = B + stride * e
+                    if not self.in_code(t): break
+                    out.add(t); self.cases.add(t)
+            return out
+
     class _Mem:
         def __init__(self, m, **kw): self._m, self._kw = m, kw
         def __getattr__(self, k): return self._kw[k] if k in self._kw else getattr(self._m, k)
@@ -1263,6 +1460,16 @@ def lift_classes():
 
         def insn(self, rva, i):
             m = L.flow_mn(i.mnemonic)
+            if L.opcode_byte(i) == 0x62:
+                # EVEX (AVX-512): glibc's ifunc resolvers name these variants, so descent reaches them, but a64_cpuid
+                # offers no AVX-512 and they are never chosen; one the shared lifter would half-translate (zmm has no
+                # register slot) becomes a stop instead
+                raise L.Unlifted(f'{i.mnemonic}: EVEX')
+            if i.mnemonic in ('rdsspq', 'rdsspd', 'incsspq', 'incsspd'):
+                # CET shadow-stack hints (libgcc's unwinder reads the shadow-stack pointer): on a CPU without CET they
+                # are NOPs that leave the register as it was (0, set just before), which says "no shadow stack"
+                self.cur = i
+                return [], False
             if m == 'syscall':
                 # nonzero: a signal frame was built or rt_sigreturn restored the registers; c->eip says where to go
                 return [self.SYNC, f'if (lx_syscall(c, {self.gaddr(rva + i.size)})) {{ MUSTTAIL return a64_go(c); }}', self.RELOAD], False
@@ -1315,6 +1522,10 @@ def build(elf, out, name=None, arch='arm64', root=None):
     open(os.path.join(src, 'image.bin'), 'wb').write(bytes(pe.img))
     with open(os.path.join(src, 'image.s'), 'w') as f:
         f.write('.section __DATA,__lximg\n.p2align 14\n.globl _lx_img_bytes\n_lx_img_bytes:\n.incbin "image.bin"\n')
+        for k, m in enumerate(link.mods if link else ()):
+            if not link.shipped(m): continue
+            shutil.copyfile(m.path, os.path.join(src, f'file{k}.so'))
+            f.write(f'.section __TEXT,__lxfiles\n.p2align 4\n.globl _lx_file_{k}\n_lx_file_{k}:\n.incbin "file{k}.so"\n')
     phnum, phent = rw.elf.phnum, rw.elf.phentsize
     nm = json.dumps(name)
     with open(os.path.join(src, 'lx_image.c'), 'w') as f:

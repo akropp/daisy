@@ -69,11 +69,13 @@ void a64_trap(cpu_t *c, greg_t a, int kind) {
 }
 void a64_cpuid(cpu_t *c) {
     /* what the lifter implements, the same set the Windows 64-bit layer offers (w64/a64glue.c) minus AVX, which this
-       first Linux slice leaves off: a glibc picks its SSE2 string functions */
+       first Linux slice leaves off: a glibc picks its SSE2 string functions. MMX (leaf 1 edx bit 23) is named although
+       the 64-bit lifter stops at MMX instructions: it is part of x86-64 itself, and glibc's ld.so refuses every library
+       marked for the x86-64 baseline (Debian's libc.so.6: "CPU ISA level is lower than required") on a CPU without it */
     uint32_t leaf = (uint32_t)c->r[0], a = 0, b = 0, cx = 0, d = 0;
     if (leaf == 0) { a = 7; b = 0x756e6547; d = 0x49656e69; cx = 0x6c65746e; }
     else if (leaf == 1) { a = 0x000306a9; b = 0x00010800; cx = 1u << 0 | 1u << 9 | 1u << 13 | 1u << 19 | 1u << 23;
-                          d = 0x00008111 | 1u << 24 | 1u << 25 | 1u << 26; }
+                          d = 0x00008111 | 1u << 23 | 1u << 24 | 1u << 25 | 1u << 26; }
     else if (leaf == 0x80000000) a = 0x80000001;
     else if (leaf == 0x80000001) { cx = 1u << 5; d = 1u << 20 | 1u << 29; }
     c->r[0] = a; c->r[3] = b; c->r[1] = cx; c->r[2] = d;
@@ -154,6 +156,10 @@ int main(int argc, char **argv) {
     const lx_image *d = &lx_img_desc;
     uint32_t n = sizeof lx_exe; if (_NSGetExecutablePath(lx_exe, &n)) lx_exe[0] = 0;
     xdg(d->name);
+    /* a glibc set binds every PLT slot at start-up, as the build-time linker does for other programs: a lazy slot
+       holds its PLT entry's second instruction until first called (no block starts there), and ld.so's lazy resolver
+       saves the registers with fxsave/xsave, which the lifter does not offer */
+    if (LX_GLIBC()) setenv("LD_BIND_NOW", "1", 0);
 
     /* the image, then the brk heap right after it (Linux puts brk past the end of .bss). A hint, never MAP_FIXED:
        a fixed mapping would silently replace whatever is there already, so a refusal is reported instead */
@@ -177,7 +183,8 @@ int main(int argc, char **argv) {
     uint64_t plat = push_bytes(&sp, "x86_64", 7);
     uint8_t rnd[16]; arc4random_buf(rnd, sizeof rnd); uint64_t rp = push_bytes(&sp, rnd, 16);
     uint64_t aux[][2] = {
-        {AT_PHDR, d->phdr}, {AT_PHENT, d->phent}, {AT_PHNUM, d->phnum}, {AT_PAGESZ, 4096}, {AT_BASE, 0}, {AT_FLAGS, 0},
+        {AT_PHDR, d->phdr}, {AT_PHENT, d->phent}, {AT_PHNUM, d->phnum}, {AT_PAGESZ, 4096},
+        {AT_BASE, LX_GLIBC() ? d->link->ldso_base : 0}, {AT_FLAGS, 0},
         {AT_ENTRY, d->entry}, {AT_UID, getuid()}, {AT_EUID, geteuid()}, {AT_GID, getgid()}, {AT_EGID, getegid()},
         {AT_PLATFORM, plat}, {AT_HWCAP, 0x078bfbff}, {AT_CLKTCK, 100}, {AT_SECURE, 0}, {AT_RANDOM, rp},
         {AT_HWCAP2, 0}, {AT_EXECFN, av[0]}, {AT_NULL, 0}};
@@ -198,7 +205,13 @@ int main(int argc, char **argv) {
     for (int k = 0; k < 8; k++) c->ftag[k] = 1;
     c->fop = FOP(F_RAW, 2); c->fres = 0x202 & FL_ARITH;
     c->eip = d->entry;
-    if (d->link) {
+    if (LX_GLIBC()) {
+        /* a glibc set: ld.so starts the process as on Linux. The kernel would have mapped the program and ld.so (both
+           are in the image); AT_BASE names ld.so, AT_PHDR/AT_ENTRY the program. No vDSO is offered (no
+           AT_SYSINFO_EHDR): glibc then makes real system calls for the clocks. ld.so maps the libraries itself,
+           through the layer's open/read/mmap (lx_sys.c), relocates everything, sets up TLS and runs the inits. */
+        c->eip = d->link->ldso_entry;
+    } else if (d->link) {
         /* libraries: TLS first (a resolver or constructor may use it), then IRELATIVE resolvers, then the inits */
         start_sp = sp; start_argc = (uint64_t)argc; start_envp = sp + 8 * ((uint64_t)argc + 2);
         if (d->link->ntls) c->fsbase = make_tls(d->link);

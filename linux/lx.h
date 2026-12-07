@@ -23,13 +23,22 @@ typedef struct {
 /* a program linked with its libraries at build time (tools/elf2mac.py link): what ld.so would do at start-up, done
    by the runtime from tables. Addresses are final (after the move). */
 typedef struct lx_tlsmod { uint64_t init, filesz, memsz, align; int64_t tpoff; } lx_tlsmod;   /* tpoff: block - tp */
+/* one module of the build set: where it is placed, and for a glibc set's libraries the file itself, which ld.so opens,
+   reads and maps at run time (the layer answers with these bytes and this address, linux/lx_sys.c) */
+typedef struct lx_mod { const char *soname, *file; const uint8_t *bytes; uint64_t size, lo, hi; } lx_mod;
 typedef struct lx_link {
     uint32_t ninit; const uint64_t *init;     /* DT_PREINIT_ARRAY of the program, then each library's DT_INIT and
                                                  DT_INIT_ARRAY, dependencies first (the program's own: its libc's job) */
     uint32_t nirel; const uint64_t (*irel)[2];/* R_X86_64_IRELATIVE: {slot, resolver}, run before any init */
     uint32_t ntls; const lx_tlsmod *tls;      /* module k + 1 (DTPMOD64) has its block at tp + tls[k].tpoff */
     uint64_t tls_size;                        /* the static TLS area below tp, all modules */
+    uint64_t ldso_base, ldso_entry;           /* a glibc set (docs/LINUX.md 2a): ld.so's load bias (AT_BASE) and the
+                                                 process's first instruction; ldso_base 0: the runtime does the above */
+    uint32_t nmod; const lx_mod *mods;        /* every module, program first */
 } lx_link;
+/* the build-set module a placed address is in (0: none); and whether ld.so maps libraries itself */
+const lx_mod *lx_mod_at(uint64_t a, uint64_t len);
+#define LX_GLIBC() (lx_img_desc.link && lx_img_desc.link->ldso_base)
 /* guest addresses that are runtime functions, not lifted code (a64_go calls them): __tls_get_addr, and the step that
    runs the next start-up function. Far from any image (images start at LX_BASE, 1 TB). */
 #define LX_STUB_BASE 0xfff00000000ull

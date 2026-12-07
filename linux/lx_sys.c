@@ -173,9 +173,96 @@ static int64_t futex(uint32_t *addr, int op, uint32_t val, const struct timespec
     return -LX_ENOSYS;
 }
 
+/* ---------------------------------------------------------------- a glibc set's libraries (docs/LINUX.md 2a) */
+/* ld.so maps each library itself: open, read the ELF header, fstat, mmap the whole span, mmap each later segment
+   MAP_FIXED from the file, zero the bss with an anonymous MAP_FIXED, mprotect (RELRO, holes), close. Lifted code exists
+   only at the address the build placed the library at, so the layer answers that protocol for the build set's
+   libraries and nothing else: the open gives a descriptor whose reads come from the file embedded in the program; the
+   first mmap of it returns the placed address; file mappings copy the file's bytes into place; anonymous fixed ones
+   zero; mprotect and munmap inside a placed module change nothing (the pages stay read-write: code is never run from
+   them, and a 16 KB host page could not honour a 4 KB Linux protection anyway). */
+static const lx_mod *vmod[1024];
+static uint64_t vpos[1024];
+const lx_mod *lx_mod_at(uint64_t a, uint64_t len) {
+    const lx_link *L = lx_img_desc.link;
+    for (uint32_t k = 0; L && k < L->nmod; k++)
+        if (a >= L->mods[k].lo && a + len <= L->mods[k].hi && a + len >= a) return &L->mods[k];
+    return 0;
+}
+static int vfd(uint64_t fd) { return fd < 1024 && vmod[fd]; }
+/* a library path ld.so tries (its search list, glibc-hwcaps subfolders, the default folders) */
+static int lib_path(const char *p) {
+    const char *b = strrchr(p, '/'); b = b ? b + 1 : p;
+    return strstr(b, ".so") && (!strncmp(p, "/lib", 4) || !strncmp(p, "/usr/lib", 8) || !strncmp(p, "/usr/local/lib", 14));
+}
+static int64_t vopen(const char *p) {
+    const lx_link *L = lx_img_desc.link; const char *b = strrchr(p, '/'); b = b ? b + 1 : p;
+    for (uint32_t k = 0; k < L->nmod; k++) {
+        const lx_mod *m = &L->mods[k];
+        if (!m->bytes || (strcmp(b, m->soname) && strcmp(b, m->file))) continue;
+        int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);   /* a real descriptor number, so nothing else takes it */
+        if (fd < 0) return -lx_errno(errno);
+        if (fd >= 1024) { close(fd); return -24; }          /* EMFILE */
+        vmod[fd] = m; vpos[fd] = 0; return fd;
+    }
+    /* a library outside the build set has no lifted code: it is missing, whatever the Mac has at that path */
+    return lib_path(p) ? -LX_ENOENT : -2;
+}
+static int64_t vread(int fd, void *buf, uint64_t n, uint64_t at) {
+    const lx_mod *m = vmod[fd];
+    if (at >= m->size) return 0;
+    if (n > m->size - at) n = m->size - at;
+    memcpy(buf, m->bytes + at, n); return (int64_t)n;
+}
+/* 1: the call was a build-set library's (r is its result) */
+static int vcall(int id, const uint64_t *a, int64_t *r) {
+    int fd = (int)a[0];
+    switch (id) {
+    case LX_open: case LX_openat: {
+        int64_t v = vopen((const char *)(uintptr_t)a[id == LX_openat]);
+        if (v == -2) return 0;
+        *r = v; return 1;
+    }
+    case LX_read: if (!vfd(a[0])) return 0; *r = vread(fd, (void *)(uintptr_t)a[1], a[2], vpos[fd]); if (*r > 0) vpos[fd] += (uint64_t)*r; return 1;
+    case LX_pread64: if (!vfd(a[0])) return 0; *r = vread(fd, (void *)(uintptr_t)a[1], a[2], a[3]); return 1;
+    case LX_lseek: {
+        if (!vfd(a[0])) return 0;
+        int64_t to = a[2] == 0 ? (int64_t)a[1] : a[2] == 1 ? (int64_t)vpos[fd] + (int64_t)a[1] : (int64_t)vmod[fd]->size + (int64_t)a[1];
+        *r = to < 0 ? -LX_EINVAL : (int64_t)(vpos[fd] = (uint64_t)to); return 1;
+    }
+    case LX_fstat: case LX_newfstatat: {
+        if (id == LX_newfstatat && !((a[3] & 0x1000) && !*(const char *)(uintptr_t)a[1])) return 0;
+        if (!vfd(a[0])) return 0;
+        const lx_mod *m = vmod[fd]; struct stat st; memset(&st, 0, sizeof st);
+        /* ld.so tells files apart by device and inode (the same library under two names is loaded once) */
+        st.st_dev = 0x4c58; st.st_ino = (ino_t)(m - lx_img_desc.link->mods) + 1; st.st_nlink = 1;
+        st.st_mode = S_IFREG | 0644; st.st_size = (off_t)m->size; st.st_blksize = 4096; st.st_blocks = (blkcnt_t)((m->size + 511) / 512);
+        put_stat((uint8_t *)(uintptr_t)(id == LX_fstat ? a[1] : a[2]), &st); *r = 0; return 1;
+    }
+    case LX_close: if (!vfd(a[0])) return 0; vmod[fd] = 0; *r = close(fd) < 0 ? -lx_errno(errno) : 0; return 1;
+    case LX_mmap: {
+        uint64_t len = a[1], fl = a[3], off = a[5];
+        if (!(fl & 0x20) && vfd(a[4])) {
+            const lx_mod *m = vmod[a[4]];
+            uint64_t at = (fl & 0x10) ? a[0] : m->lo;           /* the first mapping lands where the build placed it */
+            if (at < m->lo || at + len > m->hi) { *r = -LX_EINVAL; return 1; }
+            uint64_t n = off < m->size ? m->size - off : 0; if (n > len) n = len;
+            memcpy((void *)(uintptr_t)at, m->bytes + off, n);
+            memset((void *)(uintptr_t)(at + n), 0, len - n);
+            *r = (int64_t)at; return 1;
+        }
+        if ((fl & 0x10) && (fl & 0x20) && lx_mod_at(a[0], len)) { memset((void *)(uintptr_t)a[0], 0, len); *r = (int64_t)a[0]; return 1; }
+        return 0;
+    }
+    case LX_mprotect: case LX_munmap: if (!lx_mod_at(a[0], a[1])) return 0; *r = 0; return 1;
+    }
+    return 0;
+}
+
 /* ---------------------------------------------------------------- the calls */
 
 int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
+    if (LX_GLIBC()) { int64_t r; if (vcall(id, a, &r)) return r; }
     switch (id) {
     /* files */
     case LX_read: RET(read(I(0), P(1), a[2]));

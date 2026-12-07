@@ -14,8 +14,8 @@ emulated, never translated while it runs. This note is the design and the state 
 | the Linux layer: start-up, dispatcher, system calls | `linux/lx.h`, `linux/lx_rt.c`, `linux/lx_sys.c` | works |
 | threads, fork, signals | `linux/lx_sig.c` (+ `LinuxLifter` in `tools/elf2mac.py`) | works (`tests/linux/thread.c`, `tests/linux/sig.c`) |
 | lift: static x86-64 ELF -> native arm64 Mac program | `tools/elf2mac.py build` | works end to end, fixed-address and static-pie |
-| build-time dynamic linker: program + DT_NEEDED libraries as one lifted image | `tools/elf2mac.py` `Link`, `build --root` | works for libraries in the package (`tests/linux/dyn`); glibc itself needs the userland kit (section 9) |
-| glibc userland: ld.so lifted as one more module (section 2a) | - | decided and measured (the 20 symbols libc takes from ld.so), not built |
+| build-time dynamic linker: program + DT_NEEDED libraries as one lifted image | `tools/elf2mac.py` `Link`, `build --root` | works for libraries in the package (`tests/linux/dyn`); a glibc set is placed, not relocated (section 2a) |
+| glibc userland: ld.so lifted as one more module (section 2a) | `tools/elf2mac.py` `Link` (place-only), `linux/lx_sys.c` `vcall`, `linux/lx_rt.c` | works: Debian's `hello`, a C program (printf, malloc, pthreads, TLS) and a C++ program (iostream, std::thread, an exception) with Debian's ld.so, libc, libm, libstdc++, libgcc_s (`tests/linux/glibc`) |
 | intake hook: Linux drops routed to elf2mac, `kind: linux` | `tools/intake.py` `linux()`, `app/convert.sh` | written with selftest arms (section 8), not yet run |
 | dead loads keep their fault (precise mode) | `pe2mac/lift_a64.py` `Lifter.kept` | written with a test (`tests/linux/sig.c`), not yet run |
 | libraries onto native Mac ones, display, sound | - | designed below, not built |
@@ -110,6 +110,37 @@ for the unwinder). So for a glibc program:
   mprotect and munmap inside a placed module change nothing (the pages stay read-write: code is never run from
   them). A library outside the build set cannot be mapped (there is no code for it) and fails as a missing library.
 - Programs with no glibc (static, musl, Go, the `dyn` test) keep the build-time relocation of section 2.
+
+**Built and run (2026-12-07), steps (a)-(d):**
+- (a) `Link` sees `ld-linux*` in the closure and switches to placing only: the image holds the files' bytes, TLS,
+  IRELATIVE and the init list are left to ld.so, and `_relocate` runs as a seed pass (RELATIVE and IRELATIVE targets,
+  what every symbol reference binds to; `__tls_get_addr` binds to ld.so's own). A glibc set's libraries are not seeded
+  with all their exports (libc has ~3,000): only what a relocation binds to, plus what ld.so looks up by name
+  (`GLIBC_BYNAME`: `__libc_early_init` and the malloc family). Landing pads from every module's `.eh_frame`/LSDA are
+  seeds too (`eh_targets`). Discovery gained two shapes glibc uses: computed-goto tables relative to a label other
+  than the table (vfprintf), and copy loops at a fixed stride with no table (`__memmove_ssse3`: base + 64 or 96 x k).
+  EVEX (AVX-512) variants reached through ifunc resolvers are stops, never chosen. hello + libc + ld.so: ~231,000
+  instructions, 3.5 minutes, 850 MB.
+- (b) `linux/lx_sys.c` `vcall`: the protocol above, with each library's file embedded in the program
+  (`__TEXT,__lxfiles`, `lx_mod` table in `lx_image.c`), so nothing is looked up beside the program at run time. fstat
+  gives each a distinct device/inode.
+- (c) `lx_rt.c`: AT_BASE = ld.so's bias, AT_PHDR/AT_ENTRY the program, no AT_SYSINFO_EHDR, entry at ld.so's `_start`.
+  Two facts found by running it: cpuid must name MMX (ld.so refuses libraries marked for the x86-64 baseline without
+  it: "CPU ISA level is lower than required"), and LD_BIND_NOW is set for the process (a lazy PLT slot points into the
+  middle of a PLT entry, and ld.so's lazy resolver uses fxsave, which the lifter does not offer).
+- (d) Debian's `hello` prints "Hello, world!", `--version` prints this build's own text (its format gets an empty
+  VERSION string and the year 2025, read from its code), `-g`, `--help` and an unknown option behave as its code says;
+  `LD_PRELOAD=` a library outside the build set gets ld.so's "cannot be preloaded" and the program goes on. A C program
+  built by clang against Debian's headers and crt files (printf, malloc/free small and over the mmap threshold, four
+  pthreads with TLS and a mutex) passes (`tests/linux/glibc/cprog.c`). A C++ program (`cxxprog.cpp`: iostream,
+  std::string/vector, three std::threads, an exception thrown three frames down and caught in main with each frame's
+  destructor run by libgcc_s's unwinder) passes; its lift is program + libstdc++ + libm + libgcc_s + libc + ld.so,
+  ~498,000 instructions, 6.7 minutes, 820 MB. `rdsspq`/`incsspq` (CET shadow-stack hints libgcc's unwinder runs) are
+  NOPs, as on a CPU without CET.
+- Not yet for a glibc set: lazy binding (LD_BIND_NOW stands in), dlopen of anything outside the build set (by design
+  it fails as missing; libraries a program dlopens by name must be added to the build set: not wired), the vDSO, and
+  the time: every glibc program re-lifts all of libc. One lift of libc shared by every program of a package (and
+  cached by the file's hash) is the next step for speed.
 
 
 - **Static (works).** The image is mapped at its base (a hint, never MAP_FIXED; a refusal is reported), brk follows
@@ -305,16 +336,17 @@ nested `a64_go` (as `a64_call64`).
 ## 9. What remains, in order
 
 Done this round (proven above): D1 unpack and ranking; D2 threads, fork/wait4, signals; the first step of the
-build-time dynamic linker.
+build-time dynamic linker; glibc with ld.so lifted (section 2a, steps (a)-(d)).
 
 D1 intake: (1) the hook (section 8): run its selftest arms, then ship elf2mac.py and linux/ in the app kit; (2) DAISY.app lists Linux candidates (C2); (3) a real AppImage,
 snap and .rpm through `unpack` (so far a real .deb: a 50 MB static Go program, ranked first by name; the AppImage,
 snap, ISO and makeself cases are proven on images made by the selftest).
-D2 the Linux layer: (1) the userland kit: Debian's own libc6, libstdc++6, libgcc-s1 (fetched and unpacked, section
-2a) with ld.so lifted: in order, (a) `Link` places a glibc set without relocating it and feeds its relocations to
-discovery, (b) the layer's open/read/mmap protocol for build-set modules, (c) entry through ld.so with AT_BASE,
-(d) Debian's `hello` (PIE, libc.so.6 only, GLIBC_2.38) through `build --root`, then a g++ program with iostream,
-pthreads and an exception (needs a program built on the PC or taken from a Debian package);
+D2 the Linux layer: (1) the userland kit: done 2026-12-07 for steps (a)-(d) (section 2a: Debian's hello, a C and a
+C++ program). Left in it, in order: (1a) libraries a program dlopens (by DT_NEEDED of a plugin, or names in its
+strings) joined to the build set, so ld.so's dlopen finds them; (1b) lift libc once per package (or cached by hash)
+instead of once per program; (1c) lazy binding without LD_BIND_NOW (fxsave/xsave in the lifter, or the PLT entries
+seeded); (1d) the kit itself: where Debian's packages come from when a .deb/AppImage does not carry glibc (fetched
+and pinned by version, or shipped with DAISY), and its licence notes;
 (2) the rest of the linker: dlopen/dlsym from the built set, DT_FINI_ARRAY at exit, dl_iterate_phdr, a
 fixed-address (non-PIE) dynamic program; (3) execve (the lifted twin, `#!` scripts); (4) the SysV bridge and native
 SDL2; (5) GLX on glcore.h, ALSA/Pulse on AudioQueue, X11 subset, fontconfig; (6) the remaining system calls
