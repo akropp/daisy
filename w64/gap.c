@@ -142,7 +142,7 @@ RET(dwmapi, DwmEnableMMCSS, 0) RET(dwmapi, DwmFlush, 0) RET(dwmapi, DwmGetCompos
 RET(uiautomationcore, UiaClientsAreListening, 0) RET(uiautomationcore, UiaHostProviderFromHwnd, 0x80004001) RET(uiautomationcore, UiaRaiseAutomationEvent, 0) RET(uiautomationcore, UiaRaiseAutomationPropertyChangedEvent, 0) RET(uiautomationcore, UiaReturnRawElementProvider, 0)
 RET(imm32, ImmCreateContext, 0) RET(imm32, ImmDestroyContext, 1) RET(imm32, ImmGetDescriptionW, 0) RET(imm32, ImmGetIMEFileNameW, 0) RET(imm32, ImmGetConversionStatus, 0) RET(imm32, ImmEscapeW, 0) RET(imm32, ImmSetCompositionFontW, 0)
 FAIL(iphlpapi, IcmpCreateFile, 50) RET(iphlpapi, IcmpCloseHandle, 1) FAIL(iphlpapi, IcmpSendEcho, 11010)
-RET(user32, ActivateKeyboardLayout, 0x4090409) RET(user32, AllowSetForegroundWindow, 1) RET(user32, DisableProcessWindowsGhosting, 0) RET(user32, DrawStateW, 0) FAIL(user32, GetProcessWindowStation, 50) FAIL(user32, GetThreadDesktop, 50) FAIL(user32, GetUserObjectInformationW, 50) FAIL(user32, GetUserObjectInformationA, 50) FAIL(user32, LoadCursorFromFileW, 2) RET(user32, SetWindowDisplayAffinity, 1) W64(user32, GetWindowDisplayAffinity, int, void *w, uint32_t *o) { *o = 0; return 1; }
+RET(user32, ActivateKeyboardLayout, 0x4090409) RET(user32, AllowSetForegroundWindow, 1) RET(user32, DisableProcessWindowsGhosting, 0) RET(user32, DrawStateW, 0) RET(user32, GetProcessWindowStation, 0x5754) RET(user32, GetThreadDesktop, 0x4454) FAIL(user32, LoadCursorFromFileW, 2) RET(user32, SetWindowDisplayAffinity, 1) W64(user32, GetWindowDisplayAffinity, int, void *w, uint32_t *o) { *o = 0; return 1; }
 RET(user32, DisplayConfigGetDeviceInfo, 50) RET(user32, GetDisplayConfigBufferSizes, 50) RET(user32, QueryDisplayConfig, 50) W64(user32, GetRawInputDeviceInfoW, uint32_t, void *h, uint32_t c, void *o, uint32_t *n) { *n = 0; return 0; } W64(user32, GetRawInputBuffer, uint32_t, void *o, uint32_t *n, uint32_t h) { *n = 0; return 0; }
 W64(user32, GetWindowInfo, int, void *w, uint8_t *o) { H int (*f)(void *, void *) = w64_native_fn("user32.dll", "GetWindowRect"); H int64_t (*g)(void *, int) = w64_native_fn("user32.dll", "GetWindowLongPtrW"); if (!f(w, o + 4)) return 0; memcpy(o + 20, o + 4, 16); uint32_t s = (uint32_t)g(w, -16), e = (uint32_t)g(w, -20); memcpy(o + 36, &s, 4); memcpy(o + 40, &e, 4); memset(o + 44, 0, 16); return 1; }
 W64(user32, EnumDisplayDevicesA, int, const void *d, uint32_t i, uint8_t *o, uint32_t f) { if (i) return 0; memset(o + 4, 0, 420); strcpy((char *)o + 4, "\\\\.\\DISPLAY1"); strcpy((char *)o + 36, "Mac display"); uint32_t st = 5; memcpy(o + 164, &st, 4); return 1; }
@@ -366,3 +366,20 @@ W64(gdi32, D3DKMTOpenAdapterFromLuid, uint32_t, void *p) { return 0xC00000BB; } 
 W64(gdi32, D3DKMTQueryAdapterInfo, uint32_t, void *p) { return 0xC00000BB; }
 W64(gdi32, D3DKMTCloseAdapter, uint32_t, void *p) { return 0; }
 W64(gdi32, D3DKMTSetProcessSchedulingPriorityClass, uint32_t, void *h, int c) { return 0; }
+
+// The one interactive window station and desktop. WinForms asks (SystemInformation.UserInteractive) before it shows a
+// dialog and refused every MessageBox when this failed. UOI_FLAGS: WSF_VISIBLE; UOI_NAME: WinSta0 / Default.
+static uint32_t uoi(void *h, int i, void *buf, uint32_t len, uint32_t *need, int wide)
+{
+    if (i == 1) { uint32_t f[3] = {0, 0, 1}; if (need) *need = 12; if (len < 12 || !buf) { err(122); return 0; } memcpy(buf, f, 12); return 1; }
+    if (i == 2 || i == 3) {
+        const char *n = i == 3 ? (h == (void *)0x5754 ? "WindowStation" : "Desktop") : (h == (void *)0x5754 ? "WinSta0" : "Default");
+        uint32_t k = (uint32_t)strlen(n) + 1, bytes = wide ? 2 * k : k;
+        if (need) *need = bytes; if (len < bytes || !buf) { err(122); return 0; }
+        for (uint32_t j = 0; j < k; j++) { if (wide) ((uint16_t *)buf)[j] = (uint8_t)n[j]; else ((char *)buf)[j] = n[j]; }
+        return 1;
+    }
+    err(87); return 0;
+}
+W64(user32, GetUserObjectInformationW, int, void *h, int i, void *buf, uint32_t len, uint32_t *need) { return uoi(h, i, buf, len, need, 1); }
+W64(user32, GetUserObjectInformationA, int, void *h, int i, void *buf, uint32_t len, uint32_t *need) { return uoi(h, i, buf, len, need, 0); }

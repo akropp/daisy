@@ -478,7 +478,8 @@ def build(a, arch, out):
     if any(os.path.basename(m) == 'DAISY.Compat.dll' for m in mine): rsp.append('--initassembly:DAISY.Compat')   # its module initializer (exception trace) runs at start
     # created only by reflection, so compiled only if rooted: the formatter a .resources file is read with, and the
     # types it holds (Bitmap, Icon, ImageListStreamer)
-    rsp += [f'--root:{x}' for x in ('System.Runtime.Serialization.Formatters', 'System.Drawing.Common', 'System.Windows.Forms')
+    rsp += [f'--root:{x}' for x in ('System.Runtime.Serialization.Formatters', 'System.Drawing.Common', 'System.Windows.Forms',
+                                     'System.Configuration.ConfigurationManager')   # its config host is made by reflection
             if x.lower() + '.dll' in refs]
     # a serialized object names its type's Framework assembly (mscorlib 4.0, System.Drawing 4.0): every framework
     # assembly the program names, facades included, is kept so Assembly.Load finds it and follows its forwarders

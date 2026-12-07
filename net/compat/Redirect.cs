@@ -24,6 +24,22 @@ namespace DAISY.Compat
     [Redirect("System.Reflection.Assembly", Always = true)]
     public static class AssemblyCompat
     {
+        // GetCallingAssembly() needs the caller's frame, which compiled code does not keep: .NET throws
+        // PlatformNotSupported, and log4net's XmlConfigurator.Configure (Greenshot's log set-up) stopped on it. Its
+        // callers pick a per-assembly repository or resource root; the program's own assembly serves.
+        public static Assembly GetCallingAssembly() => Assembly.GetEntryAssembly();
+
+        // GetCustomAttributes(typeof(X), ..) gives an X[] on Windows and programs cast it ("as AssemblyProductAttribute[]",
+        // Greenshot's IniConfig): the result is returned as an array of the asked type
+        public static object[] GetCustomAttributes(Assembly a, Type t, bool inherit)
+        {
+            var r = a.GetCustomAttributes(t, inherit);
+            if (Environment.GetEnvironmentVariable("DAISY_TRACE_EXCEPTIONS") == "1")
+                Console.Error.WriteLine($"daisy: {a.GetName().Name}.GetCustomAttributes({t.Name}) -> {r.Length} as {r.GetType().Name}");
+            if (r.GetType().GetElementType() == t || !typeof(Attribute).IsAssignableFrom(t)) return r;
+            var typed = (object[])Array.CreateInstance(t, r.Length); Array.Copy(r, typed, r.Length); return typed;
+        }
+
         // in the program's Windows form, C:\daisy\<name>.exe or .dll
         public static string get_Location(Assembly a)
         {
