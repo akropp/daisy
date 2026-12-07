@@ -1,0 +1,162 @@
+# WPF on the Mac (map item A7)
+
+A WPF program is compiled like any other managed program (tools/daisynet.py: netfix, NativeAOT, DAISY's Windows layer).
+Its IL builds; what it lacks is the native half of WPF. On Windows that half is six DLLs and the graphics stack under
+them. This file is the census of what WPF calls, the route for each piece, and the order that gets a first window on
+screen.
+
+## 1. Census
+
+`tools/wpf_census.py <kit>` reads the ImplMap table of every WPF assembly in the .NET 8 Windows desktop runtime
+package (`microsoft.windowsdesktop.app.runtime.win-x64/<v>/runtimes/win-x64/lib/net8.0`), the export tables of the
+native DLLs shipped beside it (`runtimes/win-x64/native`), and the PE import table of every mixed-mode assembly
+(DirectWriteForwarder). Each import is tagged with the path a simple window (Window + Grid + Button + TextBlock +
+Image) takes through it: `window`, `text`, `image`, `focus`, `stylus` or `-`. `--json` writes the full table.
+
+The kit is not on the development laptop, so the numbers below come from two sources until the tool has run on the
+kit: the Greenshot build's own report (the binary truth for that program) and the dotnet/wpf release/8.0 sources
+(declarations, which over-count: a declaration the linker trims never reaches ImplMap).
+
+| native module | Greenshot report | declared in source | simple window reaches |
+|---|---|---|---|
+| wpfgfx_cor3 (milcore) | 107 | 106 | ~40: connection, channel, resources, HwndTarget, IUnknown, locks; 4 glyph-cache; 3 image |
+| windowscodecs (WIC) | 108 | 94 (+2 in windowscodecsext) | ~40 for a PNG/JPEG Image |
+| presentationnative_cor3 | 134 | 120 + 16 `*Wrapper` | OS version (19), classification tables (1), line services (~12), text analysis (4) |
+| uiautomationcore | 78 | 65 | `UiaClientsAreListening` on every layout; the rest only when a client listens |
+| penimc_cor3 | 9 | 15 | the pen thread of every window, unless stylus support is switched off |
+| msctf | 4 | 4 | only when an editable control takes focus |
+| DirectWriteForwarder | C++/CLI | MIT source in dotnet/wpf | every font and every glyph |
+
+The source census is reproducible: the 74 files of dotnet/wpf that contain `DllImport` were read; the per-module
+entry lists are in the tool's `PATH` table and in the census output.
+
+### Facts the census turned up
+
+- **PresentationNative is not open source.** dotnet/wpf builds every other native part, but
+  `redist/PresentationNative` only repackages a binary from an internal repository. Line Services (`Lo*`), PTS
+  (`Fs*`, FlowDocument layout), the classification tables, NL hyphenation and the text-analysis helpers have to be
+  written, against the managed side's declarations (LineServices.cs, LineServicesCallbacks.cs, PtsHost, Classification.cs),
+  which define every structure and callback they exchange.
+- **WpfGfx is open source, but its software rasterizer is a JIT.** `WpfGfx/core/fxjit` (131 files) generates x86 machine
+  code at run time for the pixel pipeline, and `core/hw` drives Direct3D 9Ex. 1,057 C++ files in the MSVC dialect,
+  LLP64 `long`, D3D9Ex. Compiling it for the Mac means replacing the JIT and the device layer, which is most of it.
+- **The DUCE protocol is small and generated.** `WpfGfx/include/Generated/wgx_command_types.h` (117 commands),
+  `wgx_resource_types.h` (100 resource types), `wgx_commands.h` (the packet structs) and `wgx_renderdata_commands.h`
+  (the drawing instructions inside render data) are the whole contract between PresentationCore and milcore. They are
+  MIT and can be included as they are.
+- **WIC is reached only through flat `*_Proxy` exports**, each of which calls one vtable slot. Every one of them can be
+  provided generically; only the objects behind them carry behaviour.
+- **The file handle WPF passes to WIC is a POSIX descriptor here.** BitmapDecoder hands `FileStream.SafeFileHandle` to
+  `CreateDecoderFromFileHandle`; the program runs on the Mac's own CoreLib, so that handle is an fd.
+- **Underscored DLL names do not bind yet.** daisynet maps `_w_<dll>_<name>` back to (dll, name) by splitting at the
+  first underscore, so `w_wpfgfx_cor3_MILRelease` reads as dll `wpfgfx`, name `cor3_MILRelease`. See section 4.
+
+## 2. Routes
+
+### wpfgfx (milcore): our own composition engine, CoreGraphics first, Metal later
+
+Decision: write milcore in w64 against the generated DUCE headers rather than compile WpfGfx.
+
+PresentationCore never touches pixels. It writes command packets into a channel (`MilChannel_BeginCommand`,
+`AppendCommandData`, `EndCommand`), commits batches (`MilChannel_CommitChannel`, `MilComposition_SyncFlush`), creates
+and releases resources by handle (`MilResource_CreateOrAddRefOnChannel`, `ReleaseOnChannel`, `SendCommand`), attaches a
+visual tree to a window (`MilVisualTarget_AttachToHwnd`), and polls notifications (`MilComposition_PeekNextMessage`).
+Everything it shows is the composition engine's interpretation of that stream. So the engine here is:
+
+1. **Transport** (`wpfgfx.c`): connection, channels, batches, handle table per channel, the notification queue, the
+   composition-engine and media-system locks. A recorder writes every committed batch to a file with the command names
+   from `wgx_command_types.h`, so a real program's stream can be captured once and replayed offline.
+2. **Resources** (`wpfgfx_res.c`): one struct per resource type the stream creates (visual, transforms, brushes, pens,
+   geometries, render data, glyph run, bitmap source, hwnd target), updated by its `MilCmd*Update` packets.
+3. **Render** (`wpfgfx_draw.m`): a composition thread walks the visual tree of each target and draws it with
+   CoreGraphics into the window's surface: transform, clip, opacity, solid and gradient brushes, pens, geometry,
+   render-data instructions, glyph runs (CoreText glyph drawing), bitmaps (the WIC objects of slice 1, pulled through
+   `CopyPixels`). Present goes through the same surface GDI painting uses (`gdi.h`), then a CAMetalLayer when the
+   Metal path comes.
+4. **Utilities**: the `MilUtility_*` geometry exports (bounds, hit test, flatten, widen, combine, area, arc to Bezier)
+   are pure math, called from managed Geometry code. `core/geometry` is portable C++ and is the reference; CGPath covers
+   bounds, stroking and (macOS 14) boolean combination.
+
+Why not WpfGfx itself: its software path is an x86 code generator (fxjit) that cannot run on Apple silicon and would
+have to be rewritten anyway; its hardware path is D3D9Ex, which DAISY's d9 layer implements only for games' needs. The
+DUCE stream is a much smaller and stable contract, and a recorded stream makes every renderer change testable offline.
+
+### PresentationNative: written, in pieces
+
+- `IsWindows*OrGreater` (19): true up to Windows 10 RS5, `IsWindowsServer` false (DAISY presents Windows 10).
+- `*Wrapper` (16, from the UIAutomation client side): forward to DAISY's user32.
+- `MILGetClassificationTables`: Unicode script/break/mirroring tables in the layout Classification.cs reads, generated
+  from the Unicode Character Database by a small Python generator into a C table.
+- Line Services (`LoCreateContext`, `LoSetDoc`, `LoSetTabs`, `LoCreateLine`, `LoDisplayLine`, `LoEnumLine`, break records,
+  hit testing): a small line formatter driving the managed callbacks (FetchRun, GetRunTextMetrics, GetGlyphs,
+  GetGlyphPositions, DrawGlyphs): one line, then greedy breaking at UAX #14 opportunities, tabs, then bidi.
+  TextBlock, Label and every control's content need it; FlowDocument does not need it first.
+- PTS (`Fs*`, ~70): FlowDocument, RichTextBox and DocumentViewer layout. After the first window.
+- `CreateTextAnalysisSource/Sink`, `GetScriptAnalysisList`, `GetNumberSubstitutionList`: script itemization for
+  DirectWriteForwarder's TextAnalyzer, over the same classification tables.
+- `NlLoad`/hyphenation: report unavailable (WPF then breaks without hyphenation).
+
+### DirectWriteForwarder: DWrite over CoreText
+
+DirectWriteForwarder (MIT, C++/CLI) wraps DWrite: `DWriteCreateFactory`, the system font collection, families, fonts,
+font faces (glyph indices, design metrics, font tables), font files and loaders, and the text analyzer (script
+analysis, glyph shaping, placements). The w64 side provides those COM interfaces over CoreText: `CTFontCopyTable` gives
+the raw OpenType tables, so metrics (`hhea`, `OS/2`, `hmtx`, `head`) come from the font itself exactly as DWrite reads
+them; shaping uses CoreText's own (`CTRun` glyphs and advances). Open question for the main session: netfix removes
+DirectWriteForwarder's CRT start-up, but its native method bodies still need a compiler. Either netfix keeps them out
+and they are recompiled from the dotnet/wpf C++ source with clang into a native object that daisynet links (the
+C++/CLI managed-to-native calls become direct calls), or the C++/CLI wrapper is rewritten as C# over a flat DWrite.
+The first keeps WPF's own font logic and is the recommendation.
+
+### WIC: ImageIO (slice 1, done)
+
+`w64/wic.c`: factory, decoders (PNG, JPEG, GIF, BMP, TIFF, ICO/CUR, WebP, HEIF via ImageIO), frames, memory bitmaps
+with locks, format converter, scaler, clipper, flip/rotator, palettes, pixel-format and codec information, IWICStream,
+and all 94 `*_Proxy` exports WPF declares. `w64/wpfgfx.c`: `MILAddRef`, `MILRelease`, `MILQueryInterface`,
+`MILCreateStreamFromStreamDescriptor`. Not yet: encoders (`CreateEncoder` answers COMPONENTNOTFOUND), metadata
+readers, colour contexts, `CreateBitmapFromHBITMAP/HICON` (needs w64's GDI objects), indexed targets in the converter,
+halftone palettes, 16-bit PNG at full depth, GIF sub-frames.
+
+### UIAutomationCore, penimc, msctf: stubs that say no
+
+- uiautomationcore: `UiaClientsAreListening` returns FALSE, so WPF builds no automation peers; `UiaReturnRawElementProvider`
+  returns 0; the rest E_NOTIMPL. VoiceOver through NSAccessibility is a later item.
+- penimc: switched off at the source with the AppContext switch
+  `Switch.System.Windows.Input.Stylus.DisableStylusAndTouchSupport=true` (section 4); the exports fail as a guard.
+- msctf: `TF_CreateThreadMgr` fails, which WPF's TextServicesLoader reads as "no text services"; IME through
+  NSTextInputClient later.
+- mscms (colour profiles) and milctrl (media): fail by name until a program needs them.
+
+## 3. Order to a first window
+
+1. **Done:** census tool; WIC over ImageIO; milcore IUnknown and the managed-stream bridge (31-arm selftest).
+2. **daisynet:** bind underscored DLL names; add the stylus switch (section 4). Then the stub natives: OS version,
+   `*Wrapper`, uiautomationcore, msctf, penimc.
+3. **milcore transport + recorder.** The program runs, its window opens empty, and the recorder captures the real DUCE
+   stream of Window + Grid + Button + TextBlock + Image. From here the renderer is offline work against recordings.
+4. **Renderer v1 on CoreGraphics:** visuals, transforms, clips, opacity, brushes, pens, geometry, render data.
+   Window background and Button chrome show.
+5. **Text:** classification tables, DWrite over CoreText, minimal Line Services, glyph runs. TextBlock and Button
+   content show.
+6. **Images:** `MilResource_CreateCWICWrapperBitmap` and bitmap-source commands draw slice 1's pixels.
+7. Later, in order of what programs hit: effects, layered windows, Metal present, PTS/FlowDocument, encoders,
+   UIA to NSAccessibility, IME, media.
+
+Each step has an offline proof before a program run: steps 3-6 replay recorded streams into a bitmap and compare
+pixels with a capture of the same program on Windows.
+
+## 4. Changes outside the new files (for the main session)
+
+- `tools/daisynet.py`, `winlayer()`: match a symbol against the import's own module key instead of splitting the
+  symbol at its first underscore, so `wpfgfx_cor3`, `presentationnative_cor3` and `penimc_cor3` bind:
+  keep `syms` as a set and look up `f'_w_{k}_{nm}'` / `f'_p_{k}_{nm}'` (and the A/W variants) directly.
+- `tools/daisynet.py`, `FEATURES` (or a WPF-only list): `Switch.System.Windows.Input.Stylus.DisableStylusAndTouchSupport=true`
+  passed as `--runtimeknob`, so WPF never starts the WISP pen thread.
+
+## 5. Proofs
+
+- `python3 tools/wpf_census.py --selftest`: PE export/import readers on a hand-built DLL, a folder without the
+  runtime refused rather than read as empty, path table spot checks.
+- `tests/wpf/wic_test.c` (build line in its header): 31 named arms through the same `*_Proxy` exports WPF binds, on
+  images ImageIO writes with known pixels, including the refusals (short buffer, rectangle outside, unknown bytes,
+  second writer, indexed target, unknown component) and a source the layer did not create.

@@ -34,6 +34,8 @@ TARCH = {'x86_64': 'x64', 'arm64': 'arm64'}
 # hooks and built-in COM are off as there; globalization stays ON (the Mac's own ICU, libicucore) because a Windows
 # program formats numbers and dates for the user's culture
 FEATURES = ['System.Diagnostics.Tracing.EventSource.IsSupported=false',
+            # WPF starts a pen and touch thread for every window, through penimc (a Windows driver interface)
+            'Switch.System.Windows.Input.Stylus.DisableStylusAndTouchSupport=true',
             'System.Reflection.Metadata.MetadataUpdater.IsSupported=false',
             # a Framework program's .resources hold its images and icons as serialized objects (System.Drawing.Bitmap),
             # read back through BinaryFormatter as on Windows; nothing is trimmed, so the reflection it uses is all there
@@ -98,15 +100,22 @@ def winlayer(arch, work, exe, imports):
     for pre in ('_w_', '_p_'):
         for s in syms:
             if s.startswith(pre): dll, _, nm = s[3:].partition('_'); have.setdefault((dll.lower(), nm), s)
+    # a DLL name with an underscore (wpfgfx_cor3, presentationnative_cor3) cannot be split off at the first '_':
+    # those are found by the import's own module key instead
+    whole = {}
+    for s_ in syms:
+        if s_.startswith(('_w_', '_p_')): whole.setdefault(s_.lower(), s_)
+    def have_get(k, nm):
+        return have.get((k, nm)) or whole.get(f'_w_{k}_{nm}'.lower()) or whole.get(f'_p_{k}_{nm}'.lower())
     alias, direct, missing, taken = [], [], {}, set()
     for mod, nm, fl in sorted(set(imports)):
         k = modkey(mod)
         if CRT.match(k): continue
-        sym = have.get((k, nm))
+        sym = have_get(k, nm)
         # ExactSpelling off (no NoMangle): Windows takes the A or W function for the P/Invoke's character set.
         # Strings go as UTF-16 for Unicode, as UTF-8 for Ansi and for Auto (Auto is Ansi on a Mac target), and DAISY's
         # A functions read UTF-8
-        if not sym and not fl & 1: sym = have.get((k, nm + ('W' if fl & 6 == 4 else 'A')))
+        if not sym and not fl & 1: sym = have_get(k, nm + ('W' if fl & 6 == 4 else 'A'))
         if not sym: missing.setdefault(k, set()).add(nm); continue
         direct.append(f'{mod}!{nm}')
         if k != mod: direct.append(f'{k}!{nm}')
