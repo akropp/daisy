@@ -129,11 +129,13 @@ halftone palettes, 16-bit PNG at full depth, GIF sub-frames.
 
 ## 3. Order to a first window
 
-1. **Done:** census tool; WIC over ImageIO; milcore IUnknown and the managed-stream bridge (31-arm selftest).
-2. **daisynet:** bind underscored DLL names; add the stylus switch (section 4). Then the stub natives: OS version,
-   `*Wrapper`, uiautomationcore, msctf, penimc.
-3. **milcore transport + recorder.** The program runs, its window opens empty, and the recorder captures the real DUCE
-   stream of Window + Grid + Button + TextBlock + Image. From here the renderer is offline work against recordings.
+1. **Done:** census tool; WIC over ImageIO; milcore IUnknown and the managed-stream bridge.
+2. **Done:** daisynet binds underscored DLL names and sets the stylus switch; `w64/wpfstubs.c` answers the OS-version
+   checks, the 16 `*Wrapper` exports (forwarded to user32 through the layer's table), uiautomationcore (all 65 WPF
+   declares, with gap.c/gap2.c), msctf and penimc.
+3. **Done offline, waiting for a recorded run:** milcore transport and recorder (`w64/wpfgfx_chan.c`, section 6). The
+   program runs, its window opens empty, and `DAISY_MIL_RECORD` captures the real DUCE stream of Window + Grid +
+   Button + TextBlock + Image. From here the renderer is offline work against recordings.
 4. **Renderer v1 on CoreGraphics:** visuals, transforms, clips, opacity, brushes, pens, geometry, render data.
    Window background and Button chrome show.
 5. **Text:** classification tables, DWrite over CoreText, minimal Line Services, glyph runs. TextBlock and Button
@@ -145,13 +147,11 @@ halftone palettes, 16-bit PNG at full depth, GIF sub-frames.
 Each step has an offline proof before a program run: steps 3-6 replay recorded streams into a bitmap and compare
 pixels with a capture of the same program on Windows.
 
-## 4. Changes outside the new files (for the main session)
+## 4. Changes outside the new files
 
-- `tools/daisynet.py`, `winlayer()`: match a symbol against the import's own module key instead of splitting the
-  symbol at its first underscore, so `wpfgfx_cor3`, `presentationnative_cor3` and `penimc_cor3` bind:
-  keep `syms` as a set and look up `f'_w_{k}_{nm}'` / `f'_p_{k}_{nm}'` (and the A/W variants) directly.
-- `tools/daisynet.py`, `FEATURES` (or a WPF-only list): `Switch.System.Windows.Input.Stylus.DisableStylusAndTouchSupport=true`
-  passed as `--runtimeknob`, so WPF never starts the WISP pen thread.
+Both are in (main session): `winlayer()` binds `_w_<module>_<name>` by the import's own module key, so
+`wpfgfx_cor3`, `presentationnative_cor3` and `penimc_cor3` resolve; `FEATURES` carries
+`Switch.System.Windows.Input.Stylus.DisableStylusAndTouchSupport=true`.
 
 ## 5. Proofs
 
@@ -160,3 +160,44 @@ pixels with a capture of the same program on Windows.
 - `tests/wpf/wic_test.c` (build line in its header): 31 named arms through the same `*_Proxy` exports WPF binds, on
   images ImageIO writes with known pixels, including the refusals (short buffer, rectangle outside, unknown bytes,
   second writer, indexed target, unknown component) and a source the layer did not create.
+- `tests/wpf/stubs_test.c`: 10 arms: version answers, wrappers forwarding their arguments (and failing soft when user32
+  has no such function), TSF, UI Automation and pen refusals.
+- `tests/wpf/milchan_test.c`: 22 arms: the transport driven as DUCE drives it, every UCE refusal, separate batches,
+  handle reuse only after commit, the engine's table and bitmap ownership, notifications at WPF's offsets, event
+  proxies, and the recording read back byte for byte. `python3 tools/milreplay.py --selftest`: 9 arms.
+
+## 6. milcore transport and recorder
+
+`w64/wpfgfx_chan.c` is the client side of a milcore channel, written from dotnet/wpf's `core/uce/clientchannel.cpp`,
+`htmaster.cpp` and `apifunc.cpp` so PresentationCore gets the same answers:
+
+- connection (`WgxConnection_Create`), channels (`MilConnection_CreateChannel`/`DestroyChannel`), commands
+  (`MilResource_SendCommand`, `MilChannel_BeginCommand`/`AppendCommandData`/`EndCommand`), batches
+  (`MilChannel_CloseBatch`/`CommitChannel`), `MilComposition_SyncFlush`;
+- the per-channel handle table: `CreateOrAddRefOnChannel` sends `MilCmdChannelCreateResource` for a new handle,
+  `ReleaseOnChannel` sends `MilCmdChannelDeleteResource` at zero, `DuplicateHandle` sends `MilCmdChannelDuplicateHandle`;
+  a deleted handle is reused only after the batch that deletes it is committed;
+- `MilResource_SendCommandBitmapSource` hands the engine a reference to the IWICBitmapSource;
+  `MilResource_CreateCWICWrapperBitmap` returns the source itself with one more reference;
+- notifications: a queue per channel read by `MilComposition_PeekNextMessage` (WPF's 56-byte `MilMessage.Message`
+  layout) and `WaitForNextMessage`, with `PostMessageW` to the notification window;
+- `MILCreateEventProxy`, the recursive composition-engine and media-system locks, the version check (any version), and
+  the small start-up exports (render options, perf ids, reverse P/Invoke wrappers).
+
+The channel reports `ChannelMarshalTypeSameThread`. MediaContext enters interlocked presentation, waiting for a
+`Presented` notification after every frame, only on a cross-thread channel, so until the engine presents frames
+nothing waits on a notification it does not send. `MilCmdChannelRequestTier` gets no Caps reply yet: WPF keeps its
+default tier.
+
+The engine's side (`wpfgfx_engine_batch`) runs inside Commit: it keeps each handle's resource type per channel
+(duplicates included) and owns the bitmap sources; step 4's renderer grows from it.
+
+**Recording.** `DAISY_MIL_RECORD=<file>` writes every committed batch plus the connection, channel, sync-flush, attach
+and present events, timestamped, in the format described at the top of `wpfgfx_chan.c`; `DAISY_MIL_RECORD_MAX` bounds
+it (256 MB by default, then it stops and says so). `python3 tools/milreplay.py <file>` prints one line per command
+(MILCMD name, size, handle, resource type); `--summary` prints the totals and the handles still alive per channel;
+`--hex N` dumps command bytes. Names follow dotnet/wpf release/8.0; an unknown number prints as a number.
+
+Not in yet: glyph-cache and glyph-run exports (step 5), geometry utilities (`MilUtility_*`), render targets for
+`RenderTargetBitmap`, D3DImage/InteropBitmap, media (`MILMedia*`, `MilResource_SendCommandMedia`), colour contexts.
+
