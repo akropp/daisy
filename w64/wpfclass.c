@@ -177,4 +177,13 @@ int wpfclass_of(uint32_t cp) {
 }
 const void *wpfclass_attr(int cls) { return cls >= 0 && cls < MAXCLASS ? &g_attr[cls] : 0; }
 int wpfclass_count(void) { pthread_once(&g_once, build); return g_nattr; }
+/* ICU's script code of a code point (0 Common, 1 Inherited), and whether it draws nothing (controls, format characters,
+   line and paragraph separators): for the text analyzer's AnalyzeScript */
+int wpfclass_icu_script(uint32_t cp, int *novisual) {
+    pthread_once(&g_once, build);
+    if (build_status != 1) { if (novisual) *novisual = 0; return 0; }
+    int gc = u_prop((int32_t)cp, GC);
+    if (novisual) *novisual = gc == 15 || gc == 16 || gc == 13 || gc == 14;
+    return u_prop((int32_t)cp, SCRIPT);
+}
 #endif

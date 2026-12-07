@@ -23,6 +23,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreText/CoreText.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,7 +96,7 @@ static void read_metrics(fdata *f) {
     m->cap = (uint16_t)CTFontGetCapHeight(f->ct); m->xh = (uint16_t)CTFontGetXHeight(f->ct);
     f->weight = 400; f->stretch = 5; f->style = 0;
     if (os2 && CFDataGetLength(os2) >= 78) {
-        const uint8_t *p = CFDataGetBytePtr(os2); long n = CFDataGetLength(os2); uint16_t sel = be16(p + 62);
+        const uint8_t *p = CFDataGetBytePtr(os2); uint16_t sel = be16(p + 62);
         f->weight = be16(p + 4) ? be16(p + 4) : 400; f->stretch = be16(p + 6) >= 1 && be16(p + 6) <= 9 ? be16(p + 6) : 5;
         f->style = sel & 0x200 ? 1 : sel & 1 ? 2 : 0;
         m->stthick = be16(p + 26); m->stpos = (int16_t)be16(p + 28);
@@ -225,12 +226,14 @@ static dstrings *name_strings(CTFontRef f, uint16_t id) {
 typedef struct { CFStringRef name; fdata **f; uint32_t n; } fam;
 typedef struct dcoll { void **vt; int32_t ref; fam *fam; uint32_t n; int system; } dcoll;
 typedef struct { void **vt; int32_t ref; dcoll *c; uint32_t fi; fdata **sub; uint32_t nsub; } dfamily;   /* also IDWriteFontList */
-typedef struct { void **vt; int32_t ref; dcoll *c; uint32_t fi; fdata *f; } dfont;
-typedef struct { void **vt; int32_t ref; fdata *f; } dface;
+/* sims: DWRITE_FONT_SIMULATIONS, BOLD 1 and OBLIQUE 2, when the family has no real bold or italic face to give */
+typedef struct { void **vt; int32_t ref; dcoll *c; uint32_t fi; fdata *f; uint32_t sims; } dfont;
+typedef struct { void **vt; int32_t ref; fdata *f; uint32_t sims; } dface;
 
 static void *coll_vt[], *fam_vt[], *list_vt[], *font_vt[], *face_vt[];
 static dfont *font_new(dcoll *c, uint32_t fi, fdata *f) { dfont *o = mk(sizeof *o, font_vt); if (!o) return 0; o->c = c; o->fi = fi; o->f = fd_retain(f); if (c) ref_add(c); return o; }
 static dface *face_new(fdata *f) { dface *o = mk(sizeof *o, face_vt); if (o) o->f = fd_retain(f); return o; }
+static dface *face_sim(fdata *f, uint32_t sims) { dface *o = face_new(f); if (o) o->sims = sims; return o; }
 
 static void coll_add(dcoll *c, CFStringRef name, fdata *f) {
     for (uint32_t i = 0; i < c->n; i++) if (CFStringCompare(c->fam[i].name, name, kCFCompareCaseInsensitive) == kCFCompareEqualTo) {
@@ -343,7 +346,12 @@ static WINAPI64 HR fam_first(dfamily *t, uint32_t w, uint32_t st, uint32_t sy, v
     uint32_t n; fdata **f = fam_fonts(t, &n); if (!o) return E_INVALIDARG_;
     *o = 0; if (!n) return DWRITE_E_NOFONT;
     uint32_t best = 0; for (uint32_t i = 1; i < n; i++) if (distance(f[i], w, st, sy) < distance(f[best], w, st, sy)) best = i;
-    *o = font_new(t->c, t->fi, f[best]); return *o ? 0 : E_OUTOFMEMORY_;
+    dfont *r = font_new(t->c, t->fi, f[best]); if (!r) return E_OUTOFMEMORY_;
+    /* DWrite's rule: a bold request (600+) met by a face of 500 or lighter is emboldened; an italic or oblique request
+       met by an upright face is slanted */
+    if (w >= 600 && f[best]->weight <= 500) r->sims |= 1;
+    if (sy && !f[best]->style) r->sims |= 2;
+    *o = r; return 0;
 }
 static WINAPI64 HR fam_matching(dfamily *t, uint32_t w, uint32_t st, uint32_t sy, void **o) {
     uint32_t n; fdata **f = fam_fonts(t, &n); if (!o) return E_INVALIDARG_;
@@ -383,7 +391,7 @@ static WINAPI64 HR font_info(dfont *t, uint32_t id, void **o, int32_t *exists) {
     if (s && s->n) { *o = s; *exists = 1; } else if (s) ls_release(s);
     return 0;
 }
-static WINAPI64 uint32_t font_sims(dfont *t) { return 0; }
+static WINAPI64 uint32_t font_sims(dfont *t) { return t->sims; }
 static WINAPI64 void font_metrics(dfont *t, dmetrics *m) { if (m) *m = t->f->m; }
 static WINAPI64 HR font_has(dfont *t, uint32_t cp, int32_t *o) {
     if (!o) return E_INVALIDARG_;
@@ -391,7 +399,7 @@ static WINAPI64 HR font_has(dfont *t, uint32_t cp, int32_t *o) {
     if (n == 2) { u[0] = (UniChar)(0xd800 + ((cp - 0x10000) >> 10)); u[1] = (UniChar)(0xdc00 + (cp & 0x3ff)); } else u[0] = (UniChar)cp;
     *o = CTFontGetGlyphsForCharacters(t->f->ct, u, g, n) && g[0]; return 0;
 }
-static WINAPI64 HR font_face(dfont *t, void **o) { if (!o) return E_INVALIDARG_; *o = face_new(t->f); return *o ? 0 : E_OUTOFMEMORY_; }
+static WINAPI64 HR font_face(dfont *t, void **o) { if (!o) return E_INVALIDARG_; *o = face_sim(t->f, t->sims); return *o ? 0 : E_OUTOFMEMORY_; }
 static void *font_vt[] = {font_qi, m_addref, font_release, font_family, font_weight, font_stretch, font_style, font_symbol, font_facenames,
     font_info, font_sims, font_metrics, font_has, font_face};
 
@@ -510,13 +518,13 @@ static WINAPI64 HR face_files(dface *t, uint32_t *n, void **files) {
     *n = 1; files[0] = file_for(t->f); return files[0] ? 0 : E_OUTOFMEMORY_;
 }
 static WINAPI64 uint32_t face_index(dface *t) { return t->f->index; }
-static WINAPI64 uint32_t face_sims(dface *t) { return 0; }
+static WINAPI64 uint32_t face_sims(dface *t) { return t->sims; }
 static WINAPI64 int32_t face_symbol(dface *t) { return (int32_t)t->f->symbol; }
 static WINAPI64 void face_metrics(dface *t, dmetrics *m) { if (m) *m = t->f->m; }
 static WINAPI64 uint16_t face_count(dface *t) { return (uint16_t)t->f->glyphs; }
 typedef struct { int32_t lsb; uint32_t adv; int32_t rsb, tsb; uint32_t advh; int32_t bsb, vorg; } gmetrics;   /* DWRITE_GLYPH_METRICS */
 /* design-unit metrics: CoreText at one em; vertical ones from the ascent/descent box, as DWrite does without vmtx */
-static void glyph_metrics(fdata *f, const uint16_t *g, uint32_t n, gmetrics *m) {
+static void glyph_metrics(fdata *f, uint32_t sims, const uint16_t *g, uint32_t n, gmetrics *m) {
     CGGlyph *cg = malloc(n * sizeof *cg); CGSize *adv = malloc(n * sizeof *adv); CGRect *bb = malloc(n * sizeof *bb);
     for (uint32_t i = 0; i < n; i++) cg[i] = g[i];
     CTFontGetAdvancesForGlyphs(f->ct, kCTFontOrientationHorizontal, cg, adv, (CFIndex)n);
@@ -529,11 +537,13 @@ static void glyph_metrics(fdata *f, const uint16_t *g, uint32_t n, gmetrics *m) 
         int32_t y1 = (int32_t)ceil(bb[i].origin.y + bb[i].size.height), y0 = (int32_t)floor(bb[i].origin.y);
         m[i].lsb = x0; m[i].rsb = a - x1; m[i].tsb = asc - y1; m[i].bsb = h - m[i].tsb - (y1 - y0);
     }
+    /* the bold simulation (an outline stroke of upem/32, half of it outside) widens each advance by upem/32 */
+    if (sims & 1) for (uint32_t i = 0; i < n; i++) { int32_t e = f->m.upem / 32; m[i].adv += (uint32_t)e; m[i].lsb -= e / 2; m[i].rsb += e / 2; }
     free(cg); free(adv); free(bb);
 }
 static WINAPI64 HR face_design(dface *t, const uint16_t *g, uint32_t n, gmetrics *m, int32_t sideways) {
     if ((!g || !m) && n) return E_INVALIDARG_;
-    glyph_metrics(t->f, g, n, m); return 0;
+    glyph_metrics(t->f, t->sims, g, n, m); return 0;
 }
 static WINAPI64 HR face_indices(dface *t, const uint32_t *cps, uint32_t n, uint16_t *g) {
     if ((!cps || !g) && n) return E_INVALIDARG_;
@@ -556,7 +566,7 @@ static WINAPI64 void face_untable(dface *t, void *ctx) { if (ctx) CFRelease((CFD
 static WINAPI64 HR face_gdimetrics(dface *t, float em, float ppd, const void *xf, dmetrics *m) { if (!m) return E_INVALIDARG_; *m = t->f->m; return 0; }
 static WINAPI64 HR face_gdiglyphs(dface *t, float em, float ppd, const void *xf, int32_t natural, const uint16_t *g, uint32_t n, gmetrics *m, int32_t sideways) {
     if ((!g || !m) && n) return E_INVALIDARG_;
-    glyph_metrics(t->f, g, n, m); return 0;
+    glyph_metrics(t->f, t->sims, g, n, m); return 0;
 }
 static void *face_vt[] = {face_qi, m_addref, face_release, face_type, face_files, face_index, face_sims, face_symbol, face_metrics, face_count,
     face_design, face_indices, face_table, face_untable, m_notimpl /* GetGlyphRunOutline */, m_notimpl /* GetRecommendedRenderingMode */,
@@ -599,45 +609,190 @@ static HR custom_collection(void *loader, const void *key, uint32_t n, dcoll **o
     com_release(en); *o = c; return 0;
 }
 
-/* ---------------------------------------------------------------- text analyzer: nominal glyphs */
+/* ---------------------------------------------------------------- text analyzer: CoreText shaping
+   GetGlyphs shapes a run (one script, one direction, as AnalyzeScript itemized it) with CoreText on this face alone:
+   ligatures, kerning and mark positioning come from the font's own GSUB/GPOS (or AAT) tables. Characters the face has
+   no glyph for get glyph 0 (CoreText's fallback fonts are not this face's glyphs; WPF picks fonts per character
+   before it shapes). Glyphs come back in logical order, as DWrite returns them: a right-to-left run's visual order is
+   reversed. The cluster map gives each character its cluster's first glyph; a mark joins its base's cluster.
+   GetGlyphPlacements shapes the same text again (shaping is deterministic) for advances and offsets at the em size.
+   Offsets follow WPF's GlyphRun: left-to-right, x = pen + offset; right-to-left, x = pen - (nominal advance + offset) */
+typedef struct { uint32_t n; uint16_t *g; uint32_t *si; double *adv, *dx, *dy; } shaped;
+static void shaped_free(shaped *s) { free(s->g); free(s->si); free(s->adv); free(s->dx); free(s->dy); memset(s, 0, sizeof *s); }
+int wpfclass_of(uint32_t cp); const void *wpfclass_attr(int cls);
+static int is_mark(uint32_t cp) { const uint8_t *a = wpfclass_attr(wpfclass_of(cp)); return a && (a[1] == 7 || a[1] == 8); }   /* ItemClass Simple/ComplexMark */
+/* the font a face draws with: the em font, with the bold simulation's extra width folded into the advances */
+static double sim_extra(fdata *f, uint32_t sims) { return sims & 1 ? f->m.upem / 32.0 : 0; }
+static HR shape(fdata *f, uint32_t sims, const uint16_t *text, uint32_t len, int rtl, shaped *o) {
+    memset(o, 0, sizeof *o);
+    if (!len) return 0;
+    CFStringRef s = CFStringCreateWithCharactersNoCopy(0, text, len, kCFAllocatorNull);
+    const void *k[] = {kCTFontAttributeName}, *v[] = {f->ct};
+    CFDictionaryRef at = CFDictionaryCreate(0, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFAttributedStringRef as = CFAttributedStringCreate(0, s, at);
+    int level = rtl ? 1 : 0; CFNumberRef lv = CFNumberCreate(0, kCFNumberIntType, &level);
+    const void *ok[] = {kCTTypesetterOptionForcedEmbeddingLevel}, *ov[] = {lv};
+    CFDictionaryRef opts = CFDictionaryCreate(0, ok, ov, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CTTypesetterRef ts = CTTypesetterCreateWithAttributedStringAndOptions(as, opts);
+    CTLineRef line = ts ? CTTypesetterCreateLine(ts, CFRangeMake(0, len)) : 0;
+    CFArrayRef runs = line ? CTLineGetGlyphRuns(line) : 0; CFIndex nr = runs ? CFArrayGetCount(runs) : 0, total = 0;
+    for (CFIndex r = 0; r < nr; r++) total += CTRunGetGlyphCount(CFArrayGetValueAtIndex(runs, r));
+    o->g = malloc((total + 1) * sizeof *o->g); o->si = malloc((total + 1) * sizeof *o->si); o->adv = malloc((total + 1) * sizeof *o->adv);
+    o->dx = malloc((total + 1) * sizeof *o->dx); o->dy = malloc((total + 1) * sizeof *o->dy);
+    double *x = malloc((total + 1) * sizeof *x); CFStringRef ps = CTFontCopyPostScriptName(f->ct);
+    for (CFIndex r = 0; r < nr; r++) {   /* runs and their glyphs in visual order, left to right */
+        CTRunRef run = CFArrayGetValueAtIndex(runs, r); CFIndex c = CTRunGetGlyphCount(run);
+        CTFontRef rf = CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName); CFStringRef rps = rf ? CTFontCopyPostScriptName(rf) : 0;
+        int ours = rps && ps && CFEqual(rps, ps); if (rps) CFRelease(rps);
+        CGGlyph *g = malloc(c * sizeof *g); CFIndex *si = malloc(c * sizeof *si); CGSize *a = malloc(c * sizeof *a); CGPoint *p = malloc(c * sizeof *p);
+        CTRunGetGlyphs(run, CFRangeMake(0, 0), g); CTRunGetStringIndices(run, CFRangeMake(0, 0), si);
+        CTRunGetAdvances(run, CFRangeMake(0, 0), a); CTRunGetPositions(run, CFRangeMake(0, 0), p);
+        for (CFIndex i = 0; i < c; i++) {
+            uint32_t n = o->n++; o->si[n] = (uint32_t)si[i]; o->dy[n] = p[i].y; x[n] = p[i].x;
+            if (ours) { o->g[n] = g[i]; o->adv[n] = a[i].width; }
+            else {   /* a fallback font's glyph: this face's own nominal glyph (0 when it has none) and its advance */
+                CGGlyph og = 0; UniChar u = text[si[i]]; CTFontGetGlyphsForCharacters(f->ct, &u, &og, 1); CGSize oa = {0};
+                CTFontGetAdvancesForGlyphs(f->ct, kCTFontOrientationHorizontal, &og, &oa, 1); o->g[n] = og; o->adv[n] = oa.width; o->dy[n] = 0;
+            }
+        }
+        free(g); free(si); free(a); free(p);
+    }
+    if (ps) CFRelease(ps);
+    /* visual -> logical: a right-to-left run reads from its rightmost glyph */
+    double width = 0; for (uint32_t i = 0; i < o->n; i++) width += o->adv[i];
+    if (rtl) for (uint32_t i = 0, j = o->n ? o->n - 1 : 0; i < j; i++, j--) {
+        uint16_t tg = o->g[i]; o->g[i] = o->g[j]; o->g[j] = tg; uint32_t ts2 = o->si[i]; o->si[i] = o->si[j]; o->si[j] = ts2;
+        double t = o->adv[i]; o->adv[i] = o->adv[j]; o->adv[j] = t; t = o->dy[i]; o->dy[i] = o->dy[j]; o->dy[j] = t; t = x[i]; x[i] = x[j]; x[j] = t;
+    }
+    double acc = 0, extra = sim_extra(f, sims);
+    for (uint32_t i = 0; i < o->n; i++) {
+        CGSize nom = {0}; CGGlyph gg = o->g[i]; CTFontGetAdvancesForGlyphs(f->ct, kCTFontOrientationHorizontal, &gg, &nom, 1);
+        o->dx[i] = rtl ? width - acc - nom.width - x[i] : x[i] - acc;
+        if (fabs(o->dx[i]) < 1e-6) o->dx[i] = 0;
+        acc += o->adv[i]; o->adv[i] += extra;
+    }
+    free(x);
+    if (line) CFRelease(line);
+    if (ts) CFRelease(ts);
+    CFRelease(opts); CFRelease(lv); CFRelease(as); CFRelease(at); CFRelease(s);
+    return 0;
+}
 typedef struct { void **vt; int32_t ref; } danalyzer;
 static WINAPI64 HR an_qi(void *t, const dguid *iid, void **o) { return qi(t, iid, o, IID(0xb7e6163e, 0x7f46, 0x43b4, 0x84, 0xb3, 0xe4, 0xe6, 0x24, 0x9c, 0x36, 0x5d), 0); }
 static WINAPI64 uint32_t an_release(danalyzer *t) { int32_t r = ref_sub(t); if (!r) free(t); return (uint32_t)r; }
-/* GetGlyphs: one glyph per character (a surrogate pair is one), cluster map 1:1, glyph properties "cluster start" */
 static WINAPI64 HR an_glyphs(danalyzer *t, const uint16_t *text, uint32_t len, dface *face, int32_t sideways, int32_t rtl, const void *sa,
     const uint16_t *locale, void *numsub, const void *features, const uint32_t *flen, uint32_t nfeat, uint32_t maxg,
     uint16_t *cluster, uint16_t *textprops, uint16_t *glyphs, uint16_t *glyphprops, uint32_t *count) {
     if (!text || !face || !cluster || !textprops || !glyphs || !glyphprops || !count) return E_INVALIDARG_;
     if (*(void ***)face != face_vt) return E_INVALIDARG_;
-    uint32_t g = 0;
-    for (uint32_t i = 0; i < len; ) {
-        if (g >= maxg) return (HR)0x8007007A;
-        int pair = i + 1 < len && text[i] >= 0xd800 && text[i] < 0xdc00 && text[i + 1] >= 0xdc00 && text[i + 1] < 0xe000;
-        CGGlyph cg[2] = {0}; CTFontGetGlyphsForCharacters(face->f->ct, (const UniChar *)text + i, cg, pair ? 2 : 1);
-        glyphs[g] = cg[0]; glyphprops[g] = 0x8;   /* DWRITE_SHAPING_GLYPH_PROPERTIES: isClusterStart */
-        cluster[i] = (uint16_t)g; textprops[i] = 0x1;   /* DWRITE_SHAPING_TEXT_PROPERTIES: isShapedAlone */
-        if (pair) { cluster[i + 1] = (uint16_t)g; textprops[i + 1] = 0; }
-        i += pair ? 2 : 1; g++;
+    shaped s; HR hr = shape(face->f, face->sims, text, len, rtl & 1, &s); if (hr) return hr;
+    if (s.n > maxg) { shaped_free(&s); return (HR)0x8007007A; }   /* E_NOT_SUFFICIENT_BUFFER: the caller grows and asks again */
+    /* clusters: a glyph starts one when its first character is not already inside the previous glyph's characters;
+       a mark character belongs to the cluster before it */
+    for (uint32_t i = 0; i < len; i++) { cluster[i] = 0xffff; textprops[i] = 0; }
+    uint32_t prev = 0xffffffffu;
+    for (uint32_t g = 0; g < s.n; g++) {
+        glyphs[g] = s.g[g]; glyphprops[g] = 0;
+        uint32_t c = s.si[g];
+        int starts = c != prev && !(c < len && is_mark(text[c]) && g > 0);
+        if (starts) { glyphprops[g] |= 0x10; if (c < len && cluster[c] == 0xffff) cluster[c] = (uint16_t)g; }   /* isClusterStart */
+        if (c < len && is_mark(text[c]) && s.adv[g] == 0) glyphprops[g] |= 0x20;   /* isDiacritic */
+        prev = c;
     }
-    *count = g; return 0;
+    /* characters no glyph names (the second of a ligature, a surrogate's low half, a mark) take the cluster before them */
+    for (uint32_t i = 0; i < len; i++) if (cluster[i] == 0xffff) cluster[i] = i ? cluster[i - 1] : 0;
+    for (uint32_t i = 0; i < len; i++) if (!i || cluster[i] != cluster[i - 1]) textprops[i] |= 1;   /* isShapedAlone at a cluster's first character */
+    *count = s.n; shaped_free(&s); return 0;
 }
-/* GetGlyphPlacements: design advances at the em size, no offsets */
 static WINAPI64 HR an_place(danalyzer *t, const uint16_t *text, const uint16_t *cluster, uint16_t *textprops, uint32_t len, const uint16_t *glyphs,
     const uint16_t *glyphprops, uint32_t n, dface *face, float em, int32_t sideways, int32_t rtl, const void *sa, const uint16_t *locale,
     const void *features, const uint32_t *flen, uint32_t nfeat, float *adv, float *off) {
     if (!glyphs || !face || !adv || !off) return E_INVALIDARG_;
-    gmetrics *m = malloc((n ? n : 1) * sizeof *m); if (!m) return E_OUTOFMEMORY_;
-    glyph_metrics(face->f, glyphs, n, m);
-    for (uint32_t i = 0; i < n; i++) { adv[i] = (float)m[i].adv * em / face->f->m.upem; off[2 * i] = off[2 * i + 1] = 0; }
-    free(m); return 0;
+    if (*(void ***)face != face_vt) return E_INVALIDARG_;
+    double k = em / face->f->m.upem; shaped s; int same = 0;
+    if (text && len && !shape(face->f, face->sims, text, len, rtl & 1, &s)) {
+        same = s.n == n; for (uint32_t i = 0; same && i < n; i++) same = s.g[i] == glyphs[i];
+        if (same) for (uint32_t i = 0; i < n; i++) { adv[i] = (float)(s.adv[i] * k); off[2 * i] = (float)(s.dx[i] * k); off[2 * i + 1] = (float)(s.dy[i] * k); }
+        shaped_free(&s);
+    }
+    if (!same) {   /* glyphs from elsewhere: their design advances, no offsets */
+        gmetrics *m = malloc((n ? n : 1) * sizeof *m); if (!m) return E_OUTOFMEMORY_;
+        glyph_metrics(face->f, face->sims, glyphs, n, m);
+        for (uint32_t i = 0; i < n; i++) { adv[i] = (float)(m[i].adv * k); off[2 * i] = off[2 * i + 1] = 0; }
+        free(m);
+    }
+    return 0;
 }
 static WINAPI64 HR an_gdiplace(danalyzer *t, const uint16_t *text, const uint16_t *cluster, uint16_t *textprops, uint32_t len, const uint16_t *glyphs,
     const uint16_t *glyphprops, uint32_t n, dface *face, float em, float ppd, const void *xf, int32_t natural, int32_t sideways, int32_t rtl,
     const void *sa, const uint16_t *locale, const void *features, const uint32_t *flen, uint32_t nfeat, float *adv, float *off) {
     return an_place(t, text, cluster, textprops, len, glyphs, glyphprops, n, face, em, sideways, rtl, sa, locale, features, flen, nfeat, adv, off);
 }
-static void *an_vt[] = {an_qi, m_addref, an_release, m_notimpl /* AnalyzeScript: PresentationNative's itemizer, next */, m_notimpl /* AnalyzeBidi */,
-    m_notimpl /* AnalyzeNumberSubstitution */, m_notimpl /* AnalyzeLineBreakpoints */, an_glyphs, an_place, an_gdiplace};
+/* AnalyzeScript(source, position, length, sink): runs of one script, read through the source (GetTextAtPosition, slot 3)
+   and reported through the sink (SetScriptAnalysis, slot 3) as DWRITE_SCRIPT_ANALYSIS {UINT16 script; shapes}.
+   The script number is ICU's UScriptCode + 1 (DWrite's numbers are its own; WPF only passes them back to GetGlyphs).
+   Common and inherited characters (spaces, punctuation, marks) take the script around them, as DWrite resolves them;
+   controls and format characters are DWRITE_SCRIPT_SHAPES_NO_VISUAL */
+int wpfclass_icu_script(uint32_t cp, int *novisual);
+static WINAPI64 HR an_script(danalyzer *t, void *src, uint32_t pos, uint32_t len, void *sink) {
+    if (!src || !sink) return E_INVALIDARG_;
+    uint32_t *sc = malloc((len ? len : 1) * sizeof *sc); uint8_t *nv = malloc(len ? len : 1); uint16_t *txt = malloc((len ? len : 1) * 2);
+    uint32_t got = 0;
+    while (got < len) {   /* the source may hand the text back in pieces */
+        const uint16_t *p = 0; uint32_t n = 0;
+        if (GCALL(HR, ((WINAPI64 HR (*)(void *, uint32_t, const uint16_t **, uint32_t *))VT(src, 3)), 4, src, pos + got, &p, &n) || !p || !n) break;
+        if (n > len - got) n = len - got;
+        memcpy(txt + got, p, n * 2); got += n;
+    }
+    for (uint32_t i = 0; i < got; ) {
+        uint32_t cp = txt[i], w = 1;
+        if (cp >= 0xd800 && cp < 0xdc00 && i + 1 < got && txt[i + 1] >= 0xdc00 && txt[i + 1] < 0xe000) { cp = 0x10000 + ((cp - 0xd800) << 10) + (txt[i + 1] - 0xdc00); w = 2; }
+        int novis = 0, s = wpfclass_icu_script(cp, &novis);
+        for (uint32_t k = 0; k < w; k++) { sc[i + k] = (uint32_t)s; nv[i + k] = (uint8_t)novis; }
+        i += w;
+    }
+    /* ICU's Common 0 and Inherited 1 take the previous real script, or the next at the start */
+    uint32_t last = 0xffffffffu;
+    for (uint32_t i = 0; i < got; i++) { if (sc[i] > 1) last = sc[i]; else if (last != 0xffffffffu) sc[i] = last; }
+    last = 0xffffffffu;
+    for (uint32_t i = got; i-- > 0;) { if (sc[i] > 1) last = sc[i]; else if (last != 0xffffffffu) sc[i] = last; }
+    HR hr = 0;
+    for (uint32_t i = 0; i < got && !hr; ) {
+        uint32_t j = i + 1; while (j < got && sc[j] == sc[i] && nv[j] == nv[i]) j++;
+        struct { uint16_t script; uint16_t pad; uint32_t shapes; } a = {(uint16_t)(sc[i] + 1), 0, nv[i] ? 1u : 0u};
+        hr = GCALL(HR, ((WINAPI64 HR (*)(void *, uint32_t, uint32_t, const void *))VT(sink, 3)), 4, sink, pos + i, j - i, &a);
+        i = j;
+    }
+    free(sc); free(nv); free(txt); return hr;
+}
+/* AnalyzeNumberSubstitution: the source's substitution (GetNumberSubstitution, slot 7) over the range, to the sink
+   (SetNumberSubstitution, slot 6); none is reported as none */
+static WINAPI64 HR an_numsub(danalyzer *t, void *src, uint32_t pos, uint32_t len, void *sink) {
+    if (!src || !sink) return E_INVALIDARG_;
+    for (uint32_t at = pos; at < pos + len; ) {
+        uint32_t n = 0; void *ns = 0;
+        if (GCALL(HR, ((WINAPI64 HR (*)(void *, uint32_t, uint32_t *, void **))VT(src, 7)), 4, src, at, &n, &ns) || !n) break;
+        if (n > pos + len - at) n = pos + len - at;
+        if (ns) { HR hr = GCALL(HR, ((WINAPI64 HR (*)(void *, uint32_t, uint32_t, void *))VT(sink, 6)), 4, sink, at, n, ns); com_release(ns); if (hr) return hr; }
+        at += n;
+    }
+    return 0;
+}
+static void *an_vt[] = {an_qi, m_addref, an_release, an_script, m_notimpl /* AnalyzeBidi: WPF runs its own bidi */,
+    an_numsub, m_notimpl /* AnalyzeLineBreakpoints: WPF breaks lines itself */, an_glyphs, an_place, an_gdiplace};
+
+/* IDWriteNumberSubstitution: what CreateNumberSubstitution was given. Digits are drawn as the text has them: substitution
+   into a locale's native digits is not applied yet */
+typedef struct { void **vt; int32_t ref; uint32_t method; int32_t ignore; uint16_t locale[86]; } dnumsub;
+static WINAPI64 HR ns_qi(void *t, const dguid *iid, void **o) { return qi(t, iid, o, IID(0x14885cc9, 0xbab0, 0x4f90, 0xb6, 0xed, 0x5c, 0x36, 0x6a, 0x2c, 0xd0, 0x3d), 0); }
+static WINAPI64 uint32_t ns_release(dnumsub *t) { int32_t r = ref_sub(t); if (!r) free(t); return (uint32_t)r; }
+static void *ns_vt[] = {ns_qi, m_addref, ns_release};
+static WINAPI64 HR fac_numsub(void *t, uint32_t method, const uint16_t *locale, int32_t ignore, void **o) {
+    if (!o) return E_INVALIDARG_;
+    dnumsub *n = mk(sizeof *n, ns_vt); if (!n) return E_OUTOFMEMORY_;
+    n->method = method; n->ignore = ignore; for (int i = 0; locale && locale[i] && i < 85; i++) n->locale[i] = locale[i];
+    *o = n; return 0;
+}
 
 /* ---------------------------------------------------------------- factory */
 static WINAPI64 HR fac_qi(void *t, const dguid *iid, void **o) { return qi(t, iid, o, IID(0xb859ee5a, 0xd838, 0x4b5b, 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48), 0); }
@@ -662,11 +817,11 @@ static WINAPI64 HR fac_face(void *t, uint32_t type, uint32_t nfiles, void *const
     if (!nfiles || !files || !files[0] || !o) return E_INVALIDARG_;
     *o = 0;
     dfile *f = files[0]; CFDataRef d = 0;
-    if (*(void ***)f == file_vt) { if (f->f) { *o = face_new(f->f); return *o ? 0 : E_OUTOFMEMORY_; } d = file_bytes(f); }
+    if (*(void ***)f == file_vt) { if (f->f) { *o = face_sim(f->f, sims & 3); return *o ? 0 : E_OUTOFMEMORY_; } d = file_bytes(f); }
     CFArrayRef ds = d ? CTFontManagerCreateFontDescriptorsFromData(d) : 0; HR hr = DWRITE_E_FILEFORMAT;
     if (ds && (CFIndex)idx < CFArrayGetCount(ds)) {
         fdata *fd = fd_new(CFArrayGetValueAtIndex(ds, idx), 0, 0);
-        if (fd) { fd->data = CFRetain(d); fd->index = idx; *o = face_new(fd); fd_release(fd); hr = *o ? 0 : E_OUTOFMEMORY_; }
+        if (fd) { fd->data = CFRetain(d); fd->index = idx; *o = face_sim(fd, sims & 3); fd_release(fd); hr = *o ? 0 : E_OUTOFMEMORY_; }
     }
     if (ds) CFRelease(ds);
     if (d) CFRelease(d);
@@ -676,9 +831,11 @@ static WINAPI64 HR fac_analyzer(void *t, void **o) { if (!o) return E_INVALIDARG
 static void *fac_vt[] = {fac_qi, m_addref, fac_release, fac_system, fac_custom, fac_ok, fac_ok, fac_fileref, fac_customref, fac_face,
     m_notimpl, m_notimpl, m_notimpl /* rendering params */, fac_ok, fac_ok, m_notimpl /* CreateTextFormat */, m_notimpl /* CreateTypography */,
     m_notimpl /* GetGdiInterop */, m_notimpl /* CreateTextLayout */, m_notimpl, m_notimpl /* CreateEllipsisTrimmingSign */, fac_analyzer,
-    m_notimpl /* CreateNumberSubstitution */, m_notimpl /* CreateGlyphRunAnalysis */};
+    fac_numsub, m_notimpl /* CreateGlyphRunAnalysis */};
 static dobj g_fac = {fac_vt, 1};
 
+/* the shared factory, for this layer's own text layout (wpfpara.c) */
+void *dwrite_factory(void) { g_factory = &g_fac; return &g_fac; }
 /* DWriteCreateFactory(type, iid, factory): one shared factory */
 W64(dwrite, DWriteCreateFactory, HR, uint32_t type, const dguid *iid, void **o) {
     if (!o) return E_POINTER_;
@@ -703,6 +860,12 @@ CTFontRef dwrite_font_from_record(int sysui, uint32_t traits, const char *ps) {
     CFRelease(d0); CFRelease(d); CFRelease(b); return f;
 }
 /* how to find the same font again in another run: system UI font plus traits, or a PostScript name */
+/* the simulations a font or face of ours carries (bold 1, oblique 2) */
+uint32_t dwrite_sims(void *font) {
+    if (!font) return 0;
+    void **vt = *(void ***)font;
+    return vt == font_vt ? ((dfont *)font)->sims : vt == face_vt ? ((dface *)font)->sims : 0;
+}
 int dwrite_describe(void *font, char *ps, int cap, uint32_t *traits, int *sysui) {
     if (!font || (*(void ***)font != font_vt && *(void ***)font != face_vt)) return 0;
     fdata *f = *(void ***)font == font_vt ? ((dfont *)font)->f : ((dface *)font)->f;

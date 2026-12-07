@@ -4,7 +4,7 @@
    compared pixel for pixel.
 
      clang -DDAISY_MANAGED -fsanitize=address -g -O0 -I w64 tests/wpf/render_test.c w64/wpfgfx_draw.c w64/wpfgfx_chan.c \
-       w64/wpfgfx.c w64/wic.c w64/dwrite.c -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework ImageIO -o build/wpf/render_test
+       w64/wpfgfx.c w64/wic.c w64/dwrite.c w64/wpfclass.c -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework ImageIO -o build/wpf/render_test
      build/wpf/render_test build/wpf/scene      (writes scene.milrec, scene-live.png and the replayed PNG) */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>

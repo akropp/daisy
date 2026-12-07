@@ -139,8 +139,9 @@ halftone palettes, 16-bit PNG at full depth, GIF sub-frames.
 4. **Done offline:** renderer v1 on CoreGraphics (`w64/wpfgfx_draw.c`, section 7): visuals, transforms, clips,
    opacity, solid/linear/radial brushes, pens, rectangle/ellipse/line/path/group/combined geometry, render data, bitmaps,
    presented into the window through its DC; `tools/milrender.c` draws a recording into PNGs.
-5. **Done offline, in part:** text (section 8): classification tables, DirectWrite over CoreText, glyph runs drawn by
-   the engine. Open: line services and the itemization exports, needed when a line leaves WPF's simple path.
+5. **Done offline, in part:** text (sections 8 and 9): classification tables, DirectWrite over CoreText with shaping,
+   itemization exports, a paragraph layout engine, glyph runs drawn by the engine. Open: the `Lo*` binding of that engine
+   to WPF's line-services callbacks.
 6. **Images:** `MilResource_CreateCWICWrapperBitmap` and bitmap-source commands draw slice 1's pixels.
 7. Later, in order of what programs hit: effects, layered windows, Metal present, PTS/FlowDocument, encoders,
    UIA to NSAccessibility, IME, media.
@@ -169,6 +170,9 @@ Both are in (main session): `winlayer()` binds `_w_<module>_<name>` by the impor
 - `tests/wpf/text_test.c`: 19 arms: classification read the way Classification.cs reads it, DirectWrite against
   CoreText's own numbers, "Hello, World" laid out as the simple text path lays it out and drawn as a glyph run, live and
   replayed.
+- `tests/wpf/para_test.c`: 11 arms: ligatures, Arabic joining forms, itemization through the PresentationNative
+  exports, a wrapped paragraph with Hebrew and Arabic runs checked glyph by glyph against CoreText's typesetter (same
+  breaks, same glyphs, same visual positions within 0.01 px), drawn and replayed, and the bold simulation.
 - `tests/wpf/render_test.c`: 18 arms on a Window + Grid + Button scene sent as DUCE sends it: exact colours, edges on
   pixel boundaries, opacity blends within 1, gradients, clip, transforms, a path, a bitmap, an anti-aliased rim, the
   present into the window's DC, and the recording replayed offline into a PNG identical to the live picture.
@@ -288,9 +292,7 @@ the managed side gave it), grayscale anti-aliased, with solid or gradient brushe
 pointer, so the live engine writes one font record per font (record kind 11: pointer, traits, system-UI flag,
 PostScript name) and a replay rebuilds the same font, pin included.
 
-Not yet, in order: line services (`Lo*`, the plan below) and PresentationNative's itemization exports
-(`CreateTextAnalysisSource/Sink`, `GetScriptAnalysisList`, `GetNumberSubstitutionList`) with `AnalyzeScript`; shaping
-in `GetGlyphs` (ligatures, kerning, marks, complex scripts) through CoreText runs; font fallback; font simulations;
+Not yet, in order: the `Lo*` binding (section 9);
 `GetGlyphRunOutline` / `MilGlyphRun_GetGlyphOutline` (text as geometry); the `MilGlyphCache_*` exports (they fail by
 name if a program reaches them); PTS.
 
@@ -300,4 +302,45 @@ and context info; `LoCreateLine` fetches runs through `FetchRunRedefined` up to 
 classification tables already carry), and records the line; `LoQueryLineCpPpoint` / `LoQueryLinePointPcp` map between
 character positions and points; `LoDisplayLine` hands each run back through `DrawGlyphs`; break records hold the
 resume position. One line, left-to-right first; bidi and justification after.
+
+## 9. Shaping, itemization and paragraph layout
+
+**Shaping** (`dwrite.c`, `GetGlyphs` / `GetGlyphPlacements`). Each run (one script, one direction) is shaped by CoreText
+on that face alone, so ligatures, kerning, contextual forms and mark positioning come from the font's own tables.
+Glyphs return in logical order with DWrite's cluster map and glyph/text properties (cluster start 0x10, diacritic 0x20,
+shaped alone 1); a mark joins its base's cluster. Characters the face has no glyph for get glyph 0: CoreText's own
+fallback fonts are not this face, and WPF chooses fonts per character (its composite fonts) before it shapes, so
+"font fallback" here means correct `HasCharacter` answers and real families for WPF's composite font entries.
+Offsets follow GlyphRun.cs: left-to-right x = pen + offset; right-to-left x = pen - (nominal advance + offset).
+
+**Simulations.** A bold request (600+) met by a face of 500 or lighter carries DWRITE_FONT_SIMULATIONS_BOLD; an italic
+request met by an upright face carries OBLIQUE. Bold strokes the outline em/32 wide and adds em/32 to each advance;
+oblique shears by 1/3. These amounts are this layer's: DWrite does not publish its own, and a capture on Windows would
+settle them.
+
+**Itemization** (`wpfitem.c`). `CreateTextAnalysisSource` (over the caller's text, with a number substitution from the
+factory when a number culture is given), `CreateTextAnalysisSink`, and `GetScriptAnalysisList` /
+`GetNumberSubstitutionList` returning the `DWriteTextAnalysisNode<T>` lists TextItemizer.h walks. `AnalyzeScript`
+reports runs of one ICU script (common and inherited characters take their neighbours' script; controls are
+NO_VISUAL); `AnalyzeNumberSubstitution` forwards the source's substitution. Digits are not yet substituted into a
+locale's native digits.
+
+**Paragraph layout** (`wpfpara.c`), the engine line services will sit on: UBA levels (ICU ubidi, per line for rule
+L1), items from `AnalyzeScript` split by face and level, shaping per piece, greedy UAX #14 breaking (ICU's line
+iterator; trailing white space does not count; an over-long word breaks at the last cluster that fits), each line's
+pieces shaped again on their own, ordered visually (rule L2) and placed. Proved against CoreText's typesetter on a
+paragraph with ligatures, Hebrew and Arabic: same line breaks, same glyphs, same visual positions (worst 0.0000 px).
+
+**The `Lo*` binding is not written.** WPF's FullTextLine drives line services through about forty callbacks
+(`LsContextInfo`, `LscbkRedefined`: FetchRunRedefined, FetchPap, FetchLineProps, GetRunTextMetrics, GetGlyphsRedefined,
+GetGlyphPositions, DrawGlyphs, EnumText, the break-record and penalty-module calls, the installed object handlers for
+inline objects and reversed runs) and reads back `LsLInfo`, `LsLineWidths`, `LsQSubInfo` and `LsTextCell`. The engine
+above does the layout; the binding maps those callbacks onto it. It is written against LineServices.cs and
+LineServicesCallbacks.cs and checked against a FullTextLine trace from a real run (the PC), because the callbacks'
+order and units can only be confirmed there.
+
+**DirectWriteForwarder's machine-code bodies.** `docs/netfix-cppcli-native.patch` (for the main session to apply to
+`net/fix/Program.cs`): in a C++/CLI assembly, every method whose code type is Native or Unmanaged (and is not a
+P/Invoke) gets an IL body that throws PlatformNotSupportedException naming it. `git apply --check` passes; it has not
+been compiled here (no .NET SDK on this machine).
 

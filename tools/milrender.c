@@ -3,7 +3,7 @@
    channel closed or the recording ended. Bitmaps are left out: their pixels lived in the recorded run. Text is drawn:
    each glyph run's font is found again from the font record the live engine wrote.
 
-     clang -O1 -I w64 tools/milrender.c w64/wpfgfx_draw.c w64/wpfgfx_chan.c w64/wpfgfx.c w64/wic.c w64/dwrite.c \
+     clang -O1 -I w64 tools/milrender.c w64/wpfgfx_draw.c w64/wpfgfx_chan.c w64/wpfgfx.c w64/wic.c w64/dwrite.c w64/wpfclass.c \
        -DDAISY_MANAGED -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework ImageIO -o build/milrender
      build/milrender <recording> <prefix> */
 #include <stdio.h>

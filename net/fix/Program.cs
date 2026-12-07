@@ -138,6 +138,33 @@ static class Program
                 modcc.Body.GetILProcessor().Emit(OpCodes.Ret); changed = true;
                 Console.WriteLine($"netfix: {ad.Name.Name}: C++/CLI runtime start-up removed");
             }
+            // A C++/CLI method whose body is machine code (code type Native, or Unmanaged; not a P/Invoke) cannot be compiled
+            // by NativeAOT, and its RVA points at Windows x86-64 code. DirectWriteForwarder's are its TrueType subsetter
+            // (font embedding for XPS printing) and CRT helpers; its calls into DirectWrite are IL (calli) and stay as they
+            // are. Each gets an IL body that throws PlatformNotSupportedException naming the method, so a program that
+            // reaches one fails by name instead of the build failing. tools/wpf_census.py lists them from the kit.
+            if (crt != null)
+            {
+                var pnse = new TypeReference("System", "PlatformNotSupportedException", mod, mod.TypeSystem.CoreLibrary);
+                var pnseCtor = new MethodReference(".ctor", mod.TypeSystem.Void, pnse) { HasThis = true };
+                pnseCtor.Parameters.Add(new ParameterDefinition(mod.TypeSystem.String));
+                int nb = 0;
+                foreach (var t in AllTypes(mod.Types))
+                    foreach (var md in t.Methods.Where(x => !x.IsPInvokeImpl && !x.IsAbstract
+                        && ((x.ImplAttributes & MethodImplAttributes.CodeTypeMask) == MethodImplAttributes.Native
+                            || (x.ImplAttributes & MethodImplAttributes.ManagedMask) == MethodImplAttributes.Unmanaged)))
+                    {
+                        md.ImplAttributes = (md.ImplAttributes & ~(MethodImplAttributes.CodeTypeMask | MethodImplAttributes.ManagedMask))
+                                            | MethodImplAttributes.IL | MethodImplAttributes.Managed;
+                        md.Body = new MethodBody(md);
+                        var il = md.Body.GetILProcessor();
+                        il.Emit(OpCodes.Ldstr, $"{t.FullName}::{md.Name} is native C++/CLI code with no Mac build");
+                        il.Emit(OpCodes.Newobj, pnseCtor);
+                        il.Emit(OpCodes.Throw);
+                        nb++; changed = true;
+                    }
+                if (nb > 0) Console.WriteLine($"netfix: {ad.Name.Name}: {nb} native C++/CLI method bodies replaced by a throw naming them");
+            }
             // MonoGame's DesktopGL build finds SDL2 and OpenAL with FuncLoader.LoadLibraryExt, which builds paths from
             // Assembly.Location and AppDomain.BaseDirectory. In a DAISY program both answer the program's Windows folder
             // (C:\daisy), which dlopen cannot read, and its last try (a bare name) depends on the working folder. The

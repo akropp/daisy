@@ -154,8 +154,17 @@ int main(int argc, char **argv) {
                  txt, N, face, 0, 0, 0, 0, 0, 0, 0, 0, N, cl, tp, g2, gp, &got);
     HR h2 = CALL(an, 8, HR (*)(void *, const uint16_t *, const uint16_t *, uint16_t *, uint32_t, const uint16_t *, const uint16_t *, uint32_t, void *, float, int32_t, int32_t, const void *, const uint16_t *, const void *, const uint32_t *, uint32_t, float *, float *),
                  txt, cl, tp, N, g2, gp, got, face, (float)em, 0, 0, 0, 0, 0, 0, 0, a2, off);
-    int asame = !h1 && !h2 && got == N; for (int i = 0; asame && i < N; i++) asame = g2[i] == gi[i] && fabsf(a2[i] - adv[i]) < 1e-3f && cl[i] == i;
-    arm("the text analyzer's GetGlyphs and GetGlyphPlacements give the same glyphs and advances, one cluster per character", asame, "hr %08x %08x count %u", h1, h2, got);
+    /* shaped advances are CoreText's line advances (kerning included), not the nominal ones */
+    CFStringRef hs = CFStringCreateWithCharacters(0, txt, N); const void *hk[] = {kCTFontAttributeName}, *hv[] = {f24};
+    CFDictionaryRef ha = CFDictionaryCreate(0, hk, hv, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFAttributedStringRef has_ = CFAttributedStringCreate(0, hs, ha); CTLineRef hl = CTLineCreateWithAttributedString(has_);
+    CGSize la[N] = {{0}}; CFArrayRef hr_ = CTLineGetGlyphRuns(hl); CFIndex at_ = 0;
+    for (CFIndex r = 0; r < CFArrayGetCount(hr_); r++) { CTRunRef run = CFArrayGetValueAtIndex(hr_, r); CFIndex k = CTRunGetGlyphCount(run); if (at_ + k <= N) CTRunGetAdvances(run, CFRangeMake(0, 0), la + at_); at_ += k; }
+    int asame = !h1 && !h2 && got == N && at_ == N; int kerned = 0;
+    for (int i = 0; asame && i < N; i++) { asame = g2[i] == gi[i] && fabs(a2[i] - la[i].width) < 1e-3 && cl[i] == i; kerned |= fabs(a2[i] - adv[i]) > 1e-3; }
+    arm("the text analyzer's glyphs are the nominal ones, one cluster per character, and its advances are CoreText's shaped (kerned) advances",
+        asame, "hr %08x %08x count %u, kerning applied %d", h1, h2, got, kerned);
+    CFRelease(hl); CFRelease(has_); CFRelease(ha); CFRelease(hs);
 
     /* the glyph run through the transport, drawn */
     setenv("DAISY_MIL_RECORD", recpath, 1); wpfgfx_record_reset();

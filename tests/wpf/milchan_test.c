@@ -3,7 +3,7 @@
    read back byte for byte, the engine's handle table and bitmap ownership, notifications, and event proxies.
 
      clang -DDAISY_MANAGED -fsanitize=address -g -O0 -I w64 tests/wpf/milchan_test.c w64/wpfgfx_chan.c w64/wpfgfx_draw.c \
-       w64/wpfgfx.c w64/wic.c w64/dwrite.c -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework ImageIO -o build/wpf/milchan_test
+       w64/wpfgfx.c w64/wic.c w64/dwrite.c w64/wpfclass.c -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework ImageIO -o build/wpf/milchan_test
      build/wpf/milchan_test build/wpf/mil.rec && python3 tools/milreplay.py build/wpf/mil.rec */
 #include <stdarg.h>
 #include <stdint.h>
