@@ -437,6 +437,15 @@ static void *test_keys(void *a) {
                 post(f, 0x102b, (uint64_t)n, (int64_t)lv);   /* LVM_SETITEMSTATE: selected + focused */
                 usleep(500000); }
             if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test select %d in %p\n", n, (void *)tgt); }
+        else if (*p == 'w') { usleep((useconds_t)strtol(p + 1, (char **)&p, 10) * 1000); }   /* "w<ms>": wait */
+        else if (*p == '#') {   /* "#path.png": save the top-level window's own pixels (no screen-recording permission needed) */
+            char path[512]; int k = 0; for (p++; *p && *p != ',' && k < 511; p++) path[k++] = *p; path[k] = 0;
+            w64win *f = tgt && W(tgt) ? tgt : g_focus; uint32_t *px = 0; int sw = 0, sh = 0;
+            if (f && w64_surface(top(f), &px, &sw, &sh) && px && sw > 0 && sh > 0) @autoreleasepool {
+                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB(); CGContextRef c = CGBitmapContextCreate(px, sw, sh, 8, sw * 4, cs, kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
+                CGImageRef im = c ? CGBitmapContextCreateImage(c) : 0; if (im) { NSBitmapImageRep *r = [[[NSBitmapImageRep alloc] initWithCGImage:im] autorelease]; [[r representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(path) atomically:YES]; CGImageRelease(im); }
+                if (c) CGContextRelease(c); CGColorSpaceRelease(cs); }
+            if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test picture %dx%d -> %s\n", sw, sh, path); }
         else if (*p == '!') { int x = (int)strtol(p + 1, (char **)&p, 10), y = *p == '/' ? (int)strtol(p + 1, (char **)&p, 10) : 0; w64win *f = tgt && W(tgt) ? tgt : g_focus;
             if (f) { int64_t l = (int64_t)((uint16_t)x | (uint32_t)(uint16_t)y << 16); post(f, 0x201, 1, l); post(f, 0x202, 0, l); }
             if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test click %d,%d in %p\n", x, y, (void *)f); }

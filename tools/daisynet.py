@@ -131,6 +131,52 @@ def private_copy(lib, names, work, arch):
         if r.returncode: sys.exit('daisynet: ranlib: ' + r.stderr[-1000:])
     print(f'daisynet: {os.path.basename(lib)}: runtime names renamed so the program reaches DAISY\'s: ' + ' '.join(hit) + f' ({n0} places)')
     return out
+# C library functions .NET calls directly (Math.Acos is the C acos). Every method kept means every one of these is also
+# reflection-invokable, and the reflection table holds 32-bit offsets to them; a function in a system library has no
+# address in the program, so the arm64 link stops ("target '_acos' does not have address"). Each gets a one-jump entry
+# in the program ('_acos' -> '_$cos', same length, in the object's string table only).
+LIBC_ENTRIES = set('''acos acosf acosh acoshf asin asinf asinh asinhf atan atan2 atan2f atanf atanh atanhf cbrt cbrtf ceil
+    ceilf cos cosf cosh coshf exp expf exp2 exp2f floor floorf fma fmaf fmod fmodf ilogb ilogbf log log10 log10f log2 log2f
+    logf modf modff pow powf round roundf scalbn scalbnf sin sinf sinh sinhf sqrt sqrtf tan tanf tanh tanhf trunc truncf
+    memcpy memmove memset'''.split())
+
+
+def local_entries(obj, work, arch):
+    r = subprocess.run(['nm', '-u', '-arch', arch, obj], capture_output=True, text=True)
+    und = {l.strip()[1:] for l in r.stdout.splitlines() if l.strip().startswith('_')}
+    hit = sorted(und & LIBC_ENTRIES)
+    if not hit: return obj, []
+    ren = {n: '$' + n[1:] for n in hit}
+    if len(set(ren.values())) != len(ren): sys.exit('daisynet: entry names collide: ' + ' '.join(hit))
+    # the symbol entries are pointed at new names appended to the string table: a name can share its bytes with the
+    # tail of a longer one, so the table's existing text is left alone
+    d = bytearray(open(obj, 'rb').read())
+    ncmds = struct.unpack_from('<I', d, 16)[0]; off = 32; sym = None
+    for _ in range(ncmds):
+        cmd, sz = struct.unpack_from('<II', d, off)
+        if cmd == 2: sym = off
+        off += sz
+    if sym is None: sys.exit('daisynet: no symbol table in ' + obj)
+    symoff, nsyms, stroff, strsize = struct.unpack_from('<IIII', d, sym + 8)
+    if stroff + strsize != len(d): sys.exit('daisynet: the string table is not at the end of ' + obj)
+    def name(x): e = d.index(b'\0', stroff + x); return bytes(d[stroff + x:e]).decode('latin-1')
+    want = {'_' + n: '_' + ren[n] for n in hit}; added = {}; tail = bytearray(); n0 = 0
+    for k in range(nsyms):
+        e = symoff + 16 * k; strx = struct.unpack_from('<I', d, e)[0]; nm = name(strx)
+        if nm not in want: continue
+        if nm not in added: added[nm] = strsize + len(tail); tail += want[nm].encode() + b'\0'
+        struct.pack_into('<I', d, e, added[nm]); n0 += 1
+    d += tail; struct.pack_into('<I', d, sym + 20, strsize + len(tail))
+    out = f'{work}/{os.path.basename(obj)[:-2]}.entries.o'; open(out, 'wb').write(d)
+    jump = 'b' if arch == 'arm64' else 'jmp'
+    asm = '.text\n' + ''.join(f'.globl _{ren[n]}\n.p2align 2\n_{ren[n]}:\n  {jump} _{n}\n' for n in hit)
+    src = f'{work}/libc_entries.{arch}.s'; open(src, 'w').write(asm)
+    r = subprocess.run(['/usr/bin/clang', '-c', '-arch', arch, src, '-o', src[:-2] + '.o'], capture_output=True, text=True)
+    if r.returncode: sys.exit('daisynet: entries: ' + r.stderr[-1000:])
+    print(f'daisynet: {len(hit)} C library functions get an entry in the program ({n0} names)')
+    return out, [src[:-2] + '.o']
+
+
 NATIVE = ['libSystem.Native', 'libSystem.Globalization.Native', 'libSystem.IO.Compression.Native', 'libSystem.Net.Security.Native',
           'libSystem.Security.Cryptography.Native.Apple', 'libSystem.Security.Cryptography.Native.OpenSsl']
 
@@ -436,8 +482,9 @@ def build(a, arch, out):
     # -no_deduplicate: identical functions keep their own names, so a crash report or a sample names the method
     # Apple's current linker: the classic one stops on the fixups table a program with COM wrappers has
     # ("unexpected bindingNone in ___external_CommonFixupsTable_references")
-    link = ['/usr/bin/clang', '-arch', arch, '-Wl,-no_deduplicate', f'{work}/{name}.{arch}.o', '-o', out,
-            '-exported_symbols_list', f'{work}/{name}.exports'] + rt + wobjs
+    mobj, entries = local_entries(f'{work}/{name}.{arch}.o', work, arch)
+    link = ['/usr/bin/clang', '-arch', arch, '-Wl,-no_deduplicate', mobj, '-o', out,
+            '-exported_symbols_list', f'{work}/{name}.exports'] + rt + wobjs + entries
     for f in ('GSS', 'Cocoa', 'Metal', 'QuartzCore', 'IOSurface', 'OpenGL', 'AudioToolbox', 'GameController'): link += ['-framework', f]
     link += ["-Wl,-rpath,@executable_path", '-ldl', '-lobjc', '-lswiftCore', '-lswiftFoundation', '-lz', '-licucore',
              '-lm', '-L/usr/lib/swift', '-framework', 'CoreFoundation', '-framework', 'CryptoKit',
