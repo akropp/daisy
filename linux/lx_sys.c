@@ -1,0 +1,411 @@
+/* Linux system calls on macOS, by name (linux/lx_sysnr.h, generated from tools/elf2mac.py's table).
+
+   Each case does the call with the macOS function of the same meaning and converts what differs: flag bits
+   (open, mmap, fcntl, at-flags), structure layouts (stat, utsname, sysinfo, dirent64, termios), constants (AT_FDCWD,
+   clock ids, resource numbers) and errno numbers. A call with no case answers -ENOSYS and is named once on stderr, so
+   a program that needs it says so instead of failing somewhere later. Structures are the x86-64 layouts; the arm64
+   ABI (a re-linked arm64 program) differs in stat and a few others and gets its own converters when it is wired. */
+#include "lx.h"
+#include "lx_sysnr.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <sys/uio.h>
+#include <os/os_sync_wait_on_address.h>
+
+enum { LX_EPERM = 1, LX_ENOENT = 2, LX_EBADF = 9, LX_EAGAIN = 11, LX_EFAULT = 14, LX_EEXIST = 17, LX_EINVAL = 22,
+       LX_ENOTTY = 25, LX_ERANGE = 34, LX_ENOSYS = 38, LX_ETIMEDOUT = 110 };
+#define LX_AT_FDCWD (-100)
+
+/* ---------------------------------------------------------------- errno */
+int lx_errno(int e) {
+    /* 1-34 are the same on both systems (the old Unix numbers); past that macOS and Linux numbered separately */
+    if (e > 0 && e <= 34) return e;
+    switch (e) {
+    case EAGAIN: return 11; case EINPROGRESS: return 115; case EALREADY: return 114; case ENOTSOCK: return 88;
+    case EDESTADDRREQ: return 89; case EMSGSIZE: return 90; case EPROTOTYPE: return 91; case ENOPROTOOPT: return 92;
+    case EPROTONOSUPPORT: return 93; case ESOCKTNOSUPPORT: return 94; case ENOTSUP: return 95; case EPFNOSUPPORT: return 96;
+    case EAFNOSUPPORT: return 97; case EADDRINUSE: return 98; case EADDRNOTAVAIL: return 99; case ENETDOWN: return 100;
+    case ENETUNREACH: return 101; case ENETRESET: return 102; case ECONNABORTED: return 103; case ECONNRESET: return 104;
+    case ENOBUFS: return 105; case EISCONN: return 106; case ENOTCONN: return 107; case ESHUTDOWN: return 108;
+    case ETOOMANYREFS: return 109; case ETIMEDOUT: return 110; case ECONNREFUSED: return 111; case ELOOP: return 40;
+    case ENAMETOOLONG: return 36; case EHOSTDOWN: return 112; case EHOSTUNREACH: return 113; case ENOTEMPTY: return 39;
+    case EUSERS: return 87; case EDQUOT: return 122; case ESTALE: return 116; case ENOLCK: return 37; case ENOSYS: return 38;
+    case EOVERFLOW: return 75; case ECANCELED: return 125; case EIDRM: return 43; case ENOMSG: return 42;
+    case EILSEQ: return 84; case EBADMSG: return 74; case ENODATA: return 61; case EPROTO: return 71;
+    case EOPNOTSUPP: return 95; case EPROCLIM: return 11; case EFTYPE: return 22;
+    default: return 22;   /* EINVAL: a macOS-only error has no Linux twin */
+    }
+}
+#define RET(x) do { int64_t r_ = (int64_t)(x); return r_ < 0 ? -(int64_t)lx_errno(errno) : r_; } while (0)
+#define P(k) ((void *)(uintptr_t)a[k])
+#define S(k) ((const char *)(uintptr_t)a[k])
+#define I(k) ((int)a[k])
+static inline void w64(uint8_t *o, uint64_t v) { memcpy(o, &v, 8); }
+static inline void w32(uint8_t *o, uint32_t v) { memcpy(o, &v, 4); }
+
+/* ---------------------------------------------------------------- flags */
+static int dfd(uint64_t v) { return (int)v == LX_AT_FDCWD ? AT_FDCWD : (int)v; }
+static int open_flags(uint64_t l) {
+    int f = (int)(l & 3);
+    if (l & 0x40) f |= O_CREAT;      if (l & 0x80) f |= O_EXCL;      if (l & 0x100) f |= O_NOCTTY;
+    if (l & 0x200) f |= O_TRUNC;     if (l & 0x400) f |= O_APPEND;   if (l & 0x800) f |= O_NONBLOCK;
+    if (l & 0x1000) f |= O_DSYNC;    if (l & 0x10000) f |= O_DIRECTORY; if (l & 0x20000) f |= O_NOFOLLOW;
+    if (l & 0x80000) f |= O_CLOEXEC; if (l & 0x101000) f |= O_SYNC;
+    return f;   /* O_PATH (0x200000) opens for reading, which is what most O_PATH users then do with it; O_DIRECT has no twin */
+}
+static int64_t lx_open_flags(int f) {
+    int64_t l = f & 3;
+    if (f & O_APPEND) l |= 0x400; if (f & O_NONBLOCK) l |= 0x800; if (f & O_DSYNC) l |= 0x1000;
+    return l;
+}
+static int at_flags(uint64_t l) {
+    int f = 0;
+    if (l & 0x100) f |= AT_SYMLINK_NOFOLLOW; if (l & 0x200) f |= AT_REMOVEDIR; if (l & 0x400) f |= AT_SYMLINK_FOLLOW;
+    return f;
+}
+static int prot(uint64_t p) { return (int)(p & (PROT_READ | PROT_WRITE)); }   /* PROT_EXEC: the program never runs code from its memory */
+
+/* ---------------------------------------------------------------- structures */
+static void put_stat(uint8_t *o, const struct stat *s) {   /* struct stat, x86-64: 144 bytes */
+    memset(o, 0, 144);
+    w64(o + 0, (uint64_t)s->st_dev); w64(o + 8, s->st_ino); w64(o + 16, s->st_nlink);
+    w32(o + 24, s->st_mode); w32(o + 28, s->st_uid); w32(o + 32, s->st_gid);   /* S_IFMT and permission bits are equal */
+    w64(o + 40, (uint64_t)s->st_rdev); w64(o + 48, (uint64_t)s->st_size); w64(o + 56, (uint64_t)s->st_blksize);
+    w64(o + 64, (uint64_t)s->st_blocks);
+    w64(o + 72, (uint64_t)s->st_atimespec.tv_sec); w64(o + 80, (uint64_t)s->st_atimespec.tv_nsec);
+    w64(o + 88, (uint64_t)s->st_mtimespec.tv_sec); w64(o + 96, (uint64_t)s->st_mtimespec.tv_nsec);
+    w64(o + 104, (uint64_t)s->st_ctimespec.tv_sec); w64(o + 112, (uint64_t)s->st_ctimespec.tv_nsec);
+}
+static int64_t do_stat(int fd, const char *path, uint64_t lflags, uint8_t *out) {
+    struct stat s; int r;
+    if ((lflags & 0x1000) && (!path || !*path)) r = fstat(fd, &s);   /* AT_EMPTY_PATH: the descriptor itself */
+    else r = fstatat(fd, path, &s, at_flags(lflags));
+    if (r < 0) return -lx_errno(errno);
+    put_stat(out, &s); return 0;
+}
+static int clock_id(uint64_t l) {
+    switch (l) {
+    case 0: case 5: case 8: return CLOCK_REALTIME;           /* REALTIME, REALTIME_COARSE, REALTIME_ALARM */
+    case 1: case 6: return CLOCK_UPTIME_RAW;                 /* MONOTONIC stops while the machine sleeps, as UPTIME does */
+    case 4: return CLOCK_UPTIME_RAW;                         /* MONOTONIC_RAW */
+    case 7: case 9: return CLOCK_MONOTONIC;                  /* BOOTTIME counts sleep */
+    case 2: return CLOCK_PROCESS_CPUTIME_ID;
+    case 3: return CLOCK_THREAD_CPUTIME_ID;
+    default: return -1;
+    }
+}
+static int rlim_res(uint64_t l) {
+    static const int m[] = {RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_STACK, RLIMIT_CORE, RLIMIT_RSS, RLIMIT_NPROC,
+                            RLIMIT_NOFILE, RLIMIT_MEMLOCK, RLIMIT_AS};
+    return l < sizeof m / sizeof *m ? m[l] : -1;
+}
+static uint64_t lx_rlim(rlim_t v) { return v == RLIM_INFINITY ? ~0ull : (uint64_t)v; }
+static rlim_t mac_rlim(uint64_t v) { return v == ~0ull ? RLIM_INFINITY : (rlim_t)v; }
+
+/* /proc and /sys files a program reads for facts about the machine. Made fresh on each open, as Linux does. */
+static int special(const char *p) {
+    char *s = NULL; size_t n = 0; FILE *f;
+    int ncpu = 1; size_t l = sizeof ncpu; sysctlbyname("hw.logicalcpu", &ncpu, &l, 0, 0);
+    uint64_t mem = 0; l = sizeof mem; sysctlbyname("hw.memsize", &mem, &l, 0, 0);
+    if (!strcmp(p, "/proc/self/exe")) return open(lx_exe, O_RDONLY | O_CLOEXEC);
+    if (!strcmp(p, "/proc/cpuinfo")) {
+        f = open_memstream(&s, &n);
+        for (int k = 0; k < ncpu; k++)   /* the features a64_cpuid offers, and nothing more */
+            fprintf(f, "processor\t: %d\nvendor_id\t: GenuineIntel\nmodel name\t: x86-64 (lifted)\ncpu MHz\t\t: 3000.000\n"
+                       "cpu cores\t: %d\nflags\t\t: fpu tsc cx8 cmov fxsr sse sse2 pni ssse3 cx16 sse4_1 popcnt lm\n\n", k, ncpu);
+    } else if (!strcmp(p, "/proc/meminfo")) {
+        f = open_memstream(&s, &n);
+        fprintf(f, "MemTotal:       %llu kB\nMemFree:        %llu kB\nMemAvailable:   %llu kB\n",
+                (unsigned long long)(mem >> 10), (unsigned long long)(mem >> 11), (unsigned long long)(mem >> 11));
+    } else if (!strcmp(p, "/sys/devices/system/cpu/online") || !strcmp(p, "/sys/devices/system/cpu/possible")) {
+        f = open_memstream(&s, &n); fprintf(f, "0-%d\n", ncpu - 1);
+    } else return -2;
+    fclose(f);
+    char tmp[] = "/tmp/lxprocXXXXXX"; int fd = mkstemp(tmp);
+    if (fd >= 0) { unlink(tmp); if (write(fd, s, n) != (ssize_t)n) { close(fd); fd = -1; } else lseek(fd, 0, SEEK_SET); }
+    free(s); return fd;
+}
+
+/* directory reading: Linux reads a directory through its descriptor (getdents64); macOS's public way is a DIR *, kept
+   here per descriptor and dropped on close */
+static DIR *dirs[1024];
+
+/* ---------------------------------------------------------------- futex */
+static int64_t futex(uint32_t *addr, int op, uint32_t val, const struct timespec *ts) {
+    int cmd = op & 127;   /* FUTEX_PRIVATE_FLAG (128) and FUTEX_CLOCK_REALTIME (256): every waiter here is in-process */
+    if (cmd == 0 || cmd == 9) {   /* WAIT, WAIT_BITSET */
+        if (__atomic_load_n(addr, __ATOMIC_SEQ_CST) != val) return -LX_EAGAIN;
+        int r;
+        if (ts) {
+            uint64_t ns = (uint64_t)ts->tv_sec * 1000000000ull + (uint64_t)ts->tv_nsec;
+            if (cmd == 9) {   /* WAIT_BITSET takes an absolute time */
+                struct timespec now; clock_gettime((op & 256) ? CLOCK_REALTIME : CLOCK_UPTIME_RAW, &now);
+                uint64_t t = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+                ns = ns > t ? ns - t : 0;
+                if (!ns) return -LX_ETIMEDOUT;
+            }
+            r = os_sync_wait_on_address_with_timeout(addr, val, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, ns);
+        } else r = os_sync_wait_on_address(addr, val, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE);
+        if (r < 0) return errno == ETIMEDOUT ? -LX_ETIMEDOUT : errno == EINTR ? -4 : 0;
+        return 0;
+    }
+    if (cmd == 1 || cmd == 10) {   /* WAKE, WAKE_BITSET: how many were woken */
+        int64_t k = 0;
+        while (k < (int64_t)val && os_sync_wake_by_address_any(addr, 4, OS_SYNC_WAKE_BY_ADDRESS_NONE) == 0) k++;
+        return k;
+    }
+    return -LX_ENOSYS;
+}
+
+/* ---------------------------------------------------------------- the calls */
+static uint8_t sigacts[65][32];   /* recorded for the program (delivery is D2 work, see docs/LINUX.md) */
+
+int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
+    switch (id) {
+    /* files */
+    case LX_read: RET(read(I(0), P(1), a[2]));
+    case LX_write: RET(write(I(0), P(1), a[2]));
+    case LX_pread64: RET(pread(I(0), P(1), a[2], (off_t)a[3]));
+    case LX_pwrite64: RET(pwrite(I(0), P(1), a[2], (off_t)a[3]));
+    case LX_readv: RET(readv(I(0), P(1), I(2)));      /* struct iovec is the same: pointer, length */
+    case LX_writev: RET(writev(I(0), P(1), I(2)));
+    case LX_open: { int s = special(S(0)); if (s != -2) RET(s); RET(open(S(0), open_flags(a[1]), (int)a[2])); }
+    case LX_openat: { int s = special(S(1)); if (s != -2) RET(s); RET(openat(dfd(a[0]), S(1), open_flags(a[2]), (int)a[3])); }
+    case LX_close: if (I(0) >= 0 && I(0) < 1024 && dirs[I(0)]) { closedir(dirs[I(0)]); dirs[I(0)] = 0; } RET(close(I(0)));
+    case LX_lseek:   /* a directory rewound to its start reads again from the first entry */
+        if (I(0) >= 0 && I(0) < 1024 && dirs[I(0)] && a[1] == 0 && a[2] == 0) { rewinddir(dirs[I(0)]); return 0; }
+        RET(lseek(I(0), (off_t)a[1], I(2)));
+    case LX_stat: return do_stat(AT_FDCWD, S(0), 0, P(1));
+    case LX_lstat: return do_stat(AT_FDCWD, S(0), 0x100, P(1));
+    case LX_fstat: return do_stat(I(0), "", 0x1000, P(1));
+    case LX_newfstatat: return do_stat(dfd(a[0]), S(1), a[3], P(2));
+    case LX_access: RET(access(S(0), I(1)));
+    case LX_faccessat: case LX_faccessat2: RET(faccessat(dfd(a[0]), S(1), I(2), id == LX_faccessat2 && (a[3] & 0x200) ? AT_EACCESS : 0));
+    case LX_readlink: case LX_readlinkat: {
+        const char *p = id == LX_readlink ? S(0) : S(1); char *buf = id == LX_readlink ? P(1) : P(2);
+        size_t n = id == LX_readlink ? a[2] : a[3];
+        if (!strcmp(p, "/proc/self/exe")) { size_t l = strlen(lx_exe); if (l > n) l = n; memcpy(buf, lx_exe, l); return (int64_t)l; }
+        RET(id == LX_readlink ? readlink(p, buf, n) : readlinkat(dfd(a[0]), p, buf, n));
+    }
+    case LX_getcwd: { if (!getcwd(P(0), a[1])) return -lx_errno(errno); return (int64_t)strlen(S(0)) + 1; }
+    case LX_chdir: RET(chdir(S(0)));
+    case LX_mkdir: RET(mkdir(S(0), (mode_t)a[1]));
+    case LX_mkdirat: RET(mkdirat(dfd(a[0]), S(1), (mode_t)a[2]));
+    case LX_rmdir: RET(rmdir(S(0)));
+    case LX_unlink: RET(unlink(S(0)));
+    case LX_unlinkat: RET(unlinkat(dfd(a[0]), S(1), at_flags(a[2])));
+    case LX_rename: RET(rename(S(0), S(1)));
+    case LX_renameat: RET(renameat(dfd(a[0]), S(1), dfd(a[2]), S(3)));
+    case LX_umask: return umask((mode_t)a[0]);
+    case LX_fsync: RET(fsync(I(0)));
+    case LX_dup: RET(dup(I(0)));
+    case LX_dup2: RET(dup2(I(0), I(1)));
+    case LX_dup3: { int r = dup2(I(0), I(1)); if (r >= 0 && (a[2] & 0x80000)) fcntl(r, F_SETFD, FD_CLOEXEC); RET(r); }
+    case LX_pipe: case LX_pipe2: {
+        int fd[2]; if (pipe(fd) < 0) return -lx_errno(errno);
+        uint64_t fl = id == LX_pipe2 ? a[1] : 0;
+        for (int k = 0; k < 2; k++) { if (fl & 0x80000) fcntl(fd[k], F_SETFD, FD_CLOEXEC); if (fl & 0x800) fcntl(fd[k], F_SETFL, O_NONBLOCK); }
+        memcpy(P(0), fd, 8); return 0;
+    }
+    case LX_fcntl:
+        switch (a[1]) {
+        case 0: RET(fcntl(I(0), F_DUPFD, I(2)));
+        case 1030: RET(fcntl(I(0), F_DUPFD_CLOEXEC, I(2)));
+        case 1: RET(fcntl(I(0), F_GETFD));
+        case 2: RET(fcntl(I(0), F_SETFD, I(2) & FD_CLOEXEC));
+        case 3: { int f = fcntl(I(0), F_GETFL); if (f < 0) return -lx_errno(errno); return lx_open_flags(f); }
+        case 4: RET(fcntl(I(0), F_SETFL, open_flags(a[2] & (0x400 | 0x800))));
+        default: return -LX_EINVAL;   /* record locks (5-7, 36-38): the flock layout differs, not converted yet */
+        }
+    case LX_ioctl:
+        switch (a[1]) {
+        case 0x5401: {   /* TCGETS: the terminal modes a program checks (canonical, echo, signals) */
+            struct termios t; if (tcgetattr(I(0), &t) < 0) return -LX_ENOTTY;
+            uint8_t *o = P(2); memset(o, 0, 36);
+            uint32_t lf = (t.c_lflag & ISIG ? 1u : 0) | (t.c_lflag & ICANON ? 2u : 0) | (t.c_lflag & ECHO ? 8u : 0);
+            w32(o + 12, lf); return 0;
+        }
+        case 0x5402: case 0x5403: case 0x5404: {   /* TCSETS, TCSETSW, TCSETSF */
+            struct termios t; if (tcgetattr(I(0), &t) < 0) return -LX_ENOTTY;
+            uint32_t lf; memcpy(&lf, (uint8_t *)P(2) + 12, 4);
+            t.c_lflag = (t.c_lflag & ~(tcflag_t)(ISIG | ICANON | ECHO)) | (lf & 1 ? ISIG : 0) | (lf & 2 ? ICANON : 0) | (lf & 8 ? ECHO : 0);
+            RET(tcsetattr(I(0), a[1] == 0x5402 ? TCSANOW : a[1] == 0x5403 ? TCSADRAIN : TCSAFLUSH, &t));
+        }
+        case 0x5413: RET(ioctl(I(0), TIOCGWINSZ, P(2)));   /* struct winsize is the same */
+        case 0x541B: RET(ioctl(I(0), FIONREAD, P(2)));
+        case 0x5421: RET(ioctl(I(0), FIONBIO, P(2)));
+        default: return -LX_ENOTTY;
+        }
+    case LX_poll: RET(poll(P(0), (nfds_t)a[1], I(2)));   /* struct pollfd and POLLIN..POLLNVAL are the same */
+    case LX_getdents64: {
+        int fd = I(0); if (fd < 0 || fd >= 1024) return -LX_EBADF;
+        if (!dirs[fd]) { int d = dup(fd); if (d < 0 || !(dirs[fd] = fdopendir(d))) { if (d >= 0) close(d); return -lx_errno(errno); } }
+        uint8_t *o = P(1); size_t n = a[2], at = 0;
+        for (;;) {
+            long pos = telldir(dirs[fd]); errno = 0;
+            struct dirent *e = readdir(dirs[fd]);
+            if (!e) { if (errno) return -lx_errno(errno); break; }
+            size_t nl = strlen(e->d_name), rl = (19 + nl + 1 + 7) & ~(size_t)7;
+            if (at + rl > n) { seekdir(dirs[fd], pos); if (!at) return -LX_EINVAL; break; }
+            memset(o + at, 0, rl); w64(o + at, e->d_ino); w64(o + at + 8, (uint64_t)telldir(dirs[fd]));
+            uint16_t r16 = (uint16_t)rl; memcpy(o + at + 16, &r16, 2); o[at + 18] = e->d_type;   /* DT_* values are the same */
+            memcpy(o + at + 19, e->d_name, nl); at += rl;
+        }
+        return (int64_t)at;
+    }
+
+    /* memory */
+    case LX_mmap: {
+        uint64_t lf = a[3]; int f = 0;
+        if (lf & 1) f |= MAP_SHARED; if (lf & 2) f |= MAP_PRIVATE; if (lf & 0x10) f |= MAP_FIXED;
+        if (lf & 0x20) f |= MAP_ANON; if (lf & 0x4000) f |= MAP_NORESERVE;
+        int fd = (lf & 0x20) ? -1 : I(4);
+        void *p = mmap(P(0), a[1], prot(a[2]), f, fd, (off_t)a[5]);
+        if (p == MAP_FAILED) return -lx_errno(errno);
+        if ((lf & 0x100000) && p != P(0)) { munmap(p, a[1]); return -LX_EEXIST; }   /* MAP_FIXED_NOREPLACE */
+        return (int64_t)(uintptr_t)p;
+    }
+    case LX_munmap: {
+        /* Linux pages are 4 KB, Apple silicon's 16 KB: unmap only whole host pages inside the range */
+        uint64_t pg = (uint64_t)getpagesize(), lo = (a[0] + pg - 1) & ~(pg - 1), hi = (a[0] + a[1]) & ~(pg - 1);
+        if (hi > lo && munmap((void *)(uintptr_t)lo, hi - lo) < 0) return -lx_errno(errno);
+        return 0;
+    }
+    case LX_mprotect: {
+        /* granting access widens to whole host pages (a neighbour gains access, never loses it); taking access away
+           narrows to them (a guard page shrinks rather than cutting into live data) */
+        uint64_t pg = (uint64_t)getpagesize(), lo, hi; int p = prot(a[2]);
+        if (p) { lo = a[0] & ~(pg - 1); hi = (a[0] + a[1] + pg - 1) & ~(pg - 1); }
+        else { lo = (a[0] + pg - 1) & ~(pg - 1); hi = (a[0] + a[1]) & ~(pg - 1); }
+        if (hi > lo && mprotect((void *)(uintptr_t)lo, hi - lo, p) < 0) return -lx_errno(errno);
+        return 0;
+    }
+    case LX_madvise: return 0;   /* advice only; MADV_DONTNEED's zero-fill guarantee is not given yet */
+    case LX_brk: {
+        uint64_t want = a[0];
+        if (want >= lx_brk_lo && want <= lx_brk_hi) {
+            if (want < lx_brk_cur) memset((void *)(uintptr_t)want, 0, lx_brk_cur - want);   /* grows back zeroed, as on Linux */
+            lx_brk_cur = want;
+        }
+        return (int64_t)lx_brk_cur;
+    }
+
+    /* process and threads */
+    case LX_exit: case LX_exit_group: fflush(0); _exit((int)(a[0] & 0xff));
+    case LX_getpid: case LX_gettid: return getpid();   /* one thread: its id is the process id, as for Linux's main thread */
+    case LX_getppid: return getppid();
+    case LX_getuid: return getuid();
+    case LX_geteuid: return geteuid();
+    case LX_getgid: return getgid();
+    case LX_getegid: return getegid();
+    case LX_set_tid_address: return getpid();
+    case LX_set_robust_list: return 0;
+    case LX_rseq: return -LX_ENOSYS;   /* glibc runs without restartable sequences when the kernel has none */
+    case LX_arch_prctl:
+        switch (a[0]) {
+        case 0x1002: c->fsbase = a[1]; return 0;                    /* ARCH_SET_FS: the thread pointer fs: reads */
+        case 0x1003: memcpy(P(1), &c->fsbase, 8); return 0;          /* ARCH_GET_FS */
+        default: return -LX_EINVAL;                                  /* gs: Linux programs do not use it */
+        }
+    case LX_prctl:
+        if (a[0] == 15) { char nm[17] = {0}; strncpy(nm, S(1), 16); pthread_setname_np(nm); return 0; }   /* PR_SET_NAME */
+        return -LX_EINVAL;
+    case LX_sched_yield: sched_yield(); return 0;
+    case LX_sched_getaffinity: {
+        int ncpu = 1; size_t l = sizeof ncpu; sysctlbyname("hw.logicalcpu", &ncpu, &l, 0, 0);
+        size_t n = a[1] < 128 ? a[1] : 128; if (n < 8) return -LX_EINVAL;
+        memset(P(2), 0, n); for (int k = 0; k < ncpu && k < (int)(8 * n); k++) ((uint8_t *)P(2))[k / 8] |= (uint8_t)(1u << (k % 8));
+        return (int64_t)n;
+    }
+    case LX_futex: return futex(P(0), I(1), (uint32_t)a[2], P(3));
+    case LX_rt_sigaction: {
+        int s = I(0); if (s < 1 || s > 64 || s == 9 || s == 19) return -LX_EINVAL;
+        if (a[2]) memcpy(P(2), sigacts[s], 32);
+        if (a[1]) memcpy(sigacts[s], P(1), 32);
+        return 0;
+    }
+    case LX_rt_sigprocmask: if (a[2]) memset(P(2), 0, a[3] < 8 ? a[3] : 8); return 0;
+    case LX_sigaltstack: if (a[1]) memset(P(1), 0, 24); return 0;
+    case LX_getrlimit: case LX_prlimit64: {
+        int r = rlim_res(id == LX_getrlimit ? a[0] : a[1]); uint64_t *nw = id == LX_prlimit64 ? P(2) : 0, *old = id == LX_getrlimit ? P(1) : P(3);
+        if (r < 0) return -LX_EINVAL;
+        if (id == LX_prlimit64 && a[0] && a[0] != (uint64_t)getpid()) return -LX_EPERM;
+        struct rlimit rl; if (getrlimit(r, &rl) < 0) return -lx_errno(errno);
+        if (r == RLIMIT_STACK) rl.rlim_cur = rl.rlim_max = lx_stack_size;   /* the program's stack is ours, not the Mac thread's */
+        if (old) { old[0] = lx_rlim(rl.rlim_cur); old[1] = lx_rlim(rl.rlim_max); }
+        if (nw && r != RLIMIT_STACK) { struct rlimit n2 = {mac_rlim(nw[0]), mac_rlim(nw[1])}; if (setrlimit(r, &n2) < 0) return -lx_errno(errno); }
+        return 0;
+    }
+
+    /* time */
+    case LX_clock_gettime: case LX_clock_getres: {
+        int k = clock_id(a[0]); if (k < 0) return -LX_EINVAL;
+        struct timespec t; if ((id == LX_clock_gettime ? clock_gettime(k, &t) : clock_getres(k, &t)) < 0) return -lx_errno(errno);
+        if (a[1]) { int64_t v[2] = {t.tv_sec, t.tv_nsec}; memcpy(P(1), v, 16); }
+        return 0;
+    }
+    case LX_gettimeofday: { struct timeval t; gettimeofday(&t, 0); if (a[0]) { int64_t v[2] = {t.tv_sec, t.tv_usec}; memcpy(P(0), v, 16); } return 0; }
+    case LX_time: { int64_t t = time(0); if (a[0]) memcpy(P(0), &t, 8); return t; }
+    case LX_nanosleep: case LX_clock_nanosleep: {
+        const int64_t *q = id == LX_nanosleep ? P(0) : P(2);
+        struct timespec t = {q[0], q[1]}, rem;
+        if (id == LX_clock_nanosleep && (a[1] & 1)) {   /* TIMER_ABSTIME */
+            int k = clock_id(a[0]); struct timespec now; clock_gettime(k < 0 ? CLOCK_REALTIME : k, &now);
+            int64_t ns = (t.tv_sec - now.tv_sec) * 1000000000ll + (t.tv_nsec - now.tv_nsec); if (ns <= 0) return 0;
+            t.tv_sec = ns / 1000000000; t.tv_nsec = ns % 1000000000;
+        }
+        if (nanosleep(&t, &rem) < 0) { if (errno == EINTR && (id == LX_nanosleep ? a[1] : a[3])) { int64_t v[2] = {rem.tv_sec, rem.tv_nsec}; memcpy(id == LX_nanosleep ? P(1) : P(3), v, 16); } return -lx_errno(errno); }
+        return 0;
+    }
+
+    /* the system */
+    case LX_uname: {   /* six fields of 65 bytes; a Linux program asks which kernel it is on, so it is told Linux */
+        char *o = P(0); memset(o, 0, 6 * 65);
+        strcpy(o, "Linux"); gethostname(o + 65, 64); strcpy(o + 130, "6.8.0"); strcpy(o + 195, "#1 SMP"); strcpy(o + 260, "x86_64");
+        return 0;
+    }
+    case LX_sysinfo: {
+        uint8_t *o = P(0); memset(o, 0, 112);
+        struct timeval bt; size_t l = sizeof bt; int mib[2] = {CTL_KERN, KERN_BOOTTIME};
+        uint64_t up = sysctl(mib, 2, &bt, &l, 0, 0) == 0 ? (uint64_t)(time(0) - bt.tv_sec) : 0;
+        uint64_t mem = 0; l = sizeof mem; sysctlbyname("hw.memsize", &mem, &l, 0, 0);
+        w64(o, up); w64(o + 32, mem); w64(o + 40, mem / 2); w32(o + 104, 1); o[80] = 1;
+        return 0;
+    }
+    case LX_getrandom: arc4random_buf(P(0), a[1]); return (int64_t)a[1];
+    default: return -LX_ENOSYS;
+    }
+}
+
+void lx_syscall(cpu_t *c, uint64_t next) {
+    uint64_t nr = c->r[0];
+    const uint64_t a[6] = {c->r[7], c->r[6], c->r[2], c->r[10], c->r[8], c->r[9]};
+    int id = nr < LX_X64_COUNT ? lx_x64_ids[nr] : -1;
+    int64_t r = id >= 0 ? lx_sys(id, a, c) : -LX_ENOSYS;
+    if (r == -LX_ENOSYS && !(id == LX_rseq)) {
+        static uint8_t told[1024];
+        if (nr < 1024 && !told[nr]) {
+            told[nr] = 1;
+            fprintf(stderr, "linux: system call %s (%llu) is not in the Linux layer yet\n", id >= 0 ? lx_names[id] : "?", (unsigned long long)nr);
+        }
+    }
+    c->r[0] = (uint64_t)r;
+    c->r[1] = next;     /* rcx: the return address, as the instruction leaves it */
+    c->r[11] = 0x246;   /* r11: the flags */
+}
