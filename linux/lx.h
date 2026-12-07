@@ -6,8 +6,10 @@
    the work is done with the macOS call of the same meaning. See docs/LINUX.md. */
 #pragma once
 #define GUEST64 1
-#include "x86cpu.h"
+#include "lx_cpu.h"
 #include <stdint.h>
+#include <setjmp.h>
+#include <pthread.h>
 
 /* the program's image as tools/elf2mac.py wrote it (lx_image.c, generated) */
 typedef struct {
@@ -15,14 +17,30 @@ typedef struct {
     uint64_t phdr;                   /* address of its program headers in the image (AT_PHDR), or 0 */
     uint32_t phnum, phent;
     const char *name;                /* the program's name: the per-program folders under ~/Library */
+    const struct lx_link *link;      /* the libraries linked in at build time, or 0 for a static program */
 } lx_image;
+
+/* a program linked with its libraries at build time (tools/elf2mac.py link): what ld.so would do at start-up, done
+   by the runtime from tables. Addresses are final (after the move). */
+typedef struct lx_tlsmod { uint64_t init, filesz, memsz, align; int64_t tpoff; } lx_tlsmod;   /* tpoff: block - tp */
+typedef struct lx_link {
+    uint32_t ninit; const uint64_t *init;     /* DT_PREINIT_ARRAY of the program, then each library's DT_INIT and
+                                                 DT_INIT_ARRAY, dependencies first (the program's own: its libc's job) */
+    uint32_t nirel; const uint64_t (*irel)[2];/* R_X86_64_IRELATIVE: {slot, resolver}, run before any init */
+    uint32_t ntls; const lx_tlsmod *tls;      /* module k + 1 (DTPMOD64) has its block at tp + tls[k].tpoff */
+    uint64_t tls_size;                        /* the static TLS area below tp, all modules */
+} lx_link;
+/* guest addresses that are runtime functions, not lifted code (a64_go calls them): __tls_get_addr, and the step that
+   runs the next start-up function. Far from any image (images start at LX_BASE, 1 TB). */
+#define LX_STUB_BASE 0xfff00000000ull
+enum { LX_STUB_TLS_GET_ADDR, LX_STUB_INIT_NEXT, LX_STUB_IREL_DONE, LX_NSTUB };
+#define LX_STUB(k) (LX_STUB_BASE + 16ull * (k))
 extern const lx_image lx_img_desc;
 extern const uint8_t lx_img_bytes[];
 extern const a64_mod64 lxa_mod;      /* the lifter's block map (prefix "lxa") */
 
-/* the system call instruction: c->r[0] is the number, the arguments are rdi rsi rdx r10 r8 r9; next is the address
-   after the instruction (Linux leaves it in rcx, and the flags in r11) */
-void lx_syscall(cpu_t *c, uint64_t next);
+/* the system call instruction (lx_cpu.h): c->r[0] is the number, the arguments are rdi rsi rdx r10 r8 r9; next is
+   the address after the instruction (Linux leaves it in rcx, and the flags in r11) */
 
 /* one system call by its name (linux/lx_sysnr.h), for any Linux ABI: the x86-64 entry above and, later, the arm64
    one map their own numbers to the same names */
@@ -33,3 +51,30 @@ extern char lx_exe[1024];            /* the Mac program's own path: what /proc/s
 extern uint64_t lx_brk_lo, lx_brk_cur, lx_brk_hi;
 extern uint64_t lx_stack_size;
 int lx_errno(int mac_errno);         /* a macOS errno as the Linux number */
+
+/* ---------------------------------------------------------------- threads and signals (linux/lx_sig.c) */
+typedef struct lx_siginfo { int code, pid; uint64_t addr; int trapno, err; } lx_siginfo;
+typedef struct lx_thread {
+    cpu_t *c;                        /* its registers (an lx_cpu) */
+    jmp_buf base;                    /* lx_run's dispatch point: a fault delivered to a handler restarts from here with
+                                        a fresh host stack (the faulting lifted frames are dropped, never piled up) */
+    pthread_t pt;
+    int tid, ss_on;
+    uint64_t mask;                   /* Linux blocked set, bit s-1 */
+    uint64_t pending;                /* atomic */
+    lx_siginfo info[65];
+    uint64_t ss_sp, ss_size;         /* sigaltstack */
+    uint64_t clear_tid;              /* CLONE_CHILD_CLEARTID / set_tid_address: zeroed and woken at exit */
+    uint64_t sys_next;               /* the address after the syscall being served (a clone child starts there) */
+    struct lx_thread *next;
+} lx_thread;
+extern __thread lx_thread *lx_self;
+extern volatile int lx_sig_flag;     /* some thread may have a deliverable signal: a64_go looks (lx_check) */
+lx_thread *lx_thread_main(cpu_t *c);
+__attribute__((noreturn)) void lx_run(lx_thread *t);
+void lx_check(cpu_t *c);
+int lx_deliver(cpu_t *c, lx_thread *t, uint64_t rip, int64_t restart_nr);
+__attribute__((noreturn)) void lx_sync_signal(cpu_t *c, int sig, const lx_siginfo *si, uint64_t rip);
+int lx_has_handler(int sig);
+int64_t lx_sig_call(int id, const uint64_t *a, cpu_t *c);   /* the thread and signal system calls */
+int lx_mac_sig(int s);

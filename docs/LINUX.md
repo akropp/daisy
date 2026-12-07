@@ -2,23 +2,43 @@
 
 DAISY-1.3.md section D. A Linux program (ELF x86-64 or arm64, loose or inside an AppImage, .deb, .rpm, tarball, snap
 or Flatpak) becomes a native Mac program. As with Windows programs: the code is rewritten ahead of time, never
-emulated, never translated while it runs. This note is the design and the state of the first slice.
+emulated, never translated while it runs. This note is the design and the state of what is built.
 
-## State (first slice)
+## State
 
 | piece | file | state |
 |---|---|---|
 | identify ELF and packages, JSON like intake | `tools/elf2mac.py identify` | works: ELF class/machine/OS ABI/type (static, static-pie, PIE, shared library), interpreter, DT_NEEDED, soname, run paths, newest GLIBC_/GLIBCXX_ version asked for, libc (glibc, musl, bionic), Go/Rust, what the libraries say it needs (sdl2, x11, gl, vulkan, alsa, ...); AppImage type 1/2 (squashfs offset and compression), .deb (control fields, data.tar.* listed), .rpm (header tags, cpio payload listed), tar (gz/xz/bz2/zst), snap, Flatpak (by name), makeself `.run`, folders. Programs ranked over libraries |
-| system call table (x86-64 and arm64 numbers, one list) | `tools/elf2mac.py` `SYSCALLS` -> `linux/lx_sysnr.h` | 94 calls, 75 implemented |
-| the Linux layer: start-up, dispatcher, system calls | `linux/lx.h`, `linux/lx_rt.c`, `linux/lx_sys.c` | works for single-threaded programs |
-| lift: static x86-64 ELF -> native arm64 Mac program | `tools/elf2mac.py build` | works end to end, fixed-address and static-pie (`tests/linux/build.sh`) |
-| dynamic ELF, threads, signals, libraries, display, sound | - | designed below, not built |
+| unpack every package kind to a folder, rank the program to run | `tools/elf2mac.py unpack` / `rank` | works (selftest): AppImage type 2 (squashfs from its offset, 7zz) and type 1 (ISO 9660, 7zz), snap (squashfs), .deb (data.tar.*), .rpm (cpio, gzip/xz/zstd), tar.gz/xz/bz2/zst, makeself `.run` (archive after the script's line count), a loose ELF, a folder. Flatpak refused by name (needs ostree). Members cannot leave the folder; absolute links are re-aimed inside it (the folder is the package's "/"); links out are removed and listed; case collisions named. Ranking: .desktop `Exec=` (through `env`, field codes, links and start scripts), AppRun (script), start scripts, then the ELF files (named like the package, in a bin folder, size last; helpers, crash reporters, sandboxes, updaters, uninstallers, the ELF AppRun launcher and library folders pushed down). JSON `candidates: [{path, score, why, machine, type}]` best first, `program` = the first |
+| system call table (x86-64 and arm64 numbers, one list) | `tools/elf2mac.py` `SYSCALLS` -> `linux/lx_sysnr.h` | 96 calls, 85 implemented |
+| the Linux layer: start-up, dispatcher, system calls | `linux/lx.h`, `linux/lx_rt.c`, `linux/lx_sys.c` | works |
+| threads, fork, signals | `linux/lx_sig.c` (+ `LinuxLifter` in `tools/elf2mac.py`) | works (`tests/linux/thread.c`, `tests/linux/sig.c`) |
+| lift: static x86-64 ELF -> native arm64 Mac program | `tools/elf2mac.py build` | works end to end, fixed-address and static-pie |
+| build-time dynamic linker: program + DT_NEEDED libraries as one lifted image | `tools/elf2mac.py` `Link`, `build --root` | works for libraries in the package (`tests/linux/dyn`); glibc itself needs the userland kit (section 9) |
+| libraries onto native Mac ones, display, sound | - | designed below, not built |
 
-Proof (`tests/linux/build.sh <work>`, Apple silicon): `tests/linux/hello.c`, a Linux program with no C library, built
-by clang + ld.lld as a fixed-address ELF and as a static-pie, each lifted to a 126 KB arm64 Mach-O that prints its
-argv, reads a pointer table, grows brk, maps and unmaps memory, reads `fs:` after `arch_prctl`, calls uname and
-clock_gettime, does SSE double arithmetic, opens a file with Linux's AT_FDCWD, gets -ENOENT back as -2, sees its XDG
-folders under ~/Library, and exits 42 through exit_group.
+Proof (`tests/linux/build.sh <work>`, Apple silicon, all PASS 2026-12-07), Linux programs with no C library built by
+clang + ld.lld:
+- `hello.c` as a fixed-address ELF and as a static-pie: prints its argv, reads a pointer table, grows brk, maps and
+  unmaps memory, reads `fs:` after `arch_prctl`, calls uname and clock_gettime, does SSE double arithmetic, opens a
+  file with Linux's AT_FDCWD, gets -ENOENT back as -2, sees its XDG folders under ~/Library, exits 42.
+- `thread.c`: two threads (clone, and clone3 as glibc 2.34+ calls it first) with their own stacks and thread
+  pointers, 100000 `lock xadd` each on a shared counter (200000 after), joined through the CLEARTID futex; gettid is
+  not the pid in a thread, set_tid_address gives the pid on the main thread; then fork, the child's exit 7 read back
+  by wait4. Five runs in a row, same result.
+- `sig.c`: SIGSEGV from a load through 0xdead0000: the handler sees si_addr, SEGV_MAPERR and the exact rip, points
+  rbx at good memory, returns, the load runs again and reads 1234 (retry); SIGFPE from `div` by zero: the handler
+  moves rip past it and sets rax (skip); kill and tgkill to itself (SI_USER with the pid, SI_TKILL) taken before the
+  call returns; r8, r9 and xmm0 the handler clears are back after rt_sigreturn; the signal is blocked in its own
+  handler and unblocked after; SA_ONSTACK runs on the sigaltstack; a blocked signal waits and is taken when
+  unblocked; alarm(1) brings SIGALRM from the Mac kernel. Negative control: the same fault with no handler kills the
+  program (exit 139).
+- `dyn/`: a PIE with PT_INTERP and DT_NEEDED liba.so, libb.so in a package folder. Start-up order is the program's
+  preinit array, then libb's constructor, then liba's (it needs libb); b_func@LIBB_1 and b_func@@LIBB_2 bind by
+  version; a data pointer in liba to b_func binds by name; an ifunc's resolver runs at start-up; the program's own
+  TLS (local-exec), libb's TLS through __tls_get_addr, the same word through liba's initial-exec TPOFF64, liba's own
+  general-dynamic TLS; libb's data and its RELATIVE pointer table. Negative control: without libb.so the link stops
+  and names it.
 
 ## 1. The route by machine
 
@@ -62,12 +82,32 @@ across a moved boundary fixed. ELF relocations against libraries become Mach-O b
   it (1 GB reserved), and the stack is the one a Linux kernel builds: argc, argv, envp, then the auxiliary vector
   (AT_PHDR/PHENT/PHNUM, AT_PAGESZ 4096, AT_ENTRY, AT_RANDOM, AT_PLATFORM "x86_64", AT_HWCAP, ids, AT_EXECFN), rsp
   16-byte aligned on argc, rdx 0. All image pages are read-write: code is never run from them, so there is no W^X.
-- **Dynamic (D2).** DAISY is the dynamic linker, at build time, as w64/loader.c is for DLLs: the DT_NEEDED closure
-  (plus libraries named in the program's strings, for dlopen) is found beside the program, in the package, or in the
-  Linux userland kit; each is lifted; symbols are bound by name and version (`printf@GLIBC_2.2.5`); the runtime maps
-  the images, fills GOTs, builds the static TLS block and the thread control block (fs:0 self pointer, fs:0x28 stack
-  guard), and runs `DT_PREINIT_ARRAY`/`DT_INIT`/`DT_INIT_ARRAY` in Linux's order. `dlopen`/`dlsym` answer from the
-  built set. A library that cannot be lifted (JIT, see walls) is left out by name.
+- **Dynamic (works for libraries in the package).** DAISY is the dynamic linker, at build time (`Link` in
+  `tools/elf2mac.py`, `build <program> <out> --root <unpacked package>`):
+  - the DT_NEEDED closure is found breadth first (ld.so's global scope order) through DT_RUNPATH/DT_RPATH with
+    `$ORIGIN`, the program's and the needing library's folder, the usual library folders, then anywhere in the
+    package by name; a missing library stops the build by name (glibc's own are said to come from the userland kit);
+  - the program lands at LX_BASE (it must be PIE; a fixed-address dynamic program is refused for now), each library
+    after it on a 2 MB boundary, all in one image lifted as one program (one block map, calls between libraries are
+    ordinary lifted calls through their GOTs);
+  - relocations are applied at build time: RELATIVE (and packed DT_RELR), 64, GLOB_DAT, JUMP_SLOT (eagerly, no lazy
+    binding), COPY, PC32/32/32S, DTPMOD64, DTPOFF64, TPOFF64; a symbol binds to the first definition in scope order
+    with the version the reference names (`.gnu.version_r`), an unversioned reference to the default (non-hidden)
+    version; an undefined weak symbol stays 0; anything unresolved is listed as a PROBLEM at build time;
+  - what must happen at run time is left as tables (`lx_link` in `linux/lx.h`): IRELATIVE relocations and references
+    to ifunc symbols (resolver run at start-up, its result stored), the start-up list (the program's
+    DT_PREINIT_ARRAY, then every library's DT_INIT and DT_INIT_ARRAY, dependencies first, as `_dl_init`; the
+    program's own init array is its libc's to run, as with glibc 2.34+), and the static TLS layout (variant II: the
+    program's block right below tp, then each library's; the thread control block at tp: fs:0 and fs:0x10 point at
+    itself, fs:0x28 stack guard and fs:0x30 pointer guard random);
+  - the runtime (`lx_rt.c`) runs that list as a chain of guest calls with no host recursion (each step returns to a
+    stub address, `LX_STUB_*`, that a64_go answers), then enters the program with rdx 0. `__tls_get_addr` is such a
+    stub: module and offset -> fs base + the module's fixed offset.
+  Not yet: `dlopen`/`dlsym` from the built set (and libraries named in the program's strings), DT_FINI/DT_FINI_ARRAY
+  at exit, `dl_iterate_phdr`, TLS for threads a libc creates (glibc allocates it with ld.so's
+  `_dl_allocate_tls`), and ld.so's private interface that glibc's libc.so.6 calls (`_rtld_global`, `_rtld_global_ro`,
+  `__libc_stack_end`, `_dl_find_object`, `__tls_get_addr`'s dtv): with the userland kit either ld-linux-x86-64.so.2 is
+  linked in as one more lifted library with its relocation pass done here, or these are answered by stubs.
 
 ## 3. The two boundaries: the kernel and libc
 
@@ -88,10 +128,11 @@ programs, Go programs (Go makes its own system calls, no libc) and a static glib
 | futex WAIT/WAKE/WAIT_BITSET | `os_sync_wait_on_address` (macOS 14.4) | `futex` |
 | arch_prctl ARCH_SET_FS | `c->fsbase` | per thread `cpu_t` |
 | uname, sysinfo, getdents64, termios (TCGETS/TCSETS), TIOCGWINSZ | sysctl, readdir, tcgetattr | built field by field |
-| signal numbers (SIGBUS 7, SIGUSR1 10, SIGCHLD 17, ...) | 10, 30, 20 | table, with delivery (D2) |
+| signal numbers (SIGBUS 7, SIGUSR1 10, SIGCHLD 17, ...) | 10, 30, 20 | `l2m` in `lx_sig.c`; 16, 30 and 32-64 exist only inside the program |
+| wait4 status, struct rusage (8-byte microseconds) | same encoding; 4-byte tv_usec | killing signal's number converted; rusage field by field |
 
-Not yet (named once on stderr, -ENOSYS): clone/clone3, fork/execve/wait4, kill/tgkill, rt_sigreturn, sockets,
-select/ppoll/epoll (kqueue), eventfd, timerfd, inotify (kqueue/FSEvents), statx, mremap, msync, memfd_create.
+Not yet (named once on stderr, -ENOSYS): execve, sockets, select/ppoll/epoll (kqueue), eventfd, timerfd, inotify
+(kqueue/FSEvents), statx, mremap, msync, memfd_create, setitimer, tkill.
 
 **libc boundary (D2).** Two ways, chosen per library:
 1. **Lift glibc with the program** (first): then glibc speaks only system calls and everything above it (struct
@@ -117,18 +158,47 @@ nested `a64_go` (as `a64_call64`).
 
 ## 4. Threads, futex, signals
 
-- **Threads (D2).** `clone(CLONE_VM|CLONE_THREAD|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID)` -> a Mac
-  pthread with its own `cpu_t` (the parent's registers, rax 0, rsp the child stack, fsbase the new TLS) entering
-  `a64_go`; at exit the CLEARTID word is zeroed and its futex woken (pthread_join and Go depend on it). gettid becomes
-  a per-thread id. `fork` = Mac fork (lifted code and image are copied with the process); `execve` of another Linux
-  program runs its lifted Mac twin when the app has one, a `#!` script runs with the Mac shell.
+- **Threads (works).** `clone(CLONE_VM|CLONE_THREAD|...)` and `clone3` -> a Mac pthread (4 MB host stack, for
+  runtime calls only) with its own register file: the parent's registers, rax 0, rsp the new stack, fs base the new
+  TLS (CLONE_SETTLS), rcx/r11 as the syscall leaves them, entering the lifted code at the instruction after the
+  syscall, which the lifter makes a block start. PARENT_SETTID/CHILD_SETTID write the tid; at exit (the `exit`
+  call ends one thread) the CHILD_CLEARTID word is zeroed and its futex woken (pthread_join and Go depend on it); the
+  last thread out ends the process with its status. gettid is a per-thread id (the main thread's is the pid);
+  set_tid_address records the CLEARTID word.
+- **fork (works):** `fork`, `vfork` and `clone` without CLONE_VM are the Mac fork (the image and the lifted code are
+  copied with the process; only the calling thread exists in the child, as on Linux); `wait4` converts the status
+  and rusage. `execve` of another Linux program (its lifted Mac twin, or a `#!` script with the Mac shell): not yet.
 - **futex (works for one process).** WAIT/WAKE/BITSET on `os_sync_wait_on_address`.
-- **Signals (D2).** `rt_sigaction` is recorded now. Delivery: a Mac signal handler converts the number, builds a Linux
-  `rt_sigframe` (siginfo + ucontext with an x86-64 mcontext from `cpu_t`) on the guest stack and runs the guest handler
-  through a nested `a64_go`; `rt_sigreturn` loads `cpu_t` from the frame. Asynchronous signals (SIGINT, SIGALRM, Go's
-  SIGURG preemption) are taken at the next block boundary (a pending flag checked in `a64_go`), since mid-block the
-  registers are in host locals. Faults (SIGSEGV/SIGBUS) need the lifter's precise mode, which already gives Windows
-  exceptions an exact context; it is off in this slice.
+- **Signals (works, `linux/lx_sig.c`).** `rt_sigaction` keeps the kernel's struct (handler, flags, restorer, mask)
+  and sets the Mac twin's disposition (SIG_IGN, SIG_DFL, or a handler that only marks the signal pending).
+  `rt_sigprocmask` keeps the per-thread blocked set; `sigaltstack` a per-thread alternate stack. Delivery builds the
+  Linux `rt_sigframe` on the guest stack (or the alternate stack with SA_ONSTACK, below the 128-byte red zone, the
+  frame aligned as after a call): return address = sa_restorer (no SA_RESTORER is refused, as x86-64 Linux does),
+  ucontext with the x86-64 mcontext (gregs, eflags from the lazy flags, trapno, err, cr2, fpstate pointer), the
+  blocked set, siginfo, and the 512-byte FXSAVE area (x87 converted to 80-bit, mxcsr, xmm0-15). The handler runs as
+  lifted code with rdi/rsi/rdx = signal, siginfo, ucontext; its sa_mask and the signal itself (unless SA_NODEFER)
+  are blocked meanwhile; SA_RESETHAND honoured. `rt_sigreturn` loads every register, the flags, the FPU state and
+  the mask back from the frame, and the syscall tells the lifted code to dispatch on the restored rip.
+  - Where a signal is taken: at the return of any system call (a kill/tgkill to itself, a signal that cut a blocking
+    call short with EINTR; with SA_RESTART the restartable calls run again: rip goes back to the syscall instruction,
+    a block start) and at a64_go (any indirect branch) behind one global flag, since mid-block the registers live in
+    host locals. A loop with neither waits.
+  - Faults: the lifter's precise mode (on by default now) stores the changed registers and the instruction's address
+    in cpu_t before each access that can fault, so a Mac SIGSEGV/SIGBUS inside the lifted code (between the
+    `lx_lift_begin`/`lx_lift_end` markers) becomes a Linux SIGSEGV with the exact context (below 4 GB SEGV_MAPERR,
+    else ACCERR as the Mac says). Division by zero (#DE), int3, ud2 and hlt come through `a64_trap` with the
+    registers synced and become SIGFPE (FPE_INTDIV), SIGTRAP (rip after the int3), SIGILL, SIGSEGV. The frame is
+    built after leaving the Mac handler and dispatch restarts from the thread's base (`_longjmp`), so faults never
+    pile up host stack.
+  - Returning into the middle of a block: each block has a resume table (`LinuxLifter.block`): every instruction that
+    can fault, every division, and the instruction after each. a64_go hands an address that is not a block start to
+    the block before it; the block jumps to the label with all registers loaded from cpu_t, or stops the program
+    naming the address. A normal entry costs one load and a branch not taken.
+  - Signals with no Mac twin (16, 30, real-time 32-64, glibc's 32/33) work between threads of the program (tgkill)
+    and to itself; sent to another process they are refused (EINVAL). A queued signal for another thread also sends
+    it SIGINFO (unused by the mapping) to break it out of a blocking call.
+  - Not yet: synchronous SIGBUS (a mapped file past its end), the kernel's restart_syscall for nanosleep without a
+    handler, siginfo for SIGCHLD, rt_sigqueueinfo, signalfd, real-time signal queuing (one pending per number).
 
 ## 5. /proc, /sys, /dev, paths
 
@@ -176,20 +246,30 @@ nested `a64_go` (as `a64_call64`).
 ## 8. Hook into intake (to wire when intake.py's owner takes it)
 
 In `tools/intake.py`, before the Windows program search (`exes(...)`): run `elf2mac.identify(src)`. Any kind other
-than `unknown` (or a `tar`/`folder` whose `candidates` is not empty) prints intake's JSON line with
-`"route": "linux"`, the package kind, the best candidate and its `route` field; `app/convert.sh` then calls
-`tools/elf2mac.py build <program> <out>` (and for dynamic programs, later, with the unpacked package root). Unpacking:
-7-Zip (already used by intake) opens squashfs (AppImage after `fs_offset`, snap), .deb, .rpm/cpio and tar.
+than `unknown` (or a `tar`/`folder` whose `candidates` is not empty) calls `elf2mac.unpack(src, <work>/root)`, which
+returns the folder and `candidates` best first (`{path, score, why, machine, type}`, the shape of intake's own
+`{exe, score, why}`), and prints intake's JSON line with `"route": "linux"`, the package kind and `program`;
+`app/convert.sh` then calls `tools/elf2mac.py build <root>/<program> <out> --root <root>`. Unpacking uses Python's
+own tar/xz/bz2/gzip/zstd readers and a cpio/ar reader here; squashfs and ISO 9660 go through 7-Zip (`7zz`, already
+used by intake), the squashfs of an AppImage copied out from its `fs_offset` first.
 
 ## 9. What remains, in order
 
-D1 intake: (1) unpack every package kind to a folder (7zz; AppImage from `fs_offset`); (2) rank candidates from
-.desktop `Exec=`, AppRun, start scripts; (3) the hook above; (4) DAISY.app lists Linux candidates (C2).
-D2 the Linux layer: (1) threads (clone, CLEARTID, per-thread cpu_t) and signals (frames, rt_sigreturn, precise
-faults); (2) the build-time dynamic linker (lift the DT_NEEDED closure, bind by version, TLS, init order,
-dlopen/dlsym); (3) the userland kit (glibc, libstdc++, libgcc_s for x86-64, built from source); (4) the SysV bridge
-and native SDL2; (5) GLX on glcore.h, ALSA/Pulse on AudioQueue, X11 subset, fontconfig; (6) the remaining system
-calls (sockets with sockaddr conversion, epoll/eventfd/timerfd/inotify on kqueue, statx, mremap, memfd).
+Done this round (proven above): D1 unpack and ranking; D2 threads, fork/wait4, signals; the first step of the
+build-time dynamic linker.
+
+D1 intake: (1) the hook above (intake.py's owner); (2) DAISY.app lists Linux candidates (C2); (3) a real AppImage,
+snap and .rpm through `unpack` (so far a real .deb: a 50 MB static Go program, ranked first by name; the AppImage,
+snap, ISO and makeself cases are proven on images made by the selftest).
+D2 the Linux layer: (1) the userland kit (glibc, libstdc++, libgcc_s for x86-64, built from source) and what glibc
+needs from ld.so (section 2, "Not yet"), then a real gcc program linked against it through `build --root`;
+(2) the rest of the linker: dlopen/dlsym from the built set, DT_FINI_ARRAY at exit, dl_iterate_phdr, a
+fixed-address (non-PIE) dynamic program; (3) execve (the lifted twin, `#!` scripts); (4) the SysV bridge and native
+SDL2; (5) GLX on glcore.h, ALSA/Pulse on AudioQueue, X11 subset, fontconfig; (6) the remaining system calls
+(sockets with sockaddr conversion, epoll/eventfd/timerfd/inotify on kqueue, statx, mremap, memfd, setitimer).
+Lifter (pe2mac, its owner): a load whose result is never read is dropped by the C compiler, fault and all, so a
+program that probes memory with a dead load (to touch a guard page, or to fault on purpose) does not fault; the
+signal test's control had to use the value. A volatile read for loads in precise mode would keep them.
 D3 code: (1) a real gcc `-static` glibc program and a Go program through `build` (no Linux toolchain on the laptop:
 build them on the PC or take distro binaries); (2) jump tables of absolute 8-byte entries in fixed-address code;
 (3) Intel: guard the arm-only builtins in `runtime/arm64/x86cpu.h` (`__builtin_arm_yield`, crc32c) and build

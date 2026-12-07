@@ -29,11 +29,19 @@ static __attribute__((noreturn)) void no_code(cpu_t *c, uint64_t a) {
             (unsigned long long)c->r[4], (unsigned long long)LD64(0, c->r[4]));
     fflush(0); _exit(73);
 }
+static void stub(cpu_t *c, int k);
 void a64_go(cpu_t *c) {
+    /* a signal waiting for this thread is taken here, where every register is in cpu_t (docs/LINUX.md section 4) */
+    if (__builtin_expect(lx_sig_flag, 0)) lx_check(c);
     /* the block map is sorted by guest address */
     const a64_entry64 *m = lxa_mod.map; uint32_t lo = 0, hi = lxa_mod.count; uint64_t a = c->eip;
     while (lo < hi) { uint32_t k = (lo + hi) / 2; if (m[k].orig < a) lo = k + 1; else hi = k; }
     if (lo < lxa_mod.count && m[lo].orig == a) MUSTTAIL return m[lo].fn(c);
+    /* a runtime function at a guest address (__tls_get_addr, the start-up steps): it does its work and returns */
+    if (a - LX_STUB_BASE < 16ull * LX_NSTUB && !(a & 15)) { stub(c, (int)((a - LX_STUB_BASE) / 16)); MUSTTAIL return a64_go(c); }
+    /* inside a block: a signal handler returned to the faulting instruction (or the one after it). The block that
+       starts before it jumps there from its resume table, or stops the program if the address is not a resume point */
+    if (lo && a - m[lo - 1].orig < (1u << 20)) { LX_RESUME(c) = a; MUSTTAIL return m[lo - 1].fn(c); }
     no_code(c, a);
 }
 
@@ -43,10 +51,21 @@ void a64_unimpl(cpu_t *c, greg_t a, const char *what) {
     (void)c; fflush(0); _exit(74);
 }
 void a64_trap(cpu_t *c, greg_t a, int kind) {
-    /* kind 0: int3/ud2/hlt (a program's own abort); 1: a branch to code discovery never reached; 2: a far branch */
-    static const char *what[] = {"trap instruction", "branch to code that was not lifted", "far branch"};
-    fprintf(stderr, "linux: %s at %#llx\n", what[kind >= 0 && kind < 3 ? kind : 0], (unsigned long long)a);
-    (void)c; fflush(0); _exit(kind == 0 ? 132 : 75);   /* 132 = 128 + SIGILL, what a shell shows for ud2 on Linux */
+    /* kind 0: int3/ud2/hlt (a program's own abort); 1: a branch to code discovery never reached; 2: a far branch;
+       3: a divide error (#DE); 4: a resume (rt_sigreturn) at an instruction the block has no resume point for.
+       0 and 3 are signals on Linux: with the program's handler installed they are delivered (registers synced) */
+    if (kind == 0 || kind == 3) {
+        const uint8_t *p = (const uint8_t *)(uintptr_t)a; lx_siginfo si = {0, 0, a, 0, 0}; uint64_t rip = a; int s;
+        if (kind == 3) { s = 8; si.code = 1; }                                    /* SIGFPE, FPE_INTDIV, #DE */
+        else if (p[0] == 0xcc) { s = 5; si.code = 0x80; si.trapno = 3; rip = a + 1; si.addr = 0; }   /* SIGTRAP after int3 */
+        else if (p[0] == 0x0f && p[1] == 0x0b) { s = 4; si.code = 2; si.trapno = 6; }              /* SIGILL, ILL_ILLOPN */
+        else { s = 11; si.code = 0x80; si.trapno = 13; si.addr = 0; }                              /* hlt: #GP, SIGSEGV */
+        if (lx_has_handler(s)) lx_sync_signal(c, s, &si, rip);
+    }
+    static const char *what[] = {"trap instruction", "branch to code that was not lifted", "far branch", "divide error",
+                                 "signal handler returned inside lifted code where no resume point is"};
+    fprintf(stderr, "linux: %s at %#llx\n", what[kind >= 0 && kind < 5 ? kind : 0], (unsigned long long)a);
+    (void)c; fflush(0); _exit(kind == 0 ? 132 : kind == 3 ? 136 : 75);   /* 128 + SIGILL / SIGFPE, as a shell shows on Linux */
 }
 void a64_cpuid(cpu_t *c) {
     /* what the lifter implements, the same set the Windows 64-bit layer offers (w64/a64glue.c) minus AVX, which this
@@ -78,6 +97,53 @@ static void xdg(const char *name) {
     for (unsigned k = 0; k < sizeof v / sizeof *v; k++)
         if (!getenv(v[k].var)) { snprintf(p, sizeof p, v[k].fmt, home, name); setenv(v[k].var, p, 0); }
     if (!getenv("XDG_RUNTIME_DIR") && getenv("TMPDIR")) setenv("XDG_RUNTIME_DIR", getenv("TMPDIR"), 0);
+}
+
+/* ---------------------------------------------------------------- a program linked with libraries (lx_link) */
+/* what ld.so does before the program's entry point, as a chain of guest calls with no host recursion: each step
+   pushes the address of the next step (a stub) as the return address and enters a resolver or an init function;
+   when it returns, a64_go reaches the stub and the chain goes on. Last, the registers the entry point expects. */
+static uint64_t start_sp, start_argc, start_envp;
+static uint32_t init_k, irel_k;
+static void push(cpu_t *c, uint64_t v) { c->r[4] -= 8; *(uint64_t *)(uintptr_t)c->r[4] = v; }
+static void start_step(cpu_t *c) {
+    const lx_link *L = lx_img_desc.link;
+    c->r[4] = start_sp;                       /* argc: 16-byte aligned, so rsp + 8 is aligned after the push */
+    if (L && irel_k < L->nirel) { push(c, LX_STUB(LX_STUB_IREL_DONE)); c->r[7] = 0; c->eip = L->irel[irel_k][1]; return; }
+    if (L && init_k < L->ninit) {
+        c->r[7] = start_argc; c->r[6] = start_sp + 8; c->r[2] = start_envp;   /* (argc, argv, envp), as ld.so passes */
+        push(c, LX_STUB(LX_STUB_INIT_NEXT)); c->eip = L->init[init_k++]; return;
+    }
+    c->r[2] = 0; c->eip = lx_img_desc.entry;  /* rdx: no fini function from a dynamic linker */
+}
+static void stub(cpu_t *c, int k) {
+    const lx_link *L = lx_img_desc.link;
+    switch (k) {
+    case LX_STUB_TLS_GET_ADDR: {
+        /* the static TLS model: every module's block sits at a fixed offset from this thread's tp (fs base) */
+        const uint64_t *ti = (const uint64_t *)(uintptr_t)c->r[7];
+        if (!L || ti[0] - 1 >= L->ntls) { fprintf(stderr, "linux: __tls_get_addr: no module %llu\n", (unsigned long long)ti[0]); _exit(77); }
+        c->r[0] = c->fsbase + (uint64_t)L->tls[ti[0] - 1].tpoff + ti[1];
+        c->eip = *(uint64_t *)(uintptr_t)c->r[4]; c->r[4] += 8;
+        return;
+    }
+    case LX_STUB_IREL_DONE: *(uint64_t *)(uintptr_t)L->irel[irel_k][0] = c->r[0]; irel_k++; start_step(c); return;
+    case LX_STUB_INIT_NEXT: start_step(c); return;
+    }
+}
+/* the static TLS area and the thread control block glibc's code reads through fs: (variant II: blocks below tp) */
+static uint64_t make_tls(const lx_link *L) {
+    uint64_t al = 64; for (uint32_t k = 0; k < L->ntls; k++) if (L->tls[k].align > al) al = L->tls[k].align;
+    uint64_t below = (L->tls_size + al - 1) & ~(al - 1);
+    uint8_t *m = mmap(0, below + al + 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED) { perror("linux: tls"); _exit(70); }
+    uint64_t tp = (((uint64_t)(uintptr_t)m + below + al - 1) & ~(al - 1));
+    for (uint32_t k = 0; k < L->ntls; k++)
+        memcpy((void *)(uintptr_t)(tp + (uint64_t)L->tls[k].tpoff), (const void *)(uintptr_t)L->tls[k].init, L->tls[k].filesz);
+    uint64_t *tcb = (uint64_t *)(uintptr_t)tp;
+    tcb[0] = tp; tcb[2] = tp;                                    /* tcbhead_t: tcb, dtv, self */
+    arc4random_buf(&tcb[5], 16);                                 /* fs:0x28 stack guard, fs:0x30 pointer guard */
+    return tp;
 }
 
 /* ---------------------------------------------------------------- the process */
@@ -125,13 +191,18 @@ int main(int argc, char **argv) {
     *w++ = 0;
     memcpy(w, aux, sizeof aux);
 
-    cpu_t *c = aligned_alloc(64, (sizeof(cpu_t) + 63) & ~(size_t)63); memset(c, 0, sizeof *c);
+    lx_cpu *lc = aligned_alloc(64, (sizeof(lx_cpu) + 63) & ~(size_t)63); memset(lc, 0, sizeof *lc);
+    cpu_t *c = &lc->c;
     c->r[4] = sp; c->r[2] = 0;                      /* rdx: a function for atexit, 0 = none (no dynamic linker ran) */
     c->mxcsr = 0x1f80; c->fcw = 0x37f;              /* Linux's initial x87 control word: 64-bit precision */
     for (int k = 0; k < 8; k++) c->ftag[k] = 1;
     c->fop = FOP(F_RAW, 2); c->fres = 0x202 & FL_ARITH;
     c->eip = d->entry;
-    a64_go(c);
-    fprintf(stderr, "linux: the program returned from its entry point\n");
-    return 76;
+    if (d->link) {
+        /* libraries: TLS first (a resolver or constructor may use it), then IRELATIVE resolvers, then the inits */
+        start_sp = sp; start_argc = (uint64_t)argc; start_envp = sp + 8 * ((uint64_t)argc + 2);
+        if (d->link->ntls) c->fsbase = make_tls(d->link);
+        c->eip = LX_STUB(LX_STUB_INIT_NEXT);
+    }
+    lx_run(lx_thread_main(c));
 }

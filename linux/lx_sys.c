@@ -174,7 +174,6 @@ static int64_t futex(uint32_t *addr, int op, uint32_t val, const struct timespec
 }
 
 /* ---------------------------------------------------------------- the calls */
-static uint8_t sigacts[65][32];   /* recorded for the program (delivery is D2 work, see docs/LINUX.md) */
 
 int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
     switch (id) {
@@ -307,14 +306,18 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
     }
 
     /* process and threads */
-    case LX_exit: case LX_exit_group: fflush(0); _exit((int)(a[0] & 0xff));
-    case LX_getpid: case LX_gettid: return getpid();   /* one thread: its id is the process id, as for Linux's main thread */
+    case LX_exit_group: fflush(0); _exit((int)(a[0] & 0xff));
+    case LX_getpid: return getpid();
+    /* threads, processes and signals: linux/lx_sig.c */
+    case LX_exit: case LX_gettid: case LX_set_tid_address: case LX_clone: case LX_clone3: case LX_fork: case LX_vfork:
+    case LX_wait4: case LX_rt_sigaction: case LX_rt_sigprocmask: case LX_sigaltstack: case LX_rt_sigreturn:
+    case LX_kill: case LX_tgkill: case LX_alarm: case LX_pause:
+        return lx_sig_call(id, a, c);
     case LX_getppid: return getppid();
     case LX_getuid: return getuid();
     case LX_geteuid: return geteuid();
     case LX_getgid: return getgid();
     case LX_getegid: return getegid();
-    case LX_set_tid_address: return getpid();
     case LX_set_robust_list: return 0;
     case LX_rseq: return -LX_ENOSYS;   /* glibc runs without restartable sequences when the kernel has none */
     case LX_arch_prctl:
@@ -334,14 +337,6 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
         return (int64_t)n;
     }
     case LX_futex: return futex(P(0), I(1), (uint32_t)a[2], P(3));
-    case LX_rt_sigaction: {
-        int s = I(0); if (s < 1 || s > 64 || s == 9 || s == 19) return -LX_EINVAL;
-        if (a[2]) memcpy(P(2), sigacts[s], 32);
-        if (a[1]) memcpy(sigacts[s], P(1), 32);
-        return 0;
-    }
-    case LX_rt_sigprocmask: if (a[2]) memset(P(2), 0, a[3] < 8 ? a[3] : 8); return 0;
-    case LX_sigaltstack: if (a[1]) memset(P(1), 0, 24); return 0;
     case LX_getrlimit: case LX_prlimit64: {
         int r = rlim_res(id == LX_getrlimit ? a[0] : a[1]); uint64_t *nw = id == LX_prlimit64 ? P(2) : 0, *old = id == LX_getrlimit ? P(1) : P(3);
         if (r < 0) return -LX_EINVAL;
@@ -393,11 +388,28 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
     }
 }
 
-void lx_syscall(cpu_t *c, uint64_t next) {
+/* the calls Linux restarts after a SA_RESTART handler when a signal cut them short (EINTR) */
+static int restartable(int id) {
+    switch (id) {
+    case LX_read: case LX_write: case LX_readv: case LX_writev: case LX_pread64: case LX_pwrite64: case LX_open:
+    case LX_openat: case LX_wait4: case LX_futex: case LX_ioctl: case LX_fcntl: return 1;
+    default: return 0;
+    }
+}
+
+int lx_syscall(cpu_t *c, uint64_t next) {
     uint64_t nr = c->r[0];
     const uint64_t a[6] = {c->r[7], c->r[6], c->r[2], c->r[10], c->r[8], c->r[9]};
     int id = nr < LX_X64_COUNT ? lx_x64_ids[nr] : -1;
+    lx_thread *t = lx_self;
+    t->sys_next = next;
     int64_t r = id >= 0 ? lx_sys(id, a, c) : -LX_ENOSYS;
+    if (id == LX_rt_sigreturn) {
+        /* every register came back from the frame (rax, rcx and r11 too); go on where it says, unless a signal it
+           unblocked is waiting */
+        lx_deliver(c, t, c->eip, -1);
+        return 1;
+    }
     if (r == -LX_ENOSYS && !(id == LX_rseq)) {
         static uint8_t told[1024];
         if (nr < 1024 && !told[nr]) {
@@ -408,4 +420,9 @@ void lx_syscall(cpu_t *c, uint64_t next) {
     c->r[0] = (uint64_t)r;
     c->r[1] = next;     /* rcx: the return address, as the instruction leaves it */
     c->r[11] = 0x246;   /* r11: the flags */
+    /* a signal sent to this thread (kill or tgkill to itself, or one that arrived during the call) is taken now,
+       before the program sees the result, as Linux does on the way back to user space */
+    if (__atomic_load_n(&t->pending, __ATOMIC_SEQ_CST) & ~t->mask)
+        return lx_deliver(c, t, next, r == -4 && restartable(id) ? (int64_t)nr : -1);
+    return 0;
 }

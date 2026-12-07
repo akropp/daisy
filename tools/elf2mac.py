@@ -3,8 +3,13 @@
 
   elf2mac.py identify <file or folder>         one JSON line: what it is (ELF, AppImage, .deb, .rpm, tar, snap, ...),
                                                 its machine, how it links, what it needs, and the route DAISY takes
-  elf2mac.py build <elf> <out folder> [--name N] [--arch arm64]
-                                                a static x86-64 Linux program -> a native arm64 Mac program: its code
+  elf2mac.py unpack <package> <out folder>     any package identify names (AppImage, .deb, .rpm, tar.*, makeself, snap)
+                                                becomes a folder (its Linux "/"); one JSON line: the folder, what was
+                                                refused, and the programs in it best first ({path, score, why})
+  elf2mac.py rank <folder> [name]               the programs in an unpacked folder, best first
+  elf2mac.py build <elf> <out folder> [--name N] [--arch arm64] [--root <package folder>]
+                                                an x86-64 Linux program -> a native arm64 Mac program (a dynamic one
+                                                linked at build time with its DT_NEEDED libraries from --root): its code
                                                 lifted by pe2mac/lift_a64.py (the same lifter as the Windows 64-bit
                                                 work), its system calls answered by linux/ (the Linux layer)
   elf2mac.py gen-header                         rewrite linux/lx_sysnr.h from SYSCALLS below
@@ -365,6 +370,409 @@ def identify(path):
     return dict(kind='unknown', path=path)
 
 
+# ================================================================ unpack and rank (D1)
+# A package becomes a folder that stands for the Linux file system root (a .deb's data.tar, an rpm's cpio, an AppImage's
+# squashfs), and the program to run is chosen from what the package itself says starts it: a .desktop entry's Exec=,
+# an AppImage's AppRun, a start script, and only then the ELF files themselves. Archives are untrusted input: no
+# member is written outside the folder, an absolute symbolic link is re-aimed inside it (the folder IS "/" for the
+# package), and a link that still leaves the folder is removed and listed.
+SEVENZ = shutil.which('7zz') or '/opt/homebrew/bin/7zz'   # 7-Zip, which intake.py already uses: squashfs and ISO 9660
+# names of programs a package ships beside the one to run (crash reporters, sandboxes, updaters, launchers' helpers)
+HELPER = ('crash', 'reporter', 'helper', 'sandbox', 'updater', 'update', 'uninstall', 'unins', 'minidump', 'breakpad',
+          'crashpad', 'bwrap', 'zsync', 'xdg-', 'desktop-file', 'gdb', 'chrome_crashpad', 'test', 'bench', 'debug',
+          'symbolizer', 'checker', 'diagnostic', 'unpack')
+NOT_NAME = {'x86', '64', 'x86_64', 'amd64', 'x64', 'i386', 'i686', 'linux', 'appimage', 'setup', 'installer', 'run',
+            'deb', 'rpm', 'tar', 'gz', 'xz', 'zst', 'bz2', 'tgz', 'snap', 'aarch64', 'arm64', 'release', 'portable', 'bin'}
+
+
+class _Slice(io.RawIOBase):
+    """a byte range of an open file as a readable, seekable stream (an ar member, an rpm payload, a makeself tail)"""
+    def __init__(self, fh, start, size=None):
+        self.fh, self.start = fh, start
+        fh.seek(0, 2); end = fh.tell()
+        self.size = (end - start) if size is None else min(size, end - start); self.pos = 0
+    def readable(self): return True
+    def seekable(self): return True
+    def tell(self): return self.pos
+    def seek(self, o, whence=0):
+        self.pos = max(0, min(self.size, o if whence == 0 else self.pos + o if whence == 1 else self.size + o)); return self.pos
+    def readinto(self, b):
+        n = min(len(b), self.size - self.pos)
+        if n <= 0: return 0
+        self.fh.seek(self.start + self.pos); d = self.fh.read(n); b[:len(d)] = d; self.pos += len(d); return len(d)
+
+
+def _stream(fobj, name=''):
+    """a decompressing stream over fobj, chosen by magic (then name); None for zstd without Python 3.14"""
+    p = fobj.tell(); hd = fobj.read(6); fobj.seek(p)
+    if hd[:2] == b'\x1f\x8b' or (not hd and name.endswith('.gz')): return gzip.GzipFile(fileobj=fobj)
+    if hd[:6] == b'\xfd7zXZ\0' or hd[:3] == b']\0\0': return lzma.LZMAFile(fobj)
+    if hd[:3] == b'BZh': return bz2.BZ2File(fobj)
+    if hd[:4] == b'\x28\xb5\x2f\xfd':
+        try:
+            from compression import zstd
+            return zstd.ZstdFile(fobj)
+        except ImportError:
+            return None
+    return io.BufferedReader(fobj) if isinstance(fobj, io.RawIOBase) else fobj
+
+
+class _Root:
+    """writes members under one folder and refuses any that would land outside it"""
+    def __init__(self, root):
+        self.root = os.path.realpath(root); os.makedirs(self.root, exist_ok=True)
+        self.skipped, self.collisions, self.files, self.seen = [], [], 0, {}
+        self.links = []
+
+    def rel(self, name):
+        n = name.replace('\\', '/').lstrip('/')
+        while n.startswith('./'): n = n[2:]
+        parts = [x for x in n.split('/') if x not in ('', '.')]
+        if not parts or '..' in parts: return None
+        low = '/'.join(parts).lower()   # a Mac disk is usually case-insensitive: two names that differ only in case collide
+        prev = self.seen.setdefault(low, '/'.join(parts))
+        if prev != '/'.join(parts): self.collisions.append(['/'.join(parts), prev])
+        return '/'.join(parts)
+
+    def _inside(self, p):
+        rp = os.path.realpath(p)
+        return rp == self.root or rp.startswith(self.root + os.sep)
+
+    def _place(self, name):
+        r = self.rel(name)
+        if r is None: self.skipped.append([name, 'leaves the folder']); return None
+        p = os.path.join(self.root, r)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        if not self._inside(os.path.dirname(p)): self.skipped.append([name, 'its folder is a link out of the package']); return None
+        if os.path.islink(p) or (os.path.exists(p) and not os.path.isdir(p)): os.unlink(p)
+        return p
+
+    def file(self, name, src, mode=0o644):
+        p = self._place(name)
+        if p is None: return None
+        with open(p, 'wb') as o:
+            if isinstance(src, (bytes, bytearray)): o.write(src)
+            else: shutil.copyfileobj(src, o, 1 << 20)
+        os.chmod(p, (mode & 0o777) | 0o600); self.files += 1
+        return p
+
+    def dir(self, name):
+        r = self.rel(name)
+        if r is None: return
+        p = os.path.join(self.root, r)
+        if not os.path.lexists(p): os.makedirs(p, exist_ok=True)
+
+    def link(self, name, target):
+        p = self._place(name)
+        if p is None: return
+        self.links.append(p); os.symlink(target, p)
+
+    def finish(self):
+        """re-aim absolute links inside the folder (it is the package's "/"), then drop any link that still leaves it"""
+        self.files = 0
+        for top, dirs, files in os.walk(self.root):
+            for fn in dirs + files:
+                p = os.path.join(top, fn)
+                if not os.path.islink(p):
+                    self.files += fn in files
+                    continue
+                t = os.readlink(p)
+                if t.startswith('/'):
+                    t2 = os.path.relpath(os.path.join(self.root, t.lstrip('/')), top)
+                    os.unlink(p); os.symlink(t2, p)
+                lex = os.path.normpath(os.path.join(top, os.readlink(p)))
+                if not (lex == self.root or lex.startswith(self.root + os.sep)) or (os.path.exists(p) and not self._inside(p)):
+                    self.skipped.append([os.path.relpath(p, self.root), 'link leaves the package: ' + t]); os.unlink(p)
+
+
+def _untar(fobj, R):
+    with tarfile.open(fileobj=fobj, mode='r|*') as t:
+        for m in t:
+            if m.isdir(): R.dir(m.name)
+            elif m.issym(): R.link(m.name, m.linkname)
+            elif m.islnk():
+                r = R.rel(m.linkname)
+                src = os.path.join(R.root, r) if r else None
+                if src and os.path.isfile(src) and R._inside(src):
+                    with open(src, 'rb') as h: R.file(m.name, h, m.mode)
+                else: R.skipped.append([m.name, 'hard link to ' + m.linkname])
+            elif m.isfile():
+                x = t.extractfile(m)
+                if x: R.file(m.name, x, m.mode)
+            else: R.skipped.append([m.name, 'device or fifo'])
+
+
+def _uncpio(fobj, R):
+    hard = {}
+    while True:
+        h = fobj.read(110)
+        if len(h) < 110 or h[:6] not in (b'070701', b'070702'): break
+        ino, mode, nlink, fsz, nsz = int(h[6:14], 16), int(h[14:22], 16), int(h[38:46], 16), int(h[54:62], 16), int(h[94:102], 16)
+        name = fobj.read(nsz)[:-1].decode('utf-8', 'replace'); fobj.read((4 - (110 + nsz) % 4) % 4)
+        if name == 'TRAILER!!!': break
+        data = fobj.read(fsz); fobj.read((4 - fsz % 4) % 4)
+        kind = mode & 0o170000
+        if kind == 0o040000: R.dir(name)
+        elif kind == 0o120000: R.link(name, data.decode('utf-8', 'replace'))
+        elif kind == 0o100000:
+            # newc hard links: every name of the file comes with nlink > 1, the data only with the last one
+            p = R.file(name, data, mode)
+            if nlink > 1:
+                hard.setdefault(ino, []).append(name)
+                if fsz:
+                    for other in hard[ino][:-1]: R.file(other, data, mode)
+        else: R.skipped.append([name, 'device or fifo'])
+
+
+def _rpm_payload(fh):
+    """(header tags, payload offset) read from an open rpm without loading the whole file"""
+    o, k = 96, 0
+    while k < 2:
+        fh.seek(o); h = fh.read(16)
+        if h[:3] != b'\x8e\xad\xe8': raise ValueError('rpm: no header')
+        n, sz = struct.unpack_from('>II', h, 8)
+        end = o + 16 + 16 * n + sz
+        if k == 1:
+            fh.seek(0); tags, po = _rpm(fh.read(end))
+            return tags, po
+        o = (end + 7) & ~7; k += 1
+
+
+def _makeself_offset(fh):
+    """where a makeself installer's archive starts: the script says how many lines it has (skip="N" / head -n N)"""
+    import re
+    fh.seek(0); hd = fh.read(1 << 18)
+    m = re.search(rb'skip="?(\d+)"?', hd) or re.search(rb'head -n "?(\d+)"?', hd)
+    if m:
+        n, o = int(m.group(1)), 0
+        for _ in range(n):
+            o = hd.find(b'\n', o) + 1
+            if o == 0: break
+        if o: return o
+    for mg in (b'\n\x1f\x8b\x08', b'\n\xfd7zXZ\0', b'\nBZh', b'\n\x28\xb5\x2f\xfd'):   # the first compressed stream after a line
+        k = hd.find(mg)
+        if k >= 0: return k + 1
+    return None
+
+
+def _7z(src, root, typ=None):
+    if not os.path.exists(SEVENZ): raise SystemExit('elf2mac: unpack needs 7-Zip (7zz), which intake.py also uses')
+    r = subprocess.run([SEVENZ, 'x', '-y', '-bd', '-o' + root] + (['-t' + typ] if typ else []) + [src], capture_output=True, text=True)
+    if r.returncode: raise SystemExit(f'elf2mac: 7zz could not open {os.path.basename(src)}: {(r.stdout + r.stderr)[-600:]}')
+
+
+def _pkg_name(path, info):
+    """the package's own name, lower case: the control/rpm name, else the file name without version and machine"""
+    import re
+    if info.get('package') or info.get('name'): return (info.get('package') or info.get('name')).lower()
+    base = os.path.basename(path.rstrip('/')).lower()
+    toks = re.split(r'[-_. ]+', base)
+    keep = []
+    for t in toks:
+        if not t or t[0].isdigit() or t in NOT_NAME or (t[0] == 'v' and t[1:2].isdigit()): break
+        keep.append(t)
+    return '-'.join(keep) or toks[0]
+
+
+def unpack(path, out):
+    """a package -> a folder (its Linux root) and the programs in it, best first (JSON like intake.py's)"""
+    info = identify(path); kind = info['kind']
+    if os.path.isdir(path):
+        res = dict(kind=kind, path=path, root=os.path.abspath(path))
+    else:
+        if os.path.exists(out) and os.listdir(out): raise SystemExit(f'elf2mac: {out} is not empty')
+        R = _Root(out); res = dict(kind=kind, path=path, root=R.root)
+        with open(path, 'rb') as fh:
+            if kind == 'appimage' and info.get('fs') == 'squashfs':
+                # the squashfs starts where the ELF runtime ends; 7-Zip reads it from a file of its own
+                tmp = R.root + '.squashfs'
+                with open(tmp, 'wb') as o: shutil.copyfileobj(_Slice(fh, info['fs_offset']), o, 1 << 20)
+                try: _7z(tmp, R.root, 'SquashFS')
+                finally: os.unlink(tmp)
+            elif kind == 'appimage':
+                _7z(path, R.root, 'Iso')   # type 1: an ISO 9660 image with the runtime in its system area
+            elif kind in ('snap', 'squashfs'):
+                _7z(path, R.root, 'SquashFS')
+            elif kind == 'deb':
+                fh.seek(0); b = fh.read(8); o = 8
+                fh.seek(0, 2); end = fh.tell()
+                while o + 60 <= end:
+                    fh.seek(o); h = fh.read(60)
+                    nm, sz = h[:16].decode('ascii', 'replace').strip().rstrip('/'), int(h[48:58].strip() or 0)
+                    if nm.startswith('data.tar'):
+                        s = _stream(_Slice(fh, o + 60, sz), nm)
+                        if s is None: raise SystemExit('elf2mac: zstd data member: needs Python 3.14 (compression.zstd)')
+                        _untar(s, R)
+                    o += 60 + sz + (sz & 1)
+            elif kind == 'rpm':
+                tags, po = _rpm_payload(fh)
+                s = _stream(_Slice(fh, po))
+                if s is None: raise SystemExit('elf2mac: zstd payload: needs Python 3.14 (compression.zstd)')
+                _uncpio(s, R)
+            elif kind == 'tar':
+                _untar(_stream(_Slice(fh, 0), path.lower()), R)
+            elif kind == 'makeself':
+                o = _makeself_offset(fh)
+                if o is None: raise SystemExit('elf2mac: makeself: the archive offset is not in the script')
+                s = _stream(_Slice(fh, o))
+                if s is None: raise SystemExit('elf2mac: makeself: zstd archive needs Python 3.14')
+                _untar(s, R)
+            elif kind == 'elf':
+                R.file(os.path.basename(path), fh, 0o755)
+            elif kind == 'flatpak':
+                raise SystemExit('elf2mac: a Flatpak bundle is an OSTree delta; unpacking it needs ostree, which macOS does not have')
+            else:
+                raise SystemExit(f'elf2mac: {path}: not a Linux program or package')
+        R.finish()
+        res.update(files=R.files, skipped=R.skipped, collisions=R.collisions)
+    res['name'] = _pkg_name(path, info)
+    res.update(rank(res['root'], res['name']))
+    return res
+
+
+# ---------------------------------------------------------------- choosing the program
+PATHDIRS = ('usr/bin', 'usr/games', 'bin', 'usr/local/bin', 'usr/sbin', 'sbin', 'usr/local/games')
+
+
+def _elf_info(p):
+    """(machine, kind) of an ELF file, or None"""
+    try:
+        with open(p, 'rb') as h: hd = h.read(1 << 16)
+        if hd[:4] != b'\x7fELF': return None
+        e = Elf(hd, p)
+        return EM.get(e.machine, f'em{e.machine}'), e.kind()
+    except (OSError, ValueError, struct.error):
+        return None
+
+
+def _exec_tokens(line):
+    """the program a .desktop Exec= line runs: field codes and env wrappers taken away"""
+    import shlex
+    try: toks = shlex.split(line)
+    except ValueError: toks = line.split()
+    toks = [t for t in toks if not (len(t) == 2 and t[0] == '%')]
+    while toks and (toks[0] in ('env', '/usr/bin/env') or ('=' in toks[0] and not toks[0].startswith('/'))): toks.pop(0)
+    return toks
+
+
+def rank(root, name=''):
+    """the programs in an unpacked package, best first: [{path, score, why, machine, type}] (paths relative to root)"""
+    import re
+    root = os.path.realpath(root)
+    inside = lambda p: (lambda rp: rp == root or rp.startswith(root + os.sep))(os.path.realpath(p))
+    elfs, scripts, desktops, byname = {}, [], [], {}
+    for top, dirs, files in os.walk(root):
+        for fn in files:
+            p = os.path.join(top, fn)
+            if not inside(p) or not os.path.isfile(p): continue
+            if fn.endswith('.desktop'): desktops.append(p); continue
+            try:
+                with open(p, 'rb') as h: hd = h.read(4)
+            except OSError: continue
+            if hd == b'\x7fELF':
+                rp = os.path.realpath(p)
+                inf = elfs.get(rp) or _elf_info(rp)
+                if inf: elfs[rp] = inf; byname.setdefault(fn, set()).add(rp); byname.setdefault(os.path.basename(rp), set()).add(rp)
+            elif hd[:2] == b'#!': scripts.append(p)
+    credit = {}   # real path -> (score, why)
+
+    def give(rp, pts, why):
+        if rp in elfs and pts > credit.get(rp, (0, ''))[0]: credit[rp] = (pts, why)
+
+    def resolve(tok, here):
+        """a path a script or Exec= names, as a file inside the package"""
+        t0 = tok.strip('"\'')
+        # "$HERE/bin/x", "${APPDIR}/x", "$(dirname "$0")/x", "${0%/*}/x": a variable in front means beside the script
+        t = re.sub(r'\$\(\s*dirname[^)]*\)|\$\{0%/\*\}|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\$0', '', t0)
+        ts = t.lstrip('/')
+        if not ts or t.endswith('/'): return None
+        if '/' not in t:
+            tries = [os.path.join(here, ts)] + [os.path.join(root, d, ts) for d in PATHDIRS]
+        elif t0.startswith('/'):
+            tries = [os.path.join(root, ts), os.path.join(here, ts)]   # an absolute path is the package's own "/"
+        else:
+            tries = [os.path.join(here, ts), os.path.join(root, ts)]
+        for c in tries:
+            if os.path.isfile(c) and inside(c): return os.path.realpath(c)
+        hit = byname.get(os.path.basename(t))
+        return next(iter(hit)) if hit and len(hit) == 1 else None
+
+    def follow(rp, pts, why, depth=0):
+        """credit the ELF a file is, or the ELF a script runs (exec lines first, then any line naming one)"""
+        if rp in elfs: give(rp, pts, why); return True
+        if depth > 2 or not os.path.isfile(rp): return False
+        try: txt = open(rp, 'rb').read(1 << 16).decode('utf-8', 'replace')
+        except OSError: return False
+        lines = [ln.strip() for ln in txt.splitlines() if ln.strip() and not ln.strip().startswith('#')]
+        found = False
+        for want_exec in (True, False):
+            for ln in lines:
+                if want_exec != bool(re.match(r'(exec\b|.*\bexec\s)', ln)): continue
+                for tok in re.findall(r'"[^"]*"|\'[^\']*\'|\S+', ln):
+                    if tok in ('exec', 'then', 'do', 'else') or tok.startswith('-'): continue
+                    r = resolve(tok, os.path.dirname(rp))
+                    if r and r != os.path.realpath(rp) and follow(r, pts - 50 * depth, why + f' (through {os.path.relpath(rp, root)})', depth + 1):
+                        found = True
+                if found: return True
+        return found
+
+    names = {name.lower()} if name else set()
+    # 1 .desktop entries: what the package says starts it
+    for d in sorted(desktops):
+        try: txt = open(d, encoding='utf-8', errors='replace').read(1 << 16)
+        except OSError: continue
+        sec, ex, typ, hidden = '', None, 'Application', False
+        for ln in txt.splitlines():
+            ln = ln.strip()
+            if ln.startswith('['): sec = ln; continue
+            if sec != '[Desktop Entry]': continue
+            k, _, v = ln.partition('=')
+            if k == 'Exec': ex = v
+            elif k == 'Type': typ = v
+            elif k in ('NoDisplay', 'Hidden') and v.lower() == 'true': hidden = True
+            elif k == 'Name' and v: names.add(v.lower())
+        names.add(os.path.basename(d)[:-8].lower())
+        if not ex or typ != 'Application': continue
+        toks = _exec_tokens(ex)
+        if not toks: continue
+        names.add(os.path.basename(toks[0]).lower())
+        r = resolve(toks[0], os.path.dirname(d))
+        if r: follow(r, 1000 - (300 if hidden else 0), f'the .desktop entry {os.path.relpath(d, root)} starts it (Exec={ex.strip()})')
+    # 2 AppRun: an AppImage's own start file (a script, or an ELF launcher that runs the .desktop Exec)
+    ar = os.path.join(root, 'AppRun')
+    if os.path.isfile(ar) and inside(ar) and os.path.realpath(ar) not in elfs:
+        follow(os.path.realpath(ar), 800, 'AppRun starts it')
+    # 3 start scripts: shell scripts at the top or in a bin folder, named like the package or "start"/"run"/"launch"
+    for s in scripts:
+        rel = os.path.relpath(s, root); stem = os.path.basename(s).lower().rsplit('.', 1)[0]
+        if rel.count('/') > 2 and not any(rel.startswith(d + '/') for d in PATHDIRS): continue
+        named = stem in names or any(w in stem for w in ('start', 'run', 'launch', 'play')) or any(n and n in stem for n in names)
+        follow(os.path.realpath(s), 600 if named else 400, 'a start script runs it')
+    # 4 the ELF files themselves
+    out = []
+    for rp, (mach, kind) in elfs.items():
+        rel = os.path.relpath(rp, root); fn = os.path.basename(rp).lower(); stem = fn.rsplit('.', 1)[0] if '.' in fn[1:] else fn
+        if kind in ('shared-library', 'object', 'core') or re.search(r'\.so(\.\d+)*$', fn): continue
+        pts, why = credit.get(rp, (0, ''))
+        why = [why] if why else []
+        if any(n and (stem == n or fn == n or stem.replace('_', '-') == n.replace(' ', '-')) for n in names):
+            pts += 300; why.append('named after the package')
+        elif any(n and len(n) > 2 and n in fn for n in names):
+            pts += 150; why.append('its name holds the package name')
+        if any(rel.startswith(d + '/') for d in PATHDIRS) or '/bin/' in '/' + rel: pts += 100; why.append('in a bin folder')
+        if re.search(r'(^|/)(lib|lib64|libexec)/', rel): pts -= 200; why.append('in a library folder')
+        h = next((w for w in HELPER if w in fn), None)
+        if h and credit.get(rp, (0,))[0] < 800: pts -= 900; why.insert(0, f'"{h}" in its name: a helper, not the program')
+        if fn == 'apprun': pts -= 500; why.insert(0, "the AppImage's launcher (it runs the .desktop program)")
+        if mach not in ('x86_64', 'arm64', 'i386'): pts -= 2000; why.insert(0, f'{mach}: no route')
+        sz = os.path.getsize(rp); pts += min(60, sz.bit_length() * 2)
+        why.append(f'{mach} {kind}, {sz / 1048576:.1f} MB')
+        out.append(dict(path=rel, score=pts, why=', '.join(why), machine=mach, type=kind))
+    out.sort(key=lambda c: (-c['score'], c['path']))
+    return dict(candidates=out, program=out[0]['path'] if out else None,
+                desktop=sorted(os.path.relpath(d, root) for d in desktops))
+
+
 # ================================================================ system calls
 # name, x86-64 number, arm64 (generic) number or None, what the Linux layer does, implemented in linux/lx_sys.c
 D, T, E, R, N = 'same call', 'converted', 'emulated', 'refused', 'not yet'
@@ -372,14 +780,14 @@ SYSCALLS = [
     ('read', 0, 63, D, 1), ('write', 1, 64, D, 1), ('open', 2, None, T, 1), ('close', 3, 57, D, 1),
     ('stat', 4, None, T, 1), ('fstat', 5, 80, T, 1), ('lstat', 6, None, T, 1), ('poll', 7, None, D, 1),
     ('lseek', 8, 62, D, 1), ('mmap', 9, 222, T, 1), ('mprotect', 10, 226, T, 1), ('munmap', 11, 215, T, 1),
-    ('brk', 12, 214, E, 1), ('rt_sigaction', 13, 134, E, 1), ('rt_sigprocmask', 14, 135, E, 1), ('rt_sigreturn', 15, 139, E, 0),
+    ('brk', 12, 214, E, 1), ('rt_sigaction', 13, 134, E, 1), ('rt_sigprocmask', 14, 135, E, 1), ('rt_sigreturn', 15, 139, E, 1),
     ('ioctl', 16, 29, T, 1), ('pread64', 17, 67, D, 1), ('pwrite64', 18, 68, D, 1), ('readv', 19, 65, D, 1),
     ('writev', 20, 66, D, 1), ('access', 21, None, D, 1), ('pipe', 22, None, D, 1), ('select', 23, None, T, 0),
     ('sched_yield', 24, 124, D, 1), ('mremap', 25, 216, E, 0), ('msync', 26, 227, T, 0), ('madvise', 28, 233, E, 1),
-    ('dup', 32, 23, D, 1), ('dup2', 33, None, D, 1), ('nanosleep', 35, 101, D, 1), ('getpid', 39, 172, D, 1),
-    ('socket', 41, 198, T, 0), ('connect', 42, 203, T, 0), ('clone', 56, 220, E, 0), ('fork', 57, None, D, 0),
-    ('vfork', 58, None, D, 0), ('execve', 59, 221, E, 0), ('exit', 60, 93, D, 1), ('wait4', 61, 260, T, 0),
-    ('kill', 62, 129, T, 0), ('uname', 63, 160, E, 1), ('fcntl', 72, 25, T, 1), ('fsync', 74, 82, D, 1),
+    ('pause', 34, None, D, 1), ('alarm', 37, None, D, 1), ('dup', 32, 23, D, 1), ('dup2', 33, None, D, 1), ('nanosleep', 35, 101, D, 1), ('getpid', 39, 172, D, 1),
+    ('socket', 41, 198, T, 0), ('connect', 42, 203, T, 0), ('clone', 56, 220, E, 1), ('fork', 57, None, D, 1),
+    ('vfork', 58, None, D, 1), ('execve', 59, 221, E, 0), ('exit', 60, 93, D, 1), ('wait4', 61, 260, T, 1),
+    ('kill', 62, 129, T, 1), ('uname', 63, 160, E, 1), ('fcntl', 72, 25, T, 1), ('fsync', 74, 82, D, 1),
     ('getcwd', 79, 17, D, 1), ('chdir', 80, 49, D, 1), ('rename', 82, None, D, 1), ('mkdir', 83, None, D, 1),
     ('rmdir', 84, None, D, 1), ('unlink', 87, None, D, 1), ('readlink', 89, None, E, 1), ('umask', 95, 166, D, 1),
     ('gettimeofday', 96, 169, D, 1), ('getrlimit', 97, 163, T, 1), ('sysinfo', 99, 179, E, 1), ('getuid', 102, 174, D, 1),
@@ -388,12 +796,12 @@ SYSCALLS = [
     ('time', 201, None, D, 1), ('futex', 202, 98, E, 1), ('sched_getaffinity', 204, 123, E, 1),
     ('getdents64', 217, 61, E, 1), ('set_tid_address', 218, 96, E, 1), ('clock_gettime', 228, 113, T, 1),
     ('clock_getres', 229, 114, T, 1), ('clock_nanosleep', 230, 115, T, 1), ('exit_group', 231, 94, D, 1),
-    ('tgkill', 234, 131, T, 0), ('openat', 257, 56, T, 1), ('mkdirat', 258, 34, T, 1), ('newfstatat', 262, 79, T, 1),
+    ('tgkill', 234, 131, T, 1), ('openat', 257, 56, T, 1), ('mkdirat', 258, 34, T, 1), ('newfstatat', 262, 79, T, 1),
     ('unlinkat', 263, 35, T, 1), ('renameat', 264, 38, T, 1), ('readlinkat', 267, 78, E, 1), ('faccessat', 269, 48, T, 1),
     ('ppoll', 271, 73, T, 0), ('set_robust_list', 273, 99, E, 1), ('epoll_create1', 291, 20, E, 0),
     ('dup3', 292, 24, T, 1), ('pipe2', 293, 59, T, 1), ('eventfd2', 290, 19, E, 0), ('prlimit64', 302, 261, T, 1),
     ('getrandom', 318, 278, D, 1), ('memfd_create', 319, 279, E, 0), ('statx', 332, 291, T, 0), ('rseq', 334, 293, R, 1),
-    ('clone3', 435, 435, E, 0), ('faccessat2', 439, 439, T, 1),
+    ('clone3', 435, 435, E, 1), ('faccessat2', 439, 439, T, 1),
 ]
 # what a program that only prints and exits needs, and what a static glibc asks for before main
 CORE = ['read', 'write', 'openat', 'close', 'fstat', 'lseek', 'mmap', 'munmap', 'mprotect', 'brk', 'exit', 'exit_group',
@@ -455,6 +863,265 @@ class ElfImage:
         self.phdr = ph['vaddr'] - lo if ph else (e.phoff + loads[0]['vaddr'] - loads[0]['offset'] - lo if loads[0]['offset'] <= e.phoff else None)
 
 
+# ================================================================ the build-time dynamic linker (D2)
+# DAISY is the dynamic linker, at build time: the program and every library in its DT_NEEDED closure (found in the
+# package folder) are laid out in one image, their relocations are applied here with symbols bound by name and
+# version, and the result is lifted as one program. What ld.so does at run time and cannot be done here is left to
+# the runtime as tables (linux/lx.h lx_link): IRELATIVE resolvers, DT_INIT/DT_INIT_ARRAY in dependency order, and the
+# static TLS area (every module's block at a fixed offset from the thread pointer; __tls_get_addr is arithmetic).
+DT_HASH, DT_SYMTAB, DT_INIT, DT_FINI, DT_INIT_ARRAY, DT_FINI_ARRAY, DT_INIT_ARRAYSZ, DT_FINI_ARRAYSZ = 4, 6, 12, 13, 25, 26, 27, 28
+DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ, DT_RELR, DT_RELRSZ = 32, 33, 36, 35
+DT_VERSYM, DT_VERDEF, DT_VERDEFNUM = 0x6ffffff0, 0x6ffffffc, 0x6ffffffd
+# what ld.so itself defines for the libraries; the runtime answers these (lx_rt.c stubs)
+RUNTIME_SYMS = {'__tls_get_addr': 0}
+LX_STUB_BASE = 0xfff00000000
+LIBDIRS = ('lib/x86_64-linux-gnu', 'usr/lib/x86_64-linux-gnu', 'lib64', 'usr/lib64', 'lib', 'usr/lib', 'usr/local/lib')
+GLIBC_SET = ('libc.so', 'libm.so', 'libpthread.so', 'libdl.so', 'librt.so', 'ld-linux', 'libstdc++.so', 'libgcc_s.so')
+
+
+class Module:
+    """one ELF in the link: where it lands (bias = final address - its own vaddr) and its symbols with versions"""
+
+    def __init__(self, path, data):
+        self.path, self.e = path, Elf(data, path)
+        e = self.e
+        if e.cls != 64 or e.machine != 62: raise SystemExit(f'{path}: not x86-64 ({EM.get(e.machine, e.machine)}, {e.cls}-bit)')
+        loads = [p for p in e.phdrs if p['type'] == PT_LOAD]
+        self.lo = min(p['vaddr'] for p in loads) & ~0xfff
+        self.hi = (max(p['vaddr'] + p['memsz'] for p in loads) + 0xfff) & ~0xfff
+        self.loads = loads
+        self.tls = next((p for p in e.phdrs if p['type'] == PT_TLS), None)
+        self.name = e.soname or os.path.basename(path)
+        self.bias = None; self.tlsmod = 0; self.tpoff = 0
+        self.syms = list(e.symbols('.dynsym'))
+        n = len(self.syms)
+        vs = e.dyn.get(DT_VERSYM, [None])[0]
+        o = e.off(vs) if vs is not None else None
+        self.versym = [struct.unpack_from('<H', e.b, o + 2 * k)[0] for k in range(n)] if o is not None else [1] * n
+        self.vdef = {}                      # version index -> name (.gnu.version_d)
+        vd = e.dyn.get(DT_VERDEF, [None])[0]; o = e.off(vd) if vd is not None else None
+        for _ in range(e.dyn.get(DT_VERDEFNUM, [0])[0] if o is not None else 0):
+            _, fl, ndx, cnt, _, aux, nxt = struct.unpack_from('<HHHHIII', e.b, o)
+            if cnt: self.vdef[ndx] = e.dstr(struct.unpack_from('<I', e.b, o + aux)[0])
+            if not nxt: break
+            o += nxt
+        self.vneed = {}                     # version index -> (library, name) (.gnu.version_r)
+        vn = e.dyn.get(DT_VERNEED, [None])[0]; o = e.off(vn) if vn is not None else None
+        for _ in range(e.dyn.get(DT_VERNEEDNUM, [0])[0] if o is not None else 0):
+            _, cnt, fil, aux, nxt = struct.unpack_from('<HHIII', e.b, o)
+            a = o + aux
+            for _ in range(cnt):
+                _, _, other, nm, an = struct.unpack_from('<IHHII', e.b, a)
+                self.vneed[other] = (e.dstr(fil), e.dstr(nm)); a += an
+                if not an: break
+            if not nxt: break
+            o += nxt
+
+    def defs(self, name):
+        """(value, size, type, version, hidden) of every definition of name here"""
+        for k, (nm, val, sz, typ, bind, shn) in enumerate(self.syms):
+            if nm == name and shn and bind in (1, 2, 10):
+                vi = self.versym[k]
+                # index 1 is the file's base version (its own name): the same as no version for binding
+                yield val, sz, typ, self.vdef.get(vi & 0x7fff) if vi & 0x7fff > 1 else None, bool(vi & 0x8000)
+
+    def rela(self):
+        """(offset, type, symbol index, addend) of every dynamic relocation, RELR included"""
+        e, out = self.e, []
+        for tag, sz in ((DT_RELA, DT_RELASZ), (DT_JMPREL, DT_PLTRELSZ)):
+            if tag in e.dyn and sz in e.dyn:
+                o = e.off(e.dyn[tag][0])
+                for k in range(e.dyn[sz][0] // 24 if o is not None else 0):
+                    off, info, add = struct.unpack_from('<QQq', e.b, o + 24 * k)
+                    out.append((off, info & 0xffffffff, info >> 32, add))
+        if DT_RELR in e.dyn and DT_RELRSZ in e.dyn:
+            # packed relative relocations: an address, then bitmaps of the 63 words after it
+            o, where = e.off(e.dyn[DT_RELR][0]), 0
+            for k in range(e.dyn[DT_RELRSZ][0] // 8):
+                w = struct.unpack_from('<Q', e.b, o + 8 * k)[0]
+                if not w & 1: out.append((w, 8, 0, None)); where = w + 8
+                else:
+                    for b in range(63):
+                        if w >> (b + 1) & 1: out.append((where + 8 * b, 8, 0, None))
+                    where += 63 * 8
+        return out
+
+    def arr(self, tag, sz, img, base):
+        """a pointer array (init, fini) as final addresses, read from the relocated image"""
+        if tag not in self.e.dyn or sz not in self.e.dyn: return []
+        a = self.e.dyn[tag][0] + self.bias - base
+        return [v for v in struct.unpack_from(f'<{self.e.dyn[sz][0] // 8}Q', img, a) if v not in (0, 2 ** 64 - 1)]
+
+
+class Link:
+    """the program and its libraries as one image, laid out the way ElfImage lays out one ELF (Disc64's view)"""
+
+    def __init__(self, exe, root=None):
+        data = open(exe, 'rb').read()
+        self.exe = Module(exe, data); self.elf = self.exe.e; self.path = exe
+        if self.elf.type != 3: raise SystemExit(f'{exe}: a dynamic program linked at a fixed address (not PIE): not in this step')
+        self.root = os.path.realpath(root or os.path.dirname(exe))
+        self.problems, self.missing = {}, []
+        self.mods = [self.exe]; byname = {}
+        self._index()
+        k = 0
+        while k < len(self.mods):            # breadth first: the global scope's order, as ld.so searches it
+            m = self.mods[k]; k += 1
+            m.deps = []
+            for n in m.e.needed:
+                if n in byname: m.deps.append(byname[n]); continue
+                p = self._find(n, m)
+                if not p: self.missing.append((n, m.name)); continue
+                lib = Module(p, open(p, 'rb').read()); byname[n] = lib; byname[lib.name] = lib
+                self.mods.append(lib); m.deps.append(lib)
+        if self.missing:
+            kit = [n for n, _ in self.missing if n.startswith(GLIBC_SET)]
+            raise SystemExit('elf2mac: libraries not found in the package: ' + ', '.join(f'{n} (for {w})' for n, w in self.missing)
+                             + ('; ' + ', '.join(kit) + ' come from the Linux userland kit (docs/LINUX.md D2 step 3)' if kit else ''))
+        # layout: the program at LX_BASE, each library after it on a 2 MB boundary (16 KB Mac pages inside)
+        at = LX_BASE
+        for m in self.mods:
+            m.bias = at - m.lo; at = (at + (m.hi - m.lo) + 0x1fffff) & ~0x1fffff
+        self.base, self.size, self.is64 = LX_BASE, at - LX_BASE, True
+        self.img = bytearray(self.size)
+        for m in self.mods:
+            for p in m.loads:
+                r = p['vaddr'] + m.bias - self.base
+                self.img[r:r + p['filesz']] = m.e.b[p['offset']:p['offset'] + p['filesz']]
+        # static TLS (variant II): the program's block right below tp (its local-exec offsets assume that), then
+        # each library's below the one before, in load order; module numbers count from 1 (DTPMOD64)
+        off, self.tls = 0, []
+        for m in self.mods:
+            if not m.tls: continue
+            al = max(m.tls['align'], 1)
+            off = (off + m.tls['memsz'] + al - 1) // al * al
+            m.tpoff = -off; self.tls.append(m); m.tlsmod = len(self.tls)
+        self.tls_size = off
+        self.irel, self.seeds = [], set()
+        self._relocate()
+        self.entry = self.elf.entry + self.exe.bias - self.base
+        self.code, self.data, self.secs = [], [], []
+        for m in self.mods:
+            xs = [(s['addr'] + m.bias - self.base, s['addr'] + m.bias - self.base + s['size']) for s in m.e.shdrs
+                  if s['flags'] & 4 and s['flags'] & 2 and s['type'] == 1]
+            self.code += xs or [(p['vaddr'] + m.bias - self.base, p['vaddr'] + m.bias - self.base + p['memsz']) for p in m.loads if p['flags'] & 1]
+            self.data += [(p['vaddr'] + m.bias - self.base, p['vaddr'] + m.bias - self.base + p['filesz']) for p in m.loads if not p['flags'] & 1]
+            ch = lambda f: (0x20000000 if f & 1 else 0) | (0x40000000 if f & 4 else 0) | (0x80000000 if f & 2 else 0)
+            self.secs += [(f'{m.name}:{k}', p['vaddr'] + m.bias - self.base, p['memsz'], p['filesz'], p['offset'], ch(p['flags']))
+                          for k, p in enumerate(m.loads)]
+        self.dirs = [(0, 0)] * 16
+        ph = next((p for p in self.elf.phdrs if p['type'] == PT_PHDR), None)
+        self.phdr = ph['vaddr'] + self.exe.bias - self.base if ph else None
+        # start-up order: the program's preinit array, then each library's DT_INIT and init array, every library
+        # after the ones it needs (ld.so's order); the program's own init array is its libc's to run
+        order, seen = [], set()
+        def visit(m):
+            if id(m) in seen: return
+            seen.add(id(m))
+            for dd in m.deps: visit(dd)
+            order.append(m)
+        visit(self.exe)
+        self.inits = self.exe.arr(DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ, self.img, self.base)
+        for m in order:
+            if m is self.exe: continue
+            if DT_INIT in m.e.dyn: self.inits.append(m.e.dyn[DT_INIT][0] + m.bias)
+            self.inits += m.arr(DT_INIT_ARRAY, DT_INIT_ARRAYSZ, self.img, self.base)
+        self.init_order = [m.name for m in order if m is not self.exe]
+        for m in self.mods:
+            for nm, val, sz, typ, bind, shn in list(m.e.symbols('.symtab')) + m.syms:
+                if typ in (2, 10) and val and shn: self.seeds.add(val + m.bias - self.base)
+            for t, s_ in ((DT_INIT_ARRAY, DT_INIT_ARRAYSZ), (DT_FINI_ARRAY, DT_FINI_ARRAYSZ), (DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ)):
+                self.seeds.update(v - self.base for v in m.arr(t, s_, self.img, self.base))
+            for t in (DT_INIT, DT_FINI):
+                if t in m.e.dyn: self.seeds.add(m.e.dyn[t][0] + m.bias - self.base)
+        self.seeds.add(self.entry)
+        self.seeds = {s for s in self.seeds if any(a <= s < b for a, b in self.code)}
+
+    def _index(self):
+        self.files = {}
+        for top, _, files in os.walk(self.root):
+            for fn in files:
+                if '.so' in fn: self.files.setdefault(fn, []).append(os.path.join(top, fn))
+
+    def _find(self, name, by):
+        """a DT_NEEDED name -> a file in the package: run paths ($ORIGIN), beside the program, the library folders"""
+        dirs = []
+        for rp in by.e.runpath:
+            for d in (rp or '').split(':'):
+                if d: dirs.append(d.replace('$ORIGIN', os.path.dirname(by.path)).replace('${ORIGIN}', os.path.dirname(by.path)))
+        dirs += [os.path.dirname(by.path), os.path.dirname(self.path)] + [os.path.join(self.root, d) for d in LIBDIRS]
+        for d in dirs:
+            if not d.startswith('/'): d = os.path.join(self.root, d)
+            p = os.path.join(d, name)
+            if os.path.isfile(p) and os.path.realpath(p).startswith(self.root): return p
+        hits = [p for p in self.files.get(name, []) if os.path.isfile(p)]
+        return hits[0] if hits else None
+
+    def lookup(self, name, need=None, skip=None):
+        """(module, value, size, type) of the definition the global scope gives a reference: the first module in
+        load order with a matching version (a reference without a version takes the default one)"""
+        for m in self.mods:
+            if m is skip: continue
+            for val, sz, typ, ver, hidden in m.defs(name):
+                if need and ver != need: continue
+                if not need and hidden: continue
+                return m, val, sz, typ
+        return None
+
+    def _relocate(self):
+        put = lambda a, v: struct.pack_into('<Q', self.img, a - self.base, v & (2 ** 64 - 1))
+        for m in self.mods:
+            for off, t, si, add in m.rela():
+                P = off + m.bias
+                if t == 8:                                         # RELATIVE (add None: RELR, the addend is in place)
+                    if add is None: add = struct.unpack_from('<Q', self.img, P - self.base)[0]
+                    put(P, m.bias + add); self.seeds.add(m.bias + add - self.base); continue
+                if t == 37: self.irel.append((P, m.bias + add)); self.seeds.add(m.bias + add - self.base); continue
+                if t == 0: continue
+                S, dm, sz, typ = 0, m, 0, 0
+                if si:
+                    nm, val, ssz, styp, bind, shn = m.syms[si]
+                    vi = m.versym[si] & 0x7fff
+                    need = None if vi <= 1 else m.vdef.get(vi) if shn else (m.vneed.get(vi) or (None, None))[1]
+                    if nm in RUNTIME_SYMS and not shn:
+                        S = LX_STUB_BASE + 16 * RUNTIME_SYMS[nm]; dm = None
+                    else:
+                        hit = self.lookup(nm, need, skip=m if t == 5 else None)
+                        if hit is None and shn and styp != 6: hit = (m, val, ssz, styp)   # its own (protected/local)
+                        if hit is None:
+                            if bind == 2: S = 0                      # an undefined weak symbol stays 0
+                            else: self.problems.setdefault('unresolved', []).append(f'{nm}{"@" + need if need else ""} (in {m.name})'); continue
+                        else:
+                            dm, val, sz, typ = hit
+                            S = val + dm.bias if typ != 6 else val    # STT_TLS values are offsets in the TLS block
+                if typ == 10 and t in (1, 6, 7):                     # an ifunc: the resolver runs at start-up
+                    self.irel.append((P, S)); self.seeds.add(S - self.base); continue
+                if t in (1, 6, 7):
+                    put(P, S + (add if t == 1 else 0))
+                    if dm is not None and typ != 6: self.seeds.add(S + (add if t == 1 else 0) - self.base)
+                elif t == 5:                                         # COPY: the program owns the data, initialised from the library
+                    if dm is not None: self.img[P - self.base:P - self.base + sz] = self.img[S - self.base:S - self.base + sz]
+                elif t == 16: put(P, dm.tlsmod if dm else 0)         # DTPMOD64
+                elif t == 17: put(P, S + add)                        # DTPOFF64
+                elif t == 18: put(P, (dm.tpoff if dm else 0) + S + add)   # TPOFF64
+                elif t in (2, 10, 11):                               # PC32, 32, 32S (text relocations)
+                    v = S + add - (P if t == 2 else 0)
+                    struct.pack_into('<i' if t != 10 else '<I', self.img, P - self.base, v if t != 10 else v & 0xffffffff)
+                else:
+                    self.problems.setdefault(f'relocation type {t}', []).append(f'{m.name}+{off:#x}')
+
+    def c_tables(self):
+        """the lx_link tables for lx_image.c"""
+        q = lambda v: f'{v & (2 ** 64 - 1):#x}ull'
+        out = ['static const uint64_t lx_inits[] = {' + ', '.join(q(v) for v in self.inits) + (' 0' if not self.inits else '') + '};',
+               'static const uint64_t lx_irels[][2] = {' + ', '.join(f'{{{q(p)}, {q(r)}}}' for p, r in self.irel) + ('{0, 0}' if not self.irel else '') + '};',
+               'static const lx_tlsmod lx_tlsmods[] = {' + ', '.join(
+                   f'{{{q(m.tls["vaddr"] + m.bias)}, {m.tls["filesz"]}ull, {m.tls["memsz"]}ull, {max(m.tls["align"], 1)}ull, {m.tpoff}ll}}'
+                   for m in self.tls) + ('{0, 0, 0, 1, 0}' if not self.tls else '') + '};',
+               f'static const lx_link lx_link_desc = {{{len(self.inits)}, lx_inits, {len(self.irel)}, lx_irels, {len(self.tls)}, lx_tlsmods, {self.tls_size}ull}};']
+        return '\n'.join(out) + '\n'
+
+
 def lift_classes():
     """DiscElf and LinuxLifter, built on the shared lifter (imported here: it needs capstone)"""
     sys.path.insert(0, H)
@@ -468,13 +1135,19 @@ def lift_classes():
         the ELF's entry point, its function symbols, and every pointer into code its relocations or data hold"""
 
         def __init__(self, path, base):
-            self.pe = ElfImage(path); self.elf = self.pe.elf
+            linked = isinstance(path, Link)
+            self.pe = path if linked else ElfImage(path); self.elf = self.pe.elf
             self.cs = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64); self.cs.detail = True
             self.insns, self.entries, self.problems = {}, set(), defaultdict(list)
             self.import_targets = ()
             self.code = self.pe.code
             self.seeds = set()
-            self.relocate(base)
+            if linked:
+                # the program and its libraries, already laid out and relocated at LX_BASE by Link
+                self.seeds = set(path.seeds)
+                for k, v in path.problems.items(): self.problems[k] = list(v)
+            else:
+                self.relocate(base)
 
         def relocate(self, base):
             pe, e = self.pe, self.elf
@@ -543,7 +1216,44 @@ def lift_classes():
 
         def __init__(self, rw):
             super().__init__(rw, 64)
-            self.precise = False   # the precise-fault bookkeeping feeds Windows exceptions; Linux signals are D2 work
+            # precise mode (the shared lifter's default) stores the registers and the instruction's address in cpu_t
+            # before each access that can fault: a SIGSEGV handler then gets the exact mcontext (linux/lx_sig.c)
+
+        def leaders(self):
+            L_ = super().leaders()
+            for rva, i in self.rw.insns.items():
+                if L.flow_mn(i.mnemonic) == 'syscall':
+                    L_.add(rva)                       # a SA_RESTART handler re-runs the syscall instruction itself
+                    if rva + i.size in self.rw.insns:
+                        L_.add(rva + i.size)          # a clone child, and a signal frame's return, start after it
+            return L_
+
+        RESUME_AFTER = ('div', 'idiv', 'int3', 'ud2')
+
+        def block(self, start):
+            """the shared lifter's block, plus a resume table: rt_sigreturn may send the program back to any
+            instruction that can fault (retry the access) or the one after it (skip it), and to a division. On
+            entry with LX_RESUME(c) set, the block jumps to that instruction's label with every register loaded from
+            cpu_t (the frame's values); a normal entry pays one load and a branch not taken."""
+            txt = super().block(start)
+            ins, pts, r, prev = self.rw.insns, [], start, False
+            while True:
+                i = ins[r]; nxt = r + i.size; m = L.flow_mn(i.mnemonic)
+                if r != start and (prev or self.faults(i) or m in ('div', 'idiv')): pts.append(i.address)
+                prev = self.faults(i) or m in self.RESUME_AFTER
+                if self.flow(i) or nxt in self.blocks or nxt not in ins: break
+                r = nxt
+            cases = []
+            for a in pts:
+                anchor = f'    /* {a:08x} '
+                if txt.count(anchor) != 1: continue   # past an instruction that ended the block early
+                txt = txt.replace(anchor, f'    a64r_{a:x}: __attribute__((unused));\n' + anchor)
+                cases.append(f'case {a:#x}ull: goto a64r_{a:x};')
+            lines = txt.split('\n')
+            assert lines[0].startswith('void ') and lines[1].lstrip().startswith(self.LOAD[:20]), lines[:2]
+            lines.insert(2, '    if (__builtin_expect(LX_RESUME(c) != 0, 0)) { uint64_t a64ra = LX_RESUME(c); LX_RESUME(c) = 0; '
+                            f'switch (a64ra) {{ {" ".join(cases)} default: a64_trap(c, a64ra, 4); }} }}')
+            return '\n'.join(lines)
 
         def ea(self, op, lea=False, insn=None):
             m = op.mem
@@ -557,7 +1267,8 @@ def lift_classes():
         def insn(self, rva, i):
             m = L.flow_mn(i.mnemonic)
             if m == 'syscall':
-                return [self.SYNC, f'lx_syscall(c, {self.gaddr(rva + i.size)});', self.RELOAD], False
+                # nonzero: a signal frame was built or rt_sigreturn restored the registers; c->eip says where to go
+                return [self.SYNC, f'if (lx_syscall(c, {self.gaddr(rva + i.size)})) {{ MUSTTAIL return a64_go(c); }}', self.RELOAD], False
             mv = getattr(self.rw, 'moved', None)
             if mv and i.mnemonic in ('mov', 'push') and i.operands[-1].type == X.X86_OP_IMM:
                 o = i.operands; v = o[-1].imm & 0xffffffff
@@ -575,20 +1286,26 @@ def lift_classes():
         def emit(self, prefix, outdir, shard_blocks=4000):
             files = super().emit(prefix, outdir, shard_blocks)
             with open(os.path.join(outdir, f'{prefix}.h'), 'a') as f:
-                f.write('void lx_syscall(cpu_t *c, uint64_t next);\n')
+                f.write('#include "lx_cpu.h"\n')
             return files
 
     return DiscElf, LinuxLifter
 
 
-def build(elf, out, name=None, arch='arm64'):
-    """a static x86-64 Linux program -> a native Mac program at <out>/<name>"""
+def build(elf, out, name=None, arch='arm64', root=None):
+    """an x86-64 Linux program -> a native Mac program at <out>/<name>: static as it is, dynamic linked at build time
+    with the libraries its DT_NEEDED names, found in root (the unpacked package; default: the program's folder)"""
     if arch != 'arm64':
         raise SystemExit(f'elf2mac: --arch {arch}: this slice builds arm64 (the Intel route is in docs/LINUX.md)')
     name = name or os.path.basename(elf)
     out = os.path.abspath(out); src = os.path.join(out, 'src'); shutil.rmtree(src, ignore_errors=True); os.makedirs(src)
     DiscElf, LinuxLifter = lift_classes()
-    rw = DiscElf(elf, LX_BASE); rw.discover()
+    with open(elf, 'rb') as h: hd = h.read(1 << 20)
+    link = Link(elf, root) if any(p['type'] == PT_INTERP for p in Elf(hd, elf, end_only=True).phdrs) else None
+    if link:
+        print(f'linked: {", ".join(f"{m.name} at {m.bias + m.lo:#x}" for m in link.mods)}; init order {link.init_order}; '
+              f'{len(link.inits)} start-up functions, {len(link.irel)} IRELATIVE, TLS {link.tls_size} bytes in {len(link.tls)} modules')
+    rw = DiscElf(link or elf, LX_BASE); rw.discover()
     lf = LinuxLifter(rw)
     files = lf.emit('lxa', src)
     pe = rw.pe
@@ -596,23 +1313,29 @@ def build(elf, out, name=None, arch='arm64'):
     print(f'{os.path.basename(elf)}: {rw.elf.kind()}, base {pe.base:#x}, {lf.stats["instructions"]} instructions in {lf.stats["blocks"]} blocks'
           + (f', moved {rw.moved_pointers} pointers' if hasattr(rw, 'moved_pointers') else '')
           + (f', {bad} not lifted: ' + ', '.join(f'{k} x{len(v)}' for k, v in sorted(lf.unimpl.items(), key=lambda kv: -len(kv[1]))[:8]) if bad else ''))
-    for k, v in sorted(rw.problems.items()): print(f'  PROBLEM {k}: {len(v)}')
+    for k, v in sorted(rw.problems.items()):
+        print(f'  PROBLEM {k}: {len(v)}' + (': ' + ', '.join(map(str, v[:12])) if k == 'unresolved' or k.startswith('relocation') and link else ''))
     open(os.path.join(src, 'image.bin'), 'wb').write(bytes(pe.img))
     with open(os.path.join(src, 'image.s'), 'w') as f:
         f.write('.section __DATA,__lximg\n.p2align 14\n.globl _lx_img_bytes\n_lx_img_bytes:\n.incbin "image.bin"\n')
     phnum, phent = rw.elf.phnum, rw.elf.phentsize
     nm = json.dumps(name)
     with open(os.path.join(src, 'lx_image.c'), 'w') as f:
-        f.write('/* generated by tools/elf2mac.py - do not edit */\n#include "lx.h"\n'
+        f.write('/* generated by tools/elf2mac.py - do not edit */\n#include "lx.h"\n' + (link.c_tables() if link else '') +
                 f'const lx_image lx_img_desc = {{{pe.base:#x}ull, {pe.size:#x}ull, {pe.entry + pe.base:#x}ull, '
-                f'{(pe.phdr + pe.base) if pe.phdr is not None else 0:#x}ull, {phnum}, {phent}, {nm}}};\n')
+                f'{(pe.phdr + pe.base) if pe.phdr is not None else 0:#x}ull, {phnum}, {phent}, {nm}' + (', &lx_link_desc' if link else '') + '};\n')
     inc = ['-I', os.path.join(H, 'runtime', 'arm64'), '-I', os.path.join(H, 'linux'), '-I', src]
     # no build-machine paths in the program (debug info and __FILE__ name the folders relative to these)
     pm = [f'-ffile-prefix-map={out}=.', f'-ffile-prefix-map={H}=daisy']
     cc = ['clang', '-arch', 'arm64', '-mmacosx-version-min=14.4', '-c', '-Wno-everything'] + pm + inc
     objs = []
-    jobs = [(f, ['-O2', '-fno-strict-aliasing']) for f in files] + \
-           [(os.path.join(src, 'lx_image.c'), ['-O1']), (os.path.join(H, 'linux', 'lx_rt.c'), ['-O1']), (os.path.join(H, 'linux', 'lx_sys.c'), ['-O1'])]
+    for nm in ('lx_lift_begin', 'lx_lift_end'):
+        with open(os.path.join(src, nm + '.c'), 'w') as f:
+            f.write(f'__attribute__((used, noinline)) void {nm}(void) {{ __asm__ volatile(""); }}\n')
+    # link order is address order in __text: the markers bracket the lifted code
+    jobs = [(os.path.join(src, 'lx_lift_begin.c'), ['-O1'])] + [(f, ['-O2', '-fno-strict-aliasing']) for f in files] + \
+           [(os.path.join(src, 'lx_lift_end.c'), ['-O1'])] + \
+           [(os.path.join(src, 'lx_image.c'), ['-O1'])] + [(os.path.join(H, 'linux', n), ['-O1']) for n in ('lx_rt.c', 'lx_sys.c', 'lx_sig.c')]
     for f, opt in jobs:
         o = os.path.join(src, os.path.basename(f)[:-2] + '.o')
         r = subprocess.run(cc + opt + [f, '-o', o], capture_output=True, text=True)
@@ -706,6 +1429,83 @@ def _rpm_pack(files):
     return lead + sig + main + gzip.compress(_cpio_pack(files))
 
 
+def _sqfs_pack(files):
+    """a squashfs 4.0 image with nothing compressed (flags say so), for the AppImage and snap arms: files are
+    (path, bytes | None for a folder | ('link', target), mode). One metadata block each for inodes and directories."""
+    tree = {'': {}}
+    for path, data, mode in files:
+        parts = path.strip('/').split('/')
+        for k in range(1, len(parts)):
+            tree.setdefault('/'.join(parts[:k]), {})
+        if data is None: tree.setdefault('/'.join(parts), {})
+        else: tree['/'.join(parts)] = (data, mode)
+    kids = {}
+    for p in tree:
+        if p: kids.setdefault(p.rsplit('/', 1)[0] if '/' in p else '', []).append(p)
+    order = sorted((p for p in tree if p), key=lambda p: (p.count('/'), p)) + ['']   # the root last, numbered highest
+    num = {p: k + 1 for k, p in enumerate(order)}
+    BS = 131072
+    body = bytearray(96)
+    blocks = {}
+    for p in order:
+        v = tree[p]
+        if isinstance(v, tuple) and isinstance(v[0], (bytes, bytearray)):
+            blocks[p] = (len(body), [len(v[0][k:k + BS]) for k in range(0, len(v[0]), BS)]); body += v[0]
+    # inode sizes first (they fix every inode's offset), then directory listings (they fix each folder's offset)
+    def isz(p):
+        v = tree[p]
+        if isinstance(v, dict): return 32
+        if isinstance(v[0], tuple): return 24 + len(v[0][1].encode())
+        return 32 + 4 * len(blocks[p][1])
+    ioff, o = {}, 0
+    for p in order: ioff[p] = o; o += isz(p)
+    def listing(p):
+        ch = sorted(kids.get(p, []), key=lambda c: c.rsplit('/', 1)[-1].encode())
+        if not ch: return b''
+        out = struct.pack('<III', len(ch) - 1, 0, num[ch[0]])
+        for c in ch:
+            v = tree[c]; t = 1 if isinstance(v, dict) else 3 if isinstance(v[0], tuple) else 2
+            nm = c.rsplit('/', 1)[-1].encode()
+            out += struct.pack('<HhHH', ioff[c], num[c] - num[ch[0]], t, len(nm) - 1) + nm
+        return out
+    doff, dtab = {}, b''
+    for p in order:
+        if isinstance(tree[p], dict): doff[p] = len(dtab); dtab += listing(p)
+    itab = b''
+    for p in order:
+        v = tree[p]; parent = (p.rsplit('/', 1)[0] if '/' in p else '') if p else None
+        if isinstance(v, dict):
+            nsub = sum(isinstance(tree[c], dict) for c in kids.get(p, []))
+            itab += struct.pack('<HHHHII', 1, 0o755, 0, 0, 0, num[p])
+            itab += struct.pack('<IIHHI', 0, 2 + nsub, len(listing(p)) + 3, doff[p], num[parent] if parent is not None else len(order) + 1)
+        elif isinstance(v[0], tuple):
+            t = v[0][1].encode()
+            itab += struct.pack('<HHHHII', 3, 0o777, 0, 0, 0, num[p]) + struct.pack('<II', 1, len(t)) + t
+        else:
+            start, sizes = blocks[p]
+            itab += struct.pack('<HHHHII', 2, v[1] & 0o7777, 0, 0, 0, num[p])
+            itab += struct.pack('<IIII', start, 0xffffffff, 0, len(v[0])) + b''.join(struct.pack('<I', s | 1 << 24) for s in sizes)
+    assert len(itab) <= 8192 and len(dtab) <= 8192
+    it_start = len(body); body += struct.pack('<H', len(itab) | 0x8000) + itab
+    dt_start = len(body); body += struct.pack('<H', len(dtab) | 0x8000) + dtab
+    ids = len(body); body += struct.pack('<H', 4 | 0x8000) + struct.pack('<I', 0)
+    idt = len(body); body += struct.pack('<Q', ids)
+    flags = 0x1 | 0x2 | 0x8 | 0x10 | 0x200 | 0x800
+    # the fragment table field points where that (empty) table would start: readers take the directory table as
+    # the bytes between the two, as mksquashfs lays them out
+    sb = struct.pack('<IIIIIHHHHHHQQQQQQQQ', 0x73717368, len(order), 0, BS, 0, 1, 17, flags, 1, 4, 0,
+                     ioff[''], len(body), idt, 2 ** 64 - 1, it_start, dt_start, ids, 2 ** 64 - 1)
+    body[:96] = sb
+    return bytes(body) + b'\0' * (-len(body) % 4096)
+
+
+
+def _raises(fn):
+    try: fn()
+    except SystemExit: return True
+    return False
+
+
 def selftest():
     fails = []
     def arm(name, ok, got=''):
@@ -774,6 +1574,80 @@ def selftest():
         arm('a snap (squashfs) is found', identify(put('app.snap', sq))['kind'] == 'snap')
         arm('a Flatpak bundle is found by name', identify(put('app.flatpak', b'\0' * 128))['kind'] == 'flatpak')
         arm('a makeself .run installer is found', identify(put('setup.run', b'#!/bin/sh\n# This script was generated using Makeself 2.4.5\n' + b'\0' * 64))['kind'] == 'makeself')
+        # ---- D1: unpack each package kind to a folder and choose the program the package itself says to run
+        exe_ = _elf(etype=3, interp='/lib64/ld-linux-x86-64.so.2', needed=['libc.so.6'], pie=True)
+        big = lambda: exe_ + b'\0' * 300000          # a helper made bigger than the program: size alone must not win
+        def un(name, blob):
+            o = os.path.join(d, 'u-' + name); return unpack(put(name, blob), o), o
+        sqa = _sqfs_pack([('AppRun', static, 0o755), ('game.desktop', b'[Desktop Entry]\nType=Application\nName=Game\nExec=game %U\n', 0o644),
+                          ('usr/bin/game', exe_, 0o755), ('usr/lib/game/crashreporter', big(), 0o755),
+                          ('usr/lib/libfoo.so.1', so, 0o644), ('usr/lib/libfoo.so', ('link', 'libfoo.so.1'), 0o777)])
+        if os.path.exists(SEVENZ):
+            f, o = un('Game-1.2-x86_64.AppImage', rt + sqa)
+            c = f['candidates']
+            arm('an AppImage (type 2) unpacks from its squashfs offset; the .desktop Exec= program is first, not the bigger crash reporter or the ELF AppRun',
+                f['program'] == 'usr/bin/game' and '.desktop' in c[0]['why'] and os.path.islink(os.path.join(o, 'usr/lib/libfoo.so'))
+                and [x['path'] for x in c][-2:] in (['AppRun', 'usr/lib/game/crashreporter'], ['usr/lib/game/crashreporter', 'AppRun']), json.dumps(c))
+            sqb = _sqfs_pack([('AppRun', b'#!/bin/sh\nHERE="$(dirname "$(readlink -f "${0}")")"\nexport LD_LIBRARY_PATH="$HERE/usr/lib"\nexec "$HERE/usr/bin/real.bin" "$@"\n', 0o755),
+                              ('usr/bin/real.bin', exe_, 0o755), ('usr/bin/zsync-helper', big(), 0o755)])
+            f, o = un('Tool.AppImage', rt + sqb)
+            arm('an AppImage with a script AppRun: the program its exec line names is first', f['program'] == 'usr/bin/real.bin' and 'AppRun' in f['candidates'][0]['why'], json.dumps(f['candidates']))
+            f, o = un('tool.snap', _sqfs_pack([('meta/snap.yaml', b'name: tool\napps:\n  tool:\n    command: bin/tool\n', 0o644), ('bin/tool', exe_, 0o755)]))
+            arm('a snap unpacks (squashfs) and its program is found', f['kind'] == 'snap' and f['program'] == 'bin/tool', json.dumps(f))
+            iso_dir = os.path.join(d, 'isosrc'); os.makedirs(os.path.join(iso_dir, 'usr', 'bin'))
+            open(os.path.join(iso_dir, 'AppRun'), 'w').write('#!/bin/sh\nexec "${APPDIR}/usr/bin/old" "$@"\n')
+            open(os.path.join(iso_dir, 'usr', 'bin', 'old'), 'wb').write(exe_)
+            r = subprocess.run(['hdiutil', 'makehybrid', '-iso', '-joliet', '-o', os.path.join(d, 'old.iso'), iso_dir], capture_output=True, text=True) \
+                if shutil.which('hdiutil') else None
+            if r is not None and r.returncode == 0:
+                iso = bytearray(open(os.path.join(d, 'old.iso'), 'rb').read()); rt1 = _elf(etype=2, ident8=b'AI\x01\0\0\0\0\0')
+                iso[:len(rt1)] = rt1   # a type 1 AppImage: the runtime ELF sits in the ISO's unused system area
+                f, o = un('Old.AppImage', bytes(iso))
+                arm('an AppImage type 1 (ISO 9660) unpacks and AppRun names its program', f['kind'] == 'appimage' and f['program'] == 'usr/bin/old', json.dumps(f))
+            else:
+                arm('an AppImage type 1 (ISO 9660) arm needs hdiutil to make the ISO', False, r.stderr if r else 'no hdiutil')
+        else:
+            arm('the AppImage and snap arms need 7zz (7-Zip)', False, SEVENZ)
+        data = _tar_pack([('./usr/games/game', b'', 0o755), ('./opt/game/game.x86_64', exe_, 0o755), ('./opt/game/crash-handler', big(), 0o755),
+                          ('./usr/share/applications/game.desktop', b'[Desktop Entry]\nExec=env SDL_X=1 /usr/games/game\n', 0o644)], 'xz')
+        # tarfile cannot add a symlink through _tar_pack's TarInfo default: make the absolute link by hand
+        bio = io.BytesIO()
+        with tarfile.open(fileobj=bio, mode='w:xz') as t:
+            for n, b_, m in [('./opt/game/game.x86_64', exe_, 0o755), ('./opt/game/crash-handler', big(), 0o755),
+                             ('./usr/share/applications/game.desktop', b'[Desktop Entry]\nExec=env SDL_X=1 /usr/games/game\n', 0o644)]:
+                ti = tarfile.TarInfo(n); ti.size = len(b_); ti.mode = m; t.addfile(ti, io.BytesIO(b_))
+            ti = tarfile.TarInfo('./usr/games/game'); ti.type = tarfile.SYMTYPE; ti.linkname = '/opt/game/game.x86_64'; t.addfile(ti)
+        f, o = un('game_1.0_amd64.deb', _ar_pack([('debian-binary', b'2.0\n'), ('control.tar.gz', ctrl), ('data.tar.xz', bio.getvalue())]))
+        lk = os.path.join(o, 'usr/games/game')
+        arm('a .deb unpacks data.tar.xz; an absolute link is re-aimed inside the folder; Exec=env ... /usr/games/game reaches the real program',
+            f['program'] == 'opt/game/game.x86_64' and os.path.islink(lk) and not os.readlink(lk).startswith('/')
+            and os.path.realpath(lk) == os.path.realpath(os.path.join(o, 'opt/game/game.x86_64')), json.dumps(f))
+        f, o = un('tool-1.0.x86_64.rpm', _rpm_pack([('./usr/bin/tool', exe_, 0o100755), ('./usr/bin/tool-helper', big(), 0o100755), ('./usr/share/doc/tool/README', b'x', 0o100644)]))
+        arm('an .rpm unpacks its gzip cpio; the program named like the package beats a bigger helper',
+            f['program'] == 'usr/bin/tool' and f['files'] == 3 and 'named after the package' in f['candidates'][0]['why'], json.dumps(f))
+        bio = io.BytesIO()
+        with tarfile.open(fileobj=bio, mode='w:gz') as t:
+            for n, b_, m in [('game/start.sh', b'#!/bin/bash\ncd "$(dirname "$0")"\n./bin/game.x86_64 "$@"\n', 0o755), ('game/bin/game.x86_64', exe_, 0o755),
+                             ('game/bin/CrashReporter', big(), 0o755), ('../evil', b'x', 0o644), ('game/Data/a', b'1', 0o644), ('game/data/a', b'2', 0o644)]:
+                ti = tarfile.TarInfo(n); ti.size = len(b_); ti.mode = m; t.addfile(ti, io.BytesIO(b_))
+            ti = tarfile.TarInfo('game/escape'); ti.type = tarfile.SYMTYPE; ti.linkname = '../../../../../../tmp'; t.addfile(ti)
+        f, o = un('game-linux-1.0.tar.gz', bio.getvalue())
+        arm('a .tar.gz with a start script: the program it runs is first; a ../ member and a link out of the folder are refused and listed; a case collision is named',
+            f['program'] == 'game/bin/game.x86_64' and 'start script' in f['candidates'][0]['why']
+            and {s_[0] for s_ in f['skipped']} == {'../evil', 'game/escape'} and not os.path.exists(os.path.join(d, 'evil'))
+            and f['collisions'] == [['game/data/a', 'game/Data/a']], json.dumps(f))
+        try:
+            from compression import zstd as _z
+            f, o = un('tool.tar.zst', _z.compress(_tar_pack([('tool/bin/tool', exe_, 0o755)])))
+            arm('a .tar.zst unpacks (Python 3.14 zstd)', f['program'] == 'tool/bin/tool', json.dumps(f))
+        except ImportError:
+            arm('a .tar.zst arm needs Python 3.14 (compression.zstd)', False)
+        payload = _tar_pack([('./installer/game', exe_, 0o755), ('./installer/uninstall', big(), 0o755)], 'gz')
+        head_ = b'#!/bin/sh\n# This script was generated using Makeself 2.4.5\nskip="5"\noffset=`head -n "$skip" "$0" | wc -c`\nexit 0\n'
+        f, o = un('game-setup.run', head_ + payload)
+        arm('a makeself .run unpacks from the line count its script gives (skip="5"); the uninstaller is not the program',
+            f['kind'] == 'makeself' and f['program'] == 'installer/game' and f['candidates'][-1]['path'] == 'installer/uninstall', json.dumps(f))
+        arm('unpack refuses a folder that is not empty (never writes over files)', _raises(lambda: unpack(put('again.tar', _tar_pack([('x', exe_, 0o755)])), o)))
         os.makedirs(os.path.join(d, 'folder', 'bin')); open(os.path.join(d, 'folder', 'bin', 'game'), 'wb').write(static)
         os.chmod(os.path.join(d, 'folder', 'bin', 'game'), 0o755)
         f = identify(os.path.join(d, 'folder'))
@@ -813,11 +1687,15 @@ def main():
     if a[0] == '--selftest': return selftest()
     if a[0] == 'gen-header':
         open(os.path.join(H, 'linux', 'lx_sysnr.h'), 'w').write(gen_header()); print('wrote linux/lx_sysnr.h'); return 0
+    if a[0] == 'unpack' and len(a) == 3:
+        print(json.dumps(unpack(a[1], a[2]))); return 0
+    if a[0] == 'rank' and len(a) >= 2:
+        print(json.dumps(rank(a[1], a[2] if len(a) > 2 else ''))); return 0
     if a[0] == 'identify' and len(a) == 2:
         print(json.dumps(identify(a[1]))); return 0
     if a[0] == 'build' and len(a) >= 3:
         opt = lambda k, dflt=None: a[a.index(k) + 1] if k in a else dflt
-        build(a[1], a[2], opt('--name'), opt('--arch', 'arm64')); return 0
+        build(a[1], a[2], opt('--name'), opt('--arch', 'arm64'), opt('--root')); return 0
     print(__doc__); return 2
 
 
