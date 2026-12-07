@@ -11,6 +11,10 @@ folder, exe, name = sys.argv[1:4]; opt = lambda k, d='': sys.argv[sys.argv.index
 # tools/a64thunks.py, and each image is mapped at its base when the app starts (w64/a64glue.c). See docs/ARM64.md.
 ARCH = opt('--arch', os.environ.get('DAISY_ARCH64', 'x86_64'))
 if ARCH not in ('x86_64', 'arm64', 'universal'): raise SystemExit(f'daisy64: --arch {ARCH}: x86_64, arm64 or universal')
+# --jit (W64_JIT) used to give a program writable, executable memory so its engine (Unity with Mono) could make machine code
+# while it runs. That is translation at run time, which DAISY does not do: such a program is refused by name here, and its
+# managed code takes the ahead-of-time route (DAISY-1.3.md, section A) instead.
+if '--jit' in sys.argv: raise SystemExit('daisy64: refused: this program needs a run-time code generator (its engine writes machine code while it runs), which DAISY does not ship')
 if ARCH == 'universal':
     # both builds into the same output folder (the program's files are copied once; the second copy has nothing
     # new), each one's binary kept aside, then one binary with both: Apple silicon runs the arm64 half, Intel the other
@@ -140,7 +144,7 @@ open(B + '/src/mods.c', 'w').write('#include "w64/w64.h"\n' + 'const char *const
 _t = opt('--top') or folder; _s = os.path.relpath(folder, _t); _s = '' if _s == '.' else _s
 if '--plugin' in sys.argv:   # a VST 2 plug-in DLL: the helper its shim starts (tests/w64/plug_main.c)
     open(B + '/src/exe_main.c', 'w').write(open(H + '/tests/w64/plug_main.c').read())
-else: open(B + '/src/exe_main.c', 'w').write(('#define EXE_FRESH "%s"\n#define EXE_SUB "%s"\n#define EXE_ARGS "%s"\n#define EXE_JIT %d\nint w64_offline = %d;\n' % (opt('--fresh'), _s, opt('--args'), '--jit' in sys.argv, offline)) + open(H + '/tests/w64/exe_main.c').read().replace('../../w64/w64.h', 'w64/w64.h'))
+else: open(B + '/src/exe_main.c', 'w').write(('#define EXE_FRESH "%s"\n#define EXE_SUB "%s"\n#define EXE_ARGS "%s"\nint w64_offline = %d;\n' % (opt('--fresh'), _s, opt('--args'), offline)) + open(H + '/tests/w64/exe_main.c').read().replace('../../w64/w64.h', 'w64/w64.h'))
 flags = ' '.join(open(f'{B}/src/{r}.flags').read().replace('\n', ' ') for r in regs); open(B + '/src/flags', 'w').write(flags)
 shutil.copytree(H + '/w64', B + '/src/w64')
 if ARCH == 'arm64':

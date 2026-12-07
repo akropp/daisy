@@ -38,7 +38,7 @@ int main(int argc, char **argv) {
 #ifdef EXE_SUB
     /* --fresh: a file the program's own launcher resets before every start (a benchmark's "finished" status file) */
     if (EXE_FRESH[0] && getenv("W64_ROOT")) { char fp[2300]; snprintf(fp, sizeof fp, "%s/%s", getenv("W64_ROOT"), EXE_FRESH); unlink(fp); }
-    if (EXE_SUB[0]) setenv("W64_SUB", EXE_SUB, 0); if (EXE_JIT) setenv("W64_JIT", "1", 0); if (EXE_ARGS[0]) setenv("W64_ARGS", EXE_ARGS, 0);
+    if (EXE_SUB[0]) setenv("W64_SUB", EXE_SUB, 0); if (EXE_ARGS[0]) setenv("W64_ARGS", EXE_ARGS, 0);
 #endif
     static char *av[64]; const char *x = getenv("W64_ARGS"); if (x && *x) { char *c = strdup(x), *t; int k = 1; av[0] = argv[0]; for (t = strtok(c, ","); t && k < 63; t = strtok(0, ",")) av[k++] = t; argc = k; argv = av; }
     /* the program gets a thread of its own; the Mac main thread serves windows */

@@ -143,6 +143,9 @@ def cases(mode):
     if mode == 64:
         add('lea rax, [rbx + rcx*8 - 100]'); add('lea eax, [rbx + rcx*2 + 5]'); add('lea r9, [r10 + r11]')
         add('add r8, r9'); add('sub r12d, r13d'); add('xor r14w, r15w'); add('mov r10b, sil'); add('shl r11, cl', AF | OF, 'cl')
+        # RIP-relative addressing: the lifted 64-bit cases sit at the addresses cert_x86 runs them at, so the address
+        # each one forms is the same on both halves (a load through rip would read code, which the lifted half does not map)
+        add('lea rax, [rip + 0x1234]'); add('lea r9, [rip - 8]'); add('lea ecx, [rip + 0x7ffffff0]')
     add('lahf'); add('sahf'); add('clc'); add('stc'); add('cmc'); add('cld'); add('std')
     add('xlatb')
     for p in ('movs', 'stos', 'lods', 'scas', 'cmps'):

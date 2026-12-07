@@ -7,12 +7,13 @@
 # Output the app reads: "STAGE <text>", "PROGRESS <0-100>", and last "DONE <folder>" or "FAILED: <reason>".
 # The machine code of a converted program, for 32-bit and 64-bit programs alike: native code for the Mac it is
 # converted on (arm64 on Apple silicon, x86_64 on Intel). hw.optional.arm64 is 1 on Apple silicon even when this script
-# runs under Rosetta. DAISY_ARCH overrides it: x86_64 (through Rosetta on Apple silicon), arm64, or universal (both).
-# Plug-ins keep x86_64 unless DAISY_ARCH says otherwise: their arm64 build has not been run in a host yet.
+# runs under Rosetta. DAISY_ARCH overrides it: arm64, x86_64 (for Intel Macs), or universal (both in one app: each Mac
+# runs its own half natively). No default is x86_64 on Apple silicon: DAISY rewrites programs, Rosetta is never the route.
+# Plug-ins follow the same rule: a host app on Apple silicon loads only arm64 plug-ins unless it runs under Rosetta itself.
 if [ -n "$DAISY_ARCH" ]; then ARCH="$DAISY_ARCH"
 elif [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then ARCH=arm64
 else ARCH=x86_64; fi
-A64="$ARCH"; PARCH="${DAISY_ARCH:-x86_64}"
+A64="$ARCH"; PARCH="$ARCH"
 R="$(cd "$(dirname "$0")" && pwd)"; K="$HOME/Library/Application Support/DAISY"; OUT="${DAISY_GAMES:-$HOME/Library/Application Support/DAISY/Games}"
 # the app goes where Mac software goes, so Launchpad and Spotlight list it; the program's own files (game data,
 # saves it writes, learned shaders) stay in Application Support, named by Contents/Resources/daisy-root

@@ -63,7 +63,6 @@ K(SleepConditionVariableCS, int, void **v, pthread_mutex_t **cs, uint32_t ms) {
 K(InitializeCriticalSectionAndSpinCount, int, pthread_mutex_t **c, uint32_t n) { pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE); *c = malloc(sizeof **c); pthread_mutex_init(*c, &a); return 1; }
 static uint8_t g_tlsu[1088];   /* 64 slots in the thread block, the rest behind its expansion pointer */
 static uint64_t *tlsp(uint32_t i, int make) { uint8_t *t = w64_teb(); if (i < 64) return (uint64_t *)(t + 0x1480) + i; uint64_t **x = (uint64_t **)(t + 0x1780); if (!*x && make) *x = calloc(1024, 8); return *x ? *x + (i - 64) : 0; }
-int w64_jit(void);
 /* A new slot reads 0 on EVERY thread, as on Windows, not just on the one that allocated it: each slot has a generation,
    bumped by TlsAlloc and TlsFree, and a thread's value counts only if it was stored under the current generation.
    Without it, a slot freed and handed out again kept the old owner's value on other threads (a stale pointer read
@@ -74,9 +73,6 @@ K(TlsFree, int, uint32_t i) { if (i >= 1088 || !g_tlsu[i]) { err(87); return 0; 
 K(TlsGetValue, uint64_t, uint32_t i) { if (i >= 1088) { err(87); return 0; } err(0); uint64_t *p = tlsp(i, 0); if (!p) return 0;
     if (t_tlsgen[i] != __atomic_load_n(&g_tlsgen[i], __ATOMIC_ACQUIRE)) { *p = 0; t_tlsgen[i] = g_tlsgen[i]; } return *p; }
 K(TlsSetValue, int, uint32_t i, uint64_t v) { if (i >= 1088) { err(87); return 0; } t_tlsgen[i] = __atomic_load_n(&g_tlsgen[i], __ATOMIC_ACQUIRE); *tlsp(i, 1) = v; 
-#ifndef __aarch64__
-    if (i < 64 && w64_jit()) { uint64_t o = 0x1480 + i * 8; __asm__ volatile("movq %0, %%gs:(%1)" : : "r"(v), "r"(o)); }
-#endif
     return 1; }
 K(SetLastError, void, uint32_t e) { err(e); }
 K(EncodePointer, void *, void *p) { return p; }
@@ -155,9 +151,6 @@ K(LocalAlloc, void *, uint32_t f, uint64_t n) { return w64_zslack(f & 0x40 ? cal
 K(LocalFree, void *, void *p) { free(p); return 0; }
 /* reserve and commit are the same here: memory is only used when touched. Placement at 64 KB like Windows. */
 static struct { uint64_t a, n; } g_va[16384]; static pthread_mutex_t g_vam = PTHREAD_MUTEX_INITIALIZER;
-/* a program whose own engine makes code (Unity with Mono) is built with --jit; nothing else may have writable code */
-int w64_jit(void) { static int v = -1; if (v < 0) v = getenv("W64_JIT") && atoi(getenv("W64_JIT")); return v; }
-int w64_is_code(uint64_t a);
 /* On arm64 the program's code runs as lifted blocks, never from its own pages: they are never executable, so a jump into
    them faults and is handled (a64glue.c). Executable requests become readable ones there. */
 #if defined(__aarch64__)
@@ -165,7 +158,7 @@ int w64_is_code(uint64_t a);
 #else
 #define PX PROT_EXEC
 #endif
-static int prot(uint32_t p) { switch (p & 0xff) { case 1: return PROT_NONE; case 2: return PROT_READ; case 4: case 8: return PROT_READ | PROT_WRITE; case 0x10: case 0x20: return PROT_READ | PX; case 0x40: case 0x80: if (w64_jit()) return PROT_READ | PROT_WRITE | PX; return -1; default: return -1; } }
+static int prot(uint32_t p) { switch (p & 0xff) { case 1: return PROT_NONE; case 2: return PROT_READ; case 4: case 8: return PROT_READ | PROT_WRITE; case 0x10: case 0x20: return PROT_READ | PX; case 0x40: case 0x80: return -1; default: return -1; } }   /* writable code (0x40/0x80) is refused: see VirtualAlloc */
 /* Windows pages are 4 KB; Apple silicon pages are 16 KB. hp_lo/hp_hi widen a range to whole host pages (equal on Intel). */
 static uint64_t hp_lo(uint64_t a) { uint64_t ps = (uint64_t)getpagesize(); return a & ~(ps - 1); }
 static uint64_t hp_hi(uint64_t a) { uint64_t ps = (uint64_t)getpagesize(); return (a + ps - 1) & ~(ps - 1); }
@@ -175,7 +168,7 @@ K(VirtualAlloc, void *, uint64_t a, uint64_t n, uint32_t t, uint32_t p) {
         static int once; if (!once++) fprintf(stderr, "w64: LuaJIT found: its compiler stays off and Lua runs in its interpreter\n");
         err(8); return 0;
     }
-    int pr = prot(p); if (pr < 0) { static int once; if (!once++) fprintf(stderr, "w64: memory for run-time code refused; the program must use its built-in path\n"); err(5); return 0; }
+    int pr = prot(p); if (pr < 0) { static int once; if (!once++) fprintf(stderr, "w64: refused: this program asked for memory to write machine code into while it runs (a run-time code generator), which DAISY does not ship; it must use its built-in path\n"); err(5); return 0; }
     if (!n || n > 1ull << 46 || a > 1ull << 47) { err(87); return 0; }
     if (a && (t & 0x2000)) { n += a & 0xffff; a &= ~0xffffull; }   /* a reservation starts on the 64 KB allocation granularity, as on Windows */
     n = ((a & 4095) + n + 4095) & ~4095ull; a &= ~4095ull; pthread_mutex_lock(&g_vam); void *r = 0;
@@ -187,7 +180,6 @@ K(VirtualAlloc, void *, uint64_t a, uint64_t n, uint32_t t, uint32_t p) {
     if (r) { int i = 0; while (i < 16384 && g_va[i].n) i++; if (i < 16384) { g_va[i].a = a ? a : (uint64_t)r; g_va[i].n = hp_hi(n); } } else err(8);
     if (getenv("W64_VA")) fprintf(stderr, "VA %llx+%llx t%x p%x -> %p\n", a, n, t, p, r);
     pthread_mutex_unlock(&g_vam); return r; }
-int w64_is_code(uint64_t a) { if (!w64_jit()) return 0; for (int i = 0; i < 16384; i++) if (g_va[i].n && a - g_va[i].a < g_va[i].n) return 1; return 0; }
 K(VirtualFree, int, uint64_t a, uint64_t n, uint32_t t) { if (getenv("W64_VA")) fprintf(stderr, "VF %llx+%llx t%x\n", a, n, t); int ok = 0; pthread_mutex_lock(&g_vam); for (int i = 0; i < 16384; i++) if (g_va[i].n && a >= g_va[i].a && a < g_va[i].a + g_va[i].n) { if (t & 0x8000) { munmap((void *)g_va[i].a, g_va[i].n); g_va[i].n = 0; } else { uint64_t end = g_va[i].a + g_va[i].n, s = a & ~4095ull, e; if (!n) { s = g_va[i].a; e = end; } else { if (n > end - a) break; e = (a + n + 4095) & ~4095ull; } s = hp_hi(s); e = hp_lo(e);   /* only whole host pages are dropped: a shared one still holds committed Windows pages */
             if (e > s && mmap((void *)s, e - s, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) break; } ok = 1; break; } pthread_mutex_unlock(&g_vam); return ok; }
 K(DisableThreadLibraryCalls, int, void *h) { return 1; }

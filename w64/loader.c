@@ -74,9 +74,6 @@ void w64_thread_attach(void) {
        so Windows code owns them. gs:[0x60] is NOT ours: libdispatch parks a pointer there on first use, so we
        never write it. The PEB stays reachable the ABI way, through the self-pointer: gs:[0x30] -> TEB, TEB+0x60 -> PEB. */
     pthread_setspecific(g_key, t); 
-#ifndef __aarch64__
-    int w64_jit(void); if (w64_jit()) { __asm__ volatile("movq %0, %%gs:0x30; movq %1, %%gs:0x58" : : "r"(t), "r"(arr)); }
-#endif
 #ifndef DAISY_MANAGED   /* the .NET runtime owns faults in a managed program: null references become exceptions */
     w64_seh_thread();
 #endif
