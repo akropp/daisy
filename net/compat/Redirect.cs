@@ -24,15 +24,17 @@ namespace DAISY.Compat
     [Redirect("System.Reflection.Assembly", Always = true)]
     public static class AssemblyCompat
     {
+        // in the program's Windows form, C:\daisy\<name>.exe or .dll
         public static string get_Location(Assembly a)
         {
-            string n = a.GetName().Name, d = AppContext.BaseDirectory;
+            string n = a.GetName().Name, d = Environment.GetEnvironmentVariable("W64_ROOT") ?? AppContext.BaseDirectory;
             foreach (var e in new[] { ".exe", ".dll" })
-                if (File.Exists(Path.Combine(d, n + e))) return Path.Combine(d, n + e);
-            return Path.Combine(d, n + (a == Assembly.GetEntryAssembly() ? ".exe" : ".dll"));
+                if (File.Exists(Path.Combine(d, n + e))) return Win.FromMac(Path.Combine(d, n + e));
+            return Win.FromMac(Path.Combine(d, n + (a == Assembly.GetEntryAssembly() ? ".exe" : ".dll")));
         }
-        public static string get_CodeBase(Assembly a) => new Uri(get_Location(a)).AbsoluteUri;
-        public static string get_EscapedCodeBase(Assembly a) => new Uri(get_Location(a)).AbsoluteUri;
+        public static string EntryName() { var a = Assembly.GetEntryAssembly(); string n = a?.GetName().Name ?? "app"; string d = Environment.GetEnvironmentVariable("W64_ROOT") ?? AppContext.BaseDirectory; return File.Exists(Path.Combine(d, n + ".exe")) ? n + ".exe" : n + ".dll"; }
+        public static string get_CodeBase(Assembly a) => "file:///" + get_Location(a).Replace('\\', '/');
+        public static string get_EscapedCodeBase(Assembly a) => Uri.EscapeUriString(get_CodeBase(a));
     }
 
     // A named mutex with Windows access rules: the rules have no meaning for a Mac user's own processes, the mutex does

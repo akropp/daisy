@@ -424,7 +424,10 @@ def build(a, arch, out):
     sdk, fwn = tgt + '/sdk', tgt + '/framework'
     rt = [f'{sdk}/libbootstrapperdll.o', f'{sdk}/libRuntime.WorkstationGC.a', f'{sdk}/libeventpipe-disabled.a',
           f'{sdk}/libstdc++compat.a'] + [f'{fwn}/{x}.a' for x in NATIVE]
-    rt = [private_copy(x, set(alias), work, arch) for x in rt]
+    # DAISY's Windows-path translation (w64/netpath.c) defines the System.Native path functions; .NET's own are renamed
+    r = subprocess.run(['nm', '-gU', '-arch', arch] + wobjs, capture_output=True, text=True)
+    wrapped = {l.split()[-1][1:] for l in r.stdout.splitlines() if l.split() and l.split()[-1].startswith('_SystemNative_')}
+    rt = [private_copy(x, set(alias) | wrapped, work, arch) for x in rt]
     # -no_deduplicate: identical functions keep their own names, so a crash report or a sample names the method
     link = ['/usr/bin/clang', '-arch', arch, '-ld_classic', '-Wl,-no_deduplicate', f'{work}/{name}.{arch}.o', '-o', out,
             '-exported_symbols_list', f'{work}/{name}.exports'] + rt + wobjs

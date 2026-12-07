@@ -20,7 +20,29 @@ void w64_RtlUnwindEx(void) { never("RtlUnwindEx"); } void w64_restore(void) { ne
 void w64_tramp_ret(void) { never("SEH trampoline"); } int w64_setjmp(void) { never("setjmp"); return 0; } void w64_longjmp(void) { never("longjmp"); }
 void w64_fault_entry(void) { never("fault entry"); }
 #endif
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <mach-o/dyld.h>
+const char *w64_winpath(const char *m, char *o, size_t n);
+/* The program's folder (C:\daisy), as for a native DAISY program: an installed app names it in
+   Contents/Resources/daisy-root and the program's files are in its "data" folder; run outside an app, the folder of
+   the executable. The program starts in it, as a program started from Explorer starts in its own folder. */
+static void root(void) {
+    char p[2048], r[2048]; uint32_t n = sizeof p; char *a;
+    if (getenv("W64_ROOT") || _NSGetExecutablePath(p, &n) || !realpath(p, r)) return;
+    if ((a = strstr(r, ".app/Contents/MacOS/"))) {
+        char rf[2200], line[1500] = ""; snprintf(rf, sizeof rf, "%.*s.app/Contents/Resources/daisy-root", (int)(a - r), r);
+        FILE *f = fopen(rf, "r"); if (f) { if (!fgets(line, sizeof line, f)) line[0] = 0; fclose(f); } line[strcspn(line, "\n")] = 0;
+        if (line[0]) { snprintf(p, sizeof p, "%s/data", line); setenv("W64_ROOT", p, 1); return; }
+        *a = 0; char *s = strrchr(r, '/'); if (s) { strcpy(s, "/data"); setenv("W64_ROOT", r, 1); } return; }
+    char *s = strrchr(r, '/'); if (s) { *s = 0; setenv("W64_ROOT", r, 1); }
+}
 int main(int argc, char **argv) {
+    root(); if (getenv("W64_ROOT")) chdir(getenv("W64_ROOT"));
+    /* a file the Mac hands the program (a document dropped on it) arrives as a Windows path */
+    for (int i = 1; i < argc; i++) { struct stat st; char b[2100]; if (argv[i][0] == '/' && !stat(argv[i], &st)) { const char *w = w64_winpath(argv[i], b, sizeof b); if (w != argv[i]) argv[i] = strdup(w); } }
     g_image[0] = 'M'; g_image[1] = 'Z'; *(uint32_t *)(g_image + 0x3c) = 0x80; memcpy(g_image + 0x80, "PE\0\0", 4);
     *(uint16_t *)(g_image + 0x84) = 0x8664; *(uint16_t *)(g_image + 0x94) = 0xf0; *(uint16_t *)(g_image + 0x98) = 0x20b;
     g_mod.m.base = (uint64_t)g_image; g_mod.m.size = sizeof g_image;

@@ -95,27 +95,17 @@ K(InterlockedPushEntrySList, void *, void **h, void **e) { pthread_mutex_lock(&g
 K(InterlockedFlushSList, void *, void **h) { pthread_mutex_lock(&g_sl); void *o = h[1]; h[1] = 0; pthread_mutex_unlock(&g_sl); return o; }
 K(InitializeSListHead, void, void **h) { h[0] = h[1] = 0; }
 /* the program's own folder (W64_SUB below C:\\daisy), the current folder, and full names with . and .. taken out */
-/* a system DLL's file name: a .NET program reads the file's version (RichTextBox reads MsftEdit.dll's) with the Mac's
-   file functions, so in DAISY_MANAGED it is a file that exists, the program's own */
+/* a system DLL's file name: a .NET program reads the file's version (RichTextBox reads MsftEdit.dll's) through its own
+   file functions, so in DAISY_MANAGED it names a file that exists, the program's own */
+#define W64_PATHFMT "%s\\%s"
 #ifdef DAISY_MANAGED
-#define W64_PATHFMT "%s/%s"
 #define W64_NATNAME(h) (w64_main ? w64_main->name : "app.exe")
 #else
-#define W64_PATHFMT "%s\\%s"
 #define W64_NATNAME(h) ((const char *)(h))
 #endif
-/* A .NET program reads these paths with .NET's own file functions, which are the Mac's: in DAISY_MANAGED the Windows
-   layer hands it Mac paths (the Mac program's folder, the real current and temporary folders), not C:\daisy names */
 const char *w64_exedir(void) { static char b[512];
-#ifdef DAISY_MANAGED
-    if (!b[0]) { char e[1024]; uint32_t n = sizeof e; extern int _NSGetExecutablePath(char *, uint32_t *); char r[1024]; if (!_NSGetExecutablePath(e, &n) && realpath(e, r)) { char *q = strrchr(r, '/'); if (q) *q = 0; snprintf(b, 512, "%s", r); } else snprintf(b, 512, "."); } return b;
-#endif
     if (!b[0]) { const char *s = getenv("W64_SUB"); snprintf(b, 512, "C:\\daisy%s%s", s && *s ? "\\" : "", s ? s : ""); for (char *q = b; *q; q++) if (*q == '/') *q = '\\'; } return b; }
-const char *w64_cwdwin(void) { static __thread char b[1100];
-#ifdef DAISY_MANAGED
-    if (!getcwd(b, sizeof b)) snprintf(b, sizeof b, "/"); return b;
-#endif
-    char c[1024], r[1024]; const char *e = getenv("W64_ROOT"); if (!getcwd(c, 1024)) return "C:\\daisy"; if (e && realpath(e, r)) { size_t n = strlen(r); if (!strncmp(c, r, n) && (!c[n] || c[n] == '/')) snprintf(b, 1100, "C:\\daisy%s", c + n); else snprintf(b, 1100, "C:%s", c); } else snprintf(b, 1100, "C:\\daisy"); for (char *q = b; *q; q++) if (*q == '/') *q = '\\'; return b; }
+const char *w64_cwdwin(void) { static __thread char b[1100]; char c[1024], r[1024]; const char *e = getenv("W64_ROOT"); if (!getcwd(c, 1024)) return "C:\\daisy"; if (e && realpath(e, r)) { size_t n = strlen(r); if (!strncmp(c, r, n) && (!c[n] || c[n] == '/')) snprintf(b, 1100, "C:\\daisy%s", c + n); else snprintf(b, 1100, "C:%s", c); } else snprintf(b, 1100, "C:\\daisy"); for (char *q = b; *q; q++) if (*q == '/') *q = '\\'; return b; }
 int w64_fullpath(const char *n, char *o, int c) { char t[2300]; if (!strncmp(n, "\\\\", 2) || !strncmp(n, "//", 2)) { int k = snprintf(o, c, "%s", n); return k; } if (n[0] && n[1] == ':') snprintf(t, sizeof t, "%s", n); else if (n[0] == '\\' || n[0] == '/') snprintf(t, sizeof t, "C:%s", n); else snprintf(t, sizeof t, "%s\\%s", w64_cwdwin(), n); int slash = 0, k = 0; for (char *q = t; *q; q++) if (*q == '/') *q = '\\'; size_t tl = strlen(t); slash = tl > 3 && t[tl - 1] == '\\';
     o[0] = t[0]; o[1] = ':'; k = 2; char *p = t + 2, *seg; while ((seg = strsep(&p, "\\"))) { if (!*seg || !strcmp(seg, ".")) continue; if (!strcmp(seg, "..")) { while (k > 2 && o[--k] != '\\') ; if (k < 2) k = 2; continue; } if (k + (int)strlen(seg) + 2 >= c) break; o[k++] = '\\'; strcpy(o + k, seg); k += strlen(seg); } if (k == 2 || slash) o[k++] = '\\'; o[k] = 0; return k; }
 static void nar(const uint16_t *w, char *b, int n) { int i = 0; for (; w[i] && i < n - 1; i++) b[i] = (char)w[i]; b[i] = 0; }
@@ -506,11 +496,7 @@ K(FindNextFileA, int, fobj *f, uint8_t *o) { return fnext(f, o, 0); }
 K(FindNextFileW, int, fobj *f, uint8_t *o) { return fnext(f, o, 1); }
 K(FindClose, int, fobj *f) { closedir(f->d); free(f); return 1; }
 K(GetFullPathNameW, uint32_t, const uint16_t *n, uint32_t c, uint16_t *o, uint16_t **fp) { char b[1024], t[1100]; if (!wide(n, b, 1024)) return 0; int k = w64_fullpath(b, t, 1100); if (!o || c <= (uint32_t)k) return k + 1; w_KERNEL32_MultiByteToWideChar(65001, 0, (uint8_t *)t, -1, o, c); if (fp) { uint16_t *r = o; for (uint16_t *q = o; *q; q++) if (*q == '\\') r = q + 1; *fp = r; } return k; }
-#ifdef DAISY_MANAGED
-K(GetTempPathW, uint32_t, uint32_t n, uint16_t *o) { char t[1100]; const char *e = getenv("TMPDIR"); snprintf(t, sizeof t, "%s%s", e && *e ? e : "/tmp/", e && *e && e[strlen(e) - 1] == '/' ? "" : "/"); return w_KERNEL32_MultiByteToWideChar(65001, 0, (uint8_t *)t, -1, o, n) - 1; }
-#else
 K(GetTempPathW, uint32_t, uint32_t n, uint16_t *o) { return w_KERNEL32_MultiByteToWideChar(65001, 0, (uint8_t *)"C:\\tmp\\", -1, o, n) - 1; }
-#endif
 K(GetCurrentDirectoryW, uint32_t, uint32_t n, uint16_t *o) { return w_KERNEL32_MultiByteToWideChar(65001, 0, (uint8_t *)w64_cwdwin(), -1, o, n) - 1; }
 extern int w64_argc; extern char **w64_argv; static uint16_t g_cmdw[4096]; static char g_cmda[4096];
 const char *w64_cmdline(void) { if (!g_cmda[0]) { int k = snprintf(g_cmda, 4096, "\"%s\\%s\"", w64_exedir(), w64_main ? w64_main->name : "app.exe"); for (int i = 1; i < w64_argc && k < 4000; i++) k += snprintf(g_cmda + k, 4096 - k, strchr(w64_argv[i], ' ') ? " \"%s\"" : " %s", w64_argv[i]); for (int i = 0; i <= k; i++) g_cmdw[i] = (uint8_t)g_cmda[i]; } return g_cmda; }

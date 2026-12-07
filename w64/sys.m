@@ -44,12 +44,7 @@ W64(advapi32, CryptReleaseContext, int, void *h, uint32_t f) { return 1; }
 W64(bcrypt, BCryptGenRandom, uint32_t, void *h, void *p, uint32_t n, uint32_t f) { arc4random_buf(p, n); return 0; }
 static void appdata(void) { char p[1024]; if (w64_hpath("C:\\daisy\\AppData", p, 1024)) mkdir(p, 0755); }
 W64(shell32, SHGetFolderPathA, uint32_t, void *w, int id, void *t, uint32_t f, char *o) { appdata(); strcpy(o, "C:\\daisy\\AppData"); return 0; }
-#ifdef DAISY_MANAGED
-static const char *appdir(void) { static char p[1024]; if (!p[0]) { w64_hpath("C:\\daisy\\AppData", p, 1024); char r[1024]; if (realpath(p, r)) snprintf(p, 1024, "%s", r); } return p; }
-#define APPDATA appdir()
-#else
 #define APPDATA "C:\\daisy\\AppData"
-#endif
 W64(shell32, SHGetFolderPathW, uint32_t, void *w, int id, void *t, uint32_t f, uint16_t *o) { appdata(); n2w(APPDATA, o, 260); return 0; }
 W64(shell32, SHGetSpecialFolderPathW, int, void *w, uint16_t *o, int id, int mk) { return w_shell32_SHGetFolderPathW(w, id, 0, 0, o) == 0; }
 W64(shell32, SHGetSpecialFolderPathA, int, void *w, char *o, int id, int mk) { return w_shell32_SHGetFolderPathA(w, id, 0, 0, o) == 0; }

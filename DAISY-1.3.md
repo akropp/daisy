@@ -4,7 +4,20 @@ Owner 2026-12-06: ".NET and Mono for 1.3, full coverage, as many apps as we can 
 that's the entire point: rewrite it for Mac, recompile it for Mac, and strip translation from DAISY entirely."
 Build/install machine for this: the test PC (Tahoe 26.7.1, Intel) ONLY (Owner's pick 12-06). Nothing else gets installs.
 
-## A. Managed code: IL is compiled ahead of time into the app. No JIT, no IL interpreter at run time.
+## Scope (Owner 2026-12-06, later the same day)
+"Every single 32-bit and 64-bit Windows app works for both Intel and arm natively, plus every 32/64-bit Mac app working
+for arm. Ideally DAISY can rewrite every single software for both Intel and arm Macs from anything. Once we get that we
+do the same with Linux: every Linux app rewritten for Intel and arm Macs."
+| source | Intel Mac | Apple silicon |
+|---|---|---|
+| Windows 32-bit native (x86) | rewritten (1.2) | rewritten arm64 (1.2, lifted) |
+| Windows 64-bit native (x86-64) | today: code kept as-is (x86-64) | rewritten arm64 (lifted); Rosetta never the route (B.1) |
+| Windows .NET / Mono / Unity Mono / XNA / WPF | compiled ahead of time (A) | the same, arm64 |
+| Mac 32-bit (i386) | rewritten (1.2) | rewritten arm64 |
+| Mac 64-bit Intel-only (x86-64) | runs as is | rewritten arm64 (lifted, no Rosetta) |
+| Linux (ELF x86-64 / arm64) | after all of the above | after all of the above |
+
+ IL is compiled ahead of time into the app. No JIT, no IL interpreter at run time.
 | family | how it becomes native | open source used |
 |---|---|---|
 | .NET Core / 5-9, single-file bundles | unpack the bundle; NativeAOT (ilc) over every assembly, nothing trimmed (reflection keeps working) | dotnet/runtime (MIT) |

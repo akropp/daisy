@@ -102,6 +102,9 @@ static class Program
                     {
                         if (ins.OpCode == OpCodes.Ldsfld && ins.Operand is FieldReference fr && fr.Name == "SystemDefaultCharSize" && fr.DeclaringType.FullName == "System.Runtime.InteropServices.Marshal")
                         { ins.OpCode = OpCodes.Ldc_I4_2; ins.Operand = null; calls++; changed = true; continue; }   // 2, as on Windows
+                        // the path characters, as on Windows: the program builds Windows paths (net/compat/WinPath.cs)
+                        if (ins.OpCode == OpCodes.Ldsfld && ins.Operand is FieldReference pf && pf.DeclaringType.FullName == "System.IO.Path" && WinChar.TryGetValue(pf.Name, out int ch))
+                        { ins.OpCode = OpCodes.Ldc_I4; ins.Operand = ch; calls++; changed = true; continue; }
                         if (ins.Operand is not MethodReference mr || mr is MethodDefinition || mr.DeclaringType.IsGenericInstance) continue;
                         if (mr.DeclaringType.Scope == mod) continue;
                         var key = (mr.DeclaringType.FullName, mr.Name, mr.Parameters.Count + (mr.HasThis ? 1 : 0));
@@ -128,6 +131,7 @@ static class Program
         return 0;
     }
 
+    static readonly Dictionary<string, int> WinChar = new() { ["DirectorySeparatorChar"] = '\\', ["AltDirectorySeparatorChar"] = '/', ["VolumeSeparatorChar"] = ':', ["PathSeparator"] = ';' };
     static T Safe<T>(Func<T> f) where T : class { try { return f(); } catch (AssemblyResolutionException) { return null; } }
     static IEnumerable<TypeDefinition> AllTypes(IEnumerable<TypeDefinition> ts)
     {
