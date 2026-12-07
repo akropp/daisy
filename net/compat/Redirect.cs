@@ -166,6 +166,20 @@ namespace System.Security.Cryptography
 
 namespace DAISY.Compat
 {
+    // The variables every Windows process starts with. WPF's font cache builds its Fonts location from %windir%
+    // ("\Fonts\" without it, an invalid URI that stopped Greenshot's first window); programs read the others the same
+    // way. Set only when absent; the values match DAISY's Windows identity (MAC\Player, C:\Windows).
+    public static class WindowsEnvironment
+    {
+        [System.Runtime.CompilerServices.ModuleInitializer]
+        public static void Init()
+        {
+            foreach (var (k, v) in new[] { ("windir", @"C:\Windows"), ("SystemRoot", @"C:\Windows"), ("SystemDrive", "C:"),
+                                           ("OS", "Windows_NT"), ("COMPUTERNAME", "MAC"), ("USERNAME", "Player"), ("USERDOMAIN", "MAC") })
+                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable(k))) Environment.SetEnvironmentVariable(k, v);
+        }
+    }
+
     // DAISY_TRACE_EXCEPTIONS=1: every exception the program throws, where it is thrown, even one the program catches and
     // hides (a Windows program's catch-all often turns a missing piece of Windows into a blank panel). Off unless set.
     public static class Trace
