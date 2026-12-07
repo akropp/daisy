@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""daisy64.py <program folder> <exe> <app name> [--skip dll,...] [--shaders dir] [--fresh file]: inspect, rewrite and bundle a 64-bit Windows program.
+"""daisy64.py <program folder> <exe> <app name> [--skip dll,...] [--shaders dir] [--fresh file] [--unity-aot dir]: inspect, rewrite and bundle a 64-bit Windows program.
 Modules are prepared here; the Mac code is compiled on this Mac (DAISY_HOST=local, the default) or on the test Mac named in DAISY_HOST.
 DAISY_DATA: the folder of the developer's own build data (system DLLs, shader tools); the app passes each path itself."""
 import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
@@ -36,6 +36,23 @@ if ARCH == 'universal':
     sys.exit(0)
 if ARCH == 'arm64' and os.environ.get('DAISY_HOST', 'local') != 'local': raise SystemExit('daisy64: --arch arm64 builds on this Mac only (DAISY_HOST=local)')
 skip = set(filter(None, opt('--skip').lower().split(','))); B = f'{H}/build/app_{name}'; shutil.rmtree(B, ignore_errors=True); os.makedirs(B + '/src')
+# --unity-aot <dir>: a Unity Mono game on the ahead-of-time route (docs/UNITY.md); <dir> is tools/unity_aot.sh's
+# output (runtime/ = the Mac build of Unity's Mono fork, JIT compiled out; managed/ = an image per assembly). The
+# engine's Windows Mono runtime is not rewritten: w64/loader.c answers its LoadLibrary with the bridge
+# (tools/unity_gen.py), and the IL assemblies are not native code at all.
+UNITY = opt('--unity-aot')
+if UNITY:
+    sys.path.insert(0, H + '/tools'); import unity as _unity
+    _u = _unity.detect(folder)
+    if _u.get('route') != 'aot': raise SystemExit(f'daisy64: --unity-aot: {_u.get("why")}')
+    if os.environ.get('DAISY_HOST', 'local') != 'local': raise SystemExit('daisy64: --unity-aot builds on this Mac only (DAISY_HOST=local)')
+    if not (os.path.isdir(UNITY + '/runtime') and os.path.isdir(UNITY + '/managed')): raise SystemExit(f'daisy64: --unity-aot {UNITY}: no runtime/ and managed/ (run tools/unity_aot.sh first)')
+    _rtlib = [f for f in os.listdir(UNITY + '/runtime') if f.startswith('libmono') and f.endswith('-2.0.dylib')]
+    if not _rtlib: raise SystemExit(f'daisy64: --unity-aot: no libmono*-2.0.dylib in {UNITY}/runtime')
+    _ar = subprocess.run(['lipo', '-archs', f'{UNITY}/runtime/{_rtlib[0]}'], capture_output=True, text=True).stdout.split()
+    if ARCH not in _ar: raise SystemExit(f'daisy64: --unity-aot: the runtime has {_ar or "no readable"} code, not {ARCH}')
+    skip |= {'mono-2.0-bdwgc.dll', 'mono-2.0-sgen.dll', 'mono.dll', 'monoposixhelper.dll'} | {f.lower() for f in os.listdir(os.path.join(folder, _u['managed']))}
+    if '--plugins' not in sys.argv: sys.argv.append('--plugins')   # the game's native plug-ins live in X_Data/Plugins/<cpu>/
 DATA = os.environ.get('DAISY_DATA') or os.path.join(os.path.dirname(H), 'pe2mac-data')
 SYS = os.environ.get('DAISY_SYS') or os.path.join(DATA, 'z64/sys'); NATIVE = ('api-ms-', 'ext-ms-', 'ucrtbase', 'msvcrt.', 'dbghelp', 'd3dcompiler', 'xinput', 'libgcc_s_seh-1.dll_')
 files = {f.lower(): os.path.join(SYS, f) for f in os.listdir(SYS)}; files.update({f.lower(): os.path.join(folder, f) for f in os.listdir(folder)}); order, seen = [], set()
@@ -147,6 +164,10 @@ if '--plugin' in sys.argv:   # a VST 2 plug-in DLL: the helper its shim starts (
 else: open(B + '/src/exe_main.c', 'w').write(('#define EXE_FRESH "%s"\n#define EXE_SUB "%s"\n#define EXE_ARGS "%s"\nint w64_offline = %d;\n' % (opt('--fresh'), _s, opt('--args'), offline)) + open(H + '/tests/w64/exe_main.c').read().replace('../../w64/w64.h', 'w64/w64.h'))
 flags = ' '.join(open(f'{B}/src/{r}.flags').read().replace('\n', ' ') for r in regs); open(B + '/src/flags', 'w').write(flags)
 shutil.copytree(H + '/w64', B + '/src/w64')
+if UNITY:   # the bridge to the Mac runtime and the scripts' thunks, made from this game's own engine and assemblies
+    _r = subprocess.run([sys.executable, '-I', '-B', H + '/tools/unity_gen.py', 'all', folder, B + '/src/w64'], capture_output=True, text=True)
+    if _r.returncode: sys.exit('daisy64: unity_gen: ' + (_r.stderr or _r.stdout).strip()[-800:])
+    print('unity:', (_r.stdout.strip().splitlines() or ['?'])[-1], flush=True)
 if ARCH == 'arm64':
     shutil.copy(H + '/runtime/arm64/x86cpu.h', B + '/src/w64/x86cpu.h')
     for _x in ('seh.s',): os.remove(B + '/src/w64/' + _x)   # x86-64 assembly; w64/a64glue.c does its work
@@ -231,6 +252,22 @@ if host == 'local':   # build on this Mac: the app and the program's files go to
     if r.returncode: print('\n'.join([l for l in (r.stdout + r.stderr).splitlines() if 'error' in l or 'Undefined' in l or '"_' in l or 'referenced from' in l][:20])); sys.exit('link failed')
     progress('compile', 1, 1); shutil.rmtree('obj', ignore_errors=True)
     subprocess.run(['bash', '-s'], input=f'cd "{L}" && ' + script.split('\n', 1)[1], text=True, check=True)
+    if UNITY:
+        # the runtime into the app's Frameworks (the bridge opens it there), each image beside its assembly in the
+        # game's copy (the runtime opens <assembly>.dylib). An assembly with no image would stop the game at load,
+        # so the build stops here instead, naming them.
+        _fw = f'{L}/{name}.app/Contents/Frameworks'; os.makedirs(_fw, exist_ok=True)
+        _md = os.path.join(L, 'data', sub, _u['managed'])
+        _need = sorted(f for f in os.listdir(_md) if f.lower().endswith('.dll'))
+        _imgs = {f for f in os.listdir(UNITY + '/managed') if f.endswith('.dll.dylib')}
+        _miss = [f for f in _need if f + '.dylib' not in _imgs]
+        if _miss: sys.exit(f'daisy64: --unity-aot: no ahead-of-time image for {len(_miss)} assemblies: ' + ', '.join(_miss[:8]))
+        _out = [shutil.copy2(f'{UNITY}/runtime/{f}', f'{_fw}/{f}') for f in os.listdir(UNITY + '/runtime') if f.endswith('.dylib')]
+        _out += [shutil.copy2(f'{UNITY}/managed/{f}', f'{_md}/{f}') for f in sorted(_imgs) if f[:-6] in _need]
+        for _f in _out + [f'{L}/{name}.app']:
+            _c = subprocess.run(['codesign', '-s', '-', '-f', _f], capture_output=True, text=True)
+            if _c.returncode: sys.exit(f'daisy64: codesign {_f}: {_c.stderr.strip()}')
+        print(f'unity: runtime in the app, {len(_out) - len([f for f in os.listdir(UNITY + "/runtime") if f.endswith(".dylib")])} ahead-of-time images beside their assemblies', flush=True)
 else:
     subprocess.run(['ssh', host, f'rm -rf {R}/src {R}/Resources; mkdir -p {R}/data'], check=True); subprocess.run(['rsync', '-a', B + '/src', B + '/Resources', f'{host}:{R}/'], check=True)
     subprocess.run(['rsync', '-a', '--exclude', '*.exe', *[a for x in cef_out if x.lower() in CEF for a in ('--exclude', x)], top.rstrip('/') + '/', f'{host}:{R}/data/'], check=True)

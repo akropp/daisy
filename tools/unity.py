@@ -230,8 +230,10 @@ def detect(path):
 #
 # A shape is the return then the arguments: i integer or pointer, f float, d double, v void, sN:cc a value type of N
 # bytes passed by value (one letter per 8 bytes: f when that 8 bytes holds only floating point, else i; this is what
-# the System V classification needs, the Windows convention needs only N), mN a value type over 16 bytes,
-# @ a delegate (a P/Invoke argument the native side calls back), ? not decidable from the metadata.
+# the System V classification needs, the Windows convention needs only N), then ~fK or ~dK when the value type is
+# K (at most 4) floats or K doubles and nothing else (arm64 passes such a homogeneous aggregate in s/d registers, any
+# other one of 16 bytes or less in x registers), mN a value type over 16 bytes, @[shape] a delegate with its Invoke
+# shape (a P/Invoke argument the native side calls back; @[?] when its signature is not decidable), ? not decidable.
 
 PRIM = {0x02: (1, 'i'), 0x03: (2, 'i'), 0x04: (1, 'i'), 0x05: (1, 'i'), 0x06: (2, 'i'), 0x07: (2, 'i'), 0x08: (4, 'i'),
         0x09: (4, 'i'), 0x0a: (8, 'i'), 0x0b: (8, 'i'), 0x0c: (4, 'f'), 0x0d: (8, 'd'), 0x18: (8, 'i'), 0x19: (8, 'i')}
@@ -347,7 +349,7 @@ class Census:
     def _skip_tok(b, p):
         x = b[p]; return p + (1 if x & 0x80 == 0 else 2 if x & 0xc0 == 0x80 else 4)
 
-    def shape(self, m, sigblob, pinvoke=False):
+    def shape(self, m, sigblob, pinvoke=False, drop_this=False):
         """the shape string of a method signature blob (see the comment above the class)"""
         b = sigblob; p = [0]
         def u():
@@ -378,7 +380,7 @@ class Census:
                 if pinvoke:
                     try:
                         m2, t2 = self.resolve(m, tag, i)
-                        if self.is_delegate(m2, t2): return '@'
+                        if self.is_delegate(m2, t2): return '@[' + (self.delegate_shape(m2, t2) or '?') + ']'
                     except Unknown: pass
                 return 'i'
             if e == 0x11:
@@ -387,7 +389,10 @@ class Census:
                 if len(lv) == 1 and lv[0][1] == s and self.basename(m2, t2) == 'System.Enum': return lv[0][2]
                 if s > 16: return 'm%d' % s
                 cls = ''.join('f' if all(k in 'fd' for o, z, k in lv if c * 8 <= o < c * 8 + 8) and any(c * 8 <= o < c * 8 + 8 for o, z, k in lv) else 'i' for c in range((s + 7) // 8))
-                return 's%d:%s' % (s, cls)
+                hfa = ''
+                kinds = {k for o, z, k in lv}
+                if len(lv) <= 4 and len(kinds) == 1 and kinds <= {'f', 'd'} and len(lv) * (4 if 'f' in kinds else 8) == s: hfa = '~%s%d' % (kinds.pop(), len(lv))
+                return 's%d:%s%s' % (s, cls, hfa)
             if e == 0x15:
                 k = u(); u(); [skip() for _ in range(u())]
                 if k == 0x12: return 'i'
@@ -396,8 +401,19 @@ class Census:
             raise Unknown('type %#x (generic parameter or typed reference)' % e)
         cc = u()
         if cc & 0x10: u()   # generic method: its arity
-        n = u(); ret = ty(); ps = (['i'] if cc & 0x20 else []) + [ty() for _ in range(n)]
+        n = u(); ret = ty(); ps = (['i'] if cc & 0x20 and not drop_this else []) + [ty() for _ in range(n)]
         return ret + '(' + ''.join(ps) + ')'
+
+    def delegate_shape(self, m, ti):
+        """the shape of a delegate type's Invoke method: what the native side calls"""
+        n2 = m.rows[0x02]; s = m.row(0x02, ti)[5]; e = m.row(0x02, ti + 1)[5] if ti < n2 else m.rows.get(0x06, 0) + 1
+        for k in range(s, e):
+            r = m.row(0x06, k)
+            if m.s(r[3]) == 'Invoke':
+                try:
+                    return self.shape(m, m.blob(r[4]), pinvoke=True, drop_this=True)   # the native side calls it without the delegate object
+                except (Unknown, IndexError): return None
+        return None
 
     def method_type(self, m, mi):
         nt = m.rows.get(0x02, 0); lo, hi = 1, nt
@@ -535,14 +551,15 @@ def selftest():
         c.layout = lambda m, ti, depth=0: lay[ti]
         c.basename = lambda m, ti: 'System.ValueType'
         c.is_delegate = lambda m, ti, depth=0: ti == 9
+        c.delegate_shape = lambda m, ti: 'v(if)'
         # default call, 3 params: (float, int32, ref Vector3) -> void
         arm('void(float, int, ref Vector3) reads v(fii)', c.shape(fm, bytes([0x00, 3, 0x01, 0x0c, 0x08, 0x10, 0x11, 1 << 2])) == 'v(fii)', c.shape(fm, bytes([0x00, 3, 0x01, 0x0c, 0x08, 0x10, 0x11, 1 << 2])))
         s = c.shape(fm, bytes([0x20, 1, 0x11, 1 << 2, 0x11, 2 << 2]))
-        arm('instance Vector3 F(Quaternion) reads s12:ff(is16:ff): this first, 12-byte float struct, 16-byte float struct', s == 's12:ff(is16:ff)', s)
+        arm('instance Vector3 F(Quaternion) reads s12:ff~f3(is16:ff~f4): this first; both float-only aggregates carry their arm64 class', s == 's12:ff~f3(is16:ff~f4)', s)
         s = c.shape(fm, bytes([0x00, 2, 0x0d, 0x11, 3 << 2, 0x11, 4 << 2]))
         arm('a pointer+float struct classifies per 8 bytes (if) and a 64-byte struct goes to memory', s == 'd(s16:ifm64)', s)
         s = c.shape(fm, bytes([0x00, 1, 0x08, 0x12, 9 << 2]), pinvoke=True)
-        arm('a delegate argument of a P/Invoke is marked @ (a callback the native side calls)', s == 'i(@)', s)
+        arm('a delegate argument of a P/Invoke carries its Invoke shape: i(@[v(if)])', s == 'i(@[v(if)])', s)
         try: c.shape(fm, bytes([0x00, 1, 0x08, 0x13, 0])); bad = False
         except Unknown: bad = True
         arm('a generic parameter is undecidable from metadata and says so (never guessed)', bad, 'no Unknown raised')

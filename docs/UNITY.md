@@ -104,17 +104,28 @@ the bridge (it checks for `mono_bridge.dll!mono_jit_init_version` in the w64nat 
 because `find_native` turns `-` into `_` and the W64() macro needs an identifier (`mono_2.0_bdwgc` is not one).
 daisy64.py must also leave the Windows runtime out of the rewrite: `--skip mono-2.0-bdwgc.dll,monoposixhelper.dll`.
 
-**4.2 The bridge (`mono_bridge.c`, generated at build time).** One `W64(mono_bridge, mono_x, ret, args)` per name
-from 3, each calling the Mac runtime's `mono_x`, prototypes taken from the fork's own headers (`mono/jit/jit.h`,
-`mono/metadata/*.h`, the `mono_unity_*` header). On x86-64 W64() makes them `ms_abi`; on arm64 tools/a64thunks.py
-makes their dispatcher entries from the WINAPI64 definitions, as for every other native function. The handwritten
-part is the callback adapters (`unity.py` `CALLBACK_FNS`): each stores the engine's pointer and passes the runtime a
-Mac function that calls it with the Windows convention (on arm64: `a64_call64`/`WCALL`). Two need care:
-`mono_unity_install_unitytls_interface` (a table of engine functions; each entry wrapped, layout from the fork's
-`unitytls.h`) and `mono_unity_set_vprintf_func` (a `va_list` is a different object in the two conventions: the
-adapter formats on the Mac side and hands the engine a finished string through a `%s` format).
-`mono_jit_init_version`'s adapter first calls `mono_jit_set_aot_mode(MONO_AOT_MODE_FULL)`: Unity never calls it on
-Windows, and without it the runtime would look for a JIT it does not have.
+**4.2 The bridge (`mono_bridge.c`, made by `tools/unity_gen.py`).** One `W64(mono_bridge, mono_x, ...)` per name
+from 3, forwarding to the Mac runtime, which the bridge opens from `Contents/Frameworks` (global, so the images bind
+to it) and looks up by name; a name the Mac runtime lacks (the Windows-only dynamic function tables) answers 0 and
+says so once. No prototypes are needed: every one of these functions takes and returns integers and pointers only,
+and in both conventions a callee ignores arguments it does not take, so each entry forwards eight 64-bit arguments
+and returns 64 bits. A wrong belief about a function's arity cannot drop an argument, and a 32-bit argument passed
+in a 64-bit register is read as 32 bits by the callee. `unity_gen.py check-headers <fork source> <UnityPlayer.dll>`
+proves the premise on the build machine (no float, double, variadic or over-8-argument function among the names)
+and prints the fork's prototypes for the positions written from memory. What is written per function:
+- path arguments (`PATHS`, `MULTIPATH`): DAISY's `C:\daisy\...` paths become Mac paths (w64's own `w64_hpath`);
+- callbacks the runtime calls before returning (`SYNC`: foreach walks, stack walks): the engine's pointer goes into a
+  thread-local for the call and a Mac stand-in forwards the arguments to it, unchanged, with the Windows convention;
+- callbacks the runtime keeps (`KEEP`: log handler, profiler, liveness): a fixed pool of 32 Mac stand-ins, one per
+  engine pointer; the engine's thread block is attached first on threads the runtime made;
+- `mono_jit_init_version`: `mono_jit_set_aot_mode(MONO_AOT_MODE_FULL)` first, then init, then the bridge's own dl
+  fallback (4.4); `mono_add_internal_call`: binds into the thunk table (4.3); `mono_dl_fallback_register` and
+  `mono_set_find_plugin_callback`: not forwarded (the bridge's fallback does their work); `mono_unity_set_vprintf_func`:
+  formats with the Mac `va_list`, hands the engine `"%s"` and a Windows `va_list` of the finished text;
+  `mono_unity_install_unitytls_interface`: not installed yet (the table's layout comes from the fork's `unitytls.h`),
+  so HTTPS from scripts fails, by name, until it is.
+On x86-64 W64() makes each entry `ms_abi`; on arm64 tools/a64thunks.py makes their dispatcher entries (selftest: 286
+of 286), and engine calls go through `a64_call64`.
 
 **4.3 Internal calls (the engine's functions the scripts call).** The engine registers ~9,200 of them with
 `mono_add_internal_call(name, pointer)`. The bridge's adapter looks the name up in a table generated from the
@@ -210,6 +221,9 @@ python3 tools/unity.py boundary "<game folder>/<X>_Data/Managed" --engine "<game
 tools/unity_aot.sh "<game folder>" ~/unity-mono-cache <out> --dry-run      # the whole plan, nothing run
 tools/unity_aot.sh "<game folder>" ~/unity-mono-cache <out> --arch x86_64  # first: the native half
 tools/unity_aot.sh "<game folder>" ~/unity-mono-cache <out>                # then universal (arm64 = cross)
+python3 tools/unity_gen.py --selftest "<game folder>/UnityPlayer.dll"
+python3 tools/unity_gen.py check-headers ~/unity-mono-cache/src/<branch> "<game folder>/UnityPlayer.dll"
+python3 tools/daisy64.py "<game folder>" "<X>.exe" "<Name>" --arch x86_64 --unity-aot <out>
 ```
 
 unity_aot.sh output: `<out>/runtime/` (the runtime and MonoPosixHelper, universal, `@rpath` ids),
@@ -218,11 +232,22 @@ sha256 of every image), `<out>/skipped.txt` (the methods not compiled), `<out>/l
 
 ## 9. Not done yet
 
+Done offline (syntax-checked for x86_64 and arm64, not yet run): detection and census (`unity.py`), the build
+driver (`unity_aot.sh`, dry-run plan), the bridge and the thunk generator (`unity_gen.py`: for the 2021.3 corpus game
+286 bridge entries, 8,446 internal-call thunks in 123 shapes, 12 game P/Invokes, nothing undecidable, no conflicts),
+and daisy64.py's `--unity-aot <unity_aot.sh output>` mode (skips the Windows runtime and the IL assemblies, adds the
+generated C, builds the game's native plug-ins, puts the runtime in `Contents/Frameworks` and each image beside its
+assembly, stops naming any assembly without an image).
+
 1. Run unity_aot.sh on the PC; expect flag changes for the fork's configure (GC option name, the arm64 cross
    runtime's cache variables, the offsets tool). The x86-64 half on the Intel PC needs none of the cross parts.
-2. The bridge generator (headers -> `mono_bridge.c`) and the 28 callback adapters; daisy64.py: a Unity Mono mode
-   that adds the bridge, the generated thunks and the runtime to the app, and passes `--skip`.
-3. The thunk generator from `boundary --json` (internal calls, P/Invokes, delegate slots), x86-64 and arm64.
-4. The fork patch for paths (4.7) and the arm64 root-scanning accessor in a64glue (4.8).
-5. intake.py: route Unity Mono to this instead of refusing (it refuses by name today, which stays correct until 1-4
+2. `unity_gen.py check-headers` against the clone: settles the `UNSURE` callback positions and proves the bridge's
+   integer-only premise.
+3. The first app: `daisy64.py <game> <exe> <name> --arch x86_64 --unity-aot <out>`, then the oracle arms of section 6.
+4. unitytls: wrap the engine's TLS table from the fork's `unitytls.h` (the bridge leaves it uninstalled today).
+5. Function pointers the scripts pass as `IntPtr` (`Marshal.GetFunctionPointerForDelegate`) rather than as a delegate
+   argument reach native code as Mac addresses; only `@` arguments are converted. Count them in the census
+   (calls to GetFunctionPointerForDelegate) and convert at that call.
+6. The fork patch for paths (4.7) and the arm64 root-scanning accessor in a64glue (4.8).
+7. intake.py: route Unity Mono to this instead of refusing (it refuses by name today, which stays correct until 1-3
    pass the oracle), and refuse legacy Mono by name there too.
