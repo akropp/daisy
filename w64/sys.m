@@ -36,7 +36,11 @@ WM(waveOutGetErrorTextW, uint32_t, uint32_t e, uint16_t *o, uint32_t n) { n2w("s
 typedef struct { AudioQueueRef q; uint64_t cb, inst; uint32_t mode, rate, al; int run; pthread_mutex_t m; uint8_t *pend[256]; int np; } win_;
 static void win_note(win_ *o, uint32_t msg, uint8_t *h) {
     if (o->mode == 0x30000) ((WINAPI64 void (*)(void *, uint32_t, uint64_t, uint64_t, uint64_t))A64_FN(o->cb))(o, msg, o->inst, (uint64_t)h, 0);
-    else if (o->mode == 0x50000) { void *w64_proc_or_missing(const char *, const char *); ((WINAPI64 int (*)(uint64_t))w64_proc_or_missing("KERNEL32.dll", "SetEvent"))(o->cb); } }
+    else if (o->mode == 0x50000) { void *w64_proc_or_missing(const char *, const char *); ((WINAPI64 int (*)(uint64_t))w64_proc_or_missing("KERNEL32.dll", "SetEvent"))(o->cb); }
+    /* CALLBACK_WINDOW and CALLBACK_THREAD: MM_WIM_OPEN/CLOSE/DATA (the same numbers) posted with the handle and the
+       header; a program that records this way waited for WIM_DATA forever */
+    else if (o->mode == 0x10000 || o->mode == 0x20000) { void *w64_proc_or_missing(const char *, const char *);
+        ((WINAPI64 int (*)(uint64_t, uint32_t, uint64_t, int64_t))w64_proc_or_missing("user32.dll", o->mode == 0x10000 ? "PostMessageW" : "PostThreadMessageW"))(o->cb, msg, (uint64_t)o, (int64_t)h); } }
 static void win_finish(win_ *o, uint8_t *h, const void *d, uint32_t n) {   /* one program buffer back to it, n bytes recorded */
     uint32_t cap; memcpy(&cap, h + 8, 4); if (n > cap) n = cap; void *p; memcpy(&p, h, 8); if (n && d) memcpy(p, d, n);
     memcpy(h + 12, &n, 4); uint32_t f; memcpy(&f, h + 24, 4); f = (f & ~0x10u) | 1; memcpy(h + 24, &f, 4); win_note(o, 0x3c0, h); }

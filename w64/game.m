@@ -64,7 +64,10 @@ static void icb(void *u, AudioQueueRef q, AudioQueueBufferRef b, const AudioTime
     pthread_mutex_lock(&a->m);
     if (a->run && n) {
         if (n > a->frames) { src += (n - a->frames) * a->al; n = a->frames; }
-        if (a->fill + n > a->frames) { uint32_t drop = a->fill + n - a->frames; a->rd = (a->rd + drop) % a->frames; a->fill -= drop; a->played += drop; a->silence = 1; }
+        /* a packet the program holds (GetBuffer, no ReleaseBuffer yet) keeps its frames: ReleaseBuffer moves past them
+           by count, so the newest frames give way instead, or it would skip frames it never saw */
+        if (a->fill + n > a->frames && a->held) { n = a->frames - a->fill; a->silence = 1; }
+        else if (a->fill + n > a->frames) { uint32_t drop = a->fill + n - a->frames; a->rd = (a->rd + drop) % a->frames; a->fill -= drop; a->played += drop; a->silence = 1; }
         uint32_t wr = (a->rd + a->fill) % a->frames;
         for (uint32_t k = 0; k < n;) { uint32_t m = n - k, e = a->frames - wr; if (m > e) m = e; memcpy(a->ring + wr * a->al, src + k * a->al, m * a->al); wr = (wr + m) % a->frames; k += m; }
         a->fill += n; }
