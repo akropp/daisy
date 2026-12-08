@@ -326,6 +326,95 @@ def awt_jdk_classes(home):
     return split_awt(r.stdout)
 
 
+def jni_mangle(s):
+    """a name as the JNI specification writes it in a native method's symbol (_1 for _, _2 for ;, _3 for [, _0xxxx for
+    any other character outside [A-Za-z0-9], _ for / and .)"""
+    out = []
+    for ch in s:
+        if ch in './': out.append('_')
+        elif ch == '_': out.append('_1')
+        elif ch == ';': out.append('_2')
+        elif ch == '[': out.append('_3')
+        elif ch.isascii() and ch.isalnum(): out.append(ch)
+        else: out.append('_0%04x' % ord(ch))
+    return ''.join(out)
+
+
+def class_natives(data):
+    """[(name, descriptor)] of the native methods a class file declares (ACC_NATIVE), or None when it does not parse"""
+    import struct as st
+    try:
+        if data[:4] != b'\xca\xfe\xba\xbe': return None
+        n = st.unpack_from('>H', data, 8)[0]; o = 10; utf = {}; k = 1
+        while k < n:
+            tag = data[o]
+            if tag == 1:
+                ln = st.unpack_from('>H', data, o + 1)[0]; utf[k] = data[o + 3:o + 3 + ln].decode('utf-8', 'replace'); o += 3 + ln
+            elif tag in (3, 4, 9, 10, 11, 12, 17, 18): o += 5
+            elif tag in (5, 6): o += 9; k += 1           # a long or double takes two entries
+            elif tag in (7, 8, 16, 19, 20): o += 3
+            elif tag == 15: o += 4
+            else: return None
+            k += 1
+        o += 6                                           # access, this, super
+        o += 2 + 2 * st.unpack_from('>H', data, o)[0]    # interfaces
+        def members(o, keep):
+            cnt = st.unpack_from('>H', data, o)[0]; o += 2; out = []
+            for _ in range(cnt):
+                acc, ni, di, na = st.unpack_from('>HHHH', data, o); o += 8
+                for _ in range(na): o += 6 + st.unpack_from('>I', data, o + 2)[0]
+                if keep and acc & 0x0100: out.append((utf.get(ni, ''), utf.get(di, '')))
+            return o, out
+        o, _ = members(o, False)                         # fields
+        _, nat = members(o, True)
+        return nat
+    except (IndexError, st.error):
+        return None
+
+
+def natives_linked(cls, natives, syms):
+    """every native method of cls has its symbol among syms (the short name, or the long one with its argument types)"""
+    base = 'Java_' + jni_mangle(cls) + '_'
+    for name, desc in natives:
+        short = base + jni_mangle(name)
+        if short not in syms and short + '__' + jni_mangle(desc[1:desc.index(')')]) not in syms: return False
+    return True
+
+
+def kit_static_jni(home):
+    """the Java_* symbols the kit's static libraries define (lib/static/<platform>/*.a: what native-image links for the
+    JDK's own native methods), or None when there are none or nm cannot read them"""
+    import glob
+    archives = glob.glob(os.path.join(home, 'lib', 'static', '*', '*.a'))
+    if not archives: return None
+    r = subprocess.run(['/usr/bin/nm', '-gjU'] + archives, capture_output=True, text=True)
+    if r.returncode and not r.stdout: return None
+    return {ln.strip().lstrip('_') if ln.strip().startswith('_Java_') else ln.strip() for ln in r.stdout.splitlines() if 'Java_' in ln}
+
+
+def awt_linkable(home, classes, work):
+    """(kept, dropped): of these java.desktop classes, the ones native-image can link once they are registered: no
+    native method, or every one defined in the kit's static libraries. Registering a class makes its native methods
+    reachable, and a JDK library's natives are linked statically (the Mac Pro's link stopped on SplashScreen and
+    CInputMethod, whose libraries the kit does not link). None when the kit's archives or classes cannot be read."""
+    syms = kit_static_jni(home)
+    if syms is None: return None
+    ji, mods = os.path.join(home, 'bin', 'jimage'), os.path.join(home, 'lib', 'modules')
+    out = os.path.join(work, 'jimage'); shutil.rmtree(out, ignore_errors=True)
+    r = subprocess.run([ji, 'extract', '--dir', out, '--include', 'regex:/java.desktop/.*', mods], capture_output=True, text=True)
+    if r.returncode:
+        r = subprocess.run([ji, 'extract', '--dir', out, mods], capture_output=True, text=True)
+        if r.returncode: return None
+    kept, dropped = [], []
+    for c in classes:
+        p = os.path.join(out, 'java.desktop', *c.split('.')) + '.class'
+        try: nat = class_natives(open(p, 'rb').read())
+        except OSError: nat = None
+        if nat is None: dropped.append(c); continue               # not read: not registered (said, never guessed)
+        (kept if not nat or natives_linked(c, nat, syms) else dropped).append(c)
+    return kept, dropped
+
+
 def split_awt(listing):
     """jimage list output -> (reflection, jni) class names in java.desktop under AWT_REFLECT / AWT_JNI"""
     refl, jni, mod = [], [], None
@@ -410,6 +499,23 @@ def selftest():
         arm('the program\'s main is called by reflection (a main class in the unnamed package, which package daisy cannot name), its exceptions unwrapped',
             'Hello.main' not in lu and 'Class.forName("Hello", true' in lu and 'getMethod("main", String[].class)' in lu and 'throw e.getCause()' in lu, lu[:400])
         arm('an AWT program without its helper library still starts (said on stderr, not swallowed)', 'daisy: no first-thread helper' in la, '')
+        arm('JNI names are mangled as the specification says (_1 for _, _00024 for $, _ for .)',
+            jni_mangle('java.awt.SplashScreen') + '_' + jni_mangle('_getImageJarName') == 'java_awt_SplashScreen__1getImageJarName'
+            and jni_mangle('a.B$C') == 'a_B_00024C' and jni_mangle('[Ljava/lang/String;') == '_3Ljava_lang_String_2', '')
+        def cls(natives, others=()):
+            # a minimal class file: constant pool of UTF-8 names, no fields, the methods given (native ones flagged)
+            import struct as st
+            names = ['X', 'java/lang/Object'] + [x for n_, d_ in list(natives) + list(others) for x in (n_, d_)]
+            cp = b''.join(b'\x01' + st.pack('>H', len(x)) + x.encode() for x in names)
+            ms = list(natives) + list(others)
+            body = st.pack('>H', len(ms)) + b''.join(st.pack('>HHHH', 0x0100 if k < len(natives) else 0x0001, 3 + 2 * k, 4 + 2 * k, 0) for k in range(len(ms)))
+            return b'\xca\xfe\xba\xbe' + st.pack('>HHH', 0, 52, len(names) + 1) + cp + st.pack('>HHHH', 0x21, 1, 2, 0) + st.pack('>H', 0) + body + st.pack('>H', 0)
+        nat = class_natives(cls([('_getInstance', '()J')], [('plain', '()V')]))
+        arm('a class file\'s native methods are read (and only those)', nat == [('_getInstance', '()J')], nat)
+        syms = {'Java_java_awt_Win_draw', 'Java_java_awt_Ov_f__I', 'Java_java_awt_Ov_f__J'}
+        arm('a class is linkable when each native has its short or long symbol, not when one is missing (SplashScreen)',
+            natives_linked('java.awt.Win', [('draw', '()V')], syms) and natives_linked('java.awt.Ov', [('f', '(I)V'), ('f', '(J)V')], syms)
+            and not natives_linked('java.awt.SplashScreen', [('_getInstance', '()J')], syms) and natives_linked('java.awt.NoNat', [], syms), '')
         jj = jni_jdk_classes([nl], os.path.join(T, 'empty-folder'))
         arm('the JDK classes a native library names are found for JNI; partial and non-JDK names are not', jj == ['java.lang.RuntimeException'], jj)
     finally: shutil.rmtree(T, ignore_errors=True)
@@ -458,9 +564,15 @@ def main(argv):
     jc += [dict(name=c, allDeclaredConstructors=True, allDeclaredMethods=True, allDeclaredFields=True) for c in jdk]
     if awt:
         ac = awt_jdk_classes(home)
+        lk = awt_linkable(home, sorted(set(ac[0]) | set(ac[1])), work) if ac is not None else None
         if ac is None: print('java2mac: UNKNOWN: the kit has no jimage/lib/modules; the AWT/Swing classes reached by name are not registered')
+        elif lk is None: print('java2mac: UNKNOWN: the kit\'s static libraries (lib/static) or its classes could not be read: the AWT/Swing classes '
+                               'reached by name are not registered (each one would need its natives linked)')
         else:
-            rf, jn = ac; have = {e['name'] for e in jc}
+            ok_ = set(lk[0]); rf = [c for c in ac[0] if c in ok_]; jn = [c for c in ac[1] if c in ok_]
+            if lk[1]: print(f'java2mac: AWT/Swing classes left unregistered, their natives not in the kit\'s static libraries ({len(lk[1])}): '
+                            + ', '.join(lk[1][:10]) + (' ...' if len(lk[1]) > 10 else ''))
+            have = {e['name'] for e in jc}
             jc += [dict(name=c, allDeclaredConstructors=True, allDeclaredMethods=True, allDeclaredFields=True) for c in jn if c not in have]
             rc0 = json.load(open(os.path.join(work, 'reflect-config.json'))); have = {e['name'] for e in rc0}
             rc0 += [dict(name=c, allDeclaredConstructors=True, allDeclaredMethods=True, allDeclaredFields=True) for c in rf if c not in have]
