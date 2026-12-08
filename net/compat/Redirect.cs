@@ -18,6 +18,28 @@ namespace DAISY.Compat
         public bool Always { get; set; }
     }
 
+    // .NET off Windows has no COM apartments: every thread reports Unknown and SetApartmentState(STA) fails. WPF
+    // stops at its first window ("The calling thread must be STA") and WinForms' drag-and-drop and clipboard check the
+    // same thing. Windows' answers are given instead: the main thread runs Main, which a Windows UI program marks
+    // [STAThread] (WPF's generated Main always does), so it is STA; a thread the program asked to be STA or MTA is
+    // what it asked for; any other thread (the thread pool's) is MTA.
+    [Redirect("System.Threading.Thread", Always = true)]
+    public static class ThreadCompat
+    {
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<System.Threading.Thread, object> asked = new();
+        const int main = 1;   // the runtime's first thread (ManagedThreadId 1) runs Main
+
+        public static System.Threading.ApartmentState GetApartmentState(System.Threading.Thread t)
+        {
+            if (asked.TryGetValue(t, out var s)) return (System.Threading.ApartmentState)s;
+            return t.ManagedThreadId == main ? System.Threading.ApartmentState.STA : System.Threading.ApartmentState.MTA;
+        }
+        public static System.Threading.ApartmentState get_ApartmentState(System.Threading.Thread t) => GetApartmentState(t);
+        public static void set_ApartmentState(System.Threading.Thread t, System.Threading.ApartmentState s) => asked.AddOrUpdate(t, s);
+        public static void SetApartmentState(System.Threading.Thread t, System.Threading.ApartmentState s) => asked.AddOrUpdate(t, s);
+        public static bool TrySetApartmentState(System.Threading.Thread t, System.Threading.ApartmentState s) { asked.AddOrUpdate(t, s); return true; }
+    }
+
     // A compiled program has no assembly files, so Location is "" and programs that build paths from it (their
     // settings, languages and plug-in folders) looked in the current directory. The program's IL files sit beside the
     // Mac program (convert.sh), so the answer is the file a Windows run would have given.
