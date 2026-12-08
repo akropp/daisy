@@ -63,6 +63,17 @@ def vbase(i):
     return m
 
 
+def sets_flags(i):
+    """the instruction writes NZCV (its S bit): read from the mnemonic UAL prints, adds/subs/movs..., or the plain name inside
+    an IT block, which does not. Not capstone's update_flags: capstone 5 sets it for Thumb-2 adc.w and sbc.w whose S bit is
+    clear (libgcc's division ladder then took its next it hs on the wrong carry, and ld.so's symbol lookups got wrong hash
+    buckets)"""
+    m = i.mnemonic.split('.')[0]
+    base = i.insn_name()
+    if base == 'movs': base = 'mov'
+    return m.startswith(base + 's')
+
+
 class Unlifted(Exception):
     pass
 
@@ -622,7 +633,7 @@ class Lifter:
     def insn(self, b, i):
         nm = i.insn_name(); ops = i.operands
         if i.mnemonic.startswith('v'): nm = vbase(i)
-        if nm == 'movs': nm = 'mov'          # capstone's name for Thumb's 16-bit movs rd, rm (update_flags says the rest)
+        if nm == 'movs': nm = 'mov'          # capstone's name for Thumb's 16-bit movs rd, rm (sets_flags says the rest)
         if nm in NOPS: return
         if nm in BARRIERS: b.out.append('__atomic_thread_fence(__ATOMIC_SEQ_CST);'); return
         if nm in LOGIC or nm in ('mov', 'mvn'): return self.logic(b, i, nm)
@@ -680,7 +691,7 @@ class Lifter:
         b.out.append(b.branch_reg(v, not b.t)); b.end = True
 
     def logic(self, b, i, nm):
-        ops = i.operands; s = i.update_flags
+        ops = i.operands; s = sets_flags(i)
         if nm in ('tst', 'teq'): n, o2 = b.r(i, ops[0].reg), ops[1]; d = None
         elif nm in ('mov', 'mvn'): d = b.rn(i, ops[0].reg); n = None; o2 = ops[1]
         elif len(ops) == 2: d = b.rn(i, ops[0].reg); n = b.r(i, ops[0].reg); o2 = ops[1]
@@ -700,7 +711,7 @@ class Lifter:
         b.w(d, t)
 
     def arith(self, b, i, nm, neg=False):
-        ops = i.operands; s = i.update_flags or nm in ('cmp', 'cmn')
+        ops = i.operands; s = sets_flags(i) or nm in ('cmp', 'cmn')
         if nm in ('cmp', 'cmn'): d = None; n = b.r(i, ops[0].reg); o2 = ops[1]
         elif neg: d = b.rn(i, ops[0].reg); n = b.r(i, ops[1].reg); o2 = None
         elif len(ops) == 2: d = b.rn(i, ops[0].reg); n = b.r(i, ops[0].reg); o2 = ops[1]
@@ -724,7 +735,7 @@ class Lifter:
         b.w(d, t)
 
     def shift(self, b, i, nm):
-        ops = i.operands; s = i.update_flags
+        ops = i.operands; s = sets_flags(i)
         d = b.rn(i, ops[0].reg)
         if len(ops) == 2 and ops[1].type == A.ARM_OP_REG and ops[1].shift.type not in (A.ARM_SFT_INVALID, 0):
             # ARM's lsl/lsr/asr/ror/rrx are mov with a shifted register: capstone hangs the shift on the operand
@@ -747,7 +758,7 @@ class Lifter:
         b.w(d, t)
 
     def mul(self, b, i, nm):
-        ops = i.operands; s = i.update_flags; R = lambda k: b.r(i, ops[k].reg)
+        ops = i.operands; s = sets_flags(i); R = lambda k: b.r(i, ops[k].reg)
         if nm in ('mul', 'mla', 'mls'):
             d = b.rn(i, ops[0].reg)
             n, m = (R(1), R(2)) if len(ops) >= 3 else (R(0), R(1))
@@ -1152,6 +1163,9 @@ SEM = [
      'add pc, pc, r3, lsl #1', dict(r3=2, r1=0x2010, r12=0x2110, m0x2008=0x11, m0x200c=0x22), dict(m0x2108=0, m0x210c=0x22)),
     ('a Thumb ladder entered at a computed step (mov pc) runs the steps from there, each under its IT condition', 't', '01a202ebc3039f46002918bf013000bf002918bf013000bf002918bf013000bf7047',
      'adr r2, #4', dict(r0=0, r1=1, r3=1), dict(r0=2)),
+    ('Thumb-2 adc.w (S clear) leaves the flags as they were (capstone calls it flag-setting)', 't', '42eb0202', 'adc.w r2, r2, r2',
+     dict(r2=0x80000000, C=0, Z=0, N=0, V=0), dict(r2=0, C=0, Z=0, N=0, V=0)),
+    ('Thumb-2 adcs.w sets them', 't', '52eb0202', 'adcs.w r2, r2, r2', dict(r2=0x80000000, C=0), dict(r2=0, C=1, Z=1, V=1)),
     ('ldr with a subtracted scaled index', 'a', '020111e7', 'ldr r0, [r1, -r2, lsl #2]', dict(r1=0x2010, r2=2, m0x2008=0x77), dict(r0=0x77)),
     ('ldrsh sign-extends', 'a', 'f200d1e1', 'ldrsh r0, [r1, #2]', dict(r1=0x2000, m0x2000=0x80010000), dict(r0=0xffff8001)),
     ('ldrex then strex stores and reports 0', 'a', '9f3f91e1902f81e1', 'ldrex r3, [r1]', dict(r0=7, r1=0x2000, m0x2000=5), dict(r3=5, r2=0, m0x2000=7)),
@@ -1233,6 +1247,11 @@ def selftest(run=True):
     d, lf, bl = lift(bytes.fromhex('000000fa') + _snip('', False)[:4] + _snip('', True), False)
     arm('blx from ARM to a label switches to Thumb (the target key has bit 0)', key(0x1008, True) in d.entries, sorted(hex(x) for x in d.entries))
 
+    th = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB); th.detail = True
+    got = {hx: sets_flags(next(th.disasm(bytes.fromhex(hx), 0))) for hx in ('42eb0202', '52eb0202', '62eb0202', '8818', '0844')}
+    itb = list(th.disasm(bytes.fromhex('18bf' + '8818'), 0))      # it ne; addne r0, r1, r2 (no flags inside an IT block)
+    arm('the S bit is read from the mnemonic: adc.w and sbc.w do not set flags, adcs.w and 16-bit adds do, add inside an IT block does not',
+        got == {'42eb0202': False, '52eb0202': True, '62eb0202': False, '8818': True, '0844': False} and not sets_flags(itb[1]), (got, itb[1].mnemonic))
     # ---- encodings: each SEM entry decodes to what it says, so a typo in this table fails here and not as a semantic arm
     enc_bad = []
     for name, mode, hx, first, _, _ in SEM:
