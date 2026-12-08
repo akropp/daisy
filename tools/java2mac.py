@@ -197,6 +197,14 @@ def reflect_config(cp, own, path):
     return len(cls)
 
 
+def main_reflect(path, main_cls):
+    """the launcher finds the program's main by reflection (launch_java): that method has its own entry, whether or not
+    the class came from one of the jars every class of which is registered"""
+    rc = json.load(open(path))
+    rc.append(dict(name=main_cls, methods=[dict(name='main', parameterTypes=['java.lang.String[]'])]))
+    json.dump(rc, open(path, 'w'))
+
+
 def jni_jdk_classes(cp, folder):
     """the JDK classes the program's native libraries name (FindClass/ThrowNew strings such as java/lang/RuntimeException):
     they are not in its own jars, so without this the image has no JNI entry for them and a native ThrowNew fails
@@ -264,8 +272,18 @@ def java_class_name(n):
 def launch_java(main_cls, awt):
     """daisy.Launch: java.home set (a native image has none), then the program's main; for an AWT program, main on a
     second thread named "main" while the first thread runs AppKit's run loop. When main returns the program ends the way
-    the java launcher's DestroyJavaVM ends it: once every other non-daemon thread (Swing's event thread) has ended."""
+    the java launcher's DestroyJavaVM ends it: once every other non-daemon thread (Swing's event thread) has ended.
+    The program's main is called by reflection: a main class in the unnamed package cannot be named from package
+    daisy (javac: "cannot find symbol"), and many programs put theirs there. Its own exceptions come through unwrapped,
+    as the java launcher shows them. main_cls is already a checked Java name (java_class_name)."""
+    lit = json.dumps(main_cls)      # a Java string literal: the name is ASCII letters, digits, _ $ and dots
     s = ('package daisy;\npublic final class Launch {\n'
+         '  static void runMain(String[] a) throws Throwable {\n'
+         f'    java.lang.reflect.Method m = Class.forName({lit}, true, Launch.class.getClassLoader()).getMethod("main", String[].class);\n'
+         '    m.setAccessible(true);   /* a public main in a class that is not public itself */\n'
+         '    try { m.invoke(null, (Object) a); }\n'
+         '    catch (java.lang.reflect.InvocationTargetException e) { throw e.getCause() != null ? e.getCause() : e; }\n'
+         '  }\n'
          '  static String dir() {\n'
          '    String exe = ProcessHandle.current().info().command().orElse(null);\n'
          '    java.io.File d = exe == null ? new java.io.File(".").getAbsoluteFile() : new java.io.File(exe).getAbsoluteFile().getParentFile();\n'
@@ -289,12 +307,12 @@ def launch_java(main_cls, awt):
               '      final Thread first = Thread.currentThread();\n'
               '      Thread t = new Thread(() -> {\n'
               '        int rc = 0;\n'
-              f'        try {{ {main_cls}.main(a); }}\n'
+              '        try { runMain(a); }\n'
               '        catch (Throwable x) { System.err.print("Exception in thread \\"main\\" "); x.printStackTrace(); rc = 1; }\n'
               '        waitOthers(first); System.exit(rc);\n'
               '      }, "main");\n'
               '      t.start(); park(); return;\n    }\n')
-    s += f'    {main_cls}.main(a);\n  }}\n}}\n'
+    s += '    runMain(a);\n  }\n}\n'
     return s
 
 
@@ -379,12 +397,18 @@ def selftest():
             rf == ['javax.swing.plaf.metal.MetalButtonUI', 'sun.lwawt.macosx.CPlatformWindow'] and jn == ['sun.lwawt.macosx.CPlatformWindow', 'java.awt.Window'], (rf, jn))
         la, lg = launch_java('app.Main', True), launch_java('app.Main', False)
         arm('an AWT program: main runs on a second thread named main while the first thread parks in the run loop',
-            'new Thread(' in la and '"main"' in la and 'park();' in la and 'onFirstThread()' in la and 'app.Main.main(a)' in la, la[-300:])
+            'new Thread(' in la and '"main"' in la and 'park();' in la and 'onFirstThread()' in la and 'runMain(a)' in la, la[-300:])
         arm('a Main-Class that is not a Java name (code after a quote, a \\u000a escape) is refused; a dotted one, or one written '
             'with slashes, is taken', java_class_name('x"); Runtime.getRuntime().exec("y') is None and java_class_name('a.B\\u000aimport') is None
             and java_class_name('com.ex.Main') == 'com.ex.Main' and java_class_name(' com/ex/Main$1 ') == 'com.ex.Main$1', '')
         arm('a game (no AWT) keeps main on the first thread: no helper, no park (its window library wants that thread)',
-            'park' not in lg and 'System.load' not in lg and 'app.Main.main(a)' in lg, lg)
+            'park' not in lg and 'System.load' not in lg and 'runMain(a)' in lg, lg)
+        open(os.path.join(T, 'm.json'), 'w').write('[]'); main_reflect(os.path.join(T, 'm.json'), 'Hello')
+        arm('the main class\'s main(String[]) is registered for reflection', json.load(open(os.path.join(T, 'm.json'))) ==
+            [{'name': 'Hello', 'methods': [{'name': 'main', 'parameterTypes': ['java.lang.String[]']}]}])
+        lu = launch_java('Hello', True)
+        arm('the program\'s main is called by reflection (a main class in the unnamed package, which package daisy cannot name), its exceptions unwrapped',
+            'Hello.main' not in lu and 'Class.forName("Hello", true' in lu and 'getMethod("main", String[].class)' in lu and 'throw e.getCause()' in lu, lu[:400])
         arm('an AWT program without its helper library still starts (said on stderr, not swallowed)', 'daisy: no first-thread helper' in la, '')
         jj = jni_jdk_classes([nl], os.path.join(T, 'empty-folder'))
         arm('the JDK classes a native library names are found for JNI; partial and non-JDK names are not', jj == ['java.lang.RuntimeException'], jj)
@@ -427,6 +451,7 @@ def main(argv):
         cp.append(dst)
     own = [j for j in cp if not os.path.basename(j).startswith('lwjgl')]
     n = reflect_config(cp, own, os.path.join(work, 'reflect-config.json'))
+    main_reflect(os.path.join(work, 'reflect-config.json'), main_cls)
     # native code calling back into the program (a game library's input and audio callbacks) finds the same classes
     jc = json.load(open(os.path.join(work, 'reflect-config.json')))
     jdk = jni_jdk_classes(cp, folder)
