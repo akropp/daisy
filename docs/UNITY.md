@@ -164,9 +164,12 @@ themselves goes back to its wrapper). The pools are per shape, for the scripts' 
 script calls those methods (the census: `marshal_function_pointer_users`; in the corpus game Unity.Burst and
 UnityEngine.AudioModule do). A framework delegate type is left alone: its pointers go to Mac libraries.
 
-Wrappers exist only for methods the compiler saw: `[MonoPInvokeCallback]` methods, and (patch 10) every static method
-an image turns into a delegate with `ldftn` + `newobj`, which a program written for a runtime with a JIT never
-marked. A delegate over an instance method (a lambda that captures, or one the C# compiler places on its `<>c`
+Wrappers exist only for methods the compiler saw: `[MonoPInvokeCallback]` methods, and (patch 10) static methods an
+image turns into a delegate with `ldftn` + `newobj`, which a program written for a runtime with a JIT never marked:
+only when the delegate type reaches native code from that image (a P/Invoke parameter, `[UnmanagedFunctionPointer]`,
+or the image calls `GetFunctionPointerForDelegate`) and only when every value in the signature crosses without
+conversion (primitives, pointers, enums, blittable structs, a by-value bool). The rest (strings, SafeHandle, arrays,
+objects; SafeHandle crashed the marshaller on mscorlib) is named under `print-skipped` and fails at the call. A delegate over an instance method (a lambda that captures, or one the C# compiler places on its `<>c`
 singleton) needs a wrapper per target object, which only a code generator can make: it fails at the call by name.
 
 **4.6 Where the AOT images are found.** Each image ships beside its assembly as `<Assembly>.dll.dylib` (one
