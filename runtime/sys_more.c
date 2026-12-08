@@ -1038,7 +1038,6 @@ NATIVE(kernel32, VerifyVersionInfoA, 4) {
 }
 /* Thread contexts: debugger-style register access. Programs use it for hardware breakpoints and stack sampling;
    the context reads as empty and setting one changes nothing. */
-NATIVE(kernel32, GetThreadContext, 2) { uint8_t *c = P(a[1]); uint32_t fl; memcpy(&fl, c, 4); memset(c + 4, 0, 712); return 1; }
 NATIVE(kernel32, SetThreadContext, 2) { return 1; }
 NATIVE(kernel32, OpenThread, 3) { return 0xfffffffeu; }       /* the calling thread's pseudo handle */
 NATIVE(kernel32, DeviceIoControl, 8) { if (a[6]) *(uint32_t *)P(a[6]) = 0; set_last_error(1); return 0; }   /* no device drivers */

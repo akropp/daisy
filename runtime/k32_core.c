@@ -265,7 +265,7 @@ NATIVE(kernel32, LeaveCriticalSection, 1) {
 
 /* ---------------- waitable objects ---------------- */
 typedef struct { int manual, signaled; int32_t count, max; uint32_t owner; int rec; uint32_t exitcode; pthread_t th;
-                 uint32_t start, param, suspended; uint8_t *teb; } wobj;
+                 uint32_t start, param, suspended; uint8_t *teb; uint32_t hard; } wobj;
 static pthread_mutex_t g_wl = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_wc = PTHREAD_COND_INITIALIZER;
 static void wake(void) { pthread_cond_broadcast(&g_wc); }
 
@@ -373,17 +373,61 @@ static wobj *thread_obj(uint32_t h) {
     if (h == 0xfffffffe) { for (uint32_t i = 0x1000; i < 0x1000 + 4 * 65536; i += 4) { wobj *o = h_get(i, H_THREAD); if (o && o->teb == pe2_teb) return o; } return 0; }
     return h_get(h, H_THREAD);
 }
+/* A program that carries a Mono runtime (a 32-bit Unity game, docs/UNITY.md 7) needs more: Boehm's collector, built
+   for Windows, stops every other thread with SuspendThread and reads its registers with GetThreadContext before it
+   scans the stacks, and a thread that kept running moves pointers under it. With a Mono runtime loaded, another
+   thread is really stopped (mach thread_suspend; rewritten code runs on the thread's own registers, so where it
+   stops is an instruction boundary of the program) and GetThreadContext reads its registers. It is stopped while
+   g_wl is held, so it never holds g_wl itself and ResumeThread cannot wait on it. Without a Mono runtime the counting
+   above stays as it was. On arm64 (lifted code: the registers live in the thread's cpu_t, partly in host registers)
+   it is not done yet. */
+static int real_suspend(void) {
+    static int on; if (on) return 1;
+    static const char *const rt[] = {"mono-2.0-bdwgc.dll", "mono-2.0-sgen.dll", "mono.dll"};
+    for (int i = 0; i < 3; i++) if (pe2_module_by_name(rt[i])) return on = 1;
+    return 0;
+}
+static mach_port_t thread_port(const wobj *o) { return o->teb ? ((const uint32_t *)o->teb)[TEB_TID / 4] : MACH_PORT_NULL; }
 NATIVE(kernel32, ResumeThread, 1) {
     wobj *o = thread_obj(a[0]); if (!o) return 0xffffffff;
-    pthread_mutex_lock(&g_wl); uint32_t prev = o->suspended; if (prev) o->suspended--; if (!o->suspended) wake(); pthread_mutex_unlock(&g_wl);
+    pthread_mutex_lock(&g_wl); uint32_t prev = o->suspended; if (prev) o->suspended--;
+#if defined(__x86_64__)
+    if (o->hard && !--o->hard) thread_resume(thread_port(o));
+#endif
+    if (!o->suspended) wake(); pthread_mutex_unlock(&g_wl);
     return prev;
 }
 NATIVE(kernel32, SuspendThread, 1) {
     wobj *o = thread_obj(a[0]); if (!o) return 0xffffffff;
+    int real = o->teb != pe2_teb && real_suspend();
     pthread_mutex_lock(&g_wl); uint32_t prev = o->suspended++;
     if (o->teb == pe2_teb) while (o->suspended) pthread_cond_wait(&g_wc, &g_wl);
+#if defined(__x86_64__)
+    else if (real && !o->hard++ && thread_suspend(thread_port(o)) != KERN_SUCCESS) o->hard = 0;
+#else
+    (void)real;
+#endif
     pthread_mutex_unlock(&g_wl);
     return prev;
+}
+/* CONTEXT (x86): ContextFlags 0x00, Dr0-7, FloatSave, segments 0x8c-0x98, Edi 0x9c Esi 0xa0 Ebx 0xa4 Edx 0xa8 Ecx 0xac
+   Eax 0xb0 Ebp 0xb4 Eip 0xb8 SegCs 0xbc EFlags 0xc0 Esp 0xc4 SegSs 0xc8, 716 bytes. The registers of a thread this
+   runtime really stopped (above); zeros for any other, as before. The low 32 bits of each 64-bit register are the
+   program's register (rewrite.py keeps eax..edi in rax..rdi and the stack below 4 GB). */
+NATIVE(kernel32, GetThreadContext, 2) {
+    uint8_t *c = P(a[1]); memset(c + 4, 0, 712);
+#if defined(__x86_64__)
+    wobj *o = thread_obj(a[0]);
+    if (o && o->hard && o->teb != pe2_teb) {
+        x86_thread_state64_t s; mach_msg_type_number_t n = x86_THREAD_STATE64_COUNT;
+        if (thread_get_state(thread_port(o), x86_THREAD_STATE64, (thread_state_t)&s, &n) == KERN_SUCCESS) {
+            const struct { int off; uint64_t v; } r[] = {{0x9c, s.__rdi}, {0xa0, s.__rsi}, {0xa4, s.__rbx}, {0xa8, s.__rdx}, {0xac, s.__rcx}, {0xb0, s.__rax},
+                {0xb4, s.__rbp}, {0xb8, s.__rip}, {0xc0, s.__rflags}, {0xc4, s.__rsp}, {0xbc, 0x23}, {0xc8, 0x2b}, {0x8c, 0x2b}, {0x90, 0x53}, {0x94, 0x2b}, {0x98, 0x2b}};
+            for (unsigned i = 0; i < sizeof r / sizeof *r; i++) { uint32_t v = (uint32_t)r[i].v; memcpy(c + r[i].off, &v, 4); }
+        }
+    }
+#endif
+    return 1;
 }
 NATIVE(kernel32, ExitThread, 1) {
     (void)t_self; pe2_thread_attach(0);
