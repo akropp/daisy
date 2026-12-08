@@ -137,6 +137,27 @@ def reflect_config(cp, own, path):
     return len(cls)
 
 
+def jni_jdk_classes(cp, folder):
+    """the JDK classes the program's native libraries name (FindClass/ThrowNew strings such as java/lang/RuntimeException):
+    they are not in its own jars, so without this the image has no JNI entry for them and a native ThrowNew fails
+    (Mindustry's libarc: "null not supported as key" in getMethodID)"""
+    pat = re.compile(rb'(?<![A-Za-z0-9_/$])((?:java|javax|sun|jdk)/[A-Za-z0-9_]+(?:/[A-Za-z0-9_$]+)+)(?=\x00)')
+    found = set()
+    def scan(b): found.update(m.group(1).decode().replace('/', '.') for m in pat.finditer(b))
+    for j in cp:
+        try:
+            with zipfile.ZipFile(j) as z:
+                for n in z.namelist():
+                    if n.endswith(('.dylib', '.jnilib', '.so', '.dll')): scan(z.read(n))
+        except (zipfile.BadZipFile, OSError): pass
+    for top, _, files in os.walk(folder):
+        for f in files:
+            if f.endswith(('.dylib', '.jnilib', '.so')):
+                try: scan(open(os.path.join(top, f), 'rb').read())
+                except OSError: pass
+    return sorted(found)
+
+
 def selftest():
     import tempfile
     T = tempfile.mkdtemp(prefix='java2mac-selftest.'); bad = []
@@ -167,6 +188,10 @@ def selftest():
             sorted(nat) == ['game.jar!libsteam.so', 'libfmod.so'], nat)
         n = reflect_config(cp, [j], os.path.join(T, 'r.json'))
         arm("every class of the program's own jars is registered for reflection", n == 2 and 'com.ex.Game$1' in open(os.path.join(T, 'r.json')).read(), n)
+        nl = os.path.join(T, 'nat.jar')
+        with zipfile.ZipFile(nl, 'w') as z: z.writestr('libgame64.dylib', b'\xcf\xfa\xed\xfe\0java/lang/RuntimeException\0(Ljava/lang/String;)V\0xjava/lang/Fake\0arc/util/Own\0')
+        jj = jni_jdk_classes([nl], os.path.join(T, 'empty-folder'))
+        arm('the JDK classes a native library names are found for JNI; partial and non-JDK names are not', jj == ['java.lang.RuntimeException'], jj)
     finally: shutil.rmtree(T, ignore_errors=True)
     print('java2mac selftest: ' + ('all passed' if not bad else f'FAILED {len(bad)}')); return 1 if bad else 0
 
@@ -203,7 +228,11 @@ def main(argv):
     own = [j for j in cp if not os.path.basename(j).startswith('lwjgl')]
     n = reflect_config(cp, own, os.path.join(work, 'reflect-config.json'))
     # native code calling back into the program (a game library's input and audio callbacks) finds the same classes
-    shutil.copyfile(os.path.join(work, 'reflect-config.json'), os.path.join(work, 'jni-config.json'))
+    jc = json.load(open(os.path.join(work, 'reflect-config.json')))
+    jdk = jni_jdk_classes(cp, folder)
+    jc += [dict(name=c, allDeclaredConstructors=True, allDeclaredMethods=True, allDeclaredFields=True) for c in jdk]
+    json.dump(jc, open(os.path.join(work, 'jni-config.json'), 'w'))
+    if jdk: print(f'java2mac: JDK classes its native code names, for JNI ({len(jdk)}): ' + ', '.join(jdk[:8]) + (' ...' if len(jdk) > 8 else ''))
     cmd = [os.path.join(home, 'bin/native-image'), '-cp', ':'.join(cp), main_cls, '-o', os.path.join(a.out, name),
            '--no-fallback', '-H:+UnlockExperimentalVMOptions', '-H:+ReportExceptionStackTraces',
            f'-H:ReflectionConfigurationFiles={work}/reflect-config.json', f'-H:JNIConfigurationFiles={work}/jni-config.json',
