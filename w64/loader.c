@@ -142,10 +142,14 @@ static const char *g_miss[4096]; static int g_nmiss; extern uint8_t w64_missing_
 /* The answer is 0, except for GDI+: there 0 is Ok, and a program trusted the bitmap or path a missing call never
    made (WinMerge jumped through it). GDI+ calls answer NotImplemented (6) instead, so the program takes its own
    failure path. */
-uint64_t w64_missing(uint32_t i) {
-    static uint8_t seen[1 << 16];
-    uint64_t ans = 0; const char *nm = i < 4096 ? g_miss[i] : 0;
+/* The answer for one missing function, by the way its family reports failure. */
+static uint64_t miss_answer(const char *nm) {
+    uint64_t ans = 0;
     if (nm && !strncasecmp(nm, "gdiplus.dll!Gdip", 16)) ans = 6;                                   /* NotImplemented */
+    /* calls that return a Win32 error code: 0 is ERROR_SUCCESS. A package query answers "not a Store app", as on
+       any desktop install; the registry and the rest answer ERROR_CALL_NOT_IMPLEMENTED */
+    else if (nm && !strncasecmp(nm, "kernel32.dll!", 13) && (strcasestr(nm, "Package") || strcasestr(nm, "ApplicationUserModelId"))) ans = 15700;
+    else if (nm && !strncasecmp(nm, "advapi32.dll!Reg", 16)) ans = 120;
     else if (nm) {   /* calls that return an HRESULT: 0 is S_OK, and the object they were to make was used (WinMerge
                         called through the accessibility object CreateStdAccessibleObject never made) */
         static const char *hr[] = { "oleacc.dll!", "propsys.dll!", "ole32.dll!StringFromCLSID", "ole32.dll!OleRun",
@@ -154,8 +158,26 @@ uint64_t w64_missing(uint32_t i) {
             "shell32.dll!SHCreateItemFromParsingName", "shell32.dll!SHGetKnownFolderItem", "oleaut32.dll!CreateErrorInfo", 0 };
         for (int k = 0; hr[k]; k++) { size_t l = strlen(hr[k]); if (!strncasecmp(nm, hr[k], l) && (hr[k][l - 1] == '!' || !nm[l])) { ans = 0x80004001u; break; } }   /* E_NOTIMPL */
     }
+    return ans;
+}
+uint64_t w64_missing(uint32_t i) {
+    static uint8_t seen[1 << 16];
+    const char *nm = i < 4096 ? g_miss[i] : 0; uint64_t ans = miss_answer(nm);
     if (i < sizeof seen) { if (seen[i]) return ans; seen[i] = 1; }
     fprintf(stderr, "w64: MISSING %s called (answered %#llx, the program goes on)\n", g_miss[i], (unsigned long long)ans); fflush(stderr);
+    if (getenv("W64_STRICT")) _exit(70);
+    return ans;
+}
+/* A .NET program's P/Invoke DAISY has no function for: daisynet points it here with its "dll!name", so it answers
+   like a native program's missing call (an error the program can handle) instead of DllNotFoundException. */
+uint64_t w64_missing_named(const char *nm) {
+    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER; static const char *said[1024]; static int nsaid;
+    uint64_t ans = miss_answer(nm); int fresh = 1;
+    pthread_mutex_lock(&lk);
+    for (int k = 0; k < nsaid; k++) if (said[k] == nm) { fresh = 0; break; }
+    if (fresh && nsaid < 1024) said[nsaid++] = nm;
+    pthread_mutex_unlock(&lk);
+    if (fresh) { fprintf(stderr, "w64: MISSING %s called (answered %#llx, the program goes on)\n", nm, (unsigned long long)ans); fflush(stderr); }
     if (getenv("W64_STRICT")) _exit(70);
     return ans;
 }

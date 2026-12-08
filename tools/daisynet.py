@@ -116,7 +116,7 @@ def winlayer(arch, work, exe, imports):
         # Strings go as UTF-16 for Unicode, as UTF-8 for Ansi and for Auto (Auto is Ansi on a Mac target), and DAISY's
         # A functions read UTF-8
         if not sym and not fl & 1: sym = have_get(k, nm + ('W' if fl & 6 == 4 else 'A'))
-        if not sym: missing.setdefault(k, set()).add(nm); continue
+        if not sym: missing.setdefault(k, set()).add((mod, nm)); continue
         direct.append(f'{mod}!{nm}')
         if k != mod: direct.append(f'{k}!{nm}')
         if nm not in taken: taken.add(nm); alias.append((nm, sym))
@@ -126,7 +126,34 @@ def winlayer(arch, work, exe, imports):
         if not sym.startswith('_p_'): return ('jmp ' if arch == 'x86_64' else 'b ') + sym
         if arch == 'x86_64': return f'jmpq *{sym}(%rip)'
         return f'adrp x16, {sym}@PAGE\n    ldr x16, [x16, {sym}@PAGEOFF]\n    br x16'
-    open(f'{od}/fwd.s', 'w').write('.text\n' + ''.join(f'.globl _{n}\n.p2align 2\n_{n}:\n    {jump(sym)}\n' for n, sym in alias))
+    # A function of a Windows DLL DAISY implements part of (or of a system DLL) that DAISY lacks still gets its
+    # Windows name: it answers the way a native program's missing call does (w64_missing_named, loader.c: an error
+    # code the program can handle, logged once) instead of DllNotFoundException, which took Greenshot's main window
+    # down over GetPackageFullName. A program's own native DLLs are not Windows': those keep failing by name
+    # (a program probes its optional libraries that way).
+    known = {d for d, _ in have} | {'ntdll', 'kernelbase', 'advapi32', 'shell32', 'ole32', 'oleaut32', 'shlwapi',
+             'comctl32', 'comdlg32', 'gdi32', 'gdiplus', 'user32', 'kernel32', 'uxtheme', 'dwmapi', 'shcore', 'winmm',
+             'version', 'psapi', 'userenv', 'secur32', 'crypt32', 'wtsapi32', 'setupapi', 'iphlpapi', 'ws2_32',
+             'winspool', 'imm32', 'oleacc', 'propsys', 'wevtapi', 'msi', 'netapi32', 'powrprof', 'wininet', 'winhttp'}
+    stubs = []
+    for k in sorted(missing):
+        if k not in known: continue
+        for mod, nm in sorted(missing[k]):
+            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', nm): continue
+            direct.append(f'{mod}!{nm}')
+            if k != mod: direct.append(f'{k}!{nm}')
+            if nm not in taken: taken.add(nm); stubs.append((nm, f'{k}.dll!{nm}'))
+    def miss(i, n, what):
+        load = (f'leaq Lmiss{i}(%rip), %rdi\n    jmp _w64_missing_named' if arch == 'x86_64' else
+                f'adrp x0, Lmiss{i}@PAGE\n    add x0, x0, Lmiss{i}@PAGEOFF\n    b _w64_missing_named')
+        return f'.globl _{n}\n.p2align 2\n_{n}:\n    {load}\n'
+    text = ''.join(f'.globl _{n}\n.p2align 2\n_{n}:\n    {jump(sym)}\n' for n, sym in alias)
+    text += ''.join(miss(i, n, w) for i, (n, w) in enumerate(stubs))
+    text += '.section __TEXT,__cstring,cstring_literals\n' + ''.join(f'Lmiss{i}: .asciz "{w}"\n' for i, (n, w) in enumerate(stubs))
+    open(f'{od}/fwd.s', 'w').write('.text\n' + text)
+    missing = {k: {nm for _, nm in v} for k, v in missing.items()}
+    for n, w in stubs: missing[w.split('.dll!')[0]].discard(n)
+    missing = {k: v for k, v in missing.items() if v}
     r = subprocess.run(['/usr/bin/clang', '-arch', arch, '-c', f'{od}/fwd.s', '-o', f'{od}/fwd.o'], capture_output=True, text=True)
     if r.returncode: sys.exit('daisynet: forwarders: ' + r.stderr[-2000:])
     return objs + [f'{od}/fwd.o'], [n for n, _ in alias], direct, missing
