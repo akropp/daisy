@@ -273,6 +273,15 @@ if host == 'local':   # build on this Mac: the app and the program's files go to
         if _miss: sys.exit(f'daisy64: --unity-aot: no ahead-of-time image for {len(_miss)} assemblies: ' + ', '.join(_miss[:8]))
         _out = [shutil.copy2(f'{UNITY}/runtime/{f}', f'{_fw}/{f}') for f in os.listdir(UNITY + '/runtime') if f.endswith('.dylib')]
         _out += [shutil.copy2(f'{UNITY}/managed/{f}', f'{_md}/{f}') for f in sorted(_imgs) if f[:-6] in _need]
+        # the runtime's config is the Windows player's: its kernel32 map sends four memory functions to "__Internal"
+        # (every module on Windows, only this binary here) and the runtime then looked every kernel32 function up
+        # there (SetThreadErrorMode not found, System.Console dead); its os="!windows" maps send gdi32 and gdiplus to
+        # Linux and Mac libraries the app does not have. Every Windows P/Invoke reaches DAISY's own functions through
+        # the bridge's dl fallback, as on Windows, so the app's config maps nothing
+        _cf = os.path.join(L, 'data', sub, 'MonoBleedingEdge', 'etc', 'mono', 'config')
+        if os.path.isfile(_cf):
+            with open(_cf + '.tmp', 'w') as _h: _h.write('<configuration>\n</configuration>\n')
+            os.replace(_cf + '.tmp', _cf)
         for _f in _out + [f'{L}/{name}.app']:
             _c = subprocess.run(['codesign', '-s', '-', '-f', _f], capture_output=True, text=True)
             if _c.returncode: sys.exit(f'daisy64: codesign {_f}: {_c.stderr.strip()}')
