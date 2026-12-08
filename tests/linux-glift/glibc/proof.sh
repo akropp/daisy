@@ -20,6 +20,8 @@ mkdir -p "$work"; work=$(cd "$work" && pwd)
 sw=$(sysctl -n vm.swapusage | awk '{gsub("M","",$3); gsub("M","",$6); if ($3 > 0) printf "%d", 100 * $6 / $3; else print 0}')
 fr=$(memory_pressure | awk -F': ' '/free percentage/ {gsub("%","",$2); print $2}')
 echo "proof: $mach $kind; swap ${sw}% used, ${fr}% free; python $("$PY" -c 'import sys; print(sys.version.split()[0])'); arch $arch"
+# which lifter this run uses: the interpreter's path and the front end's sources (a proof of an old tree reads as a new one otherwise)
+echo "proof: $("$PY" -c 'import sys; print(sys.executable)'); lifter $(cat "$top"/tools/glift/*.py "$top"/tools/elf2mac.py | shasum | cut -c1-12)"
 if [ "${sw:-0}" -gt 85 ] || [ "${fr:-100}" -lt 10 ]; then echo "proof: STOP - the machine is short of memory"; exit 2; fi
 cd "$top"
 export DAISY_JOBS=${DAISY_JOBS:-1} DAISY_LIFT_CACHE="$work/cache"

@@ -4226,15 +4226,6 @@ def build_mipsel(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=
     try:
         for prefix, files, (ulo, uhi), m in units:
             prefixes.append(prefix)
-            cdir = None
-            if m is not None and m.slot is not None and fp:
-                cdir = os.path.join(LIFT_CACHE + '-mipsel', hashlib.sha256(f'{fp} {arch} {hashlib.sha256(m.e.b).hexdigest()} {m.slot:#x}'.encode()).hexdigest()[:32])
-                meta = os.path.join(cdir, 'unit.json')
-                if os.path.isfile(meta):
-                    info = json.load(open(meta))
-                    lifted += [os.path.join(cdir, f) for f in info['objects']]; spans.append((prefix, ulo, uhi))
-                    print(f'{m.name}: lifted code from the cache ({info["instructions"]} instructions)')
-                    continue
             t1 = time.time()
             mips64.STARTS.clear(); mips64._FILES.clear()
             insns = []
@@ -4244,6 +4235,18 @@ def build_mipsel(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=
             if not at: raise SystemExit(f'elf2mac: {files[0][0]}: no code')
             seeds = {s for s in img.seeds if s in at} | mips64.code_pointers(insns, at)
             glift_dump(prefix, insns, at, seeds, mips64.STARTS)
+            cdir = None
+            if m is not None and m.slot is not None and fp:
+                # the key covers what discovery found (seeds and region starts), as build_a64's does: a change in
+                # discovery never serves a unit lifted without its entries
+                disc = hashlib.sha256(' '.join(map(str, sorted(seeds) + sorted(mips64.STARTS))).encode()).hexdigest()
+                cdir = os.path.join(LIFT_CACHE + '-mipsel', hashlib.sha256(f'{fp} {arch} {disc} {hashlib.sha256(m.e.b).hexdigest()} {m.slot:#x}'.encode()).hexdigest()[:32])
+                meta = os.path.join(cdir, 'unit.json')
+                if os.path.isfile(meta):
+                    info = json.load(open(meta))
+                    lifted += [os.path.join(cdir, f) for f in info['objects']]; spans.append((prefix, ulo, uhi))
+                    print(f'{m.name}: lifted code from the cache ({info["instructions"]} instructions)')
+                    continue
             ue = img.start if img.start in at else (img.entry if img.entry in at else min(seeds or at))
             mods_ir, info = mips64.lift(insns, seeds, ue, arch, tab=f'la_entries_{prefix}')
             what = m.name if m is not None else os.path.basename(elf)
@@ -4963,6 +4966,23 @@ def glift_reach_arms(arm, d):
         H = h0
     arm('the glift lift cache key changes when tools/glift/core.py changes (a fingerprint of a tree copy before and after one '
         'added byte)', fa != fb and fa == a64_fingerprint(I_), (fa[:12], fb[:12]))
+    # the entry table does not depend on the number of compile jobs: the riscv64 probe built with DAISY_JOBS=1 (as the
+    # proofs run) and with 4 writes the same la_entries table
+    import contextlib
+    tabs = []
+    for j in ('1', '4'):
+        old = os.environ.get('DAISY_JOBS'); os.environ['DAISY_JOBS'] = j
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                build_a64(os.path.join(H, 'tests', 'linux-rv64', 'prebuilt', 'rvprobe'), os.path.join(d, f'jobs{j}'), 'probe',
+                          'arm64' if os.uname().machine == 'arm64' else 'x86_64', cache=False)
+        finally:
+            if old is None: os.environ.pop('DAISY_JOBS', None)
+            else: os.environ['DAISY_JOBS'] = old
+        a_ = 'arm64' if os.uname().machine == 'arm64' else 'x86_64'
+        tabs.append(open(os.path.join(d, f'jobs{j}', 'src', a_, 'lxa', 'la_entries_lxa.ll')).read())
+    arm('one compile job or four: the riscv64 probe\'s entry table is the same text', tabs[0] == tabs[1] and tabs[0].count('ptr @R_') > 100,
+        (len(tabs[0]), len(tabs[1])))
     import mips64
     g = os.path.join(H, 'tests', 'linux-glift', 'glibc', 'prebuilt', 'mips64el', 'gprog-static')
     data = open(g, 'rb').read(); e_ = Elf(data, g)
