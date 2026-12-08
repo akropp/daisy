@@ -245,11 +245,14 @@ class Disc:
             out['stop'] = True
         elif writes_pc:
             ix = ops[1].mem.index if nm == 'ldr' and len(ops) > 1 and ops[1].type == A.ARM_OP_MEM else ops[2].reg if len(ops) > 2 and ops[2].type == A.ARM_OP_REG else 0
-            out['targets'] += self.pc_table(i, t, nm, self.bound(i, ix, lits))
+            rel = self.rel_jump(i, nm, ops, lits)
+            if rel: out['targets'] += self.rel_table(rel[0], self.bound(i, rel[1], lits), t, nm == 'bx')
+            else: out['targets'] += self.pc_table(i, t, nm, self.bound(i, ix, lits))
             out['stop'] = not cond; out['cond_exit'] = cond
             if not out['targets'] and nm in ('bx', 'mov', 'add', 'ldr') and not self.is_return(i, nm):
                 self.unexplained.append((i.address, t))
         if nm == 'cmp' and len(ops) == 2 and ops[1].type == A.ARM_OP_IMM: lits['cmp'] = (ops[0].reg, ops[1].imm)
+        self.track_rel(i, t, nm, ops, lits)
         for o in ops:                           # a literal the code loads (ldr, ldrd, vldr [pc, #d]) is data
             if o.type == A.ARM_OP_MEM and i.reg_name(o.mem.base) == 'pc' and not o.mem.index:
                 lit = ((self.pcval(i, t) & ~3) + o.mem.disp) & 0xffffffff
@@ -281,8 +284,11 @@ class Disc:
         decodes as code there (an address of data inside .text is computed the same way)"""
         v &= 0xffffffff
         if not self.in_code(v & ~1) or self.is_data(v & ~1): return
+        # bit 0 says Thumb; an even address is ARM code (ld.so's Thumb C puts the ARM assembly _dl_runtime_resolve into
+        # GOT[2] and its TLS descriptor resolvers into descriptors this way) when the mapping symbols do not say data and
+        # it decodes as ARM code: an address of data inside .text is computed the same way and does not
         if v & 1: k = key(v, True)
-        elif not t or self.mode_at(v, None) is False: k = key(v, False)
+        elif v & 3 == 0 and self.mode_at(v, None) is not True: k = key(v, False)
         else: return
         if self.plausible(k & ~1, bool(k & 1)): self.cands.add(k)
 
@@ -319,6 +325,59 @@ class Disc:
         if nm in ('mov', 'add', 'sub', 'orr', 'and', 'eor', 'bic', 'rsb', 'adc', 'sbc', 'mvn', 'lsl', 'lsr', 'asr', 'ror') \
                 and ops and ops[0].type == A.ARM_OP_REG and i.reg_name(ops[0].reg) == 'pc': return True
         return False
+
+    def track_rel(self, i, t, nm, ops, lits):
+        """a switch through a table of offsets from the table itself (GCC's PIC form, Thumb and ARM):
+             adr rB, table        (ARM: add rB, pc, #d)
+             ldr rX, [rB, rI, lsl #2]
+             add rY, rB, rX       (Thumb: add rB, rX)
+             bx rY / mov pc, rY   (ARM: add pc, rB, rX)
+           table: .word case0 - table (+1 for Thumb), ...
+        lits keeps ('adr', reg) -> the table's address, ('tab', reg) -> (table, index register), ('jt', reg) -> the same for
+        the register the jump takes; anything else writing a register drops what it held"""
+        R = lambda o: o.reg if o.type == A.ARM_OP_REG else None
+        d = R(ops[0]) if ops else None
+        new = {}
+        if nm == 'adr' and len(ops) == 2 and ops[1].type == A.ARM_OP_IMM:
+            new[('adr', d)] = ((self.pcval(i, t) & ~3) + (-ops[1].imm if ops[1].subtracted else ops[1].imm)) & 0xffffffff
+        elif nm == 'add' and len(ops) == 3 and R(ops[1]) is not None and i.reg_name(ops[1].reg) == 'pc' and ops[2].type == A.ARM_OP_IMM:
+            new[('adr', d)] = ((self.pcval(i, t) & ~3) + ops[2].imm) & 0xffffffff
+        elif nm == 'ldr' and len(ops) == 2 and ops[1].type == A.ARM_OP_MEM and ops[1].mem.index and ('adr', ops[1].mem.base) in lits \
+                and not ops[1].subtracted and (ops[1].mem.lshift == 2 or (ops[1].shift.type == A.ARM_SFT_LSL and ops[1].shift.value == 2)):
+            new[('tab', d)] = (lits[('adr', ops[1].mem.base)], ops[1].mem.index)
+        elif nm == 'add' and d is not None and i.reg_name(d) != 'pc':
+            srcs = [R(o) for o in ops[1:]] if len(ops) == 3 else [d, R(ops[1])]
+            tabs = [lits[('tab', r)] for r in srcs if ('tab', r) in lits]
+            if tabs and any(lits.get(('adr', r)) == tabs[0][0] for r in srcs): new[('jt', d)] = tabs[0]
+        if d is not None:
+            for kind in ('adr', 'tab', 'jt'):
+                if (kind, d) in lits and (kind, d) not in new: lits.pop((kind, d))
+        lits.update(new)
+
+    @staticmethod
+    def rel_jump(i, nm, ops, lits):
+        """(table, index register) when this jump goes through a relative table (track_rel), else None"""
+        if nm in ('bx', 'mov') and ops and ops[-1].type == A.ARM_OP_REG and ('jt', ops[-1].reg) in lits: return lits[('jt', ops[-1].reg)]
+        if nm == 'add' and len(ops) == 3:
+            regs = [o.reg for o in ops[1:] if o.type == A.ARM_OP_REG]
+            tabs = [lits[('tab', r)] for r in regs if ('tab', r) in lits]
+            if tabs and any(lits.get(('adr', r)) == tabs[0][0] for r in regs): return tabs[0]
+        return None
+
+    def rel_table(self, base, n, t, interwork):
+        """the cases of a relative table: base + each signed word (bit 0 the mode for bx; the mode stays for mov/add pc);
+        its length from the cmp before it, else words read up to the first case, at most 1024. The words are data."""
+        out, lo = [], 1 << 32
+        for k in range(n if n is not None else 1024):
+            at = base + 4 * k
+            if n is None and at >= lo: break
+            w = self.u32(at)
+            if w is None: break
+            tgt = (base + (w - (1 << 32) if w & 0x80000000 else w)) & 0xffffffff
+            if not self.in_code(tgt & ~1): break
+            out.append(key(tgt, bool(tgt & 1)) if interwork else key(tgt, t)); lo = min(lo, tgt & ~1)
+            self.datab.update((at, at + 2))
+        return out
 
     @staticmethod
     def bound(i, ix, lits):
@@ -409,7 +468,7 @@ class Disc:
             while end < f[1] and end not in self.datab: end += 2
             it_left = 0
             for i in self.run(seg, t, end):
-                if i.insn_name() in self.BOGUS: break                   # data no table named: the rest of this run too
+                if i.insn_name() in self.BOGUS: it_left = 0; continue   # data no table named: skipped, the run goes on
                 k = key(i.address, t)
                 self.size.setdefault(k, i.size)
                 if it_left: self.itshadow.add(k); it_left -= 1
@@ -1166,6 +1225,8 @@ SEM = [
     ('Thumb-2 adc.w (S clear) leaves the flags as they were (capstone calls it flag-setting)', 't', '42eb0202', 'adc.w r2, r2, r2',
      dict(r2=0x80000000, C=0, Z=0, N=0, V=0), dict(r2=0, C=0, Z=0, N=0, V=0)),
     ('Thumb-2 adcs.w sets them', 't', '52eb0202', 'adcs.w r2, r2, r2', dict(r2=0x80000000, C=0), dict(r2=0, C=1, Z=1, V=1)),
+    ('a relative-table switch takes the case its index names', 't', '022b11d802a151f823301944084700bf0d000000110000001500000001207047022070470320704709207047', 'cmp r3, #2', dict(r3=1, r0=0), dict(r0=2)),
+    ('a relative-table switch past its bound takes the default', 't', '022b11d802a151f823301944084700bf0d000000110000001500000001207047022070470320704709207047', 'cmp r3, #2', dict(r3=7, r0=0), dict(r0=9)),
     ('ldr with a subtracted scaled index', 'a', '020111e7', 'ldr r0, [r1, -r2, lsl #2]', dict(r1=0x2010, r2=2, m0x2008=0x77), dict(r0=0x77)),
     ('ldrsh sign-extends', 'a', 'f200d1e1', 'ldrsh r0, [r1, #2]', dict(r1=0x2000, m0x2000=0x80010000), dict(r0=0xffff8001)),
     ('ldrex then strex stores and reports 0', 'a', '9f3f91e1902f81e1', 'ldrex r3, [r1]', dict(r0=7, r1=0x2000, m0x2000=5), dict(r3=5, r2=0, m0x2000=7)),
@@ -1235,6 +1296,16 @@ def selftest(run=True):
     d, lf, bl = lift(bytes.fromhex('7847c046') + bytes.fromhex('1eff2fe1'), True, at=0xe0001000)   # bx pc; nop | (ARM) bx lr
     arm('Thumb bx pc goes to ARM code at the next word (a linker veneer): a known entry, and the block jumps there',
         key(0xe0001004, False) in d.entries and 'MUSTTAIL return B' + 'e0001004a(c)' in bl[key(0xe0001000, True)], bl[key(0xe0001000, True)][-200:])
+    ac = bytes.fromhex('014b' '7b44' '7047' '00bf' '0a000000' '00000000' '0500a0e3' '1eff2fe1')
+    d, lf, bl = lift(ac, True, at=0xe000a000)
+    arm('Thumb code that computes an ARM function\'s address (ldr literal, add pc: how ld.so fills GOT[2]) makes that function an ARM entry',
+        key(0xe000a010, False) in d.entries, sorted(hex(x) for x in d.entries))
+    sw = bytes.fromhex('022b11d802a151f823301944084700bf0d000000110000001500000001207047022070470320704709207047')
+    d, lf, bl = lift(sw, True, at=0xe0009000)
+    cases = [key(0xe000901c + 4 * j, True) for j in range(3)]
+    arm('a switch through a table of offsets from the table (adr, ldr.w [rB, rI, lsl #2], add, bx: GCC\'s PIC form) has its cases, '
+        'its table is data, and its jump is not taken for an unexplained one', all(k in d.entries for k in cases) and 0xe0009010 in d.datab
+        and not d.unexplained, (sorted(hex(x) for x in d.entries), d.unexplained))
     tl = bytes.fromhex('01a202ebc3039f46002918bf013000bf002918bf013000bf002918bf013000bf7047')
     d, lf, bl = lift(tl, True, at=0xe0015000)
     steps = [key(0xe0015008 + 8 * j, True) for j in range(3)]
