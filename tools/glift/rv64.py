@@ -22,6 +22,7 @@ OFF_X, OFF_PC, OFF_FRM, OFF_FFLAGS, OFF_F, OFF_RES, CPU_SIZE = 0, 256, 264, 268,
 REGS = {f'x{i}': (OFF_X + 8 * i, 'i64') for i in range(1, 32)}
 # AT_HWCAP on riscv64: one bit per base letter (the kernel's COMPAT_HWCAP_ISA_*); the Z extensions are told by the
 # riscv_hwprobe system call (linux/la_rt.c answers it from RV_HWPROBE_EXT below)
+ALIGN = 2          # instructions are 2 or 4 bytes on a 2-byte boundary (core.sweep restarts only there)
 HWCAP = sum(1 << (ord(ch) - ord('A')) for ch in 'IMAFDC')
 HWCAP2 = 0
 RV_HWPROBE_EXT = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 35)   # FD, C, Zba, Zbb, Zbs, Zicond

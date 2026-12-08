@@ -29,6 +29,8 @@ OFF_R, OFF_PC, OFF_HI, OFF_LO, OFF_TP, OFF_FCSR, OFF_F, OFF_RES, CPU_SIZE = 0, 2
 REGS = {f'r{i}': (OFF_R + 8 * i, 'i64') for i in range(1, 32)}
 REGS.update(hi=(OFF_HI, 'i64'), lo=(OFF_LO, 'i64'))
 DATA = core.DATA
+PAIRS = True       # a branch and its delay slot decode as one instruction (core.sweep keeps the pair)
+ALIGN = 4          # every instruction is a word on a word boundary (core.sweep restarts only there)
 HWCAP = 0          # AT_HWCAP on mips (MSA, ...): none of the optional units
 HWCAP2 = 0
 NAN_D, NAN_S = 0x7ff7ffffffffffff, 0x7fbfffff
@@ -702,6 +704,7 @@ def _fcvtf(c, ins, f):
 
 # ---------------------------------------------------------------- the frame's interface
 STARTS = set()
+_FILES = []        # (bias, bytes, [(vaddr, offset, filesz)], moved _gp) of every file disassemble read (code_pointers)
 _BIAS = 0          # the move of the file being decoded (j and jal name a target in their own 256 MB region of it)
 
 
@@ -709,12 +712,15 @@ def disassemble(path, bias):
     global _BIAS
     _BIAS = bias
     data = open(path, 'rb').read()
+    got = next((sh[3] for sh in core.shdrs(data)[0] if sh[1] == 1 and core.shdrs(data)[1](sh[0]) == '.got'), None)
+    _FILES.append((bias, data, [(va, off, fs) for t, off, va, fs, fl in core.load_segments(data) if t == 1],
+                   got + 0x7ff0 + bias if got is not None else None))
     segs, etype, entry, loads = core.exec_ranges(data)
     starts = core.fde_starts(data) | {v for v, _ in core.symbol_starts(data)} | {entry}
     # the stub sections, and every word of data that holds a code address: MIPS code reaches a function by loading its
     # address from the GOT (a local function, as ld.so's _dl_start_final, has no symbol in a stripped file and is
     # called only that way)
-    starts |= core.stub_starts(data) | core.data_code_words(data)
+    starts |= core.stub_starts(data) | {v for v in core.data_code_words(data) if not v & 3}
     STARTS.update(x + bias for x in starts)
     # Absolute addresses in code are not moved: Debian's mips64el code is position-independent (abicalls: addresses
     # come from the GOT, which is data and moves with the image, and $gp from t9); non-PIC code builds an address
@@ -723,20 +729,68 @@ def disassemble(path, bias):
     return core.sweep(sys_mod, data, bias, restarts=starts)
 
 
+def _word(a, n):
+    """the n-byte little-endian word at (moved) address a of a file disassemble read, as that file holds it, with the
+    file's move: (value, bias), or None"""
+    for bias, data, segs, _ in reversed(_FILES):     # the latest file read at an address is the one being lifted
+        for va, off, fs in segs:
+            if va + bias <= a and a + n <= va + bias + fs:
+                return int.from_bytes(data[off + a - va - bias:off + a - va - bias + n], 'little'), bias
+    return None
+
+
+def _gp_of(a):
+    """$gp in the file holding (moved) address a: its GOT's address + 0x7ff0 (the ABI's _gp), moved; None without a GOT"""
+    for bias, data, segs, gp in reversed(_FILES):
+        if gp is not None and any(va + bias <= a < va + bias + fs for va, off, fs in segs): return gp
+    return None
+
+
 def code_pointers(insns, at):
-    """code addresses computed in the code: lui + daddiu/addiu on the same register; and branches' and jumps' targets
-    are already entries"""
-    out, hi = set(), {}
+    """code addresses computed in the code: lui + daddiu/addiu on the same register, and a GOT word plus an offset.
+    Position-independent MIPS code reaches a local function as `ld/lw t9, %got_page(f)($gp)` then `daddiu t9, t9,
+    %got_ofst(f)`: the GOT word is a page address, not the function, so neither the data scan nor the symbols name it
+    (ld.so's start-up calls two functions that way). $gp is the file's _gp (its GOT + 0x7ff0: every prologue computes
+    that same value, from t9 or from a bal's return address; a leaf function may build it in another register with the
+    same lui, daddu t9, daddiu), and the GOT word is the file's, moved with the file."""
+    out, hi, gpr, stage = set(), {}, {28}, {}
+    stores = ('sd', 'sw', 'sh', 'sb', 'swl', 'swr', 'sdl', 'sdr', 'sc', 'scd', 'sdc1', 'swc1')
     for a, n, i in insns:
         if n in DATA: continue
         f = i.f
         for x in ([i] + ([f['ds']] if 'ds' in f else [])):
-            g = x.f
-            if x.name == 'lui': hi[g['rt']] = sx(g['uimm'] << 16, 32) & core.M64
-            elif x.name in ('daddiu', 'addiu') and g.get('rs') in hi:
+            g = x.f; nm = x.name
+            if nm == 'lui':
+                hi[g['rt']] = sx(g['uimm'] << 16, 32) & core.M64; stage[g['rt']] = {'lui'}
+                if g['rt'] != 28: gpr.discard(g['rt'])
+                continue
+            if nm in ('daddu', 'addu') and g.get('rd') in stage and g.get('rs') == g.get('rd') and g.get('rt') in (25, 31):
+                st = stage[g['rd']]; st.add('pc'); hi.pop(g['rd'], None)
+                if st == {'lui', 'pc', 'lo'}: gpr.add(g['rd']); del stage[g['rd']]
+                continue
+            if nm in ('daddiu', 'addiu') and g.get('rt') in stage and g.get('rs') == g.get('rt'):
+                st = stage[g['rt']]; st.add('lo')
+                if st == {'lui', 'pc', 'lo'}: gpr.add(g['rt']); del stage[g['rt']]; hi.pop(g['rt'], None); continue
+            if nm in ('ld', 'lw') and g.get('rs') in gpr:
+                gp = _gp_of(a)
+                w = _word((gp + g['imm']) & core.M64, 8 if nm == 'ld' else 4) if gp is not None else None
+                if g['rt'] != 28: gpr.discard(g['rt']); stage.pop(g['rt'], None)
+                if w and w[0]:
+                    v = (w[0] + w[1]) & core.M64
+                    hi[g['rt']] = v
+                    if v in at: out.add(v)
+                else: hi.pop(g.get('rt'), None)
+                continue
+            if nm in ('daddiu', 'addiu') and g.get('rs') in hi:
                 v = (hi[g['rs']] + g['imm']) & core.M64
                 if v in at: out.add(v)
-                hi.pop(g['rt'], None)
+                hi.pop(g['rt'], None); continue
+            if nm not in stores:
+                for r in ('rd', 'rt'):
+                    if r in g:
+                        hi.pop(g[r], None); stage.pop(g[r], None)
+                        if g[r] != 28: gpr.discard(g[r])
+                        break
     return out
 
 

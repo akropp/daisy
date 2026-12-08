@@ -4123,8 +4123,8 @@ def _seeds_mips32(e, b, lo, bias, code):
         a0 = p['vaddr'] - lo
         for o in range(a0 + (-a0 & 3), a0 + p['filesz'] - 3, 4):
             v = struct.unpack_from('<I', b, o)[0]
-            if inside(v + bias): seeds.add(v + bias)
-    return {s for s in seeds if inside(s)}, []
+            if not v & 3 and inside(v + bias): seeds.add(v + bias)          # instructions are words on word boundaries
+    return {s for s in seeds if inside(s) and not s & 3}, []
 
 
 class MipsImage:
@@ -4236,7 +4236,7 @@ def build_mipsel(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=
                     print(f'{m.name}: lifted code from the cache ({info["instructions"]} instructions)')
                     continue
             t1 = time.time()
-            mips64.STARTS.clear()
+            mips64.STARTS.clear(); mips64._FILES.clear()
             insns = []
             for path, bias in files: insns += mips64.disassemble(path, bias)
             insns.sort(key=lambda t: t[0])
@@ -4265,7 +4265,7 @@ def build_mipsel(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=
             lifted += uo; spans.append((prefix, ulo, uhi))
     finally:
         gc.WINDOW = False
-        mips64.STARTS.clear()
+        mips64.STARTS.clear(); mips64._FILES.clear()
     with open(os.path.join(src, 'lx32_image.c'), 'w') as f:
         f.write(c_image32(img, name, prefixes) +
                 ''.join(f'extern const la_entry la_entries_{p}[]; extern const uint64_t la_entries_{p}_n;\n'
@@ -4960,6 +4960,18 @@ def glift_reach_arms(arm, d):
     arm('mips64el, a fixed-address glibc program: a GOT page entry past the program\'s end (0xf0000, for __malloc_initialized '
         'at 0xeb170) moves with it; the data scan alone leaves it (negative control: the m6 fault at 0xeb170)',
         v1 == 0xf0000 + bias and v0 == 0xf0000, (hex(v0), hex(v1)))
+    mips64.STARTS.clear(); mips64._FILES.clear()
+    dis = {x: i for x, n, i in mips64.disassemble(g, 0)}
+    arm('mips64el, a fixed-address glibc program: a data word holding an unaligned value inside the code no longer restarts '
+        'the sweep out of step (0xa6870, the m6 stop, decodes as its ld)', 0xa6870 in dis and dis[0xa6870].name == 'ld'
+        and not any(x & 3 for x in dis), (dis.get(0xa6870), sum(1 for x in dis if x & 3)))
+    gm = os.path.join(H, 'tests', 'linux-glift', 'glibc', 'prebuilt', 'mipsel', 'gprog-static')
+    mips64.STARTS.clear(); mips64._FILES.clear()
+    dm = {x: i for x, n, i in mips64.disassemble(gm, 0)}
+    arm('mipsel: a start that names a branch\'s delay slot keeps the pair (0x881e0, bgez with its slot, the m6 stop after '
+        'ptmalloc_init returns) and decodes the slot on its own too', 0x881e0 in dm and dm[0x881e0].name == 'bgez' and 0x881e4 in dm,
+        (dm.get(0x881e0), dm.get(0x881e4)))
+    mips64.STARTS.clear(); mips64._FILES.clear()
     kit = KIT_DIRS['mips64el']
     ld = next((os.path.join(kit, sub, 'mips64el-linux-gnuabi64', 'ld.so.1') for sub in ('lib', 'usr/lib')
                if os.path.isfile(os.path.join(kit, sub, 'mips64el-linux-gnuabi64', 'ld.so.1'))), None)
@@ -4969,7 +4981,11 @@ def glift_reach_arms(arm, d):
         mips64.STARTS.clear(); dis = mips64.disassemble(ld, 0)
         arm('mips64el ld.so: the function at 0x1e728 (no symbol, reached only through a GOT word from _dl_start) is a region start',
             0x1e728 in mips64.STARTS and 0x1e728 in gc.data_code_words(open(ld, 'rb').read()), sorted(mips64.STARTS)[:4])
-        mips64.STARTS.clear()
+        at_ = {x for x, n, _ in dis if n not in mips64.DATA}
+        cp = mips64.code_pointers(dis, at_)
+        arm('mips64el ld.so: functions reached as a GOT page word plus an offset ($gp in $7 in a leaf: 0x174d0, the m6 stop) '
+            'are code pointers', 0x174d0 in cp, len(cp))
+        mips64.STARTS.clear(); mips64._FILES.clear()
 
 
 def glift_mips_arms(arm, d, host):

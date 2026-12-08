@@ -1,0 +1,57 @@
+"""Why does a lifted program stop at "no lifted code at <address>"? Replays the build's discovery for the unit that
+holds the address, without lifting or compiling (seconds, little memory), and says whether the address is decoded,
+a region start, a seed, and an entry. Run from the repository's top:
+
+  python3 -B tests/linux-glift/entrycheck.py <program> <package root> <kit> <address>...
+
+<program> and the folders are what tools/elf2mac.py build was given (--root, --kit); addresses as printed (moved).
+For a 32-bit MIPS program the units are LinkMips's / MipsImage's. Prints the interpreter and the modules it used."""
+import os
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, 'tools')
+import elf2mac as E   # noqa: E402
+
+
+def main(a):
+    prog, root, kit, want = a[0], a[1], a[2], [int(x, 16) for x in a[3:]]
+    e = E.Elf(open(prog, 'rb').read(), prog)
+    print('python', sys.version.split()[0], sys.executable)
+    if e.cls == 32 and e.machine == 8:
+        sys.path.insert(0, os.path.join('tools', 'glift'))
+        import core, mips64   # noqa: E401
+        core.WINDOW = True
+        img = E.LinkMips(prog, root, kit, [], work=os.path.abspath(os.path.join('build', 'entrycheck'))) if e.interp else E.MipsImage(prog)
+        units = [(p, [(f, b) for f, b in fs], m) for p, fs, _, m in img.units]
+        L, seeds_all = mips64, img.seeds
+    else:
+        I = E.LIFT_ISA[e.machine]
+        sys.path.insert(0, os.path.join('tools', I['dir']))
+        import importlib
+        import core   # noqa: F401
+        L = importlib.import_module(I['mod'])
+        link = E.Link(prog, root, kit, [], work=os.path.abspath(os.path.join('build', 'entrycheck')))
+        units = [(p, [(m.path, m.bias) for m in mods], None) for p, mods, _ in link.units()]
+        seeds_all = {link.base + x for x in link.seeds}
+    import core
+    print('modules', L.__file__, core.__file__)
+    for pfx, files, _ in units:
+        L.STARTS.clear()
+        if hasattr(L, '_FILES'): L._FILES.clear()
+        insns = []
+        for f, b in files: insns += L.disassemble(f, b)
+        insns.sort(key=lambda t: t[0])
+        at = {x for x, n, _ in insns if n not in L.DATA}
+        if not at or not any(min(at) <= w <= max(at) for w in want): continue
+        cp = L.code_pointers(insns, at)
+        seeds = {x for x in seeds_all if x in at} | cp
+        _, entries = core.plan(insns, seeds, min(at), L.STARTS)
+        for w in want:
+            if min(at) <= w <= max(at):
+                print(f'{pfx} {[os.path.basename(f) for f, _ in files]} {w:#x}: decoded {w in at}, region start {w in L.STARTS}, '
+                      f'code pointer {w in cp}, seed {w in seeds}, entry {w in entries}')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

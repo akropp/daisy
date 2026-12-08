@@ -32,6 +32,7 @@ REGS.update({f'cr{i}': (OFF_CR + i, 'i8') for i in range(8)})
 DATA = core.DATA
 # asm/cputable.h: PPC_FEATURE_32 | 64 | HAS_ALTIVEC | HAS_FPU | HAS_MMU | ARCH_2_05 | ARCH_2_06 | POWER6_EXT? no |
 # HAS_VSX | TRUE_LE | ICACHE_SNOOP; HWCAP2: ARCH_2_07 | ISEL | TAR? no
+ALIGN = 4          # every instruction is a word on a word boundary (core.sweep restarts only there)
 HWCAP = 0x80000000 | 0x40000000 | 0x10000000 | 0x08000000 | 0x04000000 | 0x00001000 | 0x00000100 | 0x00000080 | 0x00000002 | 0x00002000
 HWCAP2 = 0x80000000 | 0x08000000
 FPR = lambda n: OFF_VSR + 16 * n + 8           # doubleword 0 of VSR n: the floating-point register

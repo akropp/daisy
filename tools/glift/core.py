@@ -481,19 +481,23 @@ def exec_ranges(data):
     return segs, etype, entry, loads
 
 
+def load_segments(data):
+    """the program headers of an ELF32 or ELF64 file as (type, offset, vaddr, filesz, flags)"""
+    if is32(data):
+        phoff, = struct.unpack_from('<I', data, 28); phentsize, phnum = struct.unpack_from('<HH', data, 42)
+        ph = [struct.unpack_from('<IIIIIIII', data, phoff + kk * phentsize) for kk in range(phnum)]
+        return [(t, off, va, fs, fl) for t, off, va, _, fs, _, fl, _ in ph]
+    phoff, = struct.unpack_from('<Q', data, 32); phentsize, phnum = struct.unpack_from('<HH', data, 54)
+    ph = [struct.unpack_from('<IIQQQQQQ', data, phoff + kk * phentsize) for kk in range(phnum)]
+    return [(t, off, va, fs, fl) for t, fl, off, va, _, fs, _, _ in ph]
+
+
 def data_code_words(data):
     """every pointer-sized word of the file's data (its PT_LOAD segments that are not executable) whose value is the
     address of one of its executable segments (file addresses): what a GOT, an init array or a table of functions
     holds, and what a loaded pointer can reach"""
     w, fmt = (4, '<I') if is32(data) else (8, '<Q')
-    if is32(data):
-        phoff, = struct.unpack_from('<I', data, 28); phentsize, phnum = struct.unpack_from('<HH', data, 42)
-        ph = [struct.unpack_from('<IIIIIIII', data, phoff + kk * phentsize) for kk in range(phnum)]
-        ph = [(t, off, va, fs, fl) for t, off, va, _, fs, _, fl, _ in ph]
-    else:
-        phoff, = struct.unpack_from('<Q', data, 32); phentsize, phnum = struct.unpack_from('<HH', data, 54)
-        ph = [struct.unpack_from('<IIQQQQQQ', data, phoff + kk * phentsize) for kk in range(phnum)]
-        ph = [(t, off, va, fs, fl) for t, fl, off, va, _, fs, _, _ in ph]
+    ph = load_segments(data)
     code = [(va, va + fs) for t, off, va, fs, fl in ph if t == 1 and fl & 1]
     out = set()
     for t, off, va, fs, fl in ph:
@@ -617,8 +621,11 @@ def sweep(isa, data, bias, restarts=()):
     restarts at every address in restarts (function starts, branch targets) so a stretch of data or padding cannot carry
     a variable-length decode out of step past them. Addresses are the moved ones (file address + bias)."""
     out = []
+    # a restart that is not on an instruction boundary (a data word holding an odd value that happens to point into
+    # the code) would carry the decode out of step for the rest of the segment: only the ISA's alignment restarts
+    al = getattr(isa, 'ALIGN', 1)
     for vaddr, b in code_ranges(data):
-        rs = sorted(r - vaddr for r in restarts if vaddr <= r < vaddr + len(b))
+        rs = sorted(r - vaddr for r in restarts if vaddr <= r < vaddr + len(b) and r % al == 0)
         o, ri, n = 0, 0, len(b)
         while o < n:
             while ri < len(rs) and rs[ri] < o: ri += 1
@@ -626,6 +633,15 @@ def sweep(isa, data, bias, restarts=()):
             if ins is None:
                 out.append((vaddr + o + bias, DATA[0], Insn(vaddr + o + bias, isa.MIN, DATA[0], 'bad', why='not an instruction')))
                 o += isa.MIN; continue
+            if ri < len(rs) and o < rs[ri] < o + ins.size and getattr(isa, 'PAIRS', False) and ins.kind != 'bad':
+                # a branch and its delay slot are one instruction: a start inside it (a data word that names the
+                # slot) does not break the pair; the slot is also decoded on its own there, for a jump that lands on it
+                out.append((ins.addr, ins.name, ins))
+                while ri < len(rs) and rs[ri] < o + ins.size:
+                    one = isa.decode(b, rs[ri], vaddr + rs[ri] + bias) if rs[ri] > o else None
+                    if one is not None and one.size <= o + ins.size - rs[ri]: out.append((one.addr, one.name, one))
+                    ri += 1
+                o += ins.size; continue
             if ri < len(rs) and o < rs[ri] < o + ins.size:
                 # the instruction would cover a known start: what precedes the start is padding or data
                 out.append((vaddr + o + bias, DATA[0], Insn(vaddr + o + bias, rs[ri] - o, DATA[0], 'bad', why='not an instruction')))
