@@ -55,6 +55,7 @@ int main(int argc, char **argv) {
     *(uint16_t *)(g_image + 0x84) = 0x8664; *(uint16_t *)(g_image + 0x94) = 0xf0; *(uint16_t *)(g_image + 0x98) = 0x20b;
     g_mod.m.base = (uint64_t)g_image; g_mod.m.size = sizeof g_image;
     strncpy(g_mod.name, daisy_net_exe, sizeof g_mod.name - 1);
+    void w64_prepare(const w64_mod *m, int argc, char **argv);   /* loader.c */
     w64_init(); w64_prepare(&g_mod.m, argc, argv);
     return __managed__Main(argc, argv);
 }

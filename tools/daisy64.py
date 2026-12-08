@@ -222,7 +222,8 @@ if host == 'local':   # build on this Mac: the app and the program's files go to
     # compile each source on its own, in parallel, so the progress bar can count them; then link
     os.chdir(L); shutil.rmtree('obj', ignore_errors=True); os.makedirs('obj')
     srcs = sorted([f'src/{f}' for f in os.listdir('src') if f.endswith(('.c', '.m')) or (f.startswith('m') and f.endswith('.s'))] + [f'src/w64/{f}' for f in os.listdir('src/w64') if f.endswith(('.c', '.s', '.m'))])
-    cc = ['clang', '-arch', ARCH, '-O1', '-g', f'-fdebug-prefix-map={L}=.', f'-ffile-prefix-map={L}=.', '-Wno-everything', '-I', 'src', '-Wa,-Isrc', '-c']
+    # an undeclared function stays an error (-Wno-everything let err(122) link to the C library's err(3), which exits)
+    cc = ['clang', '-arch', ARCH, '-O1', '-g', f'-fdebug-prefix-map={L}=.', f'-ffile-prefix-map={L}=.', '-Wno-everything', '-Werror=implicit-function-declaration', '-I', 'src', '-Wa,-Isrc', '-c']
     if ARCH == 'arm64':
         # each runtime source becomes its arm64 entry points plus itself (tools/a64thunks.py); lifted code is compiled too
         def thunks(f):

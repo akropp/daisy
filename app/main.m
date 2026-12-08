@@ -185,7 +185,7 @@ NSAlert *flaggedAlert(NSString *json) {
         if (pr.location != NSNotFound) {
             NSRange open = [me.done rangeOfString:@" (" options:NSBackwardsSearch range:NSMakeRange(0, pr.location)];
             if (open.location != NSNotFound) { int n = [me.done substringFromIndex:open.location + 2].intValue; me.done = [me.done substringToIndex:open.location];
-                plugs = [NSString stringWithFormat:@"Done. %d plug-in%@ installed in %@ as VST and Audio Unit. Open your music app to use %@.", n, n == 1 ? @" is" : @"s are", me.done.stringByAbbreviatingWithTildeInPath, n == 1 ? @"it" : @"them"]; }
+                plugs = [NSString stringWithFormat:@"Done. %d plug-in%@ installed in %@ as VST 3, VST 2 and Audio Unit. Open your music app to use %@.", n, n == 1 ? @" is" : @"s are", me.done.stringByAbbreviatingWithTildeInPath, n == 1 ? @"it" : @"them"]; }
         }
         NSString *msg = plugs ?: me.done ? [NSString stringWithFormat:@"Done. %@ is in %@.%@", me.done.lastPathComponent, me.done.stringByDeletingLastPathComponent.stringByAbbreviatingWithTildeInPath, notes]
                                 : [@"Conversion failed: " stringByAppendingString:fail ?: @"the converter stopped unexpectedly"];

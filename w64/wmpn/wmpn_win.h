@@ -26,4 +26,11 @@ static inline BOOL HeapFree(void *h, DWORD f, void *p) { free(p); return 1; }
 static inline void *HeapReAlloc(void *h, DWORD f, void *p, SIZE_T n) { return realloc(p, n); }
 static inline void *GetProcessHeap(void) { return (void *)1; }
 #define HEAP_ZERO_MEMORY 8
+/* windef.h's min and max (Line Services uses them as functions would be: an undeclared name linked to nothing) */
+#ifndef max
+#define max(a, b) (((a) > (b)) ? (a) : (b))
+#endif
+#ifndef min
+#define min(a, b) (((a) < (b)) ? (a) : (b))
+#endif
 #include "exports.h"

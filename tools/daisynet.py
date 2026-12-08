@@ -82,7 +82,9 @@ def winlayer(arch, work, exe, imports):
     sub = (os.environ.get('DAISY_NET_SUB') or '').replace('"', '').replace('\\', '/')   # convert.sh: the exe's folder below the game's
     open(f'{od}/netexe.c', 'w').write('const char *daisy_net_exe = "%s";\nconst char *daisy_net_sub = "%s";\n' % (os.path.basename(exe).replace('"', ''), sub))
     srcs.append(f'{od}/netexe.c')
-    cc = ['/usr/bin/clang', '-arch', arch, '-O1', '-g', '-DDAISY_MANAGED', '-Wno-everything', '-fno-strict-aliasing',
+    # an undeclared function is an error even with every warning off: under -Wno-everything a call to a name with no
+    # declaration linked to whatever had that name, and err(122) reached the C library's err(3), which exits
+    cc = ['/usr/bin/clang', '-arch', arch, '-O1', '-g', '-DDAISY_MANAGED', '-Wno-everything', '-Werror=implicit-function-declaration', '-fno-strict-aliasing',
           '-I', f'{H}/w64', '-I', H, '-I', f'{H}/runtime/arm64', f'-Wa,-I{H}/w64', '-c']   # runtime/arm64: x86cpu.h, which a64.h includes
     def one(f):
         o = f'{od}/' + os.path.basename(f).replace('.', '_') + '.o'

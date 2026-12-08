@@ -95,7 +95,7 @@ SRC_PATH=$(cd "$(dirname "$1")" 2>/dev/null && pwd -P)/$(basename "$1")
 SRC_Q=$(xattr -p com.apple.quarantine "$1" 2>/dev/null)
 [ -z "$SRC_Q" ] && [ -d "$1" ] && SRC_Q=$(find "$1" -maxdepth 4 -type f \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.jar' -o -perm -u+x \) 2>/dev/null | head -200 \
     | while IFS= read -r x; do q=$(xattr -p com.apple.quarantine "$x" 2>/dev/null) && { printf '%s' "$q"; break; }; done)
-# ---- plug-ins: old 32-bit Mac VST 2 bundles (.vst) and Windows VST 2 plug-ins (.dll), given alone, in a folder, a
+# ---- plug-ins (each becomes a VST 3, a VST 2 and an Audio Unit): old 32-bit Mac VST 2 bundles (.vst) and Windows VST 2 plug-ins (.dll), given alone, in a folder, a
 # zip or a disk image. Each becomes a 64-bit VST 2 in ~/Library/Audio/Plug-Ins/VST and, for an effect or instrument,
 # an Audio Unit in .../Components. A 64-bit host reserves the low 4 GB the rewritten code needs, so the plug-in a host
 # loads is a small shim (kit/m32/shim) and the rewritten plug-in runs beside it as Contents/Helpers/<Name>-host (a
@@ -184,6 +184,31 @@ plugins_run() {   # converts and installs everything in PLUGS, then ends the run
         codesign -s - -f --deep "$B/$n.vst" >/dev/null 2>&1
         mkdir -p "$PLUG/VST"; rm -rf "$PLUG/VST/$n.vst"; mv "$B/$n.vst" "$PLUG/VST/$n.vst" || { echo "FAILED: could not install $n in $PLUG/VST"; exit 1; }
         made="$made $n.vst"
+        # VST 3 (m32/shim/vst3shim.c): the same helper behind a VST 3 front, for hosts that prefer or only take VST 3.
+        # Its class id comes from the plug-in's name and id, so a converted plug-in keeps it across conversions.
+        V3="$B/$n.vst3/Contents"; mkdir -p "$V3/MacOS" "$V3/Helpers" "$V3/Resources"
+        [ -n "$RES" ] && cp -R "$RES/." "$V3/Resources/" 2>/dev/null
+        cid=$(printf 'daisy.vst3:%s:%s' "$n" "$id" | md5 -q | tr 'a-f' 'A-F')
+        sub=Fx; [ $(( 0x${flags:-0} & 0x100 )) != 0 ] && sub="Instrument|Synth"
+        cat > "$V3/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>$n</string>
+<key>CFBundleIdentifier</key><string>daisy.vst3.$(printf '%s' "$n" | tr -cd 'A-Za-z0-9')</string>
+<key>CFBundleName</key><string>$n</string><key>CFBundlePackageType</key><string>BNDL</string>
+<key>CFBundleSignature</key><string>????</string><key>CFBundleVersion</key><string>1.0</string>
+</dict></plist>
+PLIST
+        printf 'BNDL????' > "$V3/PkgInfo"; helper_in "$V3"
+        v3name=$(printf '%s' "$n" | tr -d '"\\'); v3vendor=$(printf '%s' "${vendor:-DAISY}" | tr -d '"\\')
+        if clang -bundle -O2 -arch x86_64 -arch arm64 -mmacosx-version-min=11.0 "${VIEW[@]}" -DV3_NAME="\"$v3name\"" -DV3_VENDOR="\"$v3vendor\"" -DV3_CID="\"$cid\"" -DV3_SUB="\"$sub\"" \
+               "$K/kit/m32/shim/vst3shim.c" "$K/kit/m32/shim/editview.m" -framework Cocoa -framework CoreFoundation -o "$V3/MacOS/$n" >> "$B/build.log" 2>&1 \
+           || clang -bundle -O2 -mmacosx-version-min=11.0 "${VIEW[@]}" -DV3_NAME="\"$v3name\"" -DV3_VENDOR="\"$v3vendor\"" -DV3_CID="\"$cid\"" -DV3_SUB="\"$sub\"" \
+               "$K/kit/m32/shim/vst3shim.c" "$K/kit/m32/shim/editview.m" -framework Cocoa -framework CoreFoundation -o "$V3/MacOS/$n" >> "$B/build.log" 2>&1; then
+            codesign -s - -f --deep "$B/$n.vst3" >/dev/null 2>&1
+            mkdir -p "$PLUG/VST3"; rm -rf "$PLUG/VST3/$n.vst3"; mv "$B/$n.vst3" "$PLUG/VST3/$n.vst3" && made="$made $n.vst3"
+        else echo "NOTE $t: the VST 3 version did not build (the VST 2 and Audio Unit ones did)"; fi
         # Audio Unit: an effect ('aufx') or, for a synth (effFlagsIsSynth), an instrument ('aumu') played by MIDI
         autype=""; [ $(( 0x${flags:-0} & 0x100 )) != 0 ] && autype=aumu; [ -z "$autype" ] && [ "${nin:-0}" -gt 0 ] && autype=aufx
         if [ -n "$autype" ]; then
