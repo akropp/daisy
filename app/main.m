@@ -101,7 +101,7 @@ static NSString *js(NSString *s) {   // a JSON string literal
 - (void)chooseExe {
     if (!self.gameDir || self.converting) return;
     NSOpenPanel *p = [NSOpenPanel openPanel]; p.canChooseFiles = YES; p.canChooseDirectories = NO; p.directoryURL = self.gameDir; p.delegate = self;
-    p.message = @"Choose the game's program (.exe) inside its folder"; p.prompt = @"Choose";
+    p.message = @"Choose the game's program (Windows .exe or Linux program) inside its folder"; p.prompt = @"Choose";
     [p beginSheetModalForWindow:self.win completionHandler:^(NSModalResponse r) {
         NSString *rel = r == NSModalResponseOK ? [self inGame:p.URL] : nil; if (!rel || self.converting) return;
         self.exeChoice = rel; [self call:[NSString stringWithFormat:@"daisy.exeChosen(%@)", js(rel)]]; }];
@@ -111,7 +111,9 @@ static NSString *js(NSString *s) {   // a JSON string literal
     return d && [f hasPrefix:[d stringByAppendingString:@"/"]] ? [f substringFromIndex:d.length + 1] : nil; }
 - (BOOL)panel:(id)s shouldEnableURL:(NSURL *)u {   // folders to look in; only .exe files inside the game's folder to pick
     NSNumber *dir = nil; [u getResourceValue:&dir forKey:NSURLIsDirectoryKey error:nil];
-    return dir.boolValue || ([u.pathExtension.lowercaseString isEqual:@"exe"] && [self inGame:u] != nil); }
+    // a Windows program, or a Linux one (no extension, or .x86_64/.x86/.bin/.AppImage): intake checks what it is
+    NSString *x = u.pathExtension.lowercaseString;
+    return dir.boolValue || ([@[@"exe", @"", @"x86_64", @"x86", @"bin", @"appimage"] containsObject:x] && [self inGame:u] != nil); }
 - (void)choose {
     NSOpenPanel *p = [NSOpenPanel openPanel]; p.canChooseDirectories = YES; p.canChooseFiles = YES; p.message = @"Choose a Windows game or program (its .exe, folder, installer or archive), an old Mac app, or audio plug-ins (.vst, .dll, a folder or zip of them)";
     [p beginSheetModalForWindow:self.win completionHandler:^(NSModalResponse r) { if (r == NSModalResponseOK) [self chosen:p.URL]; }];

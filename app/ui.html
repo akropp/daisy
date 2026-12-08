@@ -58,7 +58,7 @@ function clear(){if(state==='busy')return;picked=false;progs=[];$('progs').style
 window.daisy={
  tools(ok){state=ok?'ready':(state==='installing'?'installing':'needtools');if(state==='needtools'){say('DAISY uses Apple’s free developer tools to build games. Install them once, then convert.');show(msg)}else if(ok&&!doneShown)say('');paint()},
  chosen(name,sz,kind){if(state==='busy')return;picked=true;doneShown=false;$('fileName').textContent=name;$('fileSize').textContent=sz;$('kind').textContent=kind;row.style.display='flex';progs=[];$('progs').style.display='none';prog.style.display='none';if(state==='ready')say('');$('dropTitle').textContent='Game selected';$('dropHint').textContent='Drop another to replace it';paint()},
- candidates(list,plausible){if(state==='busy'||!picked)return;progs=list||[];if(progs.length)listProgs(plausible>1?progs:progs.slice(0,1),0)},
+ candidates(list,plausible){if(state==='busy'||!picked)return;progs=list||[];if(progs.length)listProgs(progs,0)},
  exeChosen(rel){let i=progs.findIndex(c=>c.exe===rel);if(i<0){progs.push({exe:rel,why:'chosen by you'});i=progs.length-1}listProgs(progs,i)},
  stage(t){$('stage').textContent=t},
  progress(n){n=Math.max(0,Math.min(100,n|0));$('fill').style.width=n+'%';$('pct').textContent=n+'%'},

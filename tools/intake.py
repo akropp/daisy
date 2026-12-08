@@ -9,15 +9,30 @@ Linux programs (an ELF, an AppImage, .deb, .rpm, snap, makeself .run, or a tarba
 Windows one) are unpacked and ranked by elf2mac.py; the JSON then says kind "linux" (docs/LINUX.md section 8)."""
 import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
 import sys, os, re, subprocess, json, glob, struct, shutil, zlib
+# never the game, whatever else says so: removing, repairing or installing Windows parts, crash and cheat services
+HARDEST = {'unins', 'redist', 'vcredist', 'dxsetup', 'prereq', 'dotnet', 'easyanticheat', 'eac_', 'battleye', 'beservice', '_be.exe', 'start_protected_game'}
 SKIP = ('unins', 'crash', 'redist', 'setup', 'vcredist', 'dxsetup', 'prereq', 'dotnet', 'launcher', 'config', 'updater', 'server', 'editor', 'helper', 'touchup', 'start_protected_game', 'easyanticheat', 'eac_', 'battleye', 'beservice', '_be.exe')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import anticheat
 def inno_head(g, n=32 << 20):
     try:
         with open(g, 'rb') as h: return b'Inno Setup Setup Data' in h.read(n)
     except OSError: return False
+def inno_text(f, n=64 << 20):
+    """'Inno Setup' anywhere in the first 64 MB, read in pieces (a self-extractor that stores an installer)"""
+    try:
+        with open(f, 'rb') as h:
+            prev = b''
+            while h.tell() < n:
+                c = h.read(1 << 20)
+                if not c: return False
+                if b'Inno Setup' in prev[-16:] + c: return True
+                prev = c
+    except OSError: return False
+    return False
 def unpack(f, d, depth=0):
-    os.makedirs(d, exist_ok=True); head = open(f, 'rb').read(4 << 20)
-    if b'Inno Setup' in open(f, 'rb').read():
+    os.makedirs(d, exist_ok=True)
+    # the marker sits in the setup loader near the start: reading a whole 20-60 GB archive for it ran out of memory
+    if inno_head(f, 64 << 20) or inno_text(f):
         r = subprocess.run([sys.executable, '-I', '-B', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'inno.py'), f, d], capture_output=True, text=True)
         if not r.returncode: return
         # not one after all: a self-extracting archive that stores an Inno installer uncompressed also holds the
@@ -31,7 +46,12 @@ def unpack(f, d, depth=0):
     else: sys.exit(inno_err or 'cannot unpack ' + f)
     if depth < 2:   # an archive or a first-stage installer may hold the real one
         for g in glob.glob(d + '/**/*', recursive=True):
-            if g.lower().endswith(('.msi', '.cab', '.7z', '.zip', '.rar')) and os.path.getsize(g) > 20e6 and not exes(d): unpack(g, g + '_x', depth + 1)
+            if exes(d): break
+            n = os.path.basename(g).lower()
+            # an archive, an MSI, or a setup program (a zip holding GameInstaller.exe was converted as the game)
+            if n.endswith(('.msi', '.cab', '.7z', '.zip', '.rar')) or (n.endswith('.exe') and (re.search(r'setup|install', n) or inno_head(g))):
+                try: unpack(g, g + '_x', depth + 1)
+                except SystemExit as x: print(f'intake: {os.path.basename(g)} not unpacked ({x})', file=sys.stderr)
             # a self-extracting archive around an Inno Setup installer (TrackMania Nations Forever): the inner
             # installer is skipped as a setup program, so it is unpacked here instead of being run
             # The marker sits in the setup data right after the small loader program, so the head of the file is
@@ -55,6 +75,35 @@ def gui(f):
         with open(f, 'rb') as h: d = h.read(4096)
         o = struct.unpack_from('<I', d, 0x3c)[0]; return struct.unpack_from('<H', d, o + 24 + 68)[0] == 2
     except Exception: return False
+# the DLLs a game program loads to draw, play sound or read a pad: a tool, launcher or helper beside it loads none,
+# and a bigger one of those (autorun.exe, a settings program, a browser subprocess) outranked the game on size alone
+GFX = re.compile(r'^(d3d\d*|d3dx\d.*|dxgi|ddraw|opengl32|vulkan-1|sdl2?|sdl3|glfw3?|fna3d|xinput.*|dinput8?|dsound|xaudio2.*|'
+                 r'openal32|fmod.*|bass|steam_api(64)?|unityplayer|gameassembly|mono.*|libgdx.*|allegro.*|sfml-graphics.*)\.dll$', re.I)
+def imports(f):
+    """the names of the DLLs a PE program imports (its import directory), [] when it cannot be read"""
+    try:
+        with open(f, 'rb') as h:
+            b = h.read(4096); o = struct.unpack_from('<I', b, 0x3c)[0]
+            n, opt = struct.unpack_from('<HH', b, o + 6)[0], struct.unpack_from('<H', b, o + 20)[0]
+            dd = o + 24 + (112 if struct.unpack_from('<H', b, o + 24)[0] == 0x20b else 96)
+            rva = struct.unpack_from('<I', b, dd + 8)[0]
+            secs = [struct.unpack_from('<IIII', b, o + 24 + opt + 40 * i + 8) for i in range(min(n, 96))]   # vsize, va, rawsize, rawptr
+            def off(r):
+                for vs, va, rs, rp in secs:
+                    if va <= r < va + max(vs, rs): return rp + r - va
+                return None
+            def rd(r, k):
+                x = off(r)
+                if x is None: return b''
+                h.seek(x); return h.read(k)
+            out = []
+            for i in range(256):
+                d = rd(rva + 20 * i, 20)
+                if len(d) < 20 or d == b'\0' * 20: break
+                nm = rd(struct.unpack_from('<I', d, 12)[0], 128).split(b'\0')[0]
+                if nm: out.append(nm.decode('latin-1').lower())
+            return out
+    except Exception: return []
 def norm(s): return re.sub(r'[^a-z0-9]', '', s.lower())
 REDIST_DIR = re.compile(r'(^|/)(_commonredist|commonredist|redist|redistributables?|_redist|directx|dotnet|vcredist|prereq[a-z]*)(/|$)')
 REDIST_EXE = re.compile(r'(ndp\d|vc_?redist|dxsetup|dotnetfx|oalinst|physx|xnafx|dxwebsetup)')
@@ -64,7 +113,7 @@ SKIPWHY = (('unins', 'an uninstaller'), ('crash', 'a crash reporter'), ('launche
            ('setup', 'a setup program'), ('config', 'a settings tool'), ('server', 'a server'), ('editor', 'an editor'),
            ('prereq', 'a prerequisites installer'), ('redist', 'a redistributable installer'))
 # Helpers that 1.2 did not know by name: ranked below every other program, but still picked when nothing else is there.
-SOFT = re.compile(r'patcher|benchmark|bugreport|errorreport|reporter|settings|dedicated|update|repair|register|activat|modmanager|overlay|dxdiag|manual|readme')
+SOFT = re.compile(r'autorun|cefsubprocess|cefprocess|webhelper|subprocess|installer|gamecfg|cfg$|patcher|benchmark|bugreport|errorreport|reporter|settings|dedicated|update|repair|register|activat|modmanager|overlay|dxdiag|manual|readme')
 # The same, read from the program's own version resource: a launcher called PlayX.exe says "X Launcher" there.
 DESC = re.compile(r'\b(launcher|updater|auto[- ]?update|patcher|crash|bug ?report|error ?report|uninstall|setup|installer|configurat|config|settings|benchmark|server|editor|redistributable|anti-?cheat)', re.I)
 def u16(b, o): return struct.unpack_from('<H', b, o)[0]
@@ -253,17 +302,31 @@ def rank(d):
         elif vm: bits |= 1 << 40; why.append('its version info names the game')
         if os.path.dirname(g) in appid: bits |= 1 << 38; why.append('beside steam_appid.txt')
         w = gui(g); bits |= (1 << 39) if w else 0; why.append('windowed' if w else 'console program')
-        bits += s + (b == 64) * (1 << 20)
+        im = [x for x in imports(g) if GFX.match(x)]
+        if im: bits |= 1 << 36; why.append('loads ' + im[0])
+        # the 64-bit build of a pair: one megabyte of size used to decide it, so a bigger 32-bit build won
+        if b == 64: bits |= 1 << 37
+        bits += s
+        # A word that marks a helper is a guess from the name; a store's launch entry, the engine's own layout or the
+        # game's own name is evidence, and it wins: Crashlands ("crash"), Observer ("server"), ManualSamuel ("manual")
+        # and Dispatcher ("patcher") were never picked.
+        strong = (credit.get(g, (0,))[0] >= 1 << 45 or g in ship or bool(dat) or norm(stem) in names
+                  or os.path.isfile(os.path.join(os.path.dirname(g), 'bin', 'engine.dll')))
+        if strong and (hard or sw or dw) and hard not in HARDEST: hard = None; sw = dw = None
         tier = 0 if hard else 1 if sw or dw else 2
         if hard: why.insert(0, 'looks like ' + (dict(SKIPWHY).get(hard) or ("one of the engine's tools" if hard == 'tool' else 'a helper')) + ', not the game')
         elif dw: why.insert(0, f'its version info says "{desc}"')
         elif sw: why.insert(0, f'"{sw.group(0)}" in its name suggests a helper')
-        r.append(dict(g=g, b=b, score=(tier << 48) + bits, tier=tier,
+        r.append(dict(g=g, b=b, score=(tier << 48) + bits, tier=tier, soft0=bool(hard) and hard not in HARDEST and hard not in ('setup', 'crash'),
                       why=', '.join(why[:3]) + f', {b}-bit, {s / 1048576:.1f} MB'))
     return sorted(r, key=lambda c: (c['score'], c['g']), reverse=True)
 def exes(d):
-    """the programs that may be picked on their own, best first: (score, path, bits)"""
-    return [(c['score'], c['g'], c['b']) for c in rank(d) if c['tier']]
+    """the programs that may be picked on their own, best first: (score, path, bits). When every program looks like a
+    helper (a game folder of one launcher-named program), the best windowed one that is never a game's (HARDEST) is
+    the pick, so the conversion runs instead of stopping on "no Windows program"."""
+    R = rank(d); e = [(c['score'], c['g'], c['b']) for c in R if c['tier']]
+    if e: return e
+    return [(c['score'], c['g'], c['b']) for c in R if c.get('soft0') and gui(c['g'])][:1]
 def listed(root, R, top=None, n=12):
     """the candidates for the JSON and the app: {exe (relative to the game's folder), score, why}, best first, with
     the program actually used first"""
@@ -368,7 +431,7 @@ def _exes_12(d):
         src = os.path.isfile(os.path.join(os.path.dirname(g), 'bin', 'engine.dll'))
         r.append((s + (1 << 39 if gui(g) else 0) + (1 << 40 if dat or 'shipping' in n else 0) + (1 << 41 if root and norm(n[:-4]) == root else 0) + (1 << 42 if src else 0) + (b == 64) * (1 << 20), g, b))
     return sorted(r, reverse=True)
-def _fake_pe(path, bits=64, gui=True, size=0, info=None):
+def _fake_pe(path, bits=64, gui=True, size=0, info=None, imports=()):
     """a program with only what the ranking reads: MZ, PE\\0\\0, machine, subsystem, and a version resource"""
     vi = rs = b''
     if info:
@@ -381,12 +444,23 @@ def _fake_pe(path, bits=64, gui=True, size=0, info=None):
               + struct.pack('<IIII', 0x1058, len(vi), 0, 0) + vi)
     opt = 240 if bits == 64 else 224; dd = 112 if bits == 64 else 96
     mz = bytearray(0x40); mz[:2] = b'MZ'; struct.pack_into('<I', mz, 0x3c, 0x40)
-    coff = b'PE\0\0' + struct.pack('<HHIIIHH', 0x8664 if bits == 64 else 0x14c, 1 if rs else 0, 0, 0, 0, opt, 0x22)
+    # an import directory naming each DLL (descriptors, then the names), at RVA 0x8000 in a section of its own
+    idt = b''
+    if imports:
+        names = b''; offs = []
+        for x in imports: offs.append(len(names)); names += x.encode() + b'\0'
+        base = 20 * (len(imports) + 1)
+        idt = b''.join(struct.pack('<IIIII', 0, 0, 0, 0x8000 + base + k, 0) for k in offs) + b'\0' * 20 + names
+    coff = b'PE\0\0' + struct.pack('<HHIIIHH', 0x8664 if bits == 64 else 0x14c, (1 if rs else 0) + (1 if idt else 0), 0, 0, 0, opt, 0x22)
     o = bytearray(opt); struct.pack_into('<H', o, 0, 0x20b if bits == 64 else 0x10b); struct.pack_into('<H', o, 68, 2 if gui else 3)
     struct.pack_into('<I', o, dd - 4, 16)
     if rs: struct.pack_into('<II', o, dd + 16, 0x1000, len(rs))
+    if idt: struct.pack_into('<II', o, dd + 8, 0x8000, len(idt))
     sec = struct.pack('<8sIIIIIIHHI', b'.rsrc', len(rs), 0x1000, len(rs), 0x400, 0, 0, 0, 0, 0x40000040) if rs else b''
+    io = 0x400 + (len(rs) + 0x1ff) // 0x200 * 0x200
+    if idt: sec += struct.pack('<8sIIIIIIHHI', b'.idata', len(idt), 0x8000, len(idt), io, 0, 0, 0, 0, 0x40000040)
     h = bytes(mz) + coff + bytes(o) + sec; h += b'\0' * (0x400 - len(h)) + rs
+    if idt: h += b'\0' * (io - len(h)) + idt
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'wb') as f: f.write(h); f.truncate(max(size, len(h)))   # sparse: the size costs no disk
 def _fake_lnk(path, target):
@@ -418,6 +492,30 @@ def selftest():
             o = _exes_12(d); old = os.path.relpath(o[0][1], d) if o else None; detail += f'; 1.2 picked {old}'; ok = ok and old != want
         say(ok, name, detail + ('' if got == want else f' (want {want})'))
     try:
+        # names with a helper word inside them, the game's own (review 12-07: each was never picked)
+        mk('Crashlands/Crashlands.exe', bits=32, size=8 * MB); mk('Crashlands/crashpad_handler.exe', size=2 * MB)
+        arm('a game whose name holds "crash" (Crashlands) is picked when named after its folder', 'Crashlands', 'Crashlands.exe', new=True)
+        mk('Observer/Observer.exe', size=MB // 3); mk('Observer/Observer/Binaries/Win64/Observer-Win64-Shipping.exe', size=70 * MB)
+        arm('an Unreal game whose name holds "server" (Observer) is picked by its -Shipping layout', 'Observer', 'Observer/Binaries/Win64/Observer-Win64-Shipping.exe', new=True)
+        mk('MS Release/ManualSamuel.exe', size=1 * MB); os.makedirs(os.path.join(T, 'MS Release/ManualSamuel_Data'))
+        mk('MS Release/tracker.exe', size=4 * MB)
+        arm('a Unity game whose name holds "manual" beats an unlisted bigger program', 'MS Release', 'ManualSamuel.exe')
+        # a 32/64-bit pair: the 64-bit build, even when the 32-bit one is bigger
+        mk('Twinpeak/Twinpeak32.exe', bits=32, size=14 * MB); mk('Twinpeak/Twinpeak64.exe', size=11 * MB)
+        arm('the 64-bit build of a pair wins over a bigger 32-bit build', 'Twinpeak', 'Twinpeak64.exe')
+        # helpers nobody listed: the game loads Direct3D, they load nothing a game needs
+        mk('Kiln Saga/kiln.exe', size=6 * MB, imports=['KERNEL32.dll', 'd3d11.dll', 'XINPUT1_3.dll'])
+        mk('Kiln Saga/autorun.exe', size=9 * MB, imports=['KERNEL32.dll', 'USER32.dll'])
+        mk('Kiln Saga/GameCfg.exe', size=8 * MB, imports=['KERNEL32.dll', 'USER32.dll'])
+        mk('Kiln Saga/Tools/UnrealCEFSubProcess.exe', size=30 * MB, imports=['KERNEL32.dll'])
+        arm('helpers bigger than the game (autorun, a settings program, a browser subprocess) lose to the program that loads Direct3D', 'Kiln Saga', 'kiln.exe', new=True)
+        mk('Toolbox/Toolbox.exe', size=9 * MB, imports=['KERNEL32.dll', 'USER32.dll']); mk('Toolbox/render.exe', size=3 * MB, imports=['d3d9.dll'])
+        arm('the graphics signal does not outrank the program named after the folder', 'Toolbox', 'Toolbox.exe')
+        # every program looks like a helper: the windowed launcher-named one is converted rather than nothing
+        mk('Solo/GameLauncher.exe', size=5 * MB); mk('Solo/unins000.exe', size=1 * MB)
+        arm('a folder whose only program is launcher-named still converts it (never the uninstaller)', 'Solo', 'GameLauncher.exe', new=True)
+        mk('Clean/unins000.exe', size=1 * MB); mk('Clean/vcredist_x64.exe', size=14 * MB)
+        arm('an uninstaller and a redistributable alone are never a pick', 'Clean', None)
         # GOG: the primary play task is the DX9 build; the bigger DX11 build beside it is a second task
         mk('Tomb Raider GOTY/bin/tomb_dx9.exe', bits=32, size=2 * MB); mk('Tomb Raider GOTY/bin/tomb_dx11.exe', bits=32, size=6 * MB)
         put('Tomb Raider GOTY/goggame-1207658930.info', json.dumps({'gameId': '1207658930', 'name': 'Tomb Raider', 'playTasks': [
@@ -559,6 +657,11 @@ def selftest():
         putb('Mixed/mixed.exe', open(os.path.join(T, 'pe/wgame.exe'), 'rb').read()); putb('Mixed/mixed', static)
         rc, j, err = run([os.path.join(T, 'Mixed'), os.path.join(T, 'Mixed')])
         say(rc == 0 and j.get('kind') is None and j.get('exe') == 'mixed.exe', 'Linux: a folder with a Windows and a Linux build stays Windows', f"rc {rc}, kind {j.get('kind')}, exe {j.get('exe')}")
+        mk('Drop/GameSetup.exe', bits=32, size=2 * MB)
+        rc, j, err = run([os.path.join(T, 'Drop/GameSetup.exe'), os.path.join(T, 'Drop/out')])
+        say(rc != 0 and 'installer DAISY could not unpack' in err, 'an installer that cannot be unpacked stops with why (it was converted as the game)', f"rc {rc}, {err.strip()[-120:]}")
+        rc, j, err = run([os.path.join(T, 'Mixed'), os.path.join(T, 'Mixed')], 'mixed')
+        say(rc == 0 and j.get('kind') == 'linux' and j.get('exe') == 'mixed', 'Linux: choosing the Linux build of a mixed folder takes the Linux route', f"rc {rc}, kind {j.get('kind')}, exe {j.get('exe')} {err[-160:] if rc else ''}")
         loose = putb('Loose/lprog', X._elf(etype=3, interp='/lib64/ld-linux-x86-64.so.2', needed=['libfoo.so.1'], pie=True)); putb('Loose/libfoo.so.1', lib)
         rc, j, err = run([loose, os.path.join(T, 'out-loose')])
         say(rc == 0 and j.get('kind') == 'linux' and j.get('package') == 'elf' and j.get('exe') == 'lprog' and j.get('needed') == ['libfoo.so.1']
@@ -574,7 +677,10 @@ if sys.argv[1:2] == ['--list']:   # the app's candidate list, before converting:
     R = rank(sys.argv[2]) if os.path.isdir(sys.argv[2]) else []
     lx = linux(sys.argv[2], None, '', need=False) if not R and os.path.isdir(sys.argv[2]) else None
     if lx: print(json.dumps(dict(kind='linux', candidates=lx['candidates'], plausible=len(lx['candidates'])))); sys.exit(0)
-    print(json.dumps(dict(candidates=listed(sys.argv[2], R), plausible=sum(c['tier'] == 2 for c in R)))); sys.exit(0)
+    # the program a conversion with no choice would use leads the list: the app's first row means "DAISY's pick" and
+    # sends no choice, and a helper-word program ranked first by score (tier 0) was listed there and never converted
+    e0 = exes(sys.argv[2])
+    print(json.dumps(dict(candidates=listed(sys.argv[2], R, top=e0[0][1] if e0 else None), plausible=sum(c['tier'] == 2 for c in R)))); sys.exit(0)
 if sys.argv[1:2] == ['--check-exe']: print(chosen(sys.argv[2], sys.argv[3])); sys.exit(0)
 src, out = sys.argv[1], sys.argv[2]
 lsniff = linux_sniff(src)
@@ -590,9 +696,21 @@ else:
         try: lres = X.unpack(src, out) if X else None
         except (SystemExit, Exception) as x:   # any reader failure: the reason is printed and the general tools get their turn
             print(f'intake: {x}; unpacking with the general tools', file=sys.stderr); shutil.rmtree(out, ignore_errors=True)
+    unpack_err = ''
     try:
         if lres is None: unpack(src, out)
-    except SystemExit: pass
+    except SystemExit as x: unpack_err = str(x)
+    # an installer that could not be unpacked (InstallShield, Wise, an Inno version the reader lacks) is not the game:
+    # it was converted as one. Its name, Inno's marker or an installer's own text says what it is.
+    def installer(x):
+        try:
+            with open(x, 'rb') as h: head = h.read(8 << 20)
+        except OSError: return False
+        return bool(re.search(r'setup|install', os.path.basename(x), re.I)) or inno_head(x) or any(
+            m in head for m in (b'Nullsoft', b'NullsoftInst', b'InstallShield', b'Wise Installation', b'WixBundle', b'.wixburn', b'Setup Factory', b'Clickteam'))
+    if not exes(out) and pe(src) and installer(src):
+        sys.exit(f'{os.path.basename(src)} is an installer DAISY could not unpack' + (f' ({unpack_err})' if unpack_err else '')
+                 + ': install it on Windows (or with its own tool) and drop the installed folder')
     if not exes(out) and pe(src):   # a game's own program dropped by itself (not an installer or archive): its folder is the game
         f0 = os.path.dirname(os.path.abspath(src)); home = os.path.expanduser('~')
         if f0 in ('/', home) or f0 in [os.path.join(home, x) for x in ('Downloads', 'Desktop', 'Documents')]:
@@ -602,7 +720,10 @@ R = rank(out); e = [(c['score'], c['g'], c['b']) for c in R if c['tier']]
 if pick: e = [x for x in e if x[1] == pick] or [(0, pick, pe(pick))]
 dx = os.environ.get('DAISY_EXE', '').strip()
 # no Windows program: a tarball, archive or folder of Linux programs? (a chosen Windows program keeps the Windows route)
-if not e and not pick and (not dx or is_elf(dx if os.path.isabs(dx) else os.path.join(out, dx))):
+# A Linux program the user chose goes the Linux route even beside Windows builds of the same game (it went down the
+# Windows route and stopped on bits=None)
+dx_elf = bool(dx) and is_elf(dx if os.path.isabs(dx) else os.path.join(out, dx))
+if dx_elf or (not e and not pick and not dx):
     lx = linux(src, out, lsniff, need=False, res=lres)
     if lx: print(json.dumps(lx)); sys.exit(0)
 if os.environ.get('DAISY_EXE', '').strip():   # the user chose the program (DAISY.app's list or its Choose button)
