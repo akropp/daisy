@@ -62,7 +62,7 @@ UNSURE = {'mono_unity_gc_heap_foreach', 'mono_unity_gc_handles_foreach_get_targe
           'mono_unity_class_for_each', 'mono_profiler_get_coverage_data', 'mono_unity_domain_set_config'}
 SPECIAL = {
     'mono_add_internal_call': 'the engine function is bound into its thunk by name (mono_thunks.c); the thunk is registered',
-    'mono_jit_init_version': 'mono_jit_set_aot_mode(MONO_AOT_MODE_INTERP) first, then init, then the bridge\'s own dl fallback',
+    'mono_jit_init_version': 'mono_jit_set_aot_mode(MONO_AOT_MODE_FULL) first, then init, then the bridge\'s own dl fallback',
     'mono_dllmap_insert': 'a mapping to "__Internal" is dropped: on Windows that searched every module (kernel32 too), on the Mac only this binary',
     'mono_unity_lock_dynamic_function_access_tables64': 'answered here: Windows-only in the fork (oop.c, not built for the Mac), NULL there too',
     'mono_unity_unlock_dynamic_function_access_tables64': 'pairs with the above: nothing to unlock',
@@ -72,7 +72,7 @@ SPECIAL = {
     'mono_unity_set_vprintf_func': 'the Mac va_list is formatted here; the engine gets "%s" and a Windows va_list of the finished text',
     'mono_unity_install_unitytls_interface': 'not forwarded yet (the table layout comes from the fork\'s unitytls.h): HTTPS from scripts fails until it is',
 }
-MONO_AOT_MODE_INTERP = 5   # enum MonoAotMode: NONE 0, NORMAL 1, HYBRID 2, FULL 3, LLVMONLY 4, INTERP 5 (mono/mini/jit.h)
+MONO_AOT_MODE_FULL = 3   # enum MonoAotMode: NONE 0, NORMAL 1, HYBRID 2, FULL 3, LLVMONLY 4, INTERP 5 (mono/mini/jit.h)
 NARGS = 8
 
 def names_from(path):
@@ -236,7 +236,7 @@ def bridge_c(names):
                      'return f_(a0, (uint64_t)(uintptr_t)t, 0, 0, 0, 0, 0, 0);']
         elif nm == 'mono_jit_init_version':
             body += [f'mfn m = rt("mono_jit_set_aot_mode"); if (m == (mfn)absent) stop("the runtime cannot run ahead-of-time code only (no mono_jit_set_aot_mode)", 0);',
-                     f'm({MONO_AOT_MODE_INTERP}, 0, 0, 0, 0, 0, 0, 0);   /* full AOT, and the interpreter (no code written) runs what has no image */',
+                     f'm({MONO_AOT_MODE_FULL}, 0, 0, 0, 0, 0, 0, 0);   /* full AOT only: every method runs as machine code compiled before shipping */',
                      'uint64_t r = f_(P8_);',
                      'rt("mono_dl_fallback_register")((uint64_t)(uintptr_t)dl_load, (uint64_t)(uintptr_t)dl_sym, (uint64_t)(uintptr_t)dl_close, 0, 0, 0, 0, 0);',
                      'return r;']
@@ -601,7 +601,7 @@ def selftest():
     b = bridge_c(names)
     nW = len(re.findall(r'^W64\(mono_bridge, ', b, re.M))
     arm(f'the bridge has one W64 entry per name ({len(names)})', nW == len(names), nW)
-    arm('mono_jit_init_version sets full AOT with the interpreter before init', b.index('m(5, 0') < b.index('uint64_t r = f_(a0', b.index('W64(mono_bridge, mono_jit_init_version')), '')
+    arm('mono_jit_init_version sets full AOT (no interpreter) before init', b.index('m(3, 0') < b.index('uint64_t r = f_(a0', b.index('W64(mono_bridge, mono_jit_init_version')), '')
     arm('mono_set_dirs translates both path arguments', 'a0 = wpath(a0);\n    a1 = wpath(a1);' in b[b.index('mono_set_dirs, '):], '')
     # compile both, for both arches, and make the arm64 entry points the way daisy64.py does
     T = tempfile.mkdtemp(prefix='unity-gen-')

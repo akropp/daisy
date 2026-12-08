@@ -6,7 +6,7 @@ ship decides the route.
 | backend | what ships | DAISY route |
 |---|---|---|
 | IL2CPP | `GameAssembly.dll` beside the exe (the scripts, already machine code) + `X_Data/il2cpp_data` | native: GameAssembly.dll is rewritten like any DLL. Nothing runs as IL, nothing is compiled while running. Works today (intake.py names it "Unity IL2CPP" and goes on). |
-| Mono, MonoBleedingEdge (2017.1 and later) | `X_Data/Managed/*.dll` (IL) + `MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll` | ahead of time (this document). Today intake.py refuses it by name. |
+| Mono, MonoBleedingEdge (2017.1 and later) | `X_Data/Managed/*.dll` (IL) + `MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll` | ahead of time (this document): every method compiled to machine code before the app ships; the runtime has no JIT and no interpreter. |
 | Mono, legacy (Unity 5 and earlier, 2017 with the old runtime) | `X_Data/Managed/*.dll` + `X_Data/Mono/mono.dll` (Mono 2.x, .NET 3.5 profile) | refused by name (section 7) |
 
 `MonoBleedingEdge`'s runtime JIT-compiles IL into machine code while the game runs. That is translation at run time,
@@ -118,7 +118,7 @@ and prints the fork's prototypes for the positions written from memory. What is 
   thread-local for the call and a Mac stand-in forwards the arguments to it, unchanged, with the Windows convention;
 - callbacks the runtime keeps (`KEEP`: log handler, profiler, liveness): a fixed pool of 32 Mac stand-ins, one per
   engine pointer; the engine's thread block is attached first on threads the runtime made;
-- `mono_jit_init_version`: `mono_jit_set_aot_mode(MONO_AOT_MODE_INTERP)` (full AOT, the interpreter for what has no image) first, then init, then the bridge's own dl
+- `mono_jit_init_version`: `mono_jit_set_aot_mode(MONO_AOT_MODE_FULL)` (full AOT only: the runtime has no interpreter and no JIT) first, then init, then the bridge's own dl
   fallback (4.4); `mono_add_internal_call`: binds into the thunk table (4.3); `mono_dl_fallback_register` and
   `mono_set_find_plugin_callback`: not forwarded (the bridge's fallback does their work); `mono_unity_set_vprintf_func`:
   formats with the Mac `va_list`, hands the engine `"%s"` and a Windows `va_list` of the finished text;

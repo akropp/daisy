@@ -10,8 +10,8 @@
 #      it was compiled for and the runtime refuses an image made for another):
 #        compiler - an ordinary Mono with its JIT, run on THIS machine at build time only, used as `mono --aot=full`.
 #                   For a target arch that is not this machine's, it is a cross compiler (--target, offsets header).
-#        runtime  - the dylib the app ships: --enable-minimal=jit (no code generator in it at all). The interpreter
-#                   stays in: it runs what full AOT cannot (dynamic methods, Reflection.Emit) and writes no code.
+#        runtime  - the dylib the app ships: --enable-minimal=jit,interpreter. No code generator and no interpreter:
+#                   every method the game runs is machine code compiled here, before the app ships.
 #   4. `mono --aot=full` over every assembly in X_Data/Managed (corlib first), assembled and linked per arch with
 #      clang, then one universal X.dll.dylib per assembly beside its X.dll (where the runtime looks for it).
 #   5. A manifest: branch, commit, flags, and the sha256 of every file produced; a summary of methods that did not
@@ -106,6 +106,7 @@ if [ -d "$PATCHES" ]; then
         fi
     done
 fi
+PSUM=$(cat "$PATCHES"/*.patch 2>/dev/null | shasum -a 256 | cut -c1-16)
 
 # the garbage collector: Unity's runtime is Boehm (bdwgc); the configure option for it changed name over the years
 gcflags() {
@@ -115,9 +116,10 @@ gcflags() {
     elif grep -q -- '--with-libgc' <<<"$h"; then echo "--with-libgc=included --with-sgen=no"
     else die "configure names no Boehm option; set UNITY_MONO_GC_FLAGS"; fi
 }
-# the runtime's code generator, compiled out. The interpreter stays: with both gone the fork's configure also drops
-# the IL generator (ENABLE_ILGEN), which boehm-gc.c and mini-arm64.c still call, so the runtime does not link.
-noexec_flags() { echo "--enable-minimal=com,shared_perfcounters,jit"; }
+# the runtime's code generator and its interpreter, both compiled out: nothing runs that was not compiled to machine
+# code before the app shipped. With both gone the fork also leaves out its IL generator; the two places that still
+# called it (Boehm's write-barrier wrapper, the arm64 struct check) are patch 07.
+noexec_flags() { echo "--enable-minimal=com,shared_perfcounters,jit,interpreter"; }
 triple() { [ "$1" = arm64 ] && echo aarch64-apple-darwin || echo x86_64-apple-darwin; }
 # no class libraries (the game brings its own, matched to this runtime by branch), no BoringSSL (Unity's TLS is the
 # engine's unitytls), no DTrace probes
@@ -142,9 +144,9 @@ fi
 
 build() {   # build <kind compiler|runtime> <arch> <prefix>
     local kind=$1 a=$2 pre=$3 b="$CACHE/build/$BRANCH/$1-$2" t; t=$(triple "$a")
-    [ -f "$pre/.done" ] && { say "$kind $a: cached at $pre"; return; }
     local cc="clang -arch $a -isysroot $SDK -mmacosx-version-min=$MINOS" flags="$COMMON $(gcflags)"
     run mkdir -p "$b"
+    local extra=
     if [ "$kind" = runtime ]; then
         flags="$flags $(noexec_flags | tr '\n' ' ')"
         [ "$a" != "$HOSTARCH" ] && flags="$flags --host=$t"
@@ -163,14 +165,18 @@ build() {   # build <kind compiler|runtime> <arch> <prefix>
     fi
     # the fork is older than clang 16, which made two of its warnings errors: a pointer stored into an integer register
     # field (exceptions-arm64.c) and a GC callback declared with its own argument type (boehm-gc.c); both are as meant
+    # the cache holds for one set of patches and options: a build made before a patch or an option changed is made
+    # again (make recompiles only what changed)
+    local key; key="$PSUM $(printf '%s' "$flags $extra" | shasum -a 256 | cut -c1-16)"
+    [ -f "$pre/.done" ] && [ "$(cat "$pre/.done")" = "$key" ] && { say "$kind $a: cached at $pre"; return; }
     OLDC="-Wno-error=int-conversion -Wno-error=incompatible-function-pointer-types"
     say "$kind $a: configure $flags"
     ( cd "$b" 2>/dev/null || [ "$DRY" = 1 ]
       runlog "$OUT/logs/configure-$kind-$a.log" env CC="$cc" CXX="${cc/clang/clang++}" CFLAGS="-O2 -g $OLDC" "$SRC/configure" --prefix="$pre" $flags &&
       # Mono's own unit tests link against SGen, which this build leaves out: skipped in every sub-make
-      runlog "$OUT/logs/make-$kind-$a.log" make -j"$JOBS" native_unit_test_dirs= managed_unit_test_dirs= &&
-      runlog "$OUT/logs/install-$kind-$a.log" make install native_unit_test_dirs= managed_unit_test_dirs= ) || die "$kind $a failed: see $OUT/logs/*-$kind-$a.log"
-    run touch "$pre/.done"
+      runlog "$OUT/logs/make-$kind-$a.log" make -j"$JOBS" native_unit_test_dirs= managed_unit_test_dirs= $extra &&
+      runlog "$OUT/logs/install-$kind-$a.log" make install native_unit_test_dirs= managed_unit_test_dirs= $extra ) || die "$kind $a failed: see $OUT/logs/*-$kind-$a.log"
+    [ "$DRY" = 1 ] || printf '%s\n' "$key" > "$pre/.done"
 }
 
 # a check that cannot pass on a JIT-free runtime that still carries a code generator: the dylib must not export the
@@ -185,8 +191,11 @@ check_nojit() {
     if grep -q 'mono_arch_output_basic_block\|_mono_arch_emit_prolog' <<<"$syms"; then
         die "$lib still holds the JIT's code generator (mono_arch_output_basic_block): the runtime was not built with --enable-minimal=jit"
     fi
+    if grep -q 'mono_interp_transform_method\|_mono_interp_exec_method\|mono_interp_init' <<<"$syms"; then
+        die "$lib still holds the interpreter (mono_interp_*): the runtime was not built with --enable-minimal=interpreter"
+    fi
     grep -q 'mono_aot_get_method' <<<"$syms" || die "$lib has no AOT loader (mono_aot_get_method): it cannot run the images"
-    say "$(basename "$lib"): no code generator, AOT loader present"
+    say "$(basename "$lib"): no code generator, no interpreter, AOT loader present"
 }
 
 findlib() { ls "$1"/lib/libmonobdwgc-2.0.dylib "$1"/lib/libmonoboehm-2.0.dylib "$1"/lib/libmono-2.0.dylib 2>/dev/null | head -1 || true; }
@@ -209,12 +218,12 @@ for a in $ARCHES; do
     run mkdir -p "$OUT/obj/$a"
     for x in $ASMS; do
         log="$OUT/logs/aot-$a-$x.log"
-        # full: every method, wrapper and trampoline the program can reach, nothing left for a JIT; interp: the images
-        # are for the runtime's full-AOT-with-interpreter mode (the bridge's MONO_AOT_MODE_INTERP refuses others at load);
+        # full: every method, wrapper and trampoline the program can reach, nothing left to a JIT or an interpreter
+        # (the runtime has neither; the bridge sets MONO_AOT_MODE_FULL);
         # gsharedvt: one shared body for generic code over value types the compiler cannot see (the usual hole of
         # full AOT); the trampoline counts are sized for a large game (the defaults run out in UnityEngine)
         if ! runlog "$log" env MONO_PATH="$MANAGED" "$MONO" -O=gsharedvt \
-              --aot=full,interp,asmonly,print-skipped,outfile="$OUT/obj/$a/$x.s",nimt-trampolines=4096,ntrampolines=16384,nrgctx-trampolines=16384,ngsharedvt-trampolines=8192 \
+              --aot=full,asmonly,print-skipped,outfile="$OUT/obj/$a/$x.s",nimt-trampolines=4096,ntrampolines=16384,nrgctx-trampolines=16384,ngsharedvt-trampolines=8192 \
               "$MANAGED/$x"; then
             say "AOT $a $x: FAILED (see $log)"; FAILED=$((FAILED + 1)); continue
         fi
