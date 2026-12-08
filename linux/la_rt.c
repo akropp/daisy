@@ -15,8 +15,17 @@
    static TLS area (variant I: a 16-byte TCB at tp, each module's block above it), the IRELATIVE resolvers, the inits.
    Calls into the Mac's libraries arrive as svc with x8 = LX_BRIDGE_NR + id (la_bridge, linux/lx_bridge.c).
 
-   Not here yet, and stopped by name when a program reaches it: a fault inside lifted code that the program wants to
-   handle itself (a SIGSEGV handler gets no precise frame). */
+   Signals reach the program's handlers precisely. A memory fault (SIGSEGV, SIGBUS), an illegal instruction or a
+   breakpoint inside lifted code is delivered with the arm64 frame Linux builds: the lift stores every register written
+   since the last fault point and the instruction's own pc into la_cpu before each load, store or atomic
+   (tools/a64lift/la64.py flush), so la_cpu is the program's state at the faulting instruction; the host's fault
+   handler leaves the lifted frames (siglongjmp to the thread's la_run) and the handler runs with fault_address, si_addr
+   and the registers in its ucontext. Every such instruction and the one after it are entry points, so a handler that
+   retries, skips or longjmps resumes there. Asynchronous signals are taken at the next jump between regions, at every
+   loop back-edge (a check of lx_sig_flag), and on the way back from a system call; a system call blocked in the Mac's
+   kernel is interrupted (a thread a signal is posted to is woken with SIGINFO, the Mac signals the program handles
+   are installed without SA_RESTART) and, when the handler asked for SA_RESTART, runs again from its svc. Handlers run
+   on the thread's sigaltstack when SA_ONSTACK asks for it. */
 #include "lx.h"
 #include "lx_sysnr.h"
 #include "la_cpu.h"
@@ -125,8 +134,11 @@ void la_unlifted(la_cpu *c, uint64_t pc, const char *why) {
     fprintf(stderr, "linux: instruction at %#llx was not lifted: %s\n", (unsigned long long)pc, why);
     die(70);
 }
+static void trap_to_handler(la_cpu *c, uint64_t pc, int sig);
 void la_trap(la_cpu *c, uint64_t pc, int sig) {
-    (void)c;
+    /* udf (SIGILL, ILL_ILLOPC) and brk (SIGTRAP, TRAP_BRKPT) to the program's handler: la_cpu holds its registers (the
+       lift stored them before the call) and pc names the instruction */
+    trap_to_handler(c, pc, sig);
     fprintf(stderr, "linux: %s at %#llx\n", sig == 4 ? "illegal instruction (SIGILL)" : "breakpoint (SIGTRAP)", (unsigned long long)pc);
     die(128 + (sig == 4 ? SIGILL : SIGTRAP));
 }
@@ -195,12 +207,12 @@ static __thread int32_t tcode[65];          /* the si_code each of them came wit
 static int32_t pcode[65], ppid_[65];         /* the same for process-directed ones (and the sender's pid) */
 static __thread uint64_t blocked;
 #define LA_MAXTHR 1024
-static struct { int64_t tid; uint64_t *pend; int32_t *code; } thr[LA_MAXTHR];
+static struct { int64_t tid; uint64_t *pend; int32_t *code; pthread_t pt; } thr[LA_MAXTHR];
 static pthread_mutex_t thr_mu = PTHREAD_MUTEX_INITIALIZER;
 static int thr_top;                          /* slots in use are below this (a blocked signal keeps la_go looking) */
 static void reg_thread(int64_t tid) {
     pthread_mutex_lock(&thr_mu);
-    for (int k = 0; k < LA_MAXTHR; k++) if (!thr[k].tid) { thr[k].tid = tid; thr[k].pend = &tpending; thr[k].code = tcode; if (k >= thr_top) thr_top = k + 1; break; }
+    for (int k = 0; k < LA_MAXTHR; k++) if (!thr[k].tid) { thr[k].tid = tid; thr[k].pend = &tpending; thr[k].code = tcode; thr[k].pt = pthread_self(); if (k >= thr_top) thr_top = k + 1; break; }
     pthread_mutex_unlock(&thr_mu);
 }
 static void unreg_thread(void) {
@@ -208,6 +220,16 @@ static void unreg_thread(void) {
     for (int k = 0; k < LA_MAXTHR; k++) if (thr[k].pend == &tpending) { thr[k].tid = 0; thr[k].pend = 0; thr[k].code = 0; }
     pthread_mutex_unlock(&thr_mu);
 }
+/* a signal was posted: wake the thread(s) that may take it out of a blocking call in the Mac's kernel (SIGINFO, a Mac
+   signal no Linux one maps to, handled by doing nothing and without SA_RESTART: the call returns EINTR, la_svc then
+   delivers). tid 0: every thread (a process-directed signal) */
+static void poke(int64_t tid) {
+    pthread_mutex_lock(&thr_mu);
+    for (int k = 0; k < thr_top; k++)
+        if (thr[k].tid && (!tid || thr[k].tid == tid) && !pthread_equal(thr[k].pt, pthread_self())) pthread_kill(thr[k].pt, SIGINFO);
+    pthread_mutex_unlock(&thr_mu);
+}
+static void poked(int m) { (void)m; }
 static int any_thread_pending(void) {
     int r = 0;
     pthread_mutex_lock(&thr_mu);
@@ -216,14 +238,27 @@ static int any_thread_pending(void) {
     return r;
 }
 
+/* the thread's dispatch point: a synchronous signal (a fault in lifted code, a trap) comes back here with a fresh host
+   stack and the signal's frame built on the guest's; then the handler runs */
+static __thread sigjmp_buf run_jb;
+static __thread int run_set, in_layer;
+static __thread struct { int sig, code; uint64_t addr; } sync_si;
+static void sync_deliver(la_cpu *c);
+static __attribute__((noreturn)) void la_run(la_cpu *c) {
+    run_set = 1;
+    if (sigsetjmp(run_jb, 1)) sync_deliver(la_cur);
+    la_go(c);
+    fprintf(stderr, "linux: lifted code returned to the runtime\n"); _exit(75);
+}
+static __thread uint64_t ss_sp, ss_size;   /* sigaltstack (a new thread starts with none, as on Linux) */
+static __thread int ss_flags;
 struct boot { la_cpu *c; int64_t tid; uint64_t clear, mask; };
 static void *thread_boot(void *p) {
     struct boot *b = p;
     my_tid = b->tid; clear_tid = b->clear; blocked = b->mask; la_cpu *c = b->c; free(b);
     reg_thread(my_tid);
     la_cur = c;
-    la_go(c);   /* returns only by thread_exit */
-    return 0;
+    la_run(c);   /* returns only by thread_exit */
 }
 static void futex_wake(uint64_t addr) {
     uint64_t a[6] = {addr, 1 /* FUTEX_WAKE */, 0x7fffffff, 0, 0, 0};
@@ -291,12 +326,27 @@ static void host_signal(int m) {
     int s = linux_sig(m);
     if (s) { pcode[s] = 0; ppid_[s] = 0; __atomic_or_fetch(&pending, 1ull << (s - 1), __ATOMIC_SEQ_CST); lx_sig_flag = 1; }
 }
+static void set_host(int m, uint64_t h) {
+    /* the Mac side of the program's action: its handler interrupts a blocking call (no SA_RESTART: la_svc restarts it
+       when the program's own action asks), and runs with every Mac signal blocked (it only marks the signal pending) */
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    if (h == 1) sa.sa_handler = SIG_IGN; else if (h == 0) sa.sa_handler = SIG_DFL; else { sa.sa_handler = host_signal; sigfillset(&sa.sa_mask); }
+    sigaction(m, &sa, 0);
+}
+/* a fault inside lifted code: la_cpu holds the program's registers at the faulting instruction (la64 flush), so its
+   handler gets them. Anywhere else (the layer's own code, a guest call from a Mac thread), or with no handler, or
+   blocked (Linux kills then too): stop, naming it */
 static void host_fault(int m, siginfo_t *si, void *uc) {
     (void)uc;
-    la_cpu *c = la_cur;
-    fprintf(stderr, "linux: %s at address %p (the last guest transfer went to %#llx)\n",
+    la_cpu *c = la_cur; int s = linux_sig(m);
+    if (c && run_set && !in_layer && !host_ret && s && acts[s].handler > 1 && !(blocked & (1ull << (s - 1)))) {
+        sync_si.sig = s; sync_si.code = si->si_code; sync_si.addr = (uint64_t)(uintptr_t)si->si_addr;
+        siglongjmp(run_jb, 1);
+    }
+    fprintf(stderr, "linux: %s at address %p (pc %#llx)%s\n",
             m == SIGSEGV ? "segmentation fault" : m == SIGBUS ? "bus error" : "floating-point exception",
-            si->si_addr, c ? (unsigned long long)c->pc : 0ull);
+            si->si_addr, c ? (unsigned long long)c->pc : 0ull,
+            in_layer ? " inside the Linux layer (a system call's argument pointed at no memory)" : "");
     die(128 + m);
 }
 
@@ -304,13 +354,21 @@ static void host_fault(int m, siginfo_t *si, void *uc) {
    the sigcontext at 176 (fault_address, x0-x30, sp, pc, pstate, then 4096 bytes of records: fpsimd_context) */
 enum { UC_SIGMASK = 40, UC_MCTX = 176, MC_REGS = 8, MC_SP = 256, MC_PC = 264, MC_PSTATE = 272, MC_RES = 288,
        UC_SIZE = MC_RES + 4096 + UC_MCTX, FPSIMD_MAGIC = 0x46508001, FPSIMD_SIZE = 528 };
-static void deliver(la_cpu *c, int s, int code, int pid) {
+enum { SA_ONSTACK_ = 0x08000000, SA_RESTART_ = 0x10000000, SS_ONSTACK_ = 1, SS_DISABLE_ = 2, UC_STACK = 16 };
+static int on_altstack(uint64_t sp) { return ss_size && sp - ss_sp < ss_size; }
+static void deliver(la_cpu *c, int s, int code, int pid, int fault, uint64_t addr) {
     la_sigact *a = &acts[s];
-    uint64_t sp = c->sp - 128 - UC_SIZE;      /* below the red zone arm64 does not have, 16-aligned */
-    sp &= ~15ull;
+    uint64_t top = c->sp;
+    if ((a->flags & SA_ONSTACK_) && ss_size && !on_altstack(c->sp)) top = ss_sp + ss_size;   /* the sigaltstack */
+    uint64_t sp = (top - 128 - UC_SIZE) & ~15ull;
     uint8_t *f = (uint8_t *)(uintptr_t)sp, *uc = f + 128, *mc = uc + UC_MCTX;
     memset(f, 0, 128 + UC_SIZE);
-    int32_t si[6] = {s, 0, code, 0, pid, pid ? (int32_t)getuid() : 0}; memcpy(f, si, 24);   /* signo, errno, code; si_pid, si_uid at 16 */
+    int32_t si[4] = {s, 0, code, 0}; memcpy(f, si, 16);              /* signo, errno, code */
+    if (fault) memcpy(f + 16, &addr, 8);                              /* si_addr */
+    else { int32_t pu[2] = {pid, pid ? (int32_t)getuid() : 0}; memcpy(f + 16, pu, 8); }   /* si_pid, si_uid */
+    uint64_t st[3] = {ss_sp, (uint64_t)(ss_size ? (on_altstack(c->sp) ? SS_ONSTACK_ : 0) : SS_DISABLE_), ss_size};
+    memcpy(uc + UC_STACK, st, 24);
+    memcpy(mc, &addr, 8);                                             /* fault_address */
     memcpy(uc + UC_SIGMASK, &blocked, 8);
     memcpy(mc + MC_REGS, c->x, 31 * 8); memcpy(mc + MC_SP, &c->sp, 8); memcpy(mc + MC_PC, &c->pc, 8);
     uint64_t ps = ((uint64_t)c->nzcv[0] << 31) | ((uint64_t)c->nzcv[1] << 30) | ((uint64_t)c->nzcv[2] << 29) | ((uint64_t)c->nzcv[3] << 28);
@@ -347,12 +405,22 @@ static void sig_check(la_cpu *c) {
         if (s == 17 || s == 23 || s == 28 || s == 18 || !m) return;   /* CHLD, URG, WINCH, CONT: ignored */
         signal(m, SIG_DFL); kill(getpid(), m); die(128 + m);
     }
-    deliver(c, s, code, pid);
+    deliver(c, s, code, pid, 0, 0);
+}
+/* a synchronous signal (sync_si) taken in la_run: its frame from la_cpu as the faulting instruction left it */
+static void sync_deliver(la_cpu *c) {
+    deliver(c, sync_si.sig, sync_si.code, 0, 1, sync_si.addr);
+}
+static void trap_to_handler(la_cpu *c, uint64_t pc, int sig) {
+    if (c && run_set && !host_ret && acts[sig].handler > 1 && !(blocked & (1ull << (sig - 1)))) {
+        sync_si.sig = sig; sync_si.code = 1; sync_si.addr = pc; c->pc = pc;
+        siglongjmp(run_jb, 1);
+    }
 }
 static int64_t send(int64_t pid, int s) {
     if (s < 0 || s > 64) return -22;
     if (pid == getpid() || pid == 0 || pid == -getpid() || s >= 32 || !lx_mac_sig(s)) {
-        if (s) { pcode[s] = 0 /* SI_USER */; ppid_[s] = getpid(); __atomic_or_fetch(&pending, 1ull << (s - 1), __ATOMIC_SEQ_CST); lx_sig_flag = 1; }
+        if (s) { pcode[s] = 0 /* SI_USER */; ppid_[s] = getpid(); __atomic_or_fetch(&pending, 1ull << (s - 1), __ATOMIC_SEQ_CST); lx_sig_flag = 1; poke(0); }
         return 0;
     }
     return kill((pid_t)pid, lx_mac_sig(s)) < 0 ? -lx_errno(errno) : 0;
@@ -368,6 +436,7 @@ static int64_t send_tid(int64_t tid, int s) {
     if (!s) return 0;
     code[s] = -6;
     __atomic_or_fetch(pend, 1ull << (s - 1), __ATOMIC_SEQ_CST); lx_sig_flag = 1;
+    poke(tid);
     return 0;
 }
 
@@ -403,8 +472,7 @@ int64_t lx_sig_call(int id, const uint64_t *a, cpu_t *unused) {
         if (a[1]) {
             memcpy(&acts[s], (const void *)(uintptr_t)a[1], sizeof acts[s]);
             int m = lx_mac_sig(s);
-            if (m && m != SIGSEGV && m != SIGBUS && m != SIGFPE && m != SIGILL && m != SIGTRAP)
-                signal(m, acts[s].handler == 1 ? SIG_IGN : acts[s].handler == 0 ? SIG_DFL : host_signal);
+            if (m && m != SIGSEGV && m != SIGBUS && m != SIGFPE && m != SIGILL && m != SIGTRAP) set_host(m, acts[s].handler);
         }
         return 0;
     }
@@ -418,7 +486,22 @@ int64_t lx_sig_call(int id, const uint64_t *a, cpu_t *unused) {
         if (__atomic_load_n(&pending, __ATOMIC_SEQ_CST) & ~blocked) lx_sig_flag = 1;
         return 0;
     }
-    case LX_sigaltstack: if (a[1]) memset((void *)(uintptr_t)a[1], 0, 24); return 0;   /* handlers run on the thread's stack */
+    case LX_sigaltstack: {
+        /* stack_t on arm64: ss_sp, ss_flags (int), ss_size; MINSIGSTKSZ is 5120 */
+        int on = on_altstack(c->sp);
+        if (a[0]) {
+            const uint8_t *n = (const uint8_t *)(uintptr_t)a[0]; uint64_t nsp, nsz; int32_t fl;
+            memcpy(&nsp, n, 8); memcpy(&fl, n + 8, 4); memcpy(&nsz, n + 16, 8);
+            if (on) return -1;                                            /* EPERM: running on it */
+            if (fl & ~(SS_DISABLE_ | (int32_t)0x80000000)) return -22;   /* only SS_DISABLE and SS_AUTODISARM */
+            if (a[1]) { uint64_t st[3] = {ss_sp, (uint64_t)(ss_size ? 0 : SS_DISABLE_), ss_size}; memcpy((void *)(uintptr_t)a[1], st, 24); }
+            if (fl & SS_DISABLE_) { ss_sp = ss_size = 0; ss_flags = 0; return 0; }
+            if (nsz < 5120) return -12;                                   /* ENOMEM */
+            ss_sp = nsp; ss_size = nsz; ss_flags = fl; return 0;
+        }
+        if (a[1]) { uint64_t st[3] = {ss_sp, (uint64_t)(ss_size ? (on ? SS_ONSTACK_ : 0) : SS_DISABLE_), ss_size}; memcpy((void *)(uintptr_t)a[1], st, 24); }
+        return 0;
+    }
     case LX_rt_sigreturn: sig_return(c); return 0;
     case LX_kill: return send((int64_t)a[0], (int)a[1]);
     case LX_tgkill: return (int64_t)a[0] != getpid() ? -3 : send_tid((int64_t)a[1], (int)a[2]);
@@ -429,18 +512,37 @@ int64_t lx_sig_call(int id, const uint64_t *a, cpu_t *unused) {
 }
 
 /* ---------------------------------------------------------------- svc #0 */
+/* the calls Linux restarts after an SA_RESTART handler (as linux/lx_sys.c lists them for x86-64) */
+static int restartable(int id) {
+    switch (id) {
+    case LX_read: case LX_write: case LX_readv: case LX_writev: case LX_pread64: case LX_pwrite64: case LX_openat:
+    case LX_wait4: case LX_futex: case LX_ioctl: case LX_fcntl: return 1;
+    default: return 0;
+    }
+}
 int la_svc(la_cpu *c, uint64_t next) {
     uint64_t nr = c->x[8];
     if (nr - LX_BRIDGE_NR < 0x10000) {
         /* a bridged library's stub (mov x16, x8; mov x8, LX_BRIDGE_NR + id; svc #0; ret): the Mac's own function */
         la_cur = c; c->pc = next;
-        c->x[0] = (uint64_t)la_bridge(c, (uint32_t)(nr - LX_BRIDGE_NR));
+        in_layer = 1; c->x[0] = (uint64_t)la_bridge(c, (uint32_t)(nr - LX_BRIDGE_NR)); in_layer = 0;
         return 0;
     }
     int id = nr < LX_A64_COUNT ? lx_a64_ids[nr] : -1;
     la_cur = c; c->pc = next;
     if (id == LX_rt_sigreturn) { sig_return(c); return 1; }
+    uint64_t x0 = c->x[0];
+    in_layer = 1;
     int64_t r = id >= 0 ? lx_sys(id, c->x, &dummy_cpu) : -38;
+    in_layer = 0;
+    if (r == -4 && restartable(id)) {
+        /* cut short by a signal: with SA_RESTART on the one about to be delivered, the call runs again from its svc
+           with its first argument back (the handler's return lands there: sig_return restores pc and x0) */
+        uint64_t p = (__atomic_load_n(&pending, __ATOMIC_SEQ_CST) | __atomic_load_n(&tpending, __ATOMIC_SEQ_CST)) & ~blocked;
+        if (p && acts[__builtin_ctzll(p) + 1].handler > 1 && (acts[__builtin_ctzll(p) + 1].flags & SA_RESTART_)) {
+            c->x[0] = x0; c->pc = next - 4; return 1;
+        }
+    }
     if (r == -38 && id != LX_rseq) {
         static uint8_t told[1024];
         if (nr < 1024 && !told[nr]) {
@@ -499,6 +601,7 @@ int main(int argc, char **argv) {
 
     struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = host_fault; sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGFPE, &sa, 0);
+    struct sigaction pk; memset(&pk, 0, sizeof pk); pk.sa_handler = poked; sigaction(SIGINFO, &pk, 0);   /* no SA_RESTART */
     la_cpu *c = aligned_alloc(64, (sizeof(la_cpu) + 63) & ~(size_t)63); memset(c, 0, sizeof *c);
     c->sp = sp; c->pc = d->entry; my_tid = getpid(); la_cur = c; main_cpu = c; reg_thread(my_tid);
     if (LX_GLIBC()) {
@@ -521,8 +624,7 @@ int main(int argc, char **argv) {
         }
         c->sp = sp; c->pc = d->entry; c->x[0] = 0;
     }
-    la_go(c);
-    return 0;
+    la_run(c);
 }
 
 /* the static TLS area of a program linked without glibc (variant I): the 16-byte TCB at tp (dtv pointer, then a

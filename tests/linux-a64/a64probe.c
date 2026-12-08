@@ -102,7 +102,7 @@ void _start_c(long *sp) {
     sys3(129, sys3(172, 0, 0, 0), 10, 0);                         /* kill(getpid(), SIGUSR1) */
     line("signal", got_sig);
     long tid = spawn(child);
-    while (ctid) sys4(98, (long)&ctid, 0, ctid, 0);               /* futex wait until the child is gone */
+    for (int v; (v = ctid) != 0;) sys4(98, (long)&ctid, 0, v, 0);  /* futex wait until the child is gone: one read per wait */
     line("thread", (tid > 0) * from_thread);
     out(text); out("\n");
     sys3(94, 7, 0, 0);                                            /* exit_group(7) */

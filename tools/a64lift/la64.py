@@ -114,6 +114,20 @@ def branch_target(mn, ops):
     return None
 
 
+# PRECISE: registers and pc in la_cpu before every instruction that can fault; BACKEDGE: a signal check on every loop
+# branch. Both on in every build; the selftest turns each off once to show what it is for (its negative controls)
+PRECISE, BACKEDGE = True, True
+
+
+def faults(mn, ops):
+    """an instruction that can take a memory fault: every load, store, atomic and exclusive (a memory operand), and
+    DC ZVA. Prefetches never fault."""
+    base = mn.partition('.')[0]
+    if base in ('prfm', 'prfum', 'prfb', 'prfh', 'prfw', 'prfd'): return False
+    if base == 'dc': return bool(ops) and ops[0].strip().lower() in ('zva', 'gzva', 'gva')
+    return any('[' in o for o in ops)
+
+
 def plan(insns, seeds, entry):
     """regions and entry points. seeds: addresses known to start code (symbols, pointers found in data and in
     adr/adrp pairs); returns (regions: [(start, [insn...])], entries: {address})"""
@@ -130,6 +144,10 @@ def plan(insns, seeds, entry):
         t = branch_target(mn, ops)
         if mn == 'bl' and t in at: starts.add(t)
         if mn in ('bl', 'blr', 'blraa', 'blrab', 'blraaz', 'blrabz', 'svc'): rets.add(a + 4)
+        # a system call a signal cut short restarts at its own svc (SA_RESTART); a fault resumes at the instruction
+        # (retry) or the one after it (a handler that skips it), with the registers its signal frame gives back
+        if mn == 'svc': rets.add(a)
+        if faults(mn, ops) or mn in TRAPS: rets.update((a, a + 4))   # a trap's handler resumes past it, or at it
         if t is not None and mn != 'bl': cross.append((a, t))
     order = sorted(starts)
     regions, k, cur = [], 0, None
@@ -217,9 +235,33 @@ class GuestLifter(S.Lifter):
     def pcptr(self):
         p = self.t(); self.e(f'{p} = getelementptr inbounds i8, ptr %cpu, i64 {OFF_PC}'); return p
 
+    def flush(self, a):
+        """the registers written since the last flush point go to la_cpu, and pc names this instruction: a fault here
+        then finds la_cpu exactly as the program left it before the instruction (linux/la_rt.c host_fault)"""
+        self.nflush = getattr(self, 'nflush', 0) + 1
+        # which registers: what any path from the last fault point (or an entry, where la_cpu is the truth) wrote,
+        # found by region() over the region's own flow once every instruction is lifted (flush_sets)
+        self.flush_at[self.nflush] = a
+        self.e(f';;LAFLUSH{self.nflush}|')
+        self.e(f'store i64 {a}, ptr {self.pcptr()}')
+
+    def backedge(self, target):
+        """a branch back inside this region (a loop): when a signal is waiting the loop leaves through la_go, which
+        delivers it (a loop with no call and no system call would otherwise never reach a delivery point); the label
+        the branch takes"""
+        self.nexit += 1; k = self.nexit
+        f = self.t(); self.e(f'{f} = load atomic i32, ptr @lx_sig_flag monotonic, align 4')
+        c = self.t(); self.e(f'{c} = icmp ne i32 {f}, 0')
+        self.e(f'br i1 {c}, label %SG{k}, label %L{target:x}, !prof !0')
+        self.body.append(f'SG{k}:')
+        self.store_mark()
+        self.e(f'store i64 {target}, ptr {self.pcptr()}')
+        self.e('musttail call void @la_go(ptr %cpu)'); self.e('ret void')
+
     def leave(self, target):
         """to an address: a constant (int) or an IR value (str)"""
         if isinstance(target, int) and target in self.my_labels:
+            if BACKEDGE and target <= getattr(self, 'cur_a', -1): self.backedge(target); return
             self.e(f'br label %L{target:x}'); return
         self.store_mark()
         self.e(f'store i64 {target}, ptr {self.pcptr()}')
@@ -229,12 +271,15 @@ class GuestLifter(S.Lifter):
 
     def cond_br(self, c, taken, nxt):
         self.nexit += 1
-        tl = f'L{taken:x}' if taken in self.my_labels else f'X{self.nexit}_{taken:x}'
+        back = BACKEDGE and taken in self.my_labels and taken <= getattr(self, 'cur_a', -1)
+        tl = f'K{self.nexit}_{taken:x}' if back else f'L{taken:x}' if taken in self.my_labels else f'X{self.nexit}_{taken:x}'
         # the not-taken path is the next instruction: in this region a label, or (the branch ends the region, or data
         # follows it) a transfer like any other (found by lifting Debian's arm64 libc: 0x1000045357c)
         nl = f'L{nxt:x}' if nxt in self.my_labels else f'Y{self.nexit}_{nxt:x}'
         self.e(f'br i1 {c}, label %{tl}, label %{nl}')
-        if not tl.startswith('L'):
+        if tl.startswith('K'):
+            self.body.append(f'{tl}:'); self.backedge(taken)
+        elif not tl.startswith('L'):
             self.body.append(f'{tl}:'); self.leave(taken)
         if not nl.startswith('L'):
             self.body.append(f'{nl}:'); self.leave(nxt)
@@ -426,6 +471,7 @@ class GuestLifter(S.Lifter):
     # ---------------------------------------------------------------- the function
     def region(self):
         term, dead = True, 0
+        self.flush_at, info = {}, []
         for ins in self.region_body:
             a, mn, ops = ins
             if a in self.my_labels:
@@ -433,21 +479,58 @@ class GuestLifter(S.Lifter):
                 self.body.append(f'L{a:x}:'); term = False
             elif term:
                 dead += 1; self.body.append(f'D{dead}_{a:x}:'); term = False   # unreachable unless a label says so
+            self.cur_a = a
+            fp = PRECISE and faults(mn, ops)
+            if fp: self.flush(a)
             mark, n = len(self.body), self.n
             try:
                 how = self.control(a, mn, ops)
             except Exception as ex:
                 del self.body[mark:]; self.n = n
                 how, why = None, f'{mn} {", ".join(ops)}: {type(ex).__name__}: {str(ex)[:160]}'
-                self.stop(a, why); term = True; continue
-            if how == 'term': term = True; continue
-            if how == 'cont': continue
-            why = self.one(ins)
-            if why: self.stop(a, why); term = True
+                self.stop(a, why); how = 'term'
+            if how is None:
+                why = self.one(ins)
+                if why: self.stop(a, why); how = 'term'
+            info.append((a, mn, ops, fp, mark, how))
+            term = how == 'term'
         if not term:
             # running off the region's end continues into the next one (the start that ended it)
             self.leave(self.region_body[-1][0] + 4)
+        if PRECISE: self.flush_sets = self.dirty_flow(info)
         return self.frame()
+
+    def dirty_flow(self, info):
+        """each fault point's registers to store: those some path reaching it wrote since the last fault point or a
+        system call (which stores them all), never from an entry (la_cpu is the truth there). A forward data-flow over
+        the region's instructions to a fixed point (a loop goes round until its sets stop growing)"""
+        reg = re.compile(r'^\s*store \S+(?: \S+)?, ptr %(x\d+|sp|v\d+|[NZCV])$')
+        ends = [k[4] for k in info[1:]] + [len(self.body)]
+        at = {a: k for k, (a, *_r) in enumerate(info)}
+        writes, clean, succ = [], [], []
+        for k, (a, mn, ops, fp, mark, how) in enumerate(info):
+            seg = self.body[mark:ends[k]]
+            last = max((j for j, ln in enumerate(seg) if ln.strip().startswith(';;LASTORE')), default=-1)
+            writes.append({m.group(1) for ln in seg[last + 1:] for m in [reg.search(ln)] if m})
+            clean.append(last >= 0 and mn == 'svc')               # svc stores every register before the call
+            nx = []
+            if how != 'term' and k + 1 < len(info): nx.append(k + 1)
+            if how == 'term':
+                m_ = 'b.' + mn[3:] if mn.startswith('bc.') else mn
+                t = branch_target(m_, ops)
+                if t in at and t in self.my_labels and m_ != 'bl': nx.append(at[t])
+                if (COND.match(m_) or m_ in ('cbz', 'cbnz', 'tbz', 'tbnz')) and k + 1 < len(info): nx.append(k + 1)
+            succ.append(nx)
+        din = [set() for _ in info]
+        changed = True
+        while changed:
+            changed = False
+            for k in range(len(info)):
+                base = set() if (info[k][3] or clean[k]) else din[k]
+                out = base | writes[k]
+                for j in succ[k]:
+                    if not out <= din[j]: din[j] |= out; changed = True
+        return {mid: din[at[a]] for mid, a in self.flush_at.items()}
 
     def stop(self, a, why):
         self.unlifted.append((a, why))
@@ -493,8 +576,25 @@ class GuestLifter(S.Lifter):
         cases = ' '.join(f'i64 {a}, label %L{a:x}' for a in self.entries if a in self.my_labels)
         head.append(f'  switch i64 %pc0, label %nocode [ {cases} ]')
         out = []
+        written = set(re.findall(r'^\s*store \S+(?: \S+)?, ptr %(x\d+|sp|v\d+|[NZCV])$', text, re.M))
         for ln in body:
             s = ln.strip()
+            if s.startswith(';;LAFLUSH'):
+                tag = s[len(';;LAFLUSH'):].partition('|')[0]
+                want = self.flush_sets.get(int(tag), written)
+                for r in [r for r in used if r in want]:
+                    off = self.off(r)
+                    out.append(f'  %f{tag}_{r}p = getelementptr inbounds i8, ptr %cpu, i64 {off}')
+                    if r[0] == 'v':
+                        out += [f'  %f{tag}_{r} = load <16 x i8>, ptr %{r}', f'  store <16 x i8> %f{tag}_{r}, ptr %f{tag}_{r}p, align 1']
+                    else:
+                        out += [f'  %f{tag}_{r} = load i64, ptr %{r}', f'  store i64 %f{tag}_{r}, ptr %f{tag}_{r}p']
+                for k, f in enumerate('NZCV'):
+                    if f in flags and f in want:
+                        out += [f'  %f{tag}_{f}p = getelementptr inbounds i8, ptr %cpu, i64 {OFF_NZCV + k}',
+                                f'  %f{tag}_{f} = load i1, ptr %{f}', f'  %f{tag}_{f}z = zext i1 %f{tag}_{f} to i8',
+                                f'  store i8 %f{tag}_{f}z, ptr %f{tag}_{f}p']
+                continue
             if s.startswith(';;LASTORE'):
                 tag = s[len(';;LASTORE'):]
                 for r in used:
@@ -535,7 +635,9 @@ def module_head(arch):
     decl = RT_DECL + (A64_DECL if arch == 'arm64' else [])
     have = set(re.findall(r'^declare [^@]*@([\w.]+)\(', head, re.M))
     extra = [d for d in decl if re.search(r'@([\w.]+)\(', d).group(1) not in have]
-    return f'target triple = "{triple}"\n' + head + '\n'.join(extra) + '\n'
+    # lx_sig_flag (linux/la_rt.c): some thread may have a deliverable signal; !0: a loop's check is rarely taken
+    return (f'target triple = "{triple}"\n' + head + '\n'.join(extra) + '\n@lx_sig_flag = external global i32\n'
+            '!0 = !{!"branch_weights", i32 1, i32 4000}\n')
 
 
 def lift(insns, seeds, entry, arch, shard=1500, tab='la_entries'):

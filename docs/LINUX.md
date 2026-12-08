@@ -97,16 +97,29 @@ instruction differ. So the code is rewritten like the x86-64 route's, never run 
   what differs: the four open flags arm64 numbers differently, the 128-byte `struct stat`, uname's machine), the
   thread pointer (`tpidr_el0` reads and writes `la_cpu.tp`), and the generic timer (`cntvct_el0` at 24 MHz).
 - `la_rt.c` is the start-up (image at 1 TB as for x86-64, the arm64 Linux stack and auxiliary vector with
-  `AT_HWCAP` = FP and ASIMD only), threads (`clone`, `clone3`: the generic argument order flags, stack, ptid, tls,
+  `AT_HWCAP` from `la64.HWCAP`), threads (`clone`, `clone3`: the generic argument order flags, stack, ptid, tls,
   ctid; CLEARTID futex wake), `fork`/`wait4`, and signals (handlers run on the guest stack with an arm64
   `rt_sigframe`: siginfo, ucontext with the registers and an `fpsimd_context`; the return goes through a fixed address
-  `la_go` turns into `rt_sigreturn`). Asynchronous signals are delivered at the next region boundary or system call.
+  `la_go` turns into `rt_sigreturn`).
+- Signals, precisely (2026-12-08, `a64-gaps`): before every instruction that can fault (a load, store, atomic,
+  exclusive, DC ZVA) the lift stores its pc and the registers some path wrote since the last such point (`la64.flush`,
+  the set from a data-flow over the region, `dirty_flow`), and that instruction and the next are entry points. A host
+  SIGSEGV/SIGBUS inside lifted code with a program handler leaves the lifted frames (`siglongjmp` to the thread's
+  `la_run`) and the handler gets an arm64 frame with `si_addr`, `fault_address`, pc on the faulting instruction and
+  every register as the program left it; it can skip, retry or longjmp. `brk` and `udf` go to SIGTRAP/SIGILL handlers
+  the same way. A fault in the layer itself, or with no handler, or blocked, stops by name (exit 128 + signal).
+  Handlers run on the sigaltstack with SA_ONSTACK (`sigaltstack`: EPERM while on it, ENOMEM under 5120 bytes,
+  SS_DISABLE; `uc_stack` filled). Asynchronous signals are taken at the next region jump, on every loop back-edge
+  (`lx_sig_flag`, `la64.backedge`), and on the way back from a system call; a posted signal wakes the thread(s) out of a
+  blocking Mac call (SIGINFO via `pthread_kill`, Mac handlers installed without SA_RESTART), and with the program's
+  SA_RESTART the call runs again from its svc with x0 restored, else it returns -EINTR. Proof:
+  `tests/linux-a64/sigprobe.c` on both slices, with three negative controls (no handler: exit 139; no back-edge check:
+  the spinning loop never takes the signal; no flush: the frame's x19/pc are wrong).
 - The x86_64 slice is compiled with SSE4.2, AES-NI and PCLMUL (the semantics lower CRC32C, AES and PMULL with them; every
   Intel Mac macOS 14 runs on has them). On the arm64 slice those instructions are lowered to the arm64 intrinsics.
 - Fails loud, never quiet: an instruction the semantics do not cover becomes `la_unlifted` at that address (named in the
   build log and at run time); a computed transfer to an address with no lifted code stops in `la_nocode` with the
-  address and x30; a fault in lifted code stops with the address (a program's own SIGSEGV handler gets no precise frame
-  yet).
+  address and x30; a fault with no program handler stops with the address.
 
 **Dynamic arm64 programs (route `lift-arm64-dynamic`, 2026-12-08).** The same build-time linker as x86-64 (`Link`),
 told the machine by the program's ELF header (`MACH`): relocation numbers by meaning (RELATIVE 1027, ABS64 257,

@@ -3384,6 +3384,64 @@ def a64_arms(arm, d):
     else:
         print('UNKNOWN the x86_64 slice of the arm64 proof did not run here (no Rosetta); run the selftest on an Intel Mac')
     a64_dyn_arms(arm, d, host)
+    a64_sig_arms(arm, pd, host)
+
+
+def _run_bounded(cmd, secs, cwd=None):
+    """(returncode or None when it was still running after secs, stdout, stderr)"""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=secs, cwd=cwd)
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired as ex:
+        return None, (ex.stdout or b'').decode(errors='replace') if isinstance(ex.stdout, bytes) else (ex.stdout or ''), ''
+
+
+def a64_sig_arms(arm, pd, host):
+    """signals in the arm64 route (tests/linux-a64/sigprobe.c): the sigaltstack, a precise SIGSEGV frame, a brk
+    handler, a signal taken inside a call-free loop, a blocking read restarted (SA_RESTART) or cut short (-EINTR); and
+    the negative controls: each mechanism switched off once shows the arm that needs it fail"""
+    import contextlib
+    sys.path.insert(0, os.path.join(H, 'tools', 'a64lift'))
+    import la64
+    # what the lift adds, on a tiny instruction list: a flush and pc before a load, entries at and after it and at an
+    # svc, a check on a loop's back-edge
+    prog = [(0x7000, 'mov', ['x19', '#0x5']), (0x7004, 'ldr', ['x0', '[x1]']), (0x7008, 'svc', ['#0']),
+            (0x700c, 'subs', ['x19', 'x19', '#0x1']), (0x7010, 'b.ne', ['0x700c']), (0x7014, 'ret', [])]
+    mods, info = la64.lift(prog, set(), 0x7000, 'arm64')
+    ir, tab = mods[0][1], mods[-1][1]
+    pre = ir[:ir.index('= load i64, ptr %t') if '= load i64, ptr %t' in ir else len(ir)]
+    arm('before a load the lift stores the registers written since the last fault point and the load\'s own pc',
+        f'store i64 28676, ptr' in ir and re.search(r'%f\d+_x19 = load i64, ptr %x19', ir) is not None, '')
+    arm('a fault point, the instruction after it and an svc are entry points (a handler resumes there; SA_RESTART reruns the svc)',
+        all(f'i64 {x}, ptr @R_7000' in tab for x in (0x7004, 0x7008, 0x700c)), '')
+    arm('a loop\'s back-edge checks lx_sig_flag and leaves through la_go when a signal waits',
+        '@lx_sig_flag' in ir and 'store i64 28684, ptr' in ir, '')
+    t = os.path.join(H, 'tests', 'linux-a64'); want = open(os.path.join(t, 'sigprobe.expect')).read()
+    exe_of = {}
+    slices = [host] + (['x86_64'] if host == 'arm64' and subprocess.run(['arch', '-x86_64', '/usr/bin/true'], capture_output=True).returncode == 0 else [])
+    for a in slices:
+        with contextlib.redirect_stdout(io.StringIO()):
+            exe_of[a] = build_a64(os.path.join(pd, 'sigprobe'), os.path.join(pd, 'o-sig-' + a), 'sigprobe', a)
+        rc, out, err = _run_bounded((['arch', '-x86_64'] if a != host else []) + [exe_of[a]], 30)
+        arm(f'signals for {a}' + (' (under Rosetta)' if a != host else '') + ': sigaltstack, a precise SIGSEGV frame resumed past the load, '
+            'brk, a signal taken in a call-free loop, a read restarted by SA_RESTART and cut short without it',
+            rc == 3 and out == want, f'rc={rc} {err[-200:]} diff: ' + ' | '.join(x for x in out.splitlines() if x + '\n' not in want)[:300])
+    rc, out, err = _run_bounded([exe_of[host], 'x'], 30)
+    arm('a fault with no handler stops the program by name, exit 139 (negative control)',
+        rc == 139 and 'segmentation fault' in err, f'rc={rc} {err[-200:]}')
+    # the negative controls: each mechanism off once, the arm that needs it fails
+    for flag, what, check in (('BACKEDGE', 'without the loop check the spinning loop never takes the signal',
+                               lambda rc, out: rc is None and 'loop_signal_taken' not in out),
+                              ('PRECISE', 'without the flush the SIGSEGV frame is not the program\'s state at the load',
+                               lambda rc, out: 'segv_x19 4660' not in out or 'segv_pc_is_the_load 1' not in out)):
+        setattr(la64, flag, False)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                e_ = build_a64(os.path.join(pd, 'sigprobe'), os.path.join(pd, 'o-sig-no' + flag), 'sigprobe', host, cache=False)
+        finally:
+            setattr(la64, flag, True)
+        rc, out, err = _run_bounded([e_], 8)
+        arm(what + ' (negative control)', check(rc, out), f'rc={rc} out: {out[-300:]}')
 
 
 def a64_dyn_arms(arm, d, host):
