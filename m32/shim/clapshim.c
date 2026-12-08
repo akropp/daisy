@@ -103,7 +103,7 @@ static bool s_save(const clap_plugin_t *p, const clap_ostream_t *st) {
     int32_t kind = 2, len; const void *data; float *pf = NULL;
     if (o->in.flags & effFlagsProgramChunks) {
         pipc_msg m; memset(&m, 0, sizeof m - PIPC_DATA); m.op = PIPC_DISPATCH; m.opcode = PV_GETCHUNK;
-        if (!pc_call(&o->c, &m) && m.len > 0) { kind = 1; len = m.len; data = o->c.sh->chunk; goto out; }
+        if (!pc_call(&o->c, &m) && m.len > 0) { kind = 3; len = m.len; data = o->c.sh->chunk; goto out; }
     }
     pf = calloc(o->in.numParams > 0 ? o->in.numParams : 1, sizeof *pf);
     for (int i = 0; i < o->in.numParams; i++) pf[i] = getparam(o, i);
@@ -111,6 +111,15 @@ static bool s_save(const clap_plugin_t *p, const clap_ostream_t *st) {
 out:;
     const void *parts[4] = {"DSYC", &kind, &len, data}; int64_t sizes[4] = {4, 4, 4, len}; bool ok = true;
     for (int k = 0; k < 4 && ok; k++) for (int64_t d = 0; d < sizes[k] && ok;) { int64_t w = st->write(st, (const uint8_t *)parts[k] + d, (uint64_t)(sizes[k] - d)); if (w <= 0) ok = false; else d += w; }
+    /* kind 3: the chunk, then every parameter's value. A chunk need not hold them all: Airwindows Consolidated's
+       leaves out its bypass and rounds a stepped one, so a reload changed them (clap-validator, Intel) */
+    if (kind == 3 && ok) {
+        int32_t n = o->in.numParams; float *v = calloc(n > 0 ? n : 1, sizeof *v);
+        for (int i = 0; i < n; i++) v[i] = getparam(o, i);
+        const void *q[2] = {&n, v}; int64_t qs[2] = {4, 4 * (int64_t)n};
+        for (int k = 0; k < 2 && ok; k++) for (int64_t d = 0; d < qs[k] && ok;) { int64_t w = st->write(st, (const uint8_t *)q[k] + d, (uint64_t)(qs[k] - d)); if (w <= 0) ok = false; else d += w; }
+        free(v);
+    }
     free(pf); return ok;
 }
 static bool rd(const clap_istream_t *st, void *b, int64_t n) { for (int64_t d = 0; d < n;) { int64_t r = st->read(st, (uint8_t *)b + d, (uint64_t)(n - d)); if (r <= 0) return false; d += r; } return true; }
@@ -118,7 +127,12 @@ static bool s_load(const clap_plugin_t *p, const clap_istream_t *st) {
     cl *o = CL(p); char mg[4]; int32_t kind, len; if (!o->c.sh) return false;
     if (!rd(st, mg, 4) || memcmp(mg, "DSYC", 4) || !rd(st, &kind, 4) || !rd(st, &len, 4) || len < 0 || len > (int32_t)PIPC_CHUNK) return false;
     uint8_t *b = malloc(len ? len : 1); if (len && !rd(st, b, len)) { free(b); return false; }
-    if (kind == 1) { memcpy(o->c.sh->chunk, b, len); pipc_msg m; memset(&m, 0, sizeof m - PIPC_DATA); m.op = PIPC_DISPATCH; m.opcode = PV_SETCHUNK; m.value = len; m.len = len; pc_call(&o->c, &m); }
+    if (kind == 1 || kind == 3) {
+        memcpy(o->c.sh->chunk, b, len); pipc_msg m; memset(&m, 0, sizeof m - PIPC_DATA); m.op = PIPC_DISPATCH; m.opcode = PV_SETCHUNK; m.value = len; m.len = len; pc_call(&o->c, &m);
+        int32_t n; float v;
+        if (kind == 3 && rd(st, &n, 4) && n == o->in.numParams)
+            for (int i = 0; i < n && rd(st, &v, 4); i++) if (getparam(o, i) != v) setparam(o, i, v);
+    }
     else for (int i = 0; i < len / 4 && i < o->in.numParams; i++) setparam(o, i, ((float *)b)[i]);
     for (int i = 0; i < o->in.numParams; i++) o->pv[i] = getparam(o, i);
     if (o->hparams) o->hparams->rescan(o->host, CLAP_PARAM_RESCAN_VALUES);   /* the host rereads them (required) */
