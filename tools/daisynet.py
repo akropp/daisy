@@ -162,7 +162,7 @@ def winlayer(arch, work, exe, imports):
     known = {d for d, _ in have} | {'ntdll', 'kernelbase', 'advapi32', 'shell32', 'ole32', 'oleaut32', 'shlwapi',
              'comctl32', 'comdlg32', 'gdi32', 'gdiplus', 'user32', 'kernel32', 'uxtheme', 'dwmapi', 'shcore', 'winmm',
              'version', 'psapi', 'userenv', 'secur32', 'crypt32', 'wtsapi32', 'setupapi', 'iphlpapi', 'ws2_32',
-             'winspool', 'imm32', 'oleacc', 'propsys', 'wevtapi', 'msi', 'netapi32', 'powrprof', 'wininet', 'winhttp'}
+             'winspool', 'imm32', 'oleacc', 'propsys', 'wevtapi', 'msi', 'netapi32', 'powrprof', 'wininet', 'winhttp', 'urlmon', 'mpr', 'credui', 'dbghelp', 'rpcrt4', 'wlanapi', 'rasapi32', 'msimg32', 'hid', 'avrt'}
     stubs = []
     for k in sorted(missing):
         if k not in known and not CRT.match(k): continue
