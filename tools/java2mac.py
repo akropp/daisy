@@ -112,10 +112,12 @@ def natives(folder):
         if j.endswith('.jar'):
             try:
                 with zipfile.ZipFile(os.path.join(folder, j)) as z:
-                    names = z.namelist(); mac = {re.sub(r'\.(dylib|jnilib)$', '', os.path.basename(n)) for n in names if n.endswith(('.dylib', '.jnilib'))}
+                    # stems compared without "lib" (arc64.dll on Windows is libarc64.dylib on the Mac)
+                    stem = lambda n: re.sub(r'^lib', '', re.sub(r'\.(dylib|jnilib|so|dll)$', '', os.path.basename(n)))
+                    names = z.namelist(); mac = {stem(n) for n in names if n.endswith(('.dylib', '.jnilib'))}
                     # a cross-platform jar carries the Mac build beside the Linux one (libsdl-arc64.so and .dylib)
                     out += [f'{j}!{n}' for n in names if re.search(r'\.(so|dll)$', n) and 'lwjgl' not in n.lower()
-                            and re.sub(r'\.(so|dll)$', '', os.path.basename(n)) not in mac]
+                            and stem(n) not in mac]
             except (zipfile.BadZipFile, OSError): pass
     return out
 
@@ -176,6 +178,7 @@ def main(argv):
     ap.add_argument('--fetch', action='store_true'); ap.add_argument('--check', action='store_true', help='plan only, no build')
     a = ap.parse_args(argv)
     folder = os.path.abspath(a.folder); jar = a.jar if os.path.isabs(a.jar) else os.path.join(folder, a.jar)
+    a.out = os.path.abspath(a.out)   # native-image runs in the work folder: a relative -o landed in a folder there
     if not os.path.isfile(jar): sys.exit(f'java2mac: no jar {jar}')
     name = a.name or re.sub(r'[^A-Za-z0-9]', '', os.path.basename(jar)[:-4]) or 'game'
     if not jar.lower().endswith('.jar'):   # a jar inside a Windows wrapper (.exe stub + zip): the classpath wants a .jar
