@@ -1,0 +1,539 @@
+/* The runtime of a lifted arm64 Linux program (tools/a64lift/la64.py, docs/LINUX.md 1).
+
+   main() maps the program's image at the address the lift moved it to, builds the stack an arm64 Linux kernel builds
+   for a new process (argc, argv, envp, the auxiliary vector), and starts the program at its entry point with la_go.
+   Lifted regions chain with guaranteed tail calls and come back through la_go for every computed transfer, so the
+   host stack stays flat whatever the guest does with its own. The system call instruction lands in la_svc: the
+   arm64 numbering is mapped onto the Linux layer's names (linux/lx_sysnr.h) and served by lx_sys (linux/lx_sys.c),
+   the same code the x86-64 route uses, with lx_abi_a64 set for the structures whose layout differs. Threads, signals
+   and process calls are here, on the arm64 register file.
+
+   A dynamically linked program comes two ways (tools/elf2mac.py Link). With glibc, ld.so is lifted with the rest and
+   does what it does on Linux (relocations, TLS variant I, TLS descriptors, IRELATIVE, the inits, dlopen): the process
+   starts at ld.so's entry with AT_BASE, and lx_sys.c's vcall answers its open/read/mmap of the build set's files.
+   Without glibc the build-time linker relocated everything, and this file does the rest before the entry point: the
+   static TLS area (variant I: a 16-byte TCB at tp, each module's block above it), the IRELATIVE resolvers, the inits.
+   Calls into the Mac's libraries arrive as svc with x8 = LX_BRIDGE_NR + id (la_bridge, linux/lx_bridge.c).
+
+   Not here yet, and stopped by name when a program reaches it: a fault inside lifted code that the program wants to
+   handle itself (a SIGSEGV handler gets no precise frame). */
+#include "lx.h"
+#include "lx_sysnr.h"
+#include "la_cpu.h"
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <poll.h>
+#include <setjmp.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <mach/mach_time.h>
+#include <mach-o/dyld.h>
+#include <os/os_sync_wait_on_address.h>
+
+extern char **environ;
+extern int lx_abi_a64;
+char lx_exe[1024];
+uint64_t lx_brk_lo, lx_brk_cur, lx_brk_hi;
+uint64_t lx_stack_size = 8ull << 20;
+__thread lx_thread *lx_self;
+volatile int lx_sig_flag;
+
+/* the thread-local state the vendored semantics keep beside the registers (tools/a64lift/a64sem.py PRELUDE): the
+   exclusive monitor, FPCR, the SME save pointer, and slots it declares for programs this route never lifts */
+__thread uint64_t __arm_sp, __arm_excl_addr, __arm_excl_lo, __arm_excl_hi, __arm_tpidr2, __arm_svcr, __arm_sprr, __arm_fpcr;
+/* the larger NEON operations (SHA, FMLAL, BFDOT, FCVTXN, FADDP on halves) are C: linux/la_neon.c, vendored with the
+   semantics */
+__thread uint64_t __arm_xr[96] __attribute__((aligned(16)));
+__thread uint8_t __arm2x86_native_hint, __arm2x86_async_carry;
+__thread uint8_t __arm2x86_rf[208] __attribute__((aligned(16)));
+__thread uint8_t __arm2x86_amx_x[512], __arm2x86_amx_y[512], __arm2x86_amx_z[4096];
+uint64_t __arm_tsd_off;
+void *__arm2x86_lookup(uint64_t a) { fprintf(stderr, "linux: a native call to %#llx from lifted arm64 code\n", (unsigned long long)a); _exit(70); }
+void __arm2x86_unimplemented(uint64_t a) { la_unlifted(0, a, "the semantics marked this instruction unimplemented"); }
+void __arm2x86_trap(uint64_t a) { la_trap(0, a, 5); }
+void __arm2x86_nofeature(uint64_t a, uint64_t f) { (void)f; la_unlifted(0, a, "an instruction this processor family does not have"); }
+
+/* lx_sys.c's x86-64 entry (lx_syscall) and its X11 poll need these. A static arm64 program links neither the X11
+   layer nor the bridges, so these stand in (weak: a dynamic one links the real ones); an arm64 program never reaches
+   lx_syscall, it enters by la_svc */
+__attribute__((weak)) int lx_x11_fd(void) { return -1; }
+__attribute__((weak)) int lx_x11_poll(struct pollfd *fds, int n, int timeout) { (void)fds; (void)n; (void)timeout; return -1; }
+__attribute__((weak)) int64_t lx_bridge(cpu_t *c, uint32_t id) { (void)c; fprintf(stderr, "linux: bridge %u from an arm64 program\n", id); _exit(70); }
+__attribute__((weak)) int64_t la_bridge(la_cpu *c, uint32_t id) { (void)c; fprintf(stderr, "linux: bridge %u: this program has no bridged libraries\n", id); _exit(70); }
+int lx_deliver(cpu_t *c, lx_thread *t, uint64_t rip, int64_t nr) { (void)c; (void)t; (void)rip; (void)nr; _exit(70); }
+
+/* ---------------------------------------------------------------- dispatch */
+static __thread la_cpu *la_cur;     /* this thread's registers (a fault report reads pc from here) */
+static void sig_check(la_cpu *c);
+#define LA_SIGRET 0xfff00000100ull  /* the return address a signal handler gets (Linux: the vDSO trampoline) */
+static void sig_return(la_cpu *c);
+static la_cpu *main_cpu;           /* the first thread's registers */
+static __thread jmp_buf *host_ret;  /* a guest call in progress (la_guest_call): where its function's return lands */
+static uint64_t tls_tp(void);
+/* guest addresses that are the runtime's, not lifted code (LX_STUB, linux/lx.h; tools/elf2mac.py LX_STUB_TLSDESC) */
+enum { STUB_TLSDESC = 4 };
+static void stub(la_cpu *c, int k) {
+    switch (k) {
+    case LX_STUB_TLS_GET_ADDR: {      /* __tls_get_addr(&{module, offset}): every block is static, at tp + tpoff */
+        const uint64_t *ti = (const uint64_t *)(uintptr_t)c->x[0];
+        const lx_link *L = lx_img_desc.link;
+        if (!L || ti[0] < 1 || ti[0] > L->ntls) { fprintf(stderr, "linux: __tls_get_addr for module %llu\n", (unsigned long long)ti[0]); _exit(70); }
+        c->x[0] = c->tp + (uint64_t)L->tls[ti[0] - 1].tpoff + ti[1]; c->pc = c->x[30]; return;
+    }
+    case STUB_TLSDESC:                /* a static TLS descriptor's resolver: the offset from tp is its argument */
+        c->x[0] = *(const uint64_t *)(uintptr_t)(c->x[0] + 8); c->pc = c->x[30]; return;
+    case LX_STUB_HOST_RET:
+        if (host_ret) longjmp(*host_ret, 1);
+        fprintf(stderr, "linux: a guest function returned to the host with no call waiting\n"); _exit(70);
+    default:
+        fprintf(stderr, "linux: runtime address %#llx\n", (unsigned long long)c->pc); _exit(70);
+    }
+}
+
+void la_go(la_cpu *c) {
+    if (__builtin_expect(lx_sig_flag, 0)) sig_check(c);
+    uint64_t a = c->pc;
+    if (__builtin_expect(a >= LX_STUB_BASE, 0)) {
+        if (a == LA_SIGRET) sig_return(c);
+        else if (a - LX_STUB_BASE < 16ull * 8 && !(a & 15)) stub(c, (int)((a - LX_STUB_BASE) / 16));
+        a = c->pc;
+    }
+    for (uint32_t u = 0; u < la_nunits; u++) {
+        const la_unit *U = &la_units[u];
+        if (a < U->lo || a >= U->hi) continue;
+        uint64_t lo = 0, hi = *U->n;
+        while (lo < hi) { uint64_t m = (lo + hi) / 2; if (U->entries[m].addr < a) lo = m + 1; else hi = m; }
+        if (lo >= *U->n || U->entries[lo].addr != a) break;
+        __attribute__((musttail)) return U->entries[lo].fn(c);
+    }
+    la_nocode(c, a);
+}
+
+static __attribute__((noreturn)) void die(int code) { fflush(0); _exit(code); }
+void la_nocode(la_cpu *c, uint64_t pc) {
+    fprintf(stderr, "linux: no lifted code at %#llx (a computed jump or call the lift did not find: x30 %#llx)\n",
+            (unsigned long long)pc, c ? (unsigned long long)c->x[30] : 0ull);
+    die(70);
+}
+void la_unlifted(la_cpu *c, uint64_t pc, const char *why) {
+    (void)c;
+    fprintf(stderr, "linux: instruction at %#llx was not lifted: %s\n", (unsigned long long)pc, why);
+    die(70);
+}
+void la_trap(la_cpu *c, uint64_t pc, int sig) {
+    (void)c;
+    fprintf(stderr, "linux: %s at %#llx\n", sig == 4 ? "illegal instruction (SIGILL)" : "breakpoint (SIGTRAP)", (unsigned long long)pc);
+    die(128 + (sig == 4 ? SIGILL : SIGTRAP));
+}
+/* FPCR written by the program (msr fpcr): the host's own floating-point control takes the same rounding mode and
+   flush-to-zero, so the host instructions the lifted code runs round as the program asked. arm64: FPCR itself (RMode,
+   FZ, DN, AHP, FZ16); x86-64: MXCSR's rounding control and FTZ/DAZ */
+void __arm2x86_set_fpcr(uint64_t v) {
+#if defined(__aarch64__)
+    uint64_t keep = (1ull << 26) | (1ull << 25) | (1ull << 24) | (3ull << 22) | (1ull << 19);
+    __asm__ volatile("msr fpcr, %0" : : "r"(v & keep));
+#else
+    static const unsigned rc[4] = {0x0000u, 0x4000u, 0x2000u, 0x6000u};
+    unsigned m; __asm__ volatile("stmxcsr %0" : "=m"(m));
+    m &= ~(0x8040u | 0x6000u);
+    if (v & (1ull << 24)) m |= 0x8040u;
+    m |= rc[(v >> 22) & 3];
+    __asm__ volatile("ldmxcsr %0" : : "m"(m));
+#endif
+}
+uint64_t __arm2x86_cntpct(void) { return la_cntvct(); }
+/* FPSR's cumulative exception flags (IOC 0, DZC 1, OFC 2, UFC 3, IXC 4, IDC 7) and QC (27): the host's own. x86-64:
+   MXCSR's IE ZE OE UE PE DE; QC (saturation) lives in a thread-local word there */
+static __thread uint64_t fpsr_qc __attribute__((unused));
+uint64_t la_get_fpsr(void) {
+#if defined(__aarch64__)
+    uint64_t v; __asm__ volatile("mrs %0, fpsr" : "=r"(v)); return v;
+#else
+    unsigned m; __asm__ volatile("stmxcsr %0" : "=m"(m));
+    return (m & 1) | (m >> 2 & 1) << 1 | (m >> 3 & 1) << 2 | (m >> 4 & 1) << 3 | (m >> 5 & 1) << 4 | (m >> 1 & 1) << 7 | fpsr_qc;
+#endif
+}
+void la_set_fpsr(uint64_t v) {
+#if defined(__aarch64__)
+    __asm__ volatile("msr fpsr, %0" : : "r"(v));
+#else
+    unsigned m; __asm__ volatile("stmxcsr %0" : "=m"(m));
+    m = (m & ~0x3fu) | (unsigned)((v & 1) | (v >> 1 & 1) << 2 | (v >> 2 & 1) << 3 | (v >> 3 & 1) << 4 | (v >> 4 & 1) << 5 | (v >> 7 & 1) << 1);
+    __asm__ volatile("ldmxcsr %0" : : "m"(m));
+    fpsr_qc = v & (1ull << 27);
+#endif
+}
+uint64_t la_rndr(void) { uint64_t v; arc4random_buf(&v, sizeof v); return v; }   /* FEAT_RNG's rndr/rndrrs */
+uint64_t la_cntvct(void) {
+    /* the generic timer at 24 MHz (cntfrq_el0 says so): mach ticks are 24 MHz on Apple silicon, nanoseconds on Intel */
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    uint64_t t = mach_absolute_time();
+    if (tb.numer == 125 && tb.denom == 3) return t;
+    return (uint64_t)((__uint128_t)t * tb.numer / tb.denom * 24 / 1000);
+}
+
+/* ---------------------------------------------------------------- threads */
+static int64_t tid_next;
+static __thread int64_t my_tid;
+static __thread uint64_t clear_tid;
+static int64_t gettid_(void) { if (!my_tid) my_tid = getpid(); return my_tid; }
+static cpu_t dummy_cpu;              /* lx_sys's x86-64 register argument: no arm64 call it serves reads it */
+
+struct boot { la_cpu *c; int64_t tid; uint64_t clear; };
+static void *thread_boot(void *p) {
+    struct boot *b = p;
+    my_tid = b->tid; clear_tid = b->clear; la_cpu *c = b->c; free(b);
+    la_cur = c;
+    la_go(c);   /* returns only by thread_exit */
+    return 0;
+}
+static void futex_wake(uint64_t addr) {
+    uint64_t a[6] = {addr, 1 /* FUTEX_WAKE */, 0x7fffffff, 0, 0, 0};
+    lx_sys(LX_futex, a, &dummy_cpu);
+}
+static __attribute__((noreturn)) void thread_exit(void) {
+    if (clear_tid) { *(volatile uint32_t *)(uintptr_t)clear_tid = 0; futex_wake(clear_tid); }
+    pthread_exit(0);
+}
+enum { CL_VM = 0x100, CL_VFORK = 0x4000, CL_THREAD = 0x10000, CL_SETTLS = 0x80000, CL_PARENT_SETTID = 0x100000,
+       CL_CHILD_CLEARTID = 0x200000, CL_CHILD_SETTID = 0x1000000 };
+static int64_t do_clone(la_cpu *c, uint64_t next, uint64_t flags, uint64_t sp, uint64_t ptid, uint64_t tls, uint64_t ctid) {
+    if (!(flags & CL_VM)) {
+        /* a new process: fork, the child goes on from the same instruction with 0 */
+        pid_t p = fork();
+        if (p < 0) return -lx_errno(errno);
+        if (p == 0) { my_tid = 0; if (sp) c->sp = sp; return 0; }
+        if (flags & CL_PARENT_SETTID) *(uint32_t *)(uintptr_t)ptid = (uint32_t)p;
+        return p;
+    }
+    if (!(flags & CL_THREAD)) return -38;   /* shared memory without a shared thread group: not in the layer */
+    la_cpu *n = aligned_alloc(64, (sizeof(la_cpu) + 63) & ~(size_t)63); memcpy(n, c, sizeof *n);
+    n->x[0] = 0; n->pc = next; if (sp) n->sp = sp;
+    if (flags & CL_SETTLS) n->tp = tls;
+    int64_t tid = __atomic_add_fetch(&tid_next, 1, __ATOMIC_SEQ_CST) + getpid() + 1000;
+    if (flags & CL_PARENT_SETTID) *(uint32_t *)(uintptr_t)ptid = (uint32_t)tid;
+    if (flags & CL_CHILD_SETTID) *(uint32_t *)(uintptr_t)ctid = (uint32_t)tid;
+    struct boot *b = malloc(sizeof *b);
+    b->c = n; b->tid = tid; b->clear = (flags & CL_CHILD_CLEARTID) ? ctid : 0;
+    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 1u << 20);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_t pt;
+    if (pthread_create(&pt, &at, thread_boot, b)) { free(b); free(n); return -11; }
+    return tid;
+}
+
+/* ---------------------------------------------------------------- signals */
+/* the kernel's struct sigaction on arm64: handler, flags, restorer, mask (rt_sigaction with an 8-byte sigset) */
+typedef struct { uint64_t handler, flags, restorer, mask; } la_sigact;
+static la_sigact acts[65];
+static __thread uint64_t blocked;
+static uint64_t pending;   /* process-wide, atomic: arrived and not yet delivered */
+enum { SA_SIGINFO_ = 4, SA_NODEFER_ = 0x40000000 };
+#define SA_RESETHAND_ 0x80000000ull
+static const int l2m[32] = {0, SIGHUP, SIGINT, SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGKILL, SIGUSR1,
+                            SIGSEGV, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM, 0, SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN,
+                            SIGTTOU, SIGURG, SIGXCPU, SIGXFSZ, SIGVTALRM, SIGPROF, SIGWINCH, SIGIO, 0, SIGSYS};
+int lx_mac_sig(int s) { return s > 0 && s < 32 ? l2m[s] : 0; }
+static int linux_sig(int m) { for (int k = 1; k < 32; k++) if (l2m[k] == m) return k; return 0; }
+
+static void host_signal(int m) {
+    /* an asynchronous signal for a handler the program installed: delivered at the next region boundary (la_go) */
+    int s = linux_sig(m);
+    if (s) { __atomic_or_fetch(&pending, 1ull << (s - 1), __ATOMIC_SEQ_CST); lx_sig_flag = 1; }
+}
+static void host_fault(int m, siginfo_t *si, void *uc) {
+    (void)uc;
+    la_cpu *c = la_cur;
+    fprintf(stderr, "linux: %s at address %p (the last guest transfer went to %#llx)\n",
+            m == SIGSEGV ? "segmentation fault" : m == SIGBUS ? "bus error" : "floating-point exception",
+            si->si_addr, c ? (unsigned long long)c->pc : 0ull);
+    die(128 + m);
+}
+
+/* rt_sigframe on the guest stack: siginfo (128 bytes), then the ucontext: flags, link, stack (24), sigmask (8 + 120),
+   the sigcontext at 176 (fault_address, x0-x30, sp, pc, pstate, then 4096 bytes of records: fpsimd_context) */
+enum { UC_SIGMASK = 40, UC_MCTX = 176, MC_REGS = 8, MC_SP = 256, MC_PC = 264, MC_PSTATE = 272, MC_RES = 288,
+       UC_SIZE = MC_RES + 4096 + UC_MCTX, FPSIMD_MAGIC = 0x46508001, FPSIMD_SIZE = 528 };
+static void deliver(la_cpu *c, int s) {
+    la_sigact *a = &acts[s];
+    uint64_t sp = c->sp - 128 - UC_SIZE;      /* below the red zone arm64 does not have, 16-aligned */
+    sp &= ~15ull;
+    uint8_t *f = (uint8_t *)(uintptr_t)sp, *uc = f + 128, *mc = uc + UC_MCTX;
+    memset(f, 0, 128 + UC_SIZE);
+    int32_t si[4] = {s, 0, 0 /* SI_USER */, 0}; memcpy(f, si, 16);
+    memcpy(uc + UC_SIGMASK, &blocked, 8);
+    memcpy(mc + MC_REGS, c->x, 31 * 8); memcpy(mc + MC_SP, &c->sp, 8); memcpy(mc + MC_PC, &c->pc, 8);
+    uint64_t ps = ((uint64_t)c->nzcv[0] << 31) | ((uint64_t)c->nzcv[1] << 30) | ((uint64_t)c->nzcv[2] << 29) | ((uint64_t)c->nzcv[3] << 28);
+    memcpy(mc + MC_PSTATE, &ps, 8);
+    uint32_t hd[2] = {FPSIMD_MAGIC, FPSIMD_SIZE}; memcpy(mc + MC_RES, hd, 8);
+    memcpy(mc + MC_RES + 16, c->v, 512);
+    blocked |= a->mask | ((a->flags & SA_NODEFER_) ? 0 : 1ull << (s - 1));
+    uint64_t h = a->handler;
+    if (a->flags & SA_RESETHAND_) a->handler = 0;
+    c->x[0] = (uint64_t)s; c->x[1] = (uint64_t)(uintptr_t)f; c->x[2] = (uint64_t)(uintptr_t)uc;
+    c->x[29] = sp; c->sp = sp; c->x[30] = LA_SIGRET; c->pc = h;
+}
+static void sig_return(la_cpu *c) {
+    uint8_t *uc = (uint8_t *)(uintptr_t)c->sp + 128, *mc = uc + UC_MCTX;
+    memcpy(c->x, mc + MC_REGS, 31 * 8); memcpy(&c->sp, mc + MC_SP, 8); memcpy(&c->pc, mc + MC_PC, 8);
+    uint64_t ps; memcpy(&ps, mc + MC_PSTATE, 8);
+    for (int k = 0; k < 4; k++) c->nzcv[k] = (ps >> (31 - k)) & 1;
+    uint32_t hd[2]; memcpy(hd, mc + MC_RES, 8);
+    if (hd[0] == FPSIMD_MAGIC) memcpy(c->v, mc + MC_RES + 16, 512);
+    memcpy(&blocked, uc + UC_SIGMASK, 8);
+    lx_sig_flag = 1;   /* one the return unblocked may be waiting */
+}
+static void sig_check(la_cpu *c) {
+    uint64_t p = __atomic_load_n(&pending, __ATOMIC_SEQ_CST) & ~blocked;
+    if (!p) { if (!(__atomic_load_n(&pending, __ATOMIC_SEQ_CST))) lx_sig_flag = 0; return; }
+    int s = __builtin_ctzll(p) + 1;
+    __atomic_and_fetch(&pending, ~(1ull << (s - 1)), __ATOMIC_SEQ_CST);
+    uint64_t h = acts[s].handler;
+    if (h == 1) return;                                   /* SIG_IGN */
+    if (h == 0) {                                         /* SIG_DFL: what the Mac does by default with it */
+        int m = lx_mac_sig(s);
+        if (s == 17 || s == 23 || s == 28 || s == 18 || !m) return;   /* CHLD, URG, WINCH, CONT: ignored */
+        signal(m, SIG_DFL); kill(getpid(), m); die(128 + m);
+    }
+    deliver(c, s);
+}
+static int64_t send(int64_t pid, int s) {
+    if (s < 0 || s > 64) return -22;
+    if (pid == getpid() || pid == 0 || pid == -getpid() || s >= 32 || !lx_mac_sig(s)) {
+        if (s) { __atomic_or_fetch(&pending, 1ull << (s - 1), __ATOMIC_SEQ_CST); lx_sig_flag = 1; }
+        return 0;
+    }
+    return kill((pid_t)pid, lx_mac_sig(s)) < 0 ? -lx_errno(errno) : 0;
+}
+
+/* the thread, signal and process calls lx_sys hands back (the same names as linux/lx_sig.c serves for x86-64) */
+int64_t lx_sig_call(int id, const uint64_t *a, cpu_t *unused) {
+    (void)unused;
+    la_cpu *c = la_cur;
+    switch (id) {
+    case LX_exit: thread_exit();
+    case LX_gettid: return gettid_();
+    case LX_set_tid_address: clear_tid = a[0]; return gettid_();
+    case LX_clone: return do_clone(c, c->pc, a[0], a[1], a[2], a[3], a[4]);   /* arm64: flags, stack, ptid, tls, ctid */
+    case LX_clone3: {
+        const uint64_t *ca = (const uint64_t *)(uintptr_t)a[0];   /* struct clone_args */
+        uint64_t sp = ca[5] ? ca[5] + ca[6] : 0;
+        return do_clone(c, c->pc, ca[0], sp, ca[3], ca[7], ca[2]);
+    }
+    case LX_fork: case LX_vfork: return do_clone(c, c->pc, 0, 0, 0, 0, 0);
+    case LX_wait4: {
+        int st = 0; pid_t r = wait4((pid_t)a[0], a[1] ? &st : 0, (int)a[2] & 3, 0);
+        if (r < 0) return -lx_errno(errno);
+        if (a[1]) {
+            /* the encoding is the same; a signal number in it is the Mac's */
+            if (WIFSIGNALED(st)) st = (st & ~0x7f) | (linux_sig(WTERMSIG(st)) & 0x7f);
+            memcpy((void *)(uintptr_t)a[1], &st, 4);
+        }
+        return r;
+    }
+    case LX_rt_sigaction: {
+        int s = (int)a[0];
+        if (s < 1 || s > 64 || s == 9 || s == 19) return -22;
+        if (a[2]) memcpy((void *)(uintptr_t)a[2], &acts[s], sizeof acts[s]);
+        if (a[1]) {
+            memcpy(&acts[s], (const void *)(uintptr_t)a[1], sizeof acts[s]);
+            int m = lx_mac_sig(s);
+            if (m && m != SIGSEGV && m != SIGBUS && m != SIGFPE && m != SIGILL && m != SIGTRAP)
+                signal(m, acts[s].handler == 1 ? SIG_IGN : acts[s].handler == 0 ? SIG_DFL : host_signal);
+        }
+        return 0;
+    }
+    case LX_rt_sigprocmask: {
+        uint64_t old = blocked;
+        if (a[1]) {
+            uint64_t m = *(const uint64_t *)(uintptr_t)a[1] & ~((1ull << 8) | (1ull << 18));   /* KILL, STOP */
+            if (a[0] == 0) blocked |= m; else if (a[0] == 1) blocked &= ~m; else if (a[0] == 2) blocked = m; else return -22;
+        }
+        if (a[2]) memcpy((void *)(uintptr_t)a[2], &old, 8);
+        if (__atomic_load_n(&pending, __ATOMIC_SEQ_CST) & ~blocked) lx_sig_flag = 1;
+        return 0;
+    }
+    case LX_sigaltstack: if (a[1]) memset((void *)(uintptr_t)a[1], 0, 24); return 0;   /* handlers run on the thread's stack */
+    case LX_rt_sigreturn: sig_return(c); return 0;
+    case LX_kill: return send((int64_t)a[0], (int)a[1]);
+    case LX_tgkill: return send(getpid(), (int)a[2]);
+    case LX_alarm: return alarm((unsigned)a[0]);
+    case LX_pause: pause(); return -4;
+    default: return -38;
+    }
+}
+
+/* ---------------------------------------------------------------- svc #0 */
+int la_svc(la_cpu *c, uint64_t next) {
+    uint64_t nr = c->x[8];
+    if (nr - LX_BRIDGE_NR < 0x10000) {
+        /* a bridged library's stub (mov x16, x8; mov x8, LX_BRIDGE_NR + id; svc #0; ret): the Mac's own function */
+        la_cur = c; c->pc = next;
+        c->x[0] = (uint64_t)la_bridge(c, (uint32_t)(nr - LX_BRIDGE_NR));
+        return 0;
+    }
+    int id = nr < LX_A64_COUNT ? lx_a64_ids[nr] : -1;
+    la_cur = c; c->pc = next;
+    if (id == LX_rt_sigreturn) { sig_return(c); return 1; }
+    int64_t r = id >= 0 ? lx_sys(id, c->x, &dummy_cpu) : -38;
+    if (r == -38 && id != LX_rseq) {
+        static uint8_t told[1024];
+        if (nr < 1024 && !told[nr]) {
+            told[nr] = 1;
+            fprintf(stderr, "linux: system call %s (arm64 %llu) is not in the Linux layer yet\n", id >= 0 ? lx_names[id] : "?", (unsigned long long)nr);
+        }
+    }
+    c->x[0] = (uint64_t)r;
+    if (lx_sig_flag && (__atomic_load_n(&pending, __ATOMIC_SEQ_CST) & ~blocked)) return 1;   /* la_go delivers it */
+    return 0;
+}
+
+/* ---------------------------------------------------------------- the process */
+static uint64_t push_bytes(uint64_t *sp, const void *p, size_t n) { *sp -= n; memcpy((void *)(uintptr_t)*sp, p, n); return *sp; }
+enum { AT_NULL_ = 0, AT_PHDR_ = 3, AT_PHENT_ = 4, AT_PHNUM_ = 5, AT_PAGESZ_ = 6, AT_BASE_ = 7, AT_FLAGS_ = 8, AT_ENTRY_ = 9,
+       AT_UID_ = 11, AT_EUID_ = 12, AT_GID_ = 13, AT_EGID_ = 14, AT_PLATFORM_ = 15, AT_HWCAP_ = 16, AT_CLKTCK_ = 17,
+       AT_SECURE_ = 23, AT_RANDOM_ = 25, AT_HWCAP2_ = 26, AT_EXECFN_ = 31 };
+
+int main(int argc, char **argv) {
+    const lx_image *d = &lx_img_desc;
+    lx_abi_a64 = 1;
+    uint32_t n = sizeof lx_exe; if (_NSGetExecutablePath(lx_exe, &n)) lx_exe[0] = 0;
+    uint64_t pg = (uint64_t)getpagesize(), isz = (d->size + pg - 1) & ~(pg - 1), heap = 1ull << 30;
+    void *p = mmap((void *)(uintptr_t)d->base, isz + heap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p != (void *)(uintptr_t)d->base) {
+        fprintf(stderr, "linux: cannot map the program at %#llx (got %p)\n", (unsigned long long)d->base, p);
+        return 70;
+    }
+    for (uint32_t k = 0; k < d->nchunk; k++) memcpy((uint8_t *)p + d->chunks[k].off, d->chunks[k].bytes, d->chunks[k].size);
+    lx_brk_lo = lx_brk_cur = d->base + isz; lx_brk_hi = lx_brk_lo + heap;
+
+    uint8_t *st = mmap(0, lx_stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (st == MAP_FAILED) { perror("linux: stack"); return 70; }
+    uint64_t sp = (uint64_t)(uintptr_t)st + lx_stack_size;
+    int envc = 0; while (environ[envc]) envc++;
+    uint64_t *av = calloc((size_t)argc + 1, 8), *ev = calloc((size_t)envc + 1, 8);
+    for (int k = argc - 1; k >= 0; k--) av[k] = push_bytes(&sp, argv[k], strlen(argv[k]) + 1);
+    for (int k = envc - 1; k >= 0; k--) ev[k] = push_bytes(&sp, environ[k], strlen(environ[k]) + 1);
+    uint64_t plat = push_bytes(&sp, "aarch64", 8);
+    uint8_t rnd[16]; arc4random_buf(rnd, sizeof rnd); uint64_t rp = push_bytes(&sp, rnd, 16);
+    uint64_t aux[][2] = {
+        {AT_PHDR_, d->phdr}, {AT_PHENT_, d->phent}, {AT_PHNUM_, d->phnum}, {AT_PAGESZ_, 4096},
+        {AT_BASE_, LX_GLIBC() ? d->link->ldso_base : 0}, {AT_FLAGS_, 0},
+        {AT_ENTRY_, d->entry}, {AT_UID_, getuid()}, {AT_EUID_, geteuid()}, {AT_GID_, getgid()}, {AT_EGID_, getegid()},
+        {AT_PLATFORM_, plat}, {AT_HWCAP_, la_hwcap}, {AT_CLKTCK_, 100}, {AT_SECURE_, 0}, {AT_RANDOM_, rp},
+        {AT_HWCAP2_, la_hwcap2}, {AT_EXECFN_, av[0]}, {AT_NULL_, 0}};
+    size_t words = 1 + (size_t)argc + 1 + (size_t)envc + 1 + 2 * (sizeof aux / sizeof *aux);
+    sp = (sp - 8 * words) & ~15ull;                 /* sp is 16-byte aligned at the entry point, pointing at argc */
+    uint64_t *w = (uint64_t *)(uintptr_t)sp;
+    *w++ = (uint64_t)argc;
+    for (int k = 0; k < argc; k++) *w++ = av[k];
+    *w++ = 0;
+    for (int k = 0; k < envc; k++) *w++ = ev[k];
+    *w++ = 0;
+    memcpy(w, aux, sizeof aux);
+
+    struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = host_fault; sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGFPE, &sa, 0);
+    la_cpu *c = aligned_alloc(64, (sizeof(la_cpu) + 63) & ~(size_t)63); memset(c, 0, sizeof *c);
+    c->sp = sp; c->pc = d->entry; my_tid = getpid(); la_cur = c; main_cpu = c;
+    if (LX_GLIBC()) {
+        /* a glibc set: ld.so starts the process as on Linux (AT_BASE names it, AT_PHDR/AT_ENTRY the program); it maps
+           the libraries through the layer, relocates, lays out TLS and runs the inits itself */
+        c->pc = d->link->ldso_entry;
+    } else if (d->link) {
+        /* linked at build time without glibc: TLS first (a resolver or constructor may use it), then the IRELATIVE
+           resolvers (x0 = AT_HWCAP | _IFUNC_ARG_HWCAP, x1 = the __ifunc_arg_t), then the inits, then the entry */
+        const lx_link *L = d->link;
+        c->tp = tls_tp();
+        static uint64_t ifarg[3]; ifarg[0] = 24; ifarg[1] = la_hwcap; ifarg[2] = la_hwcap2;
+        for (uint32_t k = 0; k < L->nirel; k++) {
+            uint64_t a[2] = {la_hwcap | (1ull << 62), (uint64_t)(uintptr_t)ifarg};
+            *(uint64_t *)(uintptr_t)L->irel[k][0] = la_guest_call(L->irel[k][1], a, 2, 0, 0, 0);
+        }
+        for (uint32_t k = 0; k < L->ninit; k++) {
+            uint64_t a[3] = {(uint64_t)argc, *(uint64_t *)(uintptr_t)(sp + 0) ? sp + 8 : 0, sp + 8 * ((uint64_t)argc + 2)};
+            la_guest_call(L->init[k], a, 3, 0, 0, 0);
+        }
+        c->sp = sp; c->pc = d->entry; c->x[0] = 0;
+    }
+    la_go(c);
+    return 0;
+}
+
+/* the static TLS area of a program linked without glibc (variant I): the 16-byte TCB at tp (dtv pointer, then a
+   reserved word), each module's block at tp + tpoff with its initial image, the rest zero */
+static uint64_t tls_tp(void) {
+    const lx_link *L = lx_img_desc.link;
+    uint64_t al = 16;
+    for (uint32_t k = 0; k < L->ntls; k++) if (L->tls[k].align > al) al = L->tls[k].align;
+    uint8_t *m = calloc(1, L->tls_size + 2 * al);
+    uint64_t tp = ((uint64_t)(uintptr_t)m + al - 1) & ~(al - 1);
+    for (uint32_t k = 0; k < L->ntls; k++)
+        memcpy((void *)(uintptr_t)(tp + (uint64_t)L->tls[k].tpoff), (const void *)(uintptr_t)L->tls[k].init, L->tls[k].filesz);
+    return tp;
+}
+
+/* ---------------------------------------------------------------- calls from the host into the program */
+/* a host thread (one a Mac library made: an audio callback's) that calls into the program gets its own registers, a
+   guest stack and, for glibc, TLS from ld.so's _dl_allocate_tls, run on a zeroed provisional block (malloc's per-thread
+   state then reads as "none yet"); the result is the TCB, which on arm64 is the thread pointer itself */
+la_cpu *la_thread_cpu(void) {
+    if (la_cur) return la_cur;
+    la_cpu *c = aligned_alloc(64, (sizeof(la_cpu) + 63) & ~(size_t)63); memset(c, 0, sizeof *c);
+    size_t ssz = 1 << 20;
+    uint8_t *st = mmap(0, ssz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    uint8_t *prov = mmap(0, 256 << 10, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (st == MAP_FAILED || prov == MAP_FAILED) { perror("linux: a thread for a callback"); _exit(70); }
+    c->sp = (uint64_t)(uintptr_t)st + ssz - 64;
+    c->tp = (uint64_t)(uintptr_t)prov + (128 << 10);
+    my_tid = 0x40000000 | (int64_t)((uintptr_t)c >> 6 & 0xffffff);
+    blocked = ~0ull;    /* the layer delivers signals to the program's own threads */
+    la_cur = c;
+    const lx_link *L = lx_img_desc.link;
+    if (L && L->dl_allocate_tls_fn) {
+        uint64_t z = 0, r = la_guest_call(L->dl_allocate_tls_fn, &z, 1, 0, 0, 0);
+        if (r) c->tp = r;
+    } else if (L && L->ntls && !LX_GLIBC()) c->tp = tls_tp();
+    return c;
+}
+uint64_t la_guest_call(uint64_t fn, const uint64_t *args, int n, const uint64_t *fargs, int nf, uint64_t *fret) {
+    la_cpu *c = la_thread_cpu(), save; memcpy(&save, c, sizeof save);
+    for (int k = 0; k < n && k < 8; k++) c->x[k] = args[k];
+    for (int k = 0; k < nf && k < 8; k++) { memset(c->v[k], 0, 16); memcpy(c->v[k], &fargs[k], 8); }
+    c->sp = (c->sp - 256) & ~15ull;
+    c->x[30] = LX_STUB(LX_STUB_HOST_RET); c->pc = fn;
+    jmp_buf jb, *prev = host_ret; host_ret = &jb;
+    if (!_setjmp(jb)) la_go(c);
+    host_ret = prev;
+    uint64_t r = c->x[0];
+    if (fret) memcpy(fret, c->v[0], 8);
+    memcpy(c, &save, sizeof save);
+    return r;
+}
+uint64_t la_guest_redirect(la_cpu *c, uint64_t fn) {
+    /* the stub's caller left every argument where the callee wants it; only the return comes back here */
+    uint64_t lr = c->x[30], pc = c->pc;
+    c->x[30] = LX_STUB(LX_STUB_HOST_RET); c->pc = fn;
+    jmp_buf jb, *prev = host_ret; host_ret = &jb;
+    if (!_setjmp(jb)) la_go(c);
+    host_ret = prev;
+    c->x[30] = lr; c->pc = pc;
+    return c->x[0];
+}
+/* the x86-64 layer's names for the same (lx_bridge.c's callback trampolines and the X11 layer call these) */
+uint64_t lx_guest_call2(uint64_t fn, const uint64_t *args, int n, const uint64_t *fargs, int nf, uint64_t *fret) {
+    return la_guest_call(fn, args, n, fargs, nf, fret);
+}
+uint64_t lx_guest_call(uint64_t fn, const uint64_t *args, int n) { return la_guest_call(fn, args, n, 0, 0, 0); }
+__attribute__((weak)) uint64_t lx_guest_redirect(uint64_t fn, uint64_t *fret) { (void)fn; (void)fret; _exit(70); }   /* x86-64 only */
+void *lx_guest_malloc(uint64_t n) {
+    const lx_link *L = lx_img_desc.link;
+    if (!L || !L->malloc_fn) return malloc(n);
+    return (void *)(uintptr_t)lx_guest_call(L->malloc_fn, &n, 1);
+}

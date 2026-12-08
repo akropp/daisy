@@ -452,15 +452,20 @@ fi
 # the libraries the package holds linked in at build time (--root), and the package's files ride in the app
 if [ $rc = 0 ] && [ -n "$j" ] && [ "$(get kind)" = linux ]; then
     lf=$(get folder); lexe=$(get exe); lroute=$(get route)
-    # lift-i386: a 32-bit x86 program, lifted with the 32-bit lifter onto the i386 layer (docs/LINUX.md 8b); elf2mac's
-    # build picks that route itself from the file, and stops by name on what the i386 route does not carry yet
-    case "$lroute" in lift-x86_64|lift-x86_64-dynamic|lift-i386) ;; *) echo "FAILED: $lexe is a Linux program DAISY cannot convert yet (${lroute:-unknown kind})"; exit 1;; esac
+    # x86-64 and i386: one lift for this Mac's processor (elf2mac's build picks the i386 route itself from the file, and
+    # stops by name on what it does not carry yet, docs/LINUX.md 8b); arm64: one lift per slice, both when universal
+    # (docs/LINUX.md 1)
+    case "$lroute" in
+        lift-x86_64|lift-x86_64-dynamic|lift-i386) larch=$([ "$PARCH" = universal ] && echo "$HOSTARCH" || echo "$PARCH");;
+        lift-arm64|lift-arm64-dynamic) larch="$PARCH";;
+        *) echo "FAILED: $lexe is a Linux program DAISY cannot convert yet (${lroute:-unknown kind})"; exit 1;;
+    esac
     t="${DAISY_TITLE:-$(get title)}"; [ -n "$t" ] || t=$(basename "$lexe"); t=$(printf '%s' "$t" | tr -d '/:')
     n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9' | cut -c1-24); [ -n "$n" ] || n=program
     case "$t" in ''|.|..|-*|*/*) t="$n";; esac   # the folder below is replaced: it must be a plain child of OUT
     D="$OUT/$t"; B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1; trap 'rm -rf "$B"' EXIT
     echo "STAGE Rewriting $(basename "$lexe")"; echo "PROGRESS 15"
-    "$PY" -I -B "$K/kit/tools/elf2mac.py" build "$lf/$lexe" "$B/o" --name "$n" --root "$lf" --arch "$([ "$PARCH" = universal ] && echo "$HOSTARCH" || echo "$PARCH")" > "$B/build.log" 2>&1
+    "$PY" -I -B "$K/kit/tools/elf2mac.py" build "$lf/$lexe" "$B/o" --name "$n" --root "$lf" --arch "$larch" > "$B/build.log" 2>&1
     [ -x "$B/o/$n" ] || { grep -E "PROBLEM|elf2mac:|error|not lifted" "$B/build.log" | head -8; echo "FAILED: the Linux program did not build"; exit 1; }
     echo "PROGRESS 90"; echo "STAGE Finishing"
     A="$B/$n.app/Contents"; mkdir -p "$A/MacOS" "$A/Resources"; mv "$B/o/$n" "$A/MacOS/$n"

@@ -3,8 +3,9 @@
    Each case does the call with the macOS function of the same meaning and converts what differs: flag bits
    (open, mmap, fcntl, at-flags), structure layouts (stat, utsname, sysinfo, dirent64, termios), constants (AT_FDCWD,
    clock ids, resource numbers) and errno numbers. A call with no case answers -ENOSYS and is named once on stderr, so
-   a program that needs it says so instead of failing somewhere later. Structures are the x86-64 layouts; the arm64
-   ABI (a re-linked arm64 program) differs in stat and a few others and gets its own converters when it is wired. */
+   a program that needs it says so instead of failing somewhere later. Structures are the x86-64 layouts unless
+   lx_abi_a64 is set (a lifted arm64 program, linux/la_rt.c): then the arm64 ones where they differ (open flags,
+   struct stat, uname's machine). */
 #include "lx.h"
 #include "lx_sysnr.h"
 #include <errno.h>
@@ -60,8 +61,17 @@ static inline void w64(uint8_t *o, uint64_t v) { memcpy(o, &v, 8); }
 static inline void w32(uint8_t *o, uint32_t v) { memcpy(o, &v, 4); }
 
 /* ---------------------------------------------------------------- flags */
+int lx_abi_a64;   /* the program is arm64 Linux (linux/la_rt.c sets it before the first call) */
 static int dfd(uint64_t v) { return (int)v == LX_AT_FDCWD ? AT_FDCWD : (int)v; }
+/* arm64 Linux numbers four open flags differently: O_DIRECTORY 040000, O_NOFOLLOW 0100000, O_DIRECT 0200000,
+   O_LARGEFILE 0400000 (x86-64: 0200000, 0400000, 040000, 0100000); moved to the x86-64 bits, the rest is equal */
+static uint64_t a64_oflags(uint64_t l) {
+    uint64_t r = l & ~(uint64_t)0x3c000;
+    if (l & 0x4000) r |= 0x10000; if (l & 0x8000) r |= 0x20000; if (l & 0x10000) r |= 0x4000; if (l & 0x20000) r |= 0x8000;
+    return r;
+}
 static int open_flags(uint64_t l) {
+    if (lx_abi_a64) l = a64_oflags(l);
     int f = (int)(l & 3);
     if (l & 0x40) f |= O_CREAT;      if (l & 0x80) f |= O_EXCL;      if (l & 0x100) f |= O_NOCTTY;
     if (l & 0x200) f |= O_TRUNC;     if (l & 0x400) f |= O_APPEND;   if (l & 0x800) f |= O_NONBLOCK;
@@ -82,7 +92,17 @@ static int at_flags(uint64_t l) {
 static int prot(uint64_t p) { return (int)(p & (PROT_READ | PROT_WRITE)); }   /* PROT_EXEC: the program never runs code from its memory */
 
 /* ---------------------------------------------------------------- structures */
+static void put_stat_a64(uint8_t *o, const struct stat *s) {   /* struct stat, arm64 (the generic layout): 128 bytes */
+    memset(o, 0, 128);
+    w64(o + 0, (uint64_t)s->st_dev); w64(o + 8, s->st_ino); w32(o + 16, s->st_mode); w32(o + 20, s->st_nlink);
+    w32(o + 24, s->st_uid); w32(o + 28, s->st_gid); w64(o + 32, (uint64_t)s->st_rdev); w64(o + 48, (uint64_t)s->st_size);
+    w32(o + 56, (uint32_t)s->st_blksize); w64(o + 64, (uint64_t)s->st_blocks);
+    w64(o + 72, (uint64_t)s->st_atimespec.tv_sec); w64(o + 80, (uint64_t)s->st_atimespec.tv_nsec);
+    w64(o + 88, (uint64_t)s->st_mtimespec.tv_sec); w64(o + 96, (uint64_t)s->st_mtimespec.tv_nsec);
+    w64(o + 104, (uint64_t)s->st_ctimespec.tv_sec); w64(o + 112, (uint64_t)s->st_ctimespec.tv_nsec);
+}
 static void put_stat(uint8_t *o, const struct stat *s) {   /* struct stat, x86-64: 144 bytes */
+    if (lx_abi_a64) { put_stat_a64(o, s); return; }
     memset(o, 0, 144);
     w64(o + 0, (uint64_t)s->st_dev); w64(o + 8, s->st_ino); w64(o + 16, s->st_nlink);
     w32(o + 24, s->st_mode); w32(o + 28, s->st_uid); w32(o + 32, s->st_gid);   /* S_IFMT and permission bits are equal */
@@ -540,7 +560,7 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
     /* the system */
     case LX_uname: {   /* six fields of 65 bytes; a Linux program asks which kernel it is on, so it is told Linux */
         char *o = P(0); memset(o, 0, 6 * 65);
-        strcpy(o, "Linux"); gethostname(o + 65, 64); strcpy(o + 130, "6.8.0"); strcpy(o + 195, "#1 SMP"); strcpy(o + 260, "x86_64");
+        strcpy(o, "Linux"); gethostname(o + 65, 64); strcpy(o + 130, "6.8.0"); strcpy(o + 195, "#1 SMP"); strcpy(o + 260, lx_abi_a64 ? "aarch64" : "x86_64");
         return 0;
     }
     case LX_sysinfo: {

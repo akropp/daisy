@@ -202,7 +202,7 @@ Each stop that was left in the code is a route to build, in this order:
 | ELF of other machines (arm 32, ppc, mips) | the lifter's front ends for those machines |
 | installers no reader unpacks | converted themselves (done 12-07); then the installed folder converted in the same run (installer stage) |
 | MonoGame before 3.7, WindowsGL, WindowsDX + SharpDX, XNA 3.x | done 12-07: nearest DesktopGL swap; SharpDX kept onto DAISY's Direct3D 11; XNA 3 onto FNA with netfix listing removed members (XNA 3 shims next) |
-| Linux: arm64 ELF (relink), 32-bit (lift-i386), statically linked arm | convert.sh stops on any route but lift-x86_64: wire relink-arm64 and lift-i386 builds |
+| Linux: arm64 ELF with glibc (lift-arm64-dynamic), 32-bit (lift-i386), statically linked arm | static and dynamic arm64 convert (docs/LINUX.md 1); the glibc run is written and not yet run; lift-i386 is refused by name |
 | Linux programs on Intel Macs | done 12-07: the lifted C compiled for x86-64; tests/linux static suite PASS on the Mac Pro (dynamic/glibc suite on Intel next) |
 | Java in a Windows wrapper, Java with AWT/Swing | done 12-07: jar routed; AWT on macOS in Native Image is the gap to close |
 | packed programs (UPX, other W+X sections: pe64.py stops) | UPX done 12-07 (upx -d in a clone); other packers: unpacked statically before the rewrite: UPX's NRV/LZMA streams decoded and the PE rebuilt (imports, relocations); other packers through their unpacked image (Detect It Easy names them) |

@@ -13,6 +13,11 @@
                                                 linked at build time with its DT_NEEDED libraries from --root): its code
                                                 lifted by pe2mac/lift_a64.py (the same lifter as the Windows 64-bit
                                                 work), its system calls answered by linux/ (the Linux layer).
+                                                An arm64 Linux program (static, static-pie or dynamic) -> a native Mac
+                                                program for --arch arm64, x86_64 or universal: linked at build time like
+                                                an x86-64 one (arm64 relocations, TLS variant I), its code lifted to
+                                                LLVM IR by tools/a64lift/la64.py, its system calls answered by the same
+                                                layer, its bridged libraries called with the Mac's conventions
                                                 An i386 (32-bit) program takes the 32-bit lifter and the i386 layer
                                                 (linux/lx32_*.c, docs/LINUX.md 8b)
   elf2mac.py gen-header                         rewrite linux/lx_sysnr.h from SYSCALLS below
@@ -21,7 +26,7 @@
                                                 system call table, the header in step with it
 
 Nothing here runs the program's code at build time, and nothing translates at run time: the program's x86-64 code
-becomes C, compiled once by clang into the Mac program."""
+becomes C, and an arm64 program's code LLVM IR, compiled once by clang into the Mac program."""
 import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
 import os, io, re, json, hashlib, time, struct, stat, subprocess, tarfile, gzip, bz2, lzma, shutil, tempfile
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -201,7 +206,11 @@ def route(f):
     if f['cls'] == 64 and f['machine'] == 'x86_64':
         if f['type'] in ('static', 'static-pie'): return 'lift-x86_64'            # works now (build)
         if f['type'] in ('dynamic', 'pie', 'shared-library'): return 'lift-x86_64-dynamic'   # D2/D3: libraries beside it
-    if f['cls'] == 64 and f['machine'] == 'arm64': return 'relink-arm64'
+    if f['cls'] == 64 and f['machine'] == 'arm64':
+        # lifted, never re-linked: Linux's AAPCS64 is not Apple's (x18, variadic arguments, long double, TLS, svc), so
+        # the code is rewritten for the Mac (tools/a64lift/la64.py); a dynamic one is linked at build time first
+        if f['type'] in ('static', 'static-pie'): return 'lift-arm64'
+        return 'lift-arm64-dynamic'
     if f['cls'] == 32 and f['machine'] == 'i386': return 'lift-i386'                # the 1.2 32-bit lifter, Linux ABI
     return 'refused: ' + f['machine'] + ' ' + str(f['cls']) + '-bit has no route'
 
@@ -1001,6 +1010,7 @@ DT_VERSYM, DT_VERDEF, DT_VERDEFNUM = 0x6ffffff0, 0x6ffffffc, 0x6ffffffd
 # what ld.so itself defines for the libraries; the runtime answers these (lx_rt.c stubs)
 RUNTIME_SYMS = {'__tls_get_addr': 0}
 LX_STUB_BASE = 0xfff00000000
+LX_STUB_TLSDESC = 4    # linux/lx.h: after TLS_GET_ADDR, INIT_NEXT, IREL_DONE, HOST_RET (the arm64 runtime's)
 LIBDIRS = ('lib/x86_64-linux-gnu', 'usr/lib/x86_64-linux-gnu', 'lib64', 'usr/lib64', 'lib', 'usr/lib', 'usr/local/lib')
 GLIBC_SET = ('libc.so', 'libm.so', 'libpthread.so', 'libdl.so', 'librt.so', 'ld-linux', 'libstdc++.so', 'libgcc_s.so')
 # a glibc set's userland libraries sit in fixed slots (name, MB), the same address in every program, so each one is
@@ -1010,6 +1020,23 @@ KIT_SLOTS = (('ld-linux-x86-64.so.2', 4), ('libc.so.6', 8), ('libm.so.6', 4), ('
              ('libpthread.so.0', 2), ('libdl.so.2', 2), ('librt.so.1', 2), ('libresolv.so.2', 2), ('libutil.so.1', 2),
              ('libanl.so.1', 2), ('libmvec.so.1', 4), ('libnss_files.so.2', 2), ('libnss_dns.so.2', 2))
 PROG_AT = LX_BASE + (64 << 20)
+# the same glibc set for arm64 programs (Debian's aarch64 multiarch names), lifted by tools/a64lift
+KIT_SLOTS_A64 = (('ld-linux-aarch64.so.1', 4), ('libc.so.6', 8), ('libm.so.6', 4), ('libgcc_s.so.1', 2), ('libstdc++.so.6', 8),
+                 ('libpthread.so.0', 2), ('libdl.so.2', 2), ('librt.so.1', 2), ('libresolv.so.2', 2), ('libutil.so.1', 2),
+                 ('libanl.so.1', 2), ('libnss_files.so.2', 2), ('libnss_dns.so.2', 2))
+# what differs between the two machines the build-time linker serves: relocation numbers (by meaning), library folders,
+# the kit's slots, the clang target the headers and bridge stubs are read and built for, and the TLS layout (x86-64:
+# variant II, blocks below the thread pointer; arm64: variant I, a 16-byte TCB at the thread pointer and blocks above)
+MACH = {
+    'x86_64': dict(em=62, target='x86_64-linux-gnu', libdirs=LIBDIRS, slots=KIT_SLOTS, tls='II',
+                   rel=dict(NONE=0, ABS64=1, COPY=5, GLOB_DAT=6, JUMP_SLOT=7, RELATIVE=8, DTPMOD=16, DTPOFF=17, TPOFF=18,
+                            TLSDESC=36, IRELATIVE=37)),
+    'arm64': dict(em=183, target='aarch64-linux-gnu', slots=KIT_SLOTS_A64, tls='I',
+                  libdirs=('lib/aarch64-linux-gnu', 'usr/lib/aarch64-linux-gnu', 'lib64', 'usr/lib64', 'lib', 'usr/lib', 'usr/local/lib'),
+                  rel=dict(NONE=0, ABS64=257, COPY=1024, GLOB_DAT=1025, JUMP_SLOT=1026, RELATIVE=1027, DTPMOD=1028, DTPOFF=1029,
+                           TPOFF=1030, TLSDESC=1031, IRELATIVE=1032)),
+}
+MACH_OF = {v['em']: k for k, v in MACH.items()}
 # libraries answered by the Mac's own (docs/LINUX.md 6): the program's calls go to a generated stub library of the same
 # soname whose every function is `mov eax, LX_BRIDGE_NR + id; syscall; ret`; linux/lx_bridge.c calls the Mac
 # function of that name with the SysV x86-64 arguments moved to the arm64 ones, by the classes read from the C headers
@@ -1166,7 +1193,7 @@ C_TYPES = {'Uint8': 'b', 'Sint8': 'B', 'char': 'B', 'signed char': 'B', 'unsigne
            'Bool': 'i', 'Status': 'i'}   # (Xlib.h #defines these two, and preprocessor lines are not read)
 
 
-def struct_layouts(paths, names):
+def struct_layouts(paths, names, mach='x86_64'):
     """{struct name: (size, has floating-point member)} from clang's own record layouts, read against the program's
     Linux headers (x86-64 Linux target): how a structure passed by value travels depends on both"""
     import tempfile
@@ -1176,7 +1203,7 @@ def struct_layouts(paths, names):
         d = p if os.path.isdir(p) else os.path.dirname(p)
         inc += ['-I', d]
         k = d.find('/usr/include')
-        if k >= 0: inc += ['-I', d[:k] + '/usr/include', '-I', d[:k] + '/usr/include/x86_64-linux-gnu']
+        if k >= 0: inc += ['-I', d[:k] + '/usr/include', '-I', d[:k] + '/usr/include/' + MACH[mach]['target']]
         if os.path.isdir(p):
             main = [f for f in ('SDL.h', os.path.basename(p) + '.h') if os.path.isfile(os.path.join(p, f))]
             hdr += [os.path.join(p, main[0])] if main else [os.path.join(p, f) for f in sorted(os.listdir(p)) if f.endswith('.h')]
@@ -1187,21 +1214,33 @@ def struct_layouts(paths, names):
         body = ''.join(f'#include "{h}"\n' for h in hdr)
         body += ''.join(f'struct __daisy_{n} {{ {n} v; }};\nint __daisy_sz_{n} = sizeof(struct __daisy_{n});\n' for n in sorted(names))
         open(pr, 'w').write(body)
-        r = subprocess.run(['clang', '-target', 'x86_64-linux-gnu', '-fsyntax-only', '-ferror-limit=0', '-w', '-D_REENTRANT',
+        r = subprocess.run(['clang', '-target', MACH[mach]['target'], '-fsyntax-only', '-ferror-limit=0', '-w', '-D_REENTRANT',
                             '-Xclang', '-fdump-record-layouts-complete'] + inc + [pr], capture_output=True, text=True)
-        cur = None; flt = False
+        cur = None; flt = False; leaves = []
         for ln in r.stdout.splitlines():
             m = re.search(r'\|\s*struct __daisy_(\w+)\s*$', ln)
-            if m: cur, flt = m.group(1), False; continue
+            if m: cur, flt, leaves = m.group(1), False, []; continue
             if cur is None: continue
-            if re.search(r'\|\s+(const\s+)?(float|double|long double)(\[\d+\])?\s+\w+\s*$', ln): flt = True
+            f = re.search(r'\|\s+(?:const\s+)?([\w ]+?)(\[(\d+)\])?\s+\w+\s*$', ln)
+            if f:
+                if f.group(1) in ('float', 'double', 'long double'): flt = True
+                leaves += [f.group(1)] * int(f.group(3) or 1)
             sz = re.search(r'\[sizeof=(\d+)', ln)
             if sz and ln.strip().startswith('|'):
-                out[cur] = (int(sz.group(1)), flt); cur = None
+                out[cur] = (int(sz.group(1)), flt, leaves[1:]); cur = None   # leaves[0] is the wrapper's own member
     return out
 
 
-def c_api(paths, export, decl='extern'):
+def hfa(leaves):
+    """AAPCS64's homogeneous floating-point aggregate: 1 to 4 members, all float or all double: 'f' or 'd', else None.
+    leaves: the member types in layout order (struct_layouts; a nested record's own line is skipped by its type name)"""
+    fl = [t for t in leaves if t in ('float', 'double', 'long double')]
+    if not fl or len(fl) != len([t for t in leaves if not t.startswith(('struct', 'union'))]): return None
+    if len(set(fl)) != 1 or len(fl) > 4 or fl[0] == 'long double': return None
+    return 'f' if fl[0] == 'float' else 'd'
+
+
+def c_api(paths, export, decl='extern', mach='x86_64'):
     """{name: (signature, why)} for every function the headers declare (paths: header files or folders of them) whose
     name matches export: signature is the return class then one class per argument; why says what the bridge cannot
     carry ('' when it can). Headers are read as data: comments and preprocessor lines dropped (both sides of an #if
@@ -1229,7 +1268,7 @@ def c_api(paths, export, decl='extern'):
     for decl in re.findall(r'\}([^;{}()]*);', text) + re.findall(r'typedef\s+[^;{}()]*;', text):
         for n in re.findall(r'\*\s*(\w+)', decl): handles.add(n)
     alias = {}
-    layouts = struct_layouts(paths, {n for n in structs if re.fullmatch(r'\w+', n)}) if structs else {}
+    layouts = struct_layouts(paths, {n for n in structs if re.fullmatch(r'\w+', n)}, mach) if structs else {}
     for t, n in re.findall(r'typedef\s+([\w\s]+?\**)\s*(?<=[\s*])(\w+)\s*;', text):
         alias.setdefault(n, t.strip())   # the first: X.h's client branch (XID is unsigned long) comes before the server's
 
@@ -1239,6 +1278,8 @@ def c_api(paths, export, decl='extern'):
         kw = lambda x: ' '.join(re.sub(r'\b(struct|enum|union)\s+', ' ', x).split())   # whole words: GLenum stays GLenum
         t = kw(t)
         for _ in range(8):
+            if mach == 'arm64' and t == 'long double': return 'L', ''   # binary128 in a q register on Linux, a double on the Mac
+            if mach == 'arm64' and t == 'char': return 'b', ''          # char is unsigned on arm64 Linux
             if t in C_TYPES: return C_TYPES[t], ''
             if t in handles: return 'p', ''
             # xcb's small structures by value: a cookie is one 32-bit sequence number; an iterator {data, rem, index}
@@ -1252,8 +1293,16 @@ def c_api(paths, export, decl='extern'):
             if t in structs:
                 # a structure of integers up to 16 bytes travels in one or two integer registers on both sides (x86-64
                 # Linux and the Mac); larger ones and ones holding floats are classified differently by the two ABIs
-                sz, fl = layouts.get(t, (0, True))
+                sz, fl, leaves = layouts.get(t, (0, True, []))
                 if not sz: return None, f'{t} by value (its layout was not read)'
+                if mach == 'arm64':
+                    # AAPCS64 on both sides: a floating-point aggregate of 1-4 members rides in v registers (w/W + count),
+                    # a composite over 16 bytes goes by reference (as an argument a pointer to a copy; as a result the
+                    # caller's buffer in x8: X), up to 16 bytes of integers in one or two x registers
+                    h = hfa(leaves)
+                    if h: return ('w' if h == 'f' else 'W') + str(len(leaves)), ''
+                    if fl: return None, f'{t} by value (mixed floating-point members)'
+                    if sz > 16: return f'X{sz};', ''
                 if fl: return None, f'{t} by value (floating-point members)'
                 if sz <= 8: return 'p', ''
                 if sz <= 16: return 'Q', ''
@@ -1289,11 +1338,12 @@ def c_api(paths, export, decl='extern'):
             t = p if re.search(r'[\*\]]\s*$', p) or len(p.split()) == 1 or p in C_TYPES else re.sub(r'\s*\w+\s*(\[[^\]]*\])?$', lambda q: '*' if q.group(1) else '', p)
             c, why = cls(t)
             if why: whys.append(why)
-            sig.append('pp' if c == 'Q' else c or '?')
+            sig.append('pp' if c == 'Q' else 'p' if c and c.startswith('X') else c or '?')
         if 'va_list' in params: whys.append('va_list')
         # integers past the eighth go on the Mac's stack, packed at their natural size (lx_bridge.c); floats past v7 not
-        if sum(1 for c in sig[1:] if c in 'fd') > 8: whys.append('more than 8 floating-point arguments')
-        if sum(1 for c in sig[1:] if c not in 'fd.') > 16: whys.append('more than 16 integer arguments')
+        nv = sum(int(c[1]) if len(c) == 2 else 1 for c in sig[1:] if c[0] in 'fdLwW')
+        if nv > 8: whys.append('more than 8 floating-point arguments')
+        if sum(1 for c in sig[1:] if c[0] not in 'fdLwW.') > 16: whys.append('more than 16 integer arguments')
         out[name] = (''.join(sig), '; '.join(dict.fromkeys(whys)))
     return out
 
@@ -1306,18 +1356,24 @@ LIBC_SAME = {'SDL_sscanf': 'sscanf', 'SDL_vsscanf': 'vsscanf', 'SDL_snprintf': '
              'SDL_qsort': 'qsort', 'SDL_bsearch': 'bsearch', 'SDL_setenv': 'setenv', 'SDL_getenv': 'getenv'}
 
 
-def make_bridge(soname, spec, kit, ids, work, versions=None):
+def make_bridge(soname, spec, kit, ids, work, versions=None, mach='x86_64'):
     """the stub library for a bridged soname: one exported function per name in the headers, each a system call the
     layer answers (LX_BRIDGE_NR + id). ids: the running list of (name, signature, why, library) it appends to."""
     paths = [os.path.join(r, h) for h in spec['headers'] for r in kit if os.path.exists(os.path.join(r, h))]
     if not paths: raise SystemExit(f'elf2mac: {soname} is answered by the Mac\'s {spec["name"]}, which needs its headers ({", ".join(spec["headers"])}) in the kit')
-    api = c_api(paths, spec['export'], spec.get('decl', 'extern'))
+    api = c_api(paths, spec['export'], spec.get('decl', 'extern'), mach)
     api.update({n: (sig, '') for n, sig in spec.get('extra', {}).items()})
     if not api: raise SystemExit(f'elf2mac: {soname}: no functions read from {", ".join(paths)}')
     s = ['.text']
     for nm in sorted(api):
         k = len(ids); ids.append((nm, api[nm][0], api[nm][1], spec['name']))
-        s += [f'.globl {nm}', f'.type {nm},@function', f'{nm}:', f'  movl ${LX_BRIDGE_NR + k:#x}, %eax', '  syscall', '  ret']
+        s += [f'.globl {nm}', f'.type {nm},@function', f'{nm}:']
+        if mach == 'arm64':
+            # svc with x8 = LX_BRIDGE_NR + id (linux/la_rt.c la_svc hands it to la_bridge); x8 is caller-saved in AAPCS64,
+            # except as the indirect result register, which the stub saves in x16 for the bridge (x16 is the call's own)
+            s += ['  mov x16, x8', f'  movz x8, #{(LX_BRIDGE_NR + k) >> 16:#x}, lsl #16', f'  movk x8, #{(LX_BRIDGE_NR + k) & 0xffff:#x}', '  svc #0', '  ret']
+        else:
+            s += [f'  movl ${LX_BRIDGE_NR + k:#x}, %eax', '  syscall', '  ret']
     os.makedirs(work, exist_ok=True)
     asm, obj, so = (os.path.join(work, soname + x) for x in ('.s', '.o', ''))
     open(asm, 'w').write('\n'.join(s) + '\n')
@@ -1333,7 +1389,7 @@ def make_bridge(soname, spec, kit, ids, work, versions=None):
         open(script, 'w').write(''.join(f'{v} {{ global: {" ".join(n + ";" for n in sorted(ns))} }};\n' for v, ns in sorted(nodes.items()))
                                 + 'LX_BRIDGE { global: *; };\n')
         vs = ['--version-script', script]
-    for cmd in (['clang', '-target', 'x86_64-linux-gnu', '-c', asm, '-o', obj],
+    for cmd in (['clang', '-target', MACH[mach]['target'], '-c', asm, '-o', obj],
                 [shutil.which('ld.lld') or 'ld.lld', '-shared', '-soname', soname, '--hash-style=both', '-o', so, obj] + vs):
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode: raise SystemExit(f'elf2mac: bridge {soname}: {r.stderr[-1500:]}')
@@ -1346,8 +1402,10 @@ class Module:
     def __init__(self, path, data):
         self.path, self.e = path, Elf(data, path)
         e = self.e
-        if (e.cls, e.machine) not in ((64, 62), (32, 3)):
-            raise SystemExit(f'{path}: not x86-64 or i386 ({EM.get(e.machine, e.machine)}, {e.cls}-bit)')
+        if (e.cls, e.machine) not in ((64, 62), (64, 183), (32, 3)):
+            raise SystemExit(f'{path}: not x86-64, arm64 or i386 ({EM.get(e.machine, e.machine)}, {e.cls}-bit)')
+        # the 64-bit machines' relocation numbers by meaning (MACH); an i386 module's are read by rel32 and Link32
+        self.mach = MACH_OF.get(e.machine, 'i386'); self.R = MACH[self.mach]['rel'] if self.mach in MACH else {}
         loads = [p for p in e.phdrs if p['type'] == PT_LOAD]
         self.lo = min(p['vaddr'] for p in loads) & ~0xfff
         self.hi = (max(p['vaddr'] + p['memsz'] for p in loads) + 0xfff) & ~0xfff
@@ -1402,10 +1460,10 @@ class Module:
             o, where = e.off(e.dyn[DT_RELR][0]), 0
             for k in range(e.dyn[DT_RELRSZ][0] // 8):
                 w = struct.unpack_from('<Q', e.b, o + 8 * k)[0]
-                if not w & 1: out.append((w, 8, 0, None)); where = w + 8
+                if not w & 1: out.append((w, self.R['RELATIVE'], 0, None)); where = w + 8
                 else:
                     for b in range(63):
-                        if w >> (b + 1) & 1: out.append((where + 8 * b, 8, 0, None))
+                        if w >> (b + 1) & 1: out.append((where + 8 * b, self.R['RELATIVE'], 0, None))
                     where += 63 * 8
         return out
 
@@ -1445,6 +1503,7 @@ class Link:
     def __init__(self, exe, root=None, kit=None, dlopen=(), work=None, bridges=True):
         data = open(exe, 'rb').read()
         self.exe = Module(exe, data); self.elf = self.exe.e; self.path = exe
+        self.mach = self.exe.mach; self.M = MACH[self.mach]
         if self.elf.type != 3: raise SystemExit(f'{exe}: a dynamic program linked at a fixed address (not PIE): not in this step')
         # the package's folder (its "/"), then the userland kit (Debian's libc6, libstdc++6, ... unpacked), searched in
         # that order: a package that ships its own copy of a library keeps it
@@ -1466,12 +1525,14 @@ class Link:
                     for k, (nm, val, sz, typ, bind, shn) in enumerate(m.syms):
                         vi = m.versym[k] & 0x7fff
                         if not shn and vi in m.vneed and m.vneed[vi][0] == n: want[nm] = m.vneed[vi][1]
-                p, nfun, nref = make_bridge(n, BRIDGES[n], self.roots, self.bridge_ids, os.path.join(self.work, 'bridge'), want)
+                p, nfun, nref = make_bridge(n, BRIDGES[n], self.roots, self.bridge_ids, os.path.join(self.work, 'bridge'), want, self.mach)
                 self.bridged.append((n, BRIDGES[n]['name'], nfun, nref))
             else:
                 p = self._find(n, by)
             if not p: return None
-            lib = Module(p, open(p, 'rb').read()); lib.dlopened = dl; lib.bridge = n in BRIDGES and bridges; lib.bridge_name = n
+            lib = Module(p, open(p, 'rb').read())
+            if lib.mach != self.mach: raise SystemExit(f'elf2mac: {p} is {lib.mach}, the program is {self.mach}')
+            lib.dlopened = dl; lib.bridge = n in BRIDGES and bridges; lib.bridge_name = n
             byname[n] = lib; byname[lib.name] = lib; self.mods.append(lib)
             return lib
 
@@ -1516,7 +1577,7 @@ class Link:
         # layout: the program at LX_BASE, each library after it on a 2 MB boundary (16 KB Mac pages inside). A glibc
         # set's kit libraries go to their fixed slots and the program after them (KIT_SLOTS, the lift cache)
         at, slots, sa = (PROG_AT if self.ldso else LX_BASE), {}, LX_BASE
-        for nm, mb in KIT_SLOTS: slots[nm] = (sa, mb << 20); sa += mb << 20
+        for nm, mb in self.M['slots']: slots[nm] = (sa, mb << 20); sa += mb << 20
         for m in self.mods:
             m.slot = None
             if self.ldso and m.name in slots and m is not self.exe and m.hi - m.lo <= slots[m.name][1] and not getattr(m, 'bridge', False):
@@ -1528,14 +1589,21 @@ class Link:
             for p in m.loads:
                 r = p['vaddr'] + m.bias - self.base
                 self.img[r:r + p['filesz']] = m.e.b[p['offset']:p['offset'] + p['filesz']]
-        # static TLS (variant II): the program's block right below tp (its local-exec offsets assume that), then
-        # each library's below the one before, in load order; module numbers count from 1 (DTPMOD64)
-        off, self.tls = 0, []
+        # static TLS. Variant II (x86-64): the program's block right below tp (its local-exec offsets assume that),
+        # then each library's below the one before. Variant I (arm64): tp points at a 16-byte TCB, the program's block
+        # starts at tp + 16 rounded up to its alignment (its local-exec offsets assume that), each library's after it.
+        # In load order; module numbers count from 1 (DTPMOD64). tls_size: the area's bytes on its side of tp
+        off, self.tls = (0 if self.M['tls'] == 'II' else 16), []
         for m in self.mods:
             if not m.tls or self.ldso: continue     # glibc: ld.so lays out TLS itself
             al = max(m.tls['align'], 1)
-            off = (off + m.tls['memsz'] + al - 1) // al * al
-            m.tpoff = -off; self.tls.append(m); m.tlsmod = len(self.tls)
+            if self.M['tls'] == 'II':
+                off = (off + m.tls['memsz'] + al - 1) // al * al
+                m.tpoff = -off
+            else:
+                off = (off + al - 1) // al * al
+                m.tpoff = off; off += m.tls['memsz']
+            self.tls.append(m); m.tlsmod = len(self.tls)
         self.tls_size = off
         self.irel, self.seeds = [], set()
         self._relocate()
@@ -1616,7 +1684,7 @@ class Link:
         for rp in by.e.runpath:
             for d in (rp or '').split(':'):
                 if d: dirs.append(d.replace('$ORIGIN', os.path.dirname(by.path)).replace('${ORIGIN}', os.path.dirname(by.path)))
-        dirs += [os.path.dirname(by.path), os.path.dirname(self.path)] + [os.path.join(r, d) for r in self.roots for d in LIBDIRS]
+        dirs += [os.path.dirname(by.path), os.path.dirname(self.path)] + [os.path.join(r, d) for r in self.roots for d in self.M['libdirs']]
         for d in dirs:
             if not d.startswith('/'): d = os.path.join(self.root, d)
             p = os.path.join(d, name)
@@ -1639,21 +1707,22 @@ class Link:
         # a glibc set is placed, not relocated (ld.so does that at run time): the same pass then only finds code - a
         # RELATIVE target, an IRELATIVE resolver, whatever a symbol reference binds to
         only_seeds = self.ldso is not None
+        T = self.M['rel']; x86 = self.mach == 'x86_64'
         def put(a, v):
             if not only_seeds: struct.pack_into('<Q', self.img, a - self.base, v & (2 ** 64 - 1))
         for m in self.mods:
             for off, t, si, add in m.rela():
                 P = off + m.bias
-                if t == 8:                                         # RELATIVE (add None: RELR, the addend is in place)
+                if t == T['RELATIVE']:                             # (add None: RELR, the addend is in place)
                     if add is None: add = struct.unpack_from('<Q', self.img, P - self.base)[0]
                     put(P, m.bias + add); self.seeds.add(m.bias + add - self.base); continue
-                if t == 37:
+                if t == T['IRELATIVE']:
                     if not only_seeds: self.irel.append((P, m.bias + add))
                     self.seeds.add(m.bias + add - self.base); continue
-                if t == 0: continue
-                if t == 7 and only_seeds:
-                    # lazy binding: until its first call a PLT slot holds its own PLT entry's second instruction (push
-                    # n; jmp PLT0), which ld.so moves by the bias; that is where the first call goes
+                if t == T['NONE']: continue
+                if t == T['JUMP_SLOT'] and only_seeds:
+                    # lazy binding: until its first call a PLT slot holds an address in the PLT (x86-64: its own entry's
+                    # second instruction; arm64: PLT0), which ld.so moves by the bias; that is where the first call goes
                     self.seeds.add(struct.unpack_from('<Q', self.img, P - self.base)[0] + m.bias - self.base)
                 S, dm, sz, typ = 0, m, 0, 0
                 if si:
@@ -1663,7 +1732,7 @@ class Link:
                     if nm in RUNTIME_SYMS and not shn and not only_seeds:   # with ld.so lifted, ld.so defines them
                         S = LX_STUB_BASE + 16 * RUNTIME_SYMS[nm]; dm = None
                     else:
-                        hit = self.lookup(nm, need, skip=m if t == 5 else None)
+                        hit = self.lookup(nm, need, skip=m if t == T['COPY'] else None)
                         if hit is None and shn and styp != 6: hit = (m, val, ssz, styp)   # its own (protected/local)
                         if hit is None:
                             if bind == 2: S = 0                      # an undefined weak symbol stays 0
@@ -1671,20 +1740,29 @@ class Link:
                         else:
                             dm, val, sz, typ = hit
                             S = val + dm.bias if typ != 6 else val    # STT_TLS values are offsets in the TLS block
+                elif t in (T['TPOFF'], T['DTPMOD'], T['DTPOFF'], T['TLSDESC']):
+                    dm, typ = m, 6                                   # no symbol: the module's own block, addend is the offset
                 if only_seeds:
                     if dm is not None and typ != 6 and S: self.seeds.add(S - self.base)
                     continue
-                if typ == 10 and t in (1, 6, 7):                     # an ifunc: the resolver runs at start-up
+                word = (T['ABS64'], T['GLOB_DAT'], T['JUMP_SLOT'])
+                if typ == 10 and t in word:                          # an ifunc: the resolver runs at start-up
                     self.irel.append((P, S)); self.seeds.add(S - self.base); continue
-                if t in (1, 6, 7):
-                    put(P, S + (add if t == 1 else 0))
-                    if dm is not None and typ != 6: self.seeds.add(S + (add if t == 1 else 0) - self.base)
-                elif t == 5:                                         # COPY: the program owns the data, initialised from the library
+                if t in word:
+                    # x86-64's GLOB_DAT and JUMP_SLOT take no addend; arm64's take it (it is 0 in practice)
+                    a_ = add if (t == T['ABS64'] or not x86) else 0
+                    put(P, S + a_)
+                    if dm is not None and typ != 6: self.seeds.add(S + a_ - self.base)
+                elif t == T['COPY']:                                 # the program owns the data, initialised from the library
                     if dm is not None: self.img[P - self.base:P - self.base + sz] = self.img[S - self.base:S - self.base + sz]
-                elif t == 16: put(P, dm.tlsmod if dm else 0)         # DTPMOD64
-                elif t == 17: put(P, S + add)                        # DTPOFF64
-                elif t == 18: put(P, (dm.tpoff if dm else 0) + S + add)   # TPOFF64
-                elif t in (2, 10, 11):                               # PC32, 32, 32S (text relocations)
+                elif t == T['DTPMOD']: put(P, dm.tlsmod if dm else 0)
+                elif t == T['DTPOFF']: put(P, S + add)
+                elif t == T['TPOFF']: put(P, (dm.tpoff if dm else 0) + S + add)
+                elif t == T['TLSDESC'] and not x86:
+                    # a TLS descriptor {resolver, argument}: every block is static here, so the resolver is the runtime's
+                    # "return the argument" (linux/la_rt.c LX_STUB_TLSDESC) and the argument is the offset from tp
+                    put(P, LX_STUB_BASE + 16 * LX_STUB_TLSDESC); put(P + 8, (dm.tpoff if dm else 0) + S + add)
+                elif x86 and t in (2, 10, 11):                       # PC32, 32, 32S (text relocations)
                     v = S + add - (P if t == 2 else 0)
                     struct.pack_into('<i' if t != 10 else '<I', self.img, P - self.base, v if t != 10 else v & 0xffffffff)
                 else:
@@ -2027,20 +2105,46 @@ def lift_fingerprint():
 # are Debian 13's (trixie) runtime packages, pinned by SHA-256 (and SHA-1, snapshot.debian.org's permanent address for
 # a file), fetched once into the user's cache and unpacked there. Licences: glibc LGPL-2.1+, libgcc and libstdc++ GPL-3
 # with the GCC Runtime Library Exception; the sources are Debian's packages of the same versions (docs/LINUX.md 2a).
-USERLAND = (
+USERLAND_X64 = (
     ('libc6_2.41-12+deb13u5_amd64.deb', 'pool/main/g/glibc/', 'b59b0625cd1a791375d40dab23a4d5d3d0641e3d0a773501becdc3725b7f99cf', '2814165ecd61dee3d64ca4dedfbe47fc9da5e3d1'),
     ('libgcc-s1_14.2.0-19_amd64.deb', 'pool/main/g/gcc-14/', '3c71917b490d1a17aed43196a2787a256ecf060526cdb20216a74bedc061b150', 'bdc0b54ff7f971ecd56ae54aea604d2ab0e47aaf'),
     ('libstdc++6_14.2.0-19_amd64.deb', 'pool/main/g/gcc-14/', 'ab1fa05837aa7a92aae748fd07a18a35f7d18bb4a71c4724fe2bbf0e32089de0', '88eff3277c2e74be3878264096b958aab6ed33dd'),
 )
+# the same packages for arm64 programs: the same versions from the same Debian 13 archive, SHA-256 as the arm64
+# Packages index lists them (checked against the files), SHA-1 for snapshot.debian.org
+USERLAND_A64 = (
+    ('libc6_2.41-12+deb13u5_arm64.deb', 'pool/main/g/glibc/', '0966fc3da1a26cc57647c68b5736f791b6e7eb498173a7993f63b6c89b4ed4f5', '0211eeeed5b5ca90c8c47ed06e22e557a82795d2'),
+    ('libgcc-s1_14.2.0-19_arm64.deb', 'pool/main/g/gcc-14/', '1108bc87879833d6d9a145f22a4a15cddb34e065b4b5f4b97bee586adbac2851', '8f3629cf95590aa5492ea87bbfd3ae785c99ebf3'),
+    ('libstdc++6_14.2.0-19_arm64.deb', 'pool/main/g/gcc-14/', '6669b0c52a2e7c6af9adfdabce3ff6e286065cdfbc7b85280862b5f799daebee', '4582e5523e677deab65d98eae40f56372f6dc456'),
+)
+USERLAND = {'x86_64': USERLAND_X64, 'arm64': USERLAND_A64}
+# the headers, start files and libgcc a test program for arm64 Linux is compiled against (tests/linux-a64/glibc, the
+# proof): pinned the same way, never part of a converted program
+A64_DEV = (
+    ('libc6-dev_2.41-12+deb13u5_arm64.deb', 'pool/main/g/glibc/', 'ff13ef61799ef4a9526a9e9568a8b91311f25f4211ea2ab1dd63028c000b0451', 'dbb2e6e6523840424b304bd23d65c2560d73ad64'),
+    ('libgcc-14-dev_14.2.0-19_arm64.deb', 'pool/main/g/gcc-14/', '64b8ebc7182a69aa9525df6eab5e7eb849b947e350d821549f8a8a3e9b19e5ba', '281cc6541ccd92caca0dfc9c5532620d3adf4af9'),
+    ('linux-libc-dev_6.12.117-1_all.deb', 'pool/main/l/linux/', '8b4848725a2705e5b1612f2135c44300716690ba762368ab87df127e9a5ed416', '70a24f2faafa6d008249156b7ec085e6a5740c49'),
+)
+A64_SYSROOT = os.environ.get('DAISY_A64_SYSROOT') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian13-arm64-dev')
+
+
+def a64_sysroot(where=None, fetch=None):
+    """an aarch64 Linux sysroot for building test programs: the arm64 userland kit plus A64_DEV, with Debian's merged
+    /lib -> usr/lib"""
+    where = userland_kit(where or A64_SYSROOT, fetch, 'arm64', USERLAND_A64 + A64_DEV)
+    if not os.path.lexists(os.path.join(where, 'lib')): os.symlink('usr/lib', os.path.join(where, 'lib'))
+    return where
 KIT_DIR = os.environ.get('DAISY_LINUX_KIT') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian13')
+KIT_DIR_A64 = os.environ.get('DAISY_LINUX_KIT_A64') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian13-arm64')
 
 
-def userland_kit(where=None, fetch=None, pkgs=None):
-    """the unpacked userland kit (a Linux "/" holding the USERLAND packages, or USERLAND32's for an i386 program),
-    fetched and checked on first use; fetch(url) -> bytes is for the selftest"""
+def userland_kit(where=None, fetch=None, mach='x86_64', pkgs=None):
+    """the unpacked userland kit (a Linux "/" holding the USERLAND packages of that machine, or USERLAND32's for an
+    i386 program), fetched and checked on first use; fetch(url) -> bytes is for the selftest; pkgs: another pinned list
+    (USERLAND32, or the arm64 proof's headers)"""
     import urllib.request
-    pkgs = pkgs or USERLAND
-    where = where or (KIT_DIR32 if pkgs is USERLAND32 else KIT_DIR); done = os.path.join(where, '.daisy-kit')
+    pkgs = pkgs or USERLAND[mach]
+    where = where or (KIT_DIR32 if pkgs is USERLAND32 else KIT_DIR_A64 if mach == 'arm64' else KIT_DIR); done = os.path.join(where, '.daisy-kit')
     want = '\n'.join(f for f, _, _, _ in pkgs)
     if os.path.exists(done) and open(done).read() == want: return where
     def get(url):
@@ -2097,6 +2201,9 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
     # The lifted program is C (lift_a64.py) over portable runtime headers: compiled for this Mac's processor. On an
     # Intel Mac the same C is compiled for x86-64 (the Linux system calls and libraries are still rewritten onto the
     # Mac's, nothing runs the Linux code as it was)
+    with open(elf, 'rb') as h: hd0 = h.read(20)
+    if hd0[:4] == b'\x7fELF' and len(hd0) >= 20 and struct.unpack_from('<H', hd0, 18)[0] == 183:
+        return build_a64(elf, out, name, arch, root, kit, dlopen, cache)
     if arch not in ('arm64', 'x86_64'):
         raise SystemExit(f'elf2mac: --arch {arch}: arm64 or x86_64')
     with open(elf, 'rb') as h: h0 = h.read(20)
@@ -2906,6 +3013,389 @@ def c_image32(img, name, prefixes):
     return '\n'.join(out) + '\n'
 
 
+# ---------------------------------------------------------------- arm64 Linux programs (tools/a64lift/la64.py)
+def a64_check(e, path):
+    """why an arm64 ELF cannot be built, or None"""
+    if e.cls != 64 or e.machine != 183: return f'{path}: not a 64-bit arm64 ELF ({EM.get(e.machine, e.machine)}, {e.cls}-bit)'
+    if e.type not in (2, 3): return f'{path}: ELF type {e.type} is not a program'
+    if e.interp and e.type != 3: return f'{path}: a dynamic arm64 program linked at a fixed address (not PIE): not in this step'
+    return None
+
+
+def a64_fingerprint():
+    """what a cached arm64 unit's compiled code depends on besides the library's bytes and slot"""
+    h = hashlib.sha256()
+    for f in ('tools/a64lift/la64.py', 'tools/a64lift/a64sem.py', 'linux/la_cpu.h'):
+        h.update(open(os.path.join(H, f), 'rb').read())
+    h.update(subprocess.run(['clang', '--version'], capture_output=True, text=True).stdout.encode())
+    return h.hexdigest()
+
+
+def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cache=True):
+    """an arm64 Linux program -> a native Mac program at <out>/<name>, for arch arm64, x86_64 or universal (one lift
+    per slice, then lipo). Every instruction is lifted to LLVM IR (tools/a64lift/la64.py) over the guest register file;
+    system calls go to the Linux layer (linux/la_rt.c, linux/lx_sys.c). Static and static-pie programs are one unit. A
+    dynamic one is linked at build time (Link, arm64 relocations) with the libraries its DT_NEEDED names, found in root
+    (the package folder) and then kit (the arm64 userland kit, fetched and checked when glibc is needed): a glibc set is
+    placed for ld.so to relocate at run time, each kit library in its slot is its own unit (lifted once, cached), the
+    program and the package's libraries are one more; without glibc everything is relocated here."""
+    sys.path.insert(0, os.path.join(H, 'tools', 'a64lift'))
+    import la64
+    from concurrent.futures import ThreadPoolExecutor
+    if arch not in ('arm64', 'x86_64', 'universal'): raise SystemExit(f'elf2mac: --arch {arch}: arm64, x86_64 or universal')
+    data = open(elf, 'rb').read(); e = Elf(data, elf)
+    why = a64_check(e, elf)
+    if why: raise SystemExit('elf2mac: ' + why)
+    name = name or os.path.basename(elf)
+    out = os.path.abspath(out); src = os.path.join(out, 'src'); shutil.rmtree(src, ignore_errors=True); os.makedirs(src)
+    t0 = time.time(); link = None
+    if e.interp:
+        try: link = Link(elf, root, kit, dlopen, work=os.path.join(src, 'work'))
+        except SystemExit as ex:
+            if kit or 'come from the Linux userland kit' not in str(ex): raise
+            kit = userland_kit(mach='arm64'); print(f'elf2mac: glibc from the arm64 userland kit ({kit})')
+            link = Link(elf, root, kit, dlopen, work=os.path.join(src, 'work'))
+        print(f'linked: {", ".join(f"{m.name} at {m.bias + m.lo:#x}" for m in link.mods)}; init order {link.init_order}; '
+              f'{len(link.inits)} start-up functions, {len(link.irel)} IRELATIVE, TLS {link.tls_size} bytes in {len(link.tls)} modules'
+              + ('; ld.so does the relocations' if link.ldso else ''))
+        for n, why_ in link.dlopened: print(f'  dlopen: {n} ({why_})')
+        for n, what, nfun, nref in link.bridged: print(f'  bridged: {n} -> the Mac\'s {what} ({nfun} functions, {nref} refused by name)')
+        for k, v in sorted(link.problems.items()): print(f'  PROBLEM {k}: {len(v)}: ' + ', '.join(map(str, v[:12])))
+        seeds_all = {link.base + x for x in link.seeds}
+        start = link.start + link.base
+        units = [(pfx, [(m.path, m.bias) for m in mods], cacheable, mods) for pfx, mods, cacheable in link.units()]
+        img, size = link.img, link.size
+        chunks = [(m.lo + m.bias - LX_BASE, m.hi - m.lo) for m in link.mods]
+        entry, phdr_ = link.entry + LX_BASE, (link.phdr + LX_BASE if link.phdr is not None else 0)
+        problems = {}
+    else:
+        bias, lo, size, img, seeds_all, problems = la64.image(e, data)
+        start = entry = e.entry + bias
+        units = [('lxa', [(elf, bias)], False, None)]
+        chunks = [(0, size)]
+        loads = [p for p in e.phdrs if p['type'] == PT_LOAD]
+        ph = next((p for p in e.phdrs if p['type'] == PT_PHDR), None)
+        phdr_ = ph['vaddr'] + bias if ph else (e.phoff + loads[0]['vaddr'] - loads[0]['offset'] + bias if loads[0]['offset'] <= e.phoff else 0)
+    for k, v in sorted(problems.items()): print(f'  PROBLEM {k}: {len(v)}')
+    with open(os.path.join(src, 'image.s'), 'w') as f:
+        for k, (o, n) in enumerate(chunks):
+            open(os.path.join(src, f'image{k}.bin'), 'wb').write(bytes(img[o:o + n]))
+            f.write(f'.section __DATA,__lximg\n.p2align 14\n.globl _lx_chunk_{k}\n_lx_chunk_{k}:\n.incbin "image{k}.bin"\n')
+        for k, m in enumerate(link.mods if link else ()):
+            if not link.shipped(m): continue
+            shutil.copyfile(m.path, os.path.join(src, f'file{k}.so'))
+            f.write(f'.section __TEXT,__lxfiles\n.p2align 4\n.globl _lx_file_{k}\n_lx_file_{k}:\n.incbin "file{k}.so"\n')
+    pm = [f'-ffile-prefix-map={out}=.', f'-ffile-prefix-map={H}=daisy']
+    inc = ['-I', os.path.join(H, 'runtime', 'arm64'), '-I', os.path.join(H, 'linux')]
+    jobs = max(1, int(os.environ.get('DAISY_JOBS', '0') or 0) or min(4, os.cpu_count() or 1))
+    fp = a64_fingerprint() if cache else None
+    disasm = {}
+    slices = ['arm64', 'x86_64'] if arch == 'universal' else [arch]
+    exes = []
+    for a in slices:
+        sd = os.path.join(src, a); os.makedirs(sd)
+        objs, spans = [], []
+        def cc(srcf, extra, odir=sd):
+            o = os.path.join(odir, os.path.basename(srcf).rsplit('.', 1)[0] + '.o')
+            r = subprocess.run(['clang', '-arch', a, '-mmacosx-version-min=14.4', '-c', '-Wno-everything'] + pm + extra + [srcf, '-o', o],
+                               capture_output=True, text=True)
+            if r.returncode: raise SystemExit(f'elf2mac: compile {os.path.basename(srcf)} ({a}):\n{r.stderr[-2000:]}')
+            return o
+        for pfx, mods, cacheable, lmods in units:
+            insns = []
+            for path, b in mods:
+                if (path, b) not in disasm: disasm[path, b] = la64.disassemble(path, b)
+                insns += disasm[path, b]
+            insns.sort(key=lambda t: t[0])
+            if not insns: continue
+            at = {x for x, m_, _ in insns if m_ not in la64.DATA}
+            seeds = {x for x in seeds_all if x in at} | la64.code_pointers(insns, at)
+            ue = start if start in at else (entry if entry in at else min(seeds or at))
+            cdir = None
+            if cacheable and fp:
+                key = hashlib.sha256(f'{fp} {a} {" ".join(hashlib.sha256(m.e.b).hexdigest() + hex(m.bias) for m in lmods)}'.encode()).hexdigest()[:32]
+                cdir = os.path.join(LIFT_CACHE + '-a64', key)
+                meta = os.path.join(cdir, 'unit.json')
+                if os.path.isfile(meta):
+                    info = json.load(open(meta))
+                    objs += [os.path.join(cdir, f) for f in info['objects']]; spans.append((pfx, *info['span']))
+                    print(f'{pfx} ({a}): lifted code from the cache ({info["instructions"]} instructions)')
+                    continue
+            t1 = time.time()
+            mods_ir, info = la64.lift(insns, seeds, ue, a, tab=f'la_entries_{pfx}')
+            what = ', '.join(m.name for m in lmods) if lmods else os.path.basename(elf)
+            print(f'{what} ({a}): {e.kind() if not link else "unit " + pfx}, {info["instructions"]} instructions in {info["regions"]} regions, '
+                  f'{info["entries"]} entry points' + (f', {len(info["unlifted"])} not lifted' if info['unlifted'] else ''))
+            for pc, w in info['unlifted'][:12]: print(f'  not lifted at {pc:#x}: {w}')
+            ud = os.path.join(sd, pfx); os.makedirs(ud)
+            files = []
+            for fn, text in mods_ir:
+                p_ = os.path.join(ud, fn); open(p_, 'w').write(text); files.append(p_)
+            with ThreadPoolExecutor(jobs) as ex:
+                uo = list(ex.map(lambda p_: cc(p_, ['-O2', '-Wno-override-module'] + la64.cflags(a), ud), files))
+            print(f'  {pfx}: lifted and compiled in {time.time() - t1:.0f} s')
+            if cdir:
+                tmp = cdir + f'.tmp{os.getpid()}'; shutil.rmtree(tmp, ignore_errors=True); os.makedirs(tmp)
+                for o in uo: shutil.copyfile(o, os.path.join(tmp, os.path.basename(o)))
+                json.dump(dict(objects=[os.path.basename(o) for o in uo], instructions=info['instructions'], span=list(info['span'])),
+                          open(os.path.join(tmp, 'unit.json'), 'w'))
+                shutil.rmtree(cdir, ignore_errors=True); os.makedirs(os.path.dirname(cdir), exist_ok=True); os.replace(tmp, cdir)
+            objs += uo; spans.append((pfx, *info['span']))
+        with open(os.path.join(sd, 'la_image.c'), 'w') as f:
+            f.write('/* generated by tools/elf2mac.py - do not edit */\n#include "lx.h"\n#include "la_cpu.h"\n' + (link.c_tables() if link else '') +
+                    ''.join(f'extern const uint8_t lx_chunk_{k}[];\n' for k in range(len(chunks))) +
+                    'static const lx_chunk lx_chunks[] = {' + ', '.join(f'{{{o:#x}ull, {n:#x}ull, lx_chunk_{k}}}' for k, (o, n) in enumerate(chunks)) + '};\n' +
+                    f'const lx_image lx_img_desc = {{{LX_BASE:#x}ull, {size:#x}ull, {entry:#x}ull, {phdr_:#x}ull, {e.phnum}, {e.phentsize}, '
+                    f'{json.dumps(name)}, {"&lx_link_desc" if link else "0"}, {len(chunks)}, lx_chunks, 0, 0}};\n' +
+                    ''.join(f'extern const la_entry la_entries_{p}[]; extern const uint64_t la_entries_{p}_n;\n' for p, _, _ in spans) +
+                    'const la_unit la_units[] = {' + ', '.join(f'{{{lo_:#x}ull, {hi_:#x}ull, la_entries_{p}, &la_entries_{p}_n}}' for p, lo_, hi_ in spans) + '};\n' +
+                    f'const uint32_t la_nunits = {len(spans)};\n'
+                    f'const uint64_t la_hwcap = {la64.HWCAP:#x}ull, la_hwcap2 = {la64.HWCAP2:#x}ull;\n')
+        objs.append(cc(os.path.join(sd, 'la_image.c'), ['-O1'] + inc))
+        rt = ['la_rt.c', 'la_neon.c', 'lx_sys.c'] + (['lx_bridge.c', 'lx_audio.c'] if link else [])
+        for n in rt: objs.append(cc(os.path.join(H, 'linux', n), ['-O1'] + inc))
+        fw = []
+        if link:
+            # the X11 layer, as the x86-64 route builds it: its Xlib half with the kit's own X11 and GL headers
+            xinc = os.path.join(src, 'x11inc')
+            for r in (link.roots[1:] + link.roots[:1]):
+                for sub in ('X11', 'GL', 'KHR', 'xcb'):
+                    p_ = os.path.join(r, 'usr', 'include', sub)
+                    if os.path.isdir(p_) and not os.path.isdir(os.path.join(xinc, sub)): shutil.copytree(p_, os.path.join(xinc, sub), symlinks=False)
+            for n in ('lx_x11.c', 'lx_x11mac.m'):
+                objs.append(cc(os.path.join(H, 'linux', n), ['-O1', '-fno-objc-arc'] + inc + (['-I', xinc] if n.endswith('.c') and os.path.isdir(xinc) else [])))
+            for f_ in ('AudioToolbox', 'Cocoa', 'QuartzCore', 'CoreText', 'OpenGL'): fw += ['-framework', f_]
+        o = os.path.join(sd, 'image.o')
+        r = subprocess.run(['clang', '-arch', a, '-mmacosx-version-min=14.4', '-c', 'image.s', '-o', o], cwd=src, capture_output=True, text=True)
+        if r.returncode: raise SystemExit('elf2mac: image: ' + r.stderr[-1000:])
+        objs.append(o)
+        exe = os.path.join(sd, name)
+        r = subprocess.run(['clang', '-arch', a, '-mmacosx-version-min=14.4', '-o', exe] + objs + fw, capture_output=True, text=True)
+        if r.returncode: raise SystemExit(f'elf2mac: link ({a}): ' + r.stderr[-2000:])
+        exes.append(exe)
+    exe = os.path.join(out, name)
+    if len(exes) == 1: shutil.copyfile(exes[0], exe)
+    else:
+        r = subprocess.run(['lipo', '-create', '-output', exe] + exes, capture_output=True, text=True)
+        if r.returncode: raise SystemExit('elf2mac: lipo: ' + r.stderr[-1000:])
+    os.chmod(exe, 0o755)
+    subprocess.run(['codesign', '-s', '-', '-f', exe], capture_output=True)
+    print(f'built {exe} ({"+".join(slices)}) in {time.time() - t0:.0f} s')
+    return exe
+
+
+def a64_arms(arm, d):
+    """the arm64 route (tools/a64lift): the lifter's frame on tiny instruction lists, the image move, the refusals,
+    and the proof (tests/linux-a64: a small arm64 Linux program lifted and run here) when the cross tools exist"""
+    import contextlib
+    sys.path.insert(0, os.path.join(H, 'tools', 'a64lift'))
+    import la64, a64sem
+    with contextlib.redirect_stdout(io.StringIO()) as so: rc = a64sem.selftest()
+    arm('the vendored arm64 semantics pass their own selftest', rc == 0, so.getvalue().strip().splitlines()[-1:])
+    hdr = open(os.path.join(H, 'linux', 'la_cpu.h')).read()
+    want = (f'offsetof(la_cpu, sp) == {la64.OFF_SP}', f'offsetof(la_cpu, pc) == {la64.OFF_PC}', f'offsetof(la_cpu, nzcv) == {la64.OFF_NZCV}',
+            f'offsetof(la_cpu, tp) == {la64.OFF_TP}', f'offsetof(la_cpu, v) == {la64.OFF_V}', f'sizeof(la_cpu) == {la64.CPU_SIZE}')
+    arm('la_cpu (linux/la_cpu.h) asserts the same offsets the IR uses', all(w in hdr for w in want), [w for w in want if w not in hdr])
+    prog = [(0x1000, 'mov', ['x18', '#0x1234']), (0x1004, 'bl', ['0x2000']), (0x1008, 'svc', ['#0']),
+            (0x100c, 'mrs', ['x1', 'tpidr_el0']), (0x1010, 'crc32cx', ['w2', 'w2', 'x3']), (0x1014, 'zzznotaninsn', ['x0']),
+            (0x1018, 'ret', []), (0x2000, 'add', ['x0', 'x0', '#0x1']), (0x2004, 'br', ['x5']), (0x2008, 'ret', [])]
+    out = {}
+    for a in ('arm64', 'x86_64'):
+        mods, info = la64.lift(prog, {0x2000}, 0x1000, a)
+        out[a] = (mods, info)
+    ir = '\n'.join(t for _, t in out['arm64'][0])
+    r1000 = ir[ir.index('define void @R_1000'):ir.index('define void @R_2000')]
+    arm('x18 is the program\'s own register (Linux AAPCS64), written and handed on like any other',
+        'store i64 4660, ptr %x18' in r1000 and f'ptr %cpu, i64 {la64.OFF_X + 8 * 18}' in r1000, '')
+    arm('a bl sets x30 to the return address and leaves by a guaranteed tail call into the callee\'s region',
+        'store i64 4104, ptr %x30' in r1000 and 'musttail call void @R_2000(ptr %cpu)' in r1000 and ' call void @R_2000' not in r1000.replace('musttail call void @R_2000', ''), '')
+    arm('the return address after a bl is an entry point of its region (ret comes back through la_go)', 'i64 4104, label %L1008' in r1000, '')
+    arm('svc #0 is the Linux layer with every register in la_cpu (la_svc), never a Mac system call',
+        'call i32 @la_svc(ptr %cpu, i64 4108)' in r1000 and '__arm2x86_svc' not in r1000, '')
+    arm('tpidr_el0 is the program\'s thread pointer in la_cpu, not the Mac thread\'s',
+        f'ptr %cpu, i64 {la64.OFF_TP}' in r1000 and 'addrspace(256)' not in r1000, '')
+    x86 = '\n'.join(t for _, t in out['x86_64'][0]); x1000 = x86[x86.index('define void @R_1000'):x86.index('define void @R_2000')]
+    arm('the arm64 slice lowers crc32cx to the arm64 instruction; the x86-64 slice keeps the semantics\' x86 lowering',
+        '@llvm.aarch64.crc32cx' in r1000 and '@llvm.x86.' not in r1000 and '@llvm.x86.sse42.crc32' in x1000, '')
+    unl = out['arm64'][1]['unlifted']
+    arm('an instruction the semantics do not know stops there by name (la_unlifted), and the rest still lifts',
+        [a for a, _ in unl] == [0x1014] and 'zzznotaninsn' in unl[0][1] and '@la_unlifted(ptr %cpu, i64 4116' in r1000 and 'define void @R_2000' in ir, unl)
+    tab = out['arm64'][0][-1][1]
+    arm('a region with an indirect br makes each of its instructions an entry point (a jump table may land anywhere)',
+        all(f'i64 {a}, ptr @R_2000' in tab for a in (0x2000, 0x2004, 0x2008)), '')
+    # a conditional branch that ends a region: its not-taken path is a transfer into the next region (Debian's libc)
+    edge = [(0x3000, 'cbz', ['x0', '0x3010']), (0x3004, 'ret', []), (0x3008, 'nop', []), (0x300c, 'b.eq', ['0x3000']), (0x3010, 'ret', [])]
+    em, _ = la64.lift(edge, {0x3000, 0x3010}, 0x3000, 'arm64')
+    eir = em[0][1]
+    arm('a conditional branch at a region\'s end leaves for the next region on its not-taken path (never an undefined label)',
+        'label %Y' in eir and 'musttail call void @R_3010(ptr %cpu)' in eir and 'label %L3010' not in eir.split('define void @R_3010')[0], '')
+    out['arm64'] = (out['arm64'][0] + [('edge.ll', eir)], out['arm64'][1])
+    ok, errs = True, []
+    for a in ('arm64', 'x86_64'):
+        for n, t in out[a][0]:
+            pth = os.path.join(d, f'{a}-{n}'); open(pth, 'w').write(t)
+            r = subprocess.run(['clang', '-target', f'{a}-apple-macos14.4', '-O1', '-c', pth, '-o', pth + '.o', '-Wno-override-module'] + la64.cflags(a),
+                               capture_output=True, text=True)
+            if r.returncode: ok = False; errs.append(f'{a} {n}: {r.stderr[-300:]}')
+    arm('the lifted modules compile for arm64 and for x86_64 (clang)', ok, errs)
+    # two units in one Mac program (the program and a kit library are lifted apart and linked together): nothing they
+    # define may collide; ld -r reports a duplicate the way the final link does
+    hd = la64.module_head('arm64')
+    exported = [ln for ln in hd.splitlines() if re.match(r'define (?!internal |private |linkonce)', ln)]
+    uo = []
+    for k, (pfx, base) in enumerate((('lxa', 0x5000), ('lk_test', 0x9000))):
+        mods_, _ = la64.lift([(base, 'add', ['x0', 'x0', '#0x1']), (base + 4, 'ret', [])], {base}, base, 'arm64', tab=f'la_entries_{pfx}')
+        for n, t_ in mods_:
+            pth = os.path.join(d, f'u{k}-{n}'); open(pth, 'w').write(t_)
+            r = subprocess.run(['clang', '-target', 'arm64-apple-macos14.4', '-O1', '-c', pth, '-o', pth + '.o', '-Wno-override-module'],
+                               capture_output=True, text=True)
+            uo.append(pth + '.o')
+    r = subprocess.run(['clang', '-arch', 'arm64', '-r', '-o', os.path.join(d, 'units.o')] + uo, capture_output=True, text=True)
+    arm('two lifted units link into one program: the shared head defines nothing outside its unit',
+        not exported and r.returncode == 0, (exported, r.stderr[-300:]))
+
+    # the image: a fixed-address program's pointers move with it, the tail of a string does not
+    class FakeElf:
+        type, dyn = 2, {}
+        phdrs = [dict(type=1, vaddr=0x400000, memsz=0x1000, filesz=0x1000, offset=0, flags=5),
+                 dict(type=1, vaddr=0x401000, memsz=0x80000, filesz=0x30, offset=0x1000, flags=6)]
+        def symbols(self, kind): return [('f', 0x400100, 4, 2, 1, 1)]
+    data = bytearray(0x1030)
+    struct.pack_into('<Q', data, 0x1000, 0x400100)            # a code pointer
+    data[0x1008:0x1010] = b'abcdefgh'; struct.pack_into('<Q', data, 0x1010, 0x414243)   # "CBA" after text: a string's tail
+    bias, lo, size, img, seeds, prob = la64.image(FakeElf(), bytes(data))
+    arm('a fixed-address arm64 program moves to the route\'s base, and so does a code pointer in its data',
+        bias == la64.LA_BASE - 0x400000 and struct.unpack_from('<Q', img, 0x1000)[0] == la64.LA_BASE + 0x100 and la64.LA_BASE + 0x100 in seeds, hex(bias))
+    arm('a quadword that is the tail of a string is not taken for a pointer (negative control)',
+        struct.unpack_from('<Q', img, 0x1010)[0] == 0x414243, hex(struct.unpack_from('<Q', img, 0x1010)[0]))
+    class FakeDyn: cls, machine, interp, type = 64, 183, '/lib/ld-linux-aarch64.so.1', 3
+    class FakeDynFixed: cls, machine, interp, type = 64, 183, '/lib/ld-linux-aarch64.so.1', 2
+    why, why2 = a64_check(FakeDyn(), 'prog'), a64_check(FakeDynFixed(), 'prog')
+    arm('a dynamically linked arm64 PIE is built; one linked at a fixed address is refused by name',
+        why is None and bool(why2) and 'fixed address' in why2, (why, why2))
+    # the userland kit per machine: arm64's pins are its own files, in its own folder, refused when the download differs
+    asked = []
+    try: userland_kit(os.path.join(d, 'kit-a64'), fetch=lambda u: asked.append(u) or b'not a deb', mach='arm64'); kerr = ''
+    except SystemExit as ex: kerr = str(ex)
+    arm('the arm64 userland kit is pinned like the x86-64 one: Debian, then the snapshot archive, refused when it differs',
+        'libc6_2.41-12+deb13u5_arm64.deb' in kerr and 'SHA-256 differs' in kerr and len(asked) == 2 and asked[0].endswith('_arm64.deb')
+        and all(f.endswith(('_arm64.deb', '_all.deb')) for f, _, _, _ in USERLAND_A64 + A64_DEV)
+        and KIT_DIR_A64 != KIT_DIR, kerr[:200] or asked)
+    arm('the arm64 kit holds the same package versions as the x86-64 one',
+        [f.replace('_amd64.deb', '') for f, _, _, _ in USERLAND_X64] == [f.replace('_arm64.deb', '') for f, _, _, _ in USERLAND_A64], '')
+    # the bridge's classes for arm64, read from tests/linux-a64/dyn/daisybr.h with clang's aarch64 Linux layouts
+    hdr = os.path.join(H, 'tests', 'linux-a64', 'dyn', 'daisybr.h')
+    api = c_api([hdr], r'br_\w+', 'extern', 'arm64')
+    sig = {k: v[0] for k, v in api.items()}
+    arm('arm64 bridge classes: long double L, a float aggregate w3, a double aggregate W2, a 40-byte result X40;, the ninth i',
+        sig.get('br_ldmul') == 'LLd' and sig.get('br_vadd') == 'w3w3w3' and sig.get('br_swap') == 'W2W2'
+        and sig.get('br_bigmake') == 'X40;p' and sig.get('br_sum9') == 'pppppppppi' and sig.get('br_format') == 'ipiF.'
+        and not any(v[1] for v in api.values()), sig)
+    mixed = os.path.join(d, 'mixed.h'); open(mixed, 'w').write('typedef struct { float a; int b; } br_mix;\nextern br_mix br_m(br_mix x);\n')
+    api2 = c_api([mixed], r'br_\w+', 'extern', 'arm64')
+    arm('a structure of mixed float and integer members by value is refused by name (negative control)',
+        'mixed floating-point' in api2.get('br_m', ('', ''))[1], api2)
+    nr = {n: a for n, _, a, _, _ in SYSCALLS}
+    arm('the arm64 system call numbers the probe uses map to the layer\'s names',
+        (nr['write'], nr['exit_group'], nr['clone'], nr['futex'], nr['rt_sigaction'], nr['kill']) == (64, 94, 220, 98, 134, 129), '')
+
+    # the proof: tests/linux-a64/a64probe.c, built for aarch64 Linux here, lifted, run natively, compared line by line
+    t = os.path.join(H, 'tests', 'linux-a64'); pd = os.path.join(d, 'a64proof')
+    os.makedirs(pd, exist_ok=True)
+    r = subprocess.run(['sh', os.path.join(t, 'build.sh'), pd], capture_output=True, text=True)
+    if r.returncode:
+        print('UNKNOWN the arm64 proof did not run: no aarch64 Linux cross build here (clang --target=aarch64-linux-gnu with '
+              'ld.lld): ' + (r.stderr.strip().splitlines() or ['?'])[-1][:200])
+        return
+    want = open(os.path.join(t, 'a64probe.expect')).read()
+    host = 'arm64' if os.uname().machine == 'arm64' else 'x86_64'
+    for f in ('a64probe', 'a64probe-pie'):
+        with contextlib.redirect_stdout(io.StringIO()):
+            exe = build_a64(os.path.join(pd, f), os.path.join(pd, 'o-' + f), 'probe', host)
+        r = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+        arm(f'the arm64 Linux probe ({f}) lifted for {host} prints what it prints on Linux and exits 7',
+            r.stdout == want and r.returncode == 7, f'rc={r.returncode} {r.stderr[-200:]} diff: ' +
+            ' | '.join(x for x in r.stdout.splitlines() if x + '\n' not in want)[:300])
+    # the Intel slice of the same lift, run here under Rosetta: proves the x86-64 compile, not an Intel Mac
+    if host == 'arm64' and subprocess.run(['arch', '-x86_64', '/usr/bin/true'], capture_output=True).returncode == 0:
+        with contextlib.redirect_stdout(io.StringIO()):
+            exe = build_a64(os.path.join(pd, 'a64probe'), os.path.join(pd, 'o-x86'), 'probe', 'x86_64')
+        r = subprocess.run(['arch', '-x86_64', exe], capture_output=True, text=True, timeout=60)
+        arm('the same probe lifted for x86_64 (run under Rosetta here) prints the same and exits 7',
+            r.stdout == want and r.returncode == 7, f'rc={r.returncode} {r.stderr[-200:]}')
+    else:
+        print('UNKNOWN the x86_64 slice of the arm64 proof did not run here (no Rosetta); run the selftest on an Intel Mac')
+    a64_dyn_arms(arm, d, host)
+
+
+def a64_dyn_arms(arm, d, host):
+    """the dynamic arm64 route: tests/linux-a64/dyn (no glibc: the build-time linker, TLS variant I, a TLS descriptor,
+    an ifunc, an init, and a bridged library on the Mac's conventions), the feature list against this Mac's processor
+    (tests/linux-a64/featdiff.py), and the glibc proof (tests/linux-a64/glibc) when asked for (DAISY_A64_GLIBC_PROOF=1)"""
+    import contextlib
+    sys.path.insert(0, os.path.join(H, 'tools', 'a64lift'))
+    import la64
+    t = os.path.join(H, 'tests', 'linux-a64'); dd = os.path.join(d, 'a64dyn')
+    r = subprocess.run(['sh', os.path.join(t, 'dyn', 'build.sh'), dd], capture_output=True, text=True)
+    if r.returncode:
+        print('UNKNOWN the arm64 dynamic proof did not build: ' + (r.stderr.strip().splitlines() or ['?'])[-1][:200]); return
+    BRIDGES['libdaisybr.so.1'] = dict(name='daisytest', headers=['usr/include/daisybr.h'], export=r'br_\w+')
+    try:
+        L = Link(os.path.join(dd, 'dynprog'), dd, work=os.path.join(dd, 'w'))
+        exe_, lib_ = L.mods[0], next(m for m in L.mods if m.name == 'libdyn.so')
+        T = MACH['arm64']['rel']
+        desc = [(off + lib_.bias) for off, ty, si, add in lib_.rela() if ty == T['TLSDESC']]
+        dv = [struct.unpack_from('<QQ', L.img, a - L.base) for a in desc]
+        arm('arm64 TLS variant I: the program\'s block right above the 16-byte TCB, the library\'s after it',
+            exe_.tpoff == 16 and lib_.tpoff >= 16 + exe_.tls['memsz'] and L.tls_size == lib_.tpoff + lib_.tls['memsz'], (exe_.tpoff, lib_.tpoff, L.tls_size))
+        arm('a TLS descriptor is the runtime\'s static resolver and the variable\'s offset from tp',
+            len(dv) == 1 and dv[0][0] == LX_STUB_BASE + 16 * LX_STUB_TLSDESC and dv[0][1] == lib_.tpoff, [tuple(map(hex, x)) for x in dv])
+        arm('the ifunc the program calls through its PLT is an IRELATIVE pair, the init array is one start-up function, nothing unresolved',
+            len(L.irel) == 1 and len(L.inits) == 1 and not L.problems and not L.ldso, (L.irel, L.inits, L.problems))
+        want = open(os.path.join(t, 'dyn', 'dynprog.expect')).read()
+        slices = [host] + (['x86_64'] if host == 'arm64' and subprocess.run(['arch', '-x86_64', '/usr/bin/true'], capture_output=True).returncode == 0 else [])
+        for a in slices:
+            lib = os.path.join(dd, f'libdaisybr_{a}.dylib')
+            subprocess.run(['clang', '-arch', a, '-dynamiclib', '-O1', '-I', os.path.join(t, 'dyn'), os.path.join(t, 'dyn', 'daisybr_mac.c'), '-o', lib], check=True)
+            with contextlib.redirect_stdout(io.StringIO()):
+                exe = build_a64(os.path.join(dd, 'dynprog'), os.path.join(dd, 'o-' + a), 'dynprog', a, root=dd)
+            r = subprocess.run((['arch', '-x86_64'] if a != host else []) + [exe], capture_output=True, text=True, timeout=60,
+                               env=dict(os.environ, DAISY_TESTLIB=lib))
+            arm(f'a dynamic arm64 program with its own library and a bridged one, lifted for {a}' + (' (under Rosetta)' if a != host else '')
+                + ', prints what it prints on Linux and exits 9',
+                r.stdout == want and r.returncode == 9, f'rc={r.returncode} {r.stderr[-200:]} diff: ' +
+                ' | '.join(x for x in r.stdout.splitlines() if x + '\n' not in want)[:300])
+    finally:
+        BRIDGES.pop('libdaisybr.so.1', None)
+    # the feature list: every capability la64 offers was proved against this Mac's processor; one it does not offer
+    # because it differs is caught (the guard measured both ways)
+    if host == 'arm64':
+        sys.path.insert(0, t)
+        import featdiff
+        rosetta = subprocess.run(['arch', '-x86_64', '/usr/bin/true'], capture_output=True).returncode == 0
+        res = {x['feature']: x for x in featdiff.run(os.path.join(d, 'featdiff'), ['arm64'] + (['x86_64'] if rosetta else []))}
+        on = list(la64.HWCAP_ON[2:]) + ['H2:' + n for n in la64.HWCAP2_ON if n != 'RNG']    # FP and ASIMD: every arm above
+        bad = [f for f in on if not res.get(f, {}).get('native') or not res[f]['same'] or (rosetta and not res[f]['x86_same'])]
+        arm('every feature offered in AT_HWCAP/AT_HWCAP2 gives this processor\'s results on both slices (featdiff)', not bad,
+            {f: res.get(f, {}).get('why', 'no probe')[:120] for f in bad})
+        arm('FCMA, which differs from the processor in its NaN cases, is caught and not offered (negative control)',
+            res['FCMA']['same'] is False and 'FCMA' not in la64.HWCAP_ON, res['FCMA'].get('why', '')[:120])
+    else:
+        print('UNKNOWN the feature list was not proved here (not an arm64 Mac): run tests/linux-a64/featdiff.py on one')
+    # the glibc program: Debian's ld.so, libc and libm lifted (minutes and about a gigabyte: asked for, not by default)
+    if os.environ.get('DAISY_A64_GLIBC_PROOF') != '1':
+        print('UNKNOWN the arm64 glibc proof did not run (lifting Debian\'s arm64 libc takes minutes and memory): '
+              'tests/linux-a64/glibc/proof.sh on a build Mac, or DAISY_A64_GLIBC_PROOF=1 python3 tools/elf2mac.py --selftest')
+        return
+    root = a64_sysroot(); gd = os.path.join(d, 'a64glibc')
+    r = subprocess.run(['sh', os.path.join(t, 'glibc', 'build.sh'), root, gd], capture_output=True, text=True)
+    if r.returncode: arm('the arm64 glibc proof program builds', False, r.stderr[-300:]); return
+    want = open(os.path.join(t, 'glibc', 'gprog.expect')).read()
+    exe = build_a64(os.path.join(gd, 'usr', 'bin', 'gprog'), os.path.join(gd, 'o'), 'gprog', host, root=gd, kit=root)
+    r = subprocess.run([exe], capture_output=True, text=True, timeout=300, cwd=gd)
+    arm(f'a glibc arm64 program (libc, libm, two pthreads with TLS, dlopen) lifted for {host} prints what it prints on Linux and exits 5',
+        r.stdout == want and r.returncode == 5, f'rc={r.returncode} {r.stderr[-300:]} out: {r.stdout[-300:]}')
+
 # ================================================================ selftest
 def _elf(machine=62, cls=64, etype=2, interp=None, needed=(), soname=None, pie=False, versions=None, payload=b'', ident8=b''):
     """a tiny but well-formed ELF: one PT_LOAD over the whole file, optional PT_INTERP and PT_DYNAMIC
@@ -3156,7 +3646,10 @@ def selftest():
         f = identify(put('libfoo.so.1', so))
         arm('a shared library reads shared-library with its soname', f['type'] == 'shared-library' and f['soname'] == 'libfoo.so.1', f['type'])
         f = identify(put('a64', a64))
-        arm('an arm64 ELF takes the re-link route', f['machine'] == 'arm64' and f['route'] == 'relink-arm64', f['route'])
+        arm('a dynamic arm64 ELF takes its own route name (linked at build time, then lifted)',
+            f['machine'] == 'arm64' and f['route'] == 'lift-arm64-dynamic', f['route'])
+        f = identify(put('a64s', _elf(machine=183, etype=2, payload=b'\x1f\x20\x03\xd5' * 8)))
+        arm('a static arm64 ELF takes the arm64 lift route, never a re-link', f['machine'] == 'arm64' and f['route'] == 'lift-arm64', f['route'])
         f = identify(put('i386', i386))
         arm('a 32-bit x86 ELF takes the 32-bit lifter route', f['cls'] == 32 and f['machine'] == 'i386' and f['route'] == 'lift-i386', f['route'])
         f = identify(put('m', musl))
@@ -3402,7 +3895,7 @@ def selftest():
             'leaf == 7' not in cpuid and 'leaf == 0) { a = 7' in cpuid and '1u << 11' not in cpuid, cpuid[:120])
         cv = open(os.path.join(H, 'app', 'convert.sh')).read()
         arm('convert.sh hands an i386 Linux program (route lift-i386) to elf2mac like an x86-64 one',
-            re.search(r'case "\$lroute" in [^)]*lift-i386[^)]*\)', cv) is not None, 'no lift-i386 in the route case')
+            re.search(r'case "\$lroute" in\s+[^)]*lift-i386[^)]*\)', cv) is not None, 'no lift-i386 in the route case')
         try:
             import capstone  # noqa: F401
             have_cs = True
@@ -3459,6 +3952,7 @@ def selftest():
         # the image adapter on a real layout: a fixed-address and a position-independent program
         e = Elf(static, 'static')
         arm('ElfImage-style facts: entry and loads read back', e.entry == 0x1000 and e.phdrs[0]['type'] == PT_LOAD)
+        a64_arms(arm, d)
     finally:
         shutil.rmtree(d, ignore_errors=True)
     print(f'{"PASS" if not fails else "FAIL"}: {len(fails)} failed')

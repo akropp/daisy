@@ -14,6 +14,9 @@ emulated, never translated while it runs. This note is the design and the state 
 | the Linux layer: start-up, dispatcher, system calls | `linux/lx.h`, `linux/lx_rt.c`, `linux/lx_sys.c` | works |
 | threads, fork, signals | `linux/lx_sig.c` (+ `LinuxLifter` in `tools/elf2mac.py`) | works (`tests/linux/thread.c`, `tests/linux/sig.c`) |
 | lift: static x86-64 ELF -> native arm64 Mac program | `tools/elf2mac.py build` | works end to end, fixed-address and static-pie |
+| lift: static arm64 ELF -> native arm64 and x86_64 Mac program (route `lift-arm64`) | `tools/elf2mac.py build_a64`, `tools/a64lift/la64.py`, `linux/la_rt.c`, `linux/la_cpu.h` | works end to end on Apple silicon, fixed-address and static-pie, both slices (the x86_64 one run under Rosetta here, not yet on an Intel Mac) |
+| lift: dynamic arm64 ELF (route `lift-arm64-dynamic`): build-time linker for AArch64 relocations, TLS variant I, bridges with AAPCS64 on the Linux side | `tools/elf2mac.py` `MACH`, `Link`, `build_a64`; `linux/la_rt.c`; `linux/lx_bridge.c` `la_bridge` | works without glibc, both slices (`tests/linux-a64/dyn`); with glibc: linked and placed, every instruction shape of Debian's arm64 ld.so, libc and libm lifts and compiles (`tests/linux-a64/shapes.py`), the whole run (`tests/linux-a64/glibc`) not yet run (section 1) |
+| arm64 userland kit (Debian 13 libc6, libgcc-s1, libstdc++6 arm64, pinned) | `tools/elf2mac.py` `USERLAND_A64`, `userland_kit(mach='arm64')` | pinned and checked (SHA-256 from Debian's arm64 index, SHA-1 for the snapshot archive) |
 | build-time dynamic linker: program + DT_NEEDED libraries as one lifted image | `tools/elf2mac.py` `Link`, `build --root` | works for libraries in the package (`tests/linux/dyn`); a glibc set is placed, not relocated (section 2a) |
 | glibc userland: ld.so lifted as one more module (section 2a) | `tools/elf2mac.py` `Link` (place-only), `linux/lx_sys.c` `vcall`, `linux/lx_rt.c` | works: Debian's `hello`, a C program (printf, malloc, pthreads, TLS) and a C++ program (iostream, std::thread, an exception) with Debian's ld.so, libc, libm, libstdc++, libgcc_s (`tests/linux/glibc`) |
 | intake hook: Linux drops routed to elf2mac, `kind: linux` | `tools/intake.py` `linux()`, `app/convert.sh` | written with selftest arms (section 8), not yet run |
@@ -49,7 +52,7 @@ clang + ld.lld:
 | program | Apple silicon | Intel Mac |
 |---|---|---|
 | x86-64 ELF | lifted to arm64 by `pe2mac/lift_a64.py`, the same lifter as Windows 64-bit (B1) | the same lifted C compiled for x86_64 (one lift, `lipo` both); later the code kept as is with system call sites redirected (below) |
-| arm64 ELF | the code kept as is, re-linked into a Mach-O (same CPU, other OS) | lifted arm64 -> x86-64 is not in DAISY; refused by name until it is |
+| arm64 ELF | lifted arm64 -> LLVM IR -> arm64 (`tools/a64lift/la64.py`); never re-linked, below | the same lift compiled for x86_64 (one lift per slice, `lipo` both) |
 | i386 ELF | the 32-bit lifter (`lift_a64.py`, bits 32: the 32-bit Windows and Mac routes' own) with the Linux i386 ABI, in a 4 GB window (section 8b) | the same lifted C compiled for x86_64 |
 
 **The lift (x86-64).** `ElfImage` lays an ELF out the way `Disc64` reads a PE (image by address, base, entry,
@@ -73,12 +76,104 @@ Intel today. A `syscall` site is 2 bytes and cannot hold a jump; with Linux numb
 invalid call class. Whether that arrives as a catchable SIGSYS with the registers in the signal context (then the
 handler runs the Linux call and resumes at rip+2) must be measured on an Intel Mac before it is relied on.
 
-**arm64, re-linked.** The ELF's code bytes go into a Mach-O signed with the app (Apple silicon runs no unsigned
-pages). Four things are rewritten, each a known instruction: `svc #0` (4 bytes) becomes `bl` to a veneer that calls
-`lx_sys` through `lx_a64_ids`; reads of `tpidr_el0` (Linux's thread pointer) become `bl` to a veneer if macOS does not
-keep the register per thread (to measure); code that uses x18 (free on Linux, reserved and cleared by macOS) is lifted
-arm64 -> arm64 function by function; and 4 KB-aligned segments are re-spaced to 16 KB pages with every `adrp` pair
-across a moved boundary fixed. ELF relocations against libraries become Mach-O binds.
+**arm64, lifted (route `lift-arm64`, 2026-12-08).** A re-link was the first design and is wrong: Linux's AAPCS64 is
+not Apple's. x18 is the program's on Linux and the platform's on macOS (the kernel may clear it); variadic arguments
+travel in registers on Linux and on the stack on Apple, and Linux's `va_list` is a five-field structure where Apple's
+is a pointer; `long double` is 128-bit on Linux and 64-bit on Apple; the thread pointer and the system call
+instruction differ. So the code is rewritten like the x86-64 route's, never run as it was:
+
+- `tools/a64lift/a64sem.py` is the instruction semantics of the arm64 -> LLVM IR lifter, vendored (comments and
+  docstrings removed by `tools/a64lift/vendor.py`, its own 360-arm selftest kept and run by elf2mac's).
+- `tools/a64lift/la64.py` gives it a guest frame: every register lives in `la_cpu` (`linux/la_cpu.h`); code is cut into
+  regions (one LLVM function each, from one start to the next: the entry point, function symbols, `bl` targets, code
+  pointers found in data and in `adr`/`adrp`+`add` pairs); a region loads the registers it uses, runs, stores them
+  back and leaves by a guaranteed tail call (`musttail`) to the target region or to `la_go`, the dispatcher. Entry
+  points are region starts, return addresses, targets of branches between regions, and every instruction of a region
+  with an indirect `br` (a jump table can land anywhere in it). The host stack never grows with the guest's calls.
+- Inside the program every Linux convention stays as it was, because the program's own code implements it on the
+  lifted registers: x18 is an ordinary register, variadic calls and `va_list` are Linux's, `long double` is libgcc's
+  soft-float on the program's own memory, `char` stays unsigned. Only three things leave the program: `svc #0`
+  (`la_svc`: `x8` through `lx_a64_ids` to `lx_sys`, the same layer the x86-64 route uses, with `lx_abi_a64` set for
+  what differs: the four open flags arm64 numbers differently, the 128-byte `struct stat`, uname's machine), the
+  thread pointer (`tpidr_el0` reads and writes `la_cpu.tp`), and the generic timer (`cntvct_el0` at 24 MHz).
+- `la_rt.c` is the start-up (image at 1 TB as for x86-64, the arm64 Linux stack and auxiliary vector with
+  `AT_HWCAP` = FP and ASIMD only), threads (`clone`, `clone3`: the generic argument order flags, stack, ptid, tls,
+  ctid; CLEARTID futex wake), `fork`/`wait4`, and signals (handlers run on the guest stack with an arm64
+  `rt_sigframe`: siginfo, ucontext with the registers and an `fpsimd_context`; the return goes through a fixed address
+  `la_go` turns into `rt_sigreturn`). Asynchronous signals are delivered at the next region boundary or system call.
+- The x86_64 slice is compiled with SSE4.2, AES-NI and PCLMUL (the semantics lower CRC32C, AES and PMULL with them; every
+  Intel Mac macOS 14 runs on has them). On the arm64 slice those instructions are lowered to the arm64 intrinsics.
+- Fails loud, never quiet: an instruction the semantics do not cover becomes `la_unlifted` at that address (named in the
+  build log and at run time); a computed transfer to an address with no lifted code stops in `la_nocode` with the
+  address and x30; a fault in lifted code stops with the address (a program's own SIGSEGV handler gets no precise frame
+  yet).
+
+**Dynamic arm64 programs (route `lift-arm64-dynamic`, 2026-12-08).** The same build-time linker as x86-64 (`Link`),
+told the machine by the program's ELF header (`MACH`): relocation numbers by meaning (RELATIVE 1027, ABS64 257,
+GLOB_DAT 1025, JUMP_SLOT 1026, COPY 1024, TLS_DTPMOD64 1028, TLS_DTPREL64 1029, TLS_TPREL64 1030, TLSDESC 1031,
+IRELATIVE 1032), Debian's aarch64 library folders, and the kit's slots (`KIT_SLOTS_A64`, ld-linux-aarch64.so.1 first).
+- With glibc (every real program): placed, not relocated, as for x86-64 (section 2a): ld.so is lifted with the rest and
+  does relocations, TLS (variant I), TLS descriptors, IRELATIVE, the inits and dlopen itself at run time; the process
+  starts at ld.so's entry with AT_BASE, and `vcall` (lx_sys.c) answers its open/read/mmap of the build set's files.
+  Each kit library in its slot is its own unit, lifted once and kept in the lift cache (`...linux-lift-a64`); the
+  program and the package's libraries are one more unit; `la_go` finds the unit by address (`la_units`).
+- Without glibc: relocated here. TLS variant I: a 16-byte TCB at tp, the program's block at tp + 16 rounded up to its
+  alignment, each library's after it (`tpoff` positive). A TLS descriptor gets the runtime's static resolver
+  (`LX_STUB_TLSDESC`: x0 = the descriptor's second word) and the offset from tp. IRELATIVE resolvers (and ifuncs reached
+  through GLOB_DAT/JUMP_SLOT) run at start-up with x0 = AT_HWCAP | _IFUNC_ARG_HWCAP and x1 = the `__ifunc_arg_t`, then
+  the inits, then the entry (`la_rt.c` main, guest calls through `la_guest_call` and the HOST_RET stub).
+- Bridged libraries: the stub is `mov x16, x8; mov x8, LX_BRIDGE_NR + id; svc #0; ret`, built for aarch64, and
+  `la_bridge` (lx_bridge.c) reads Linux's AAPCS64 and calls the Mac function with the host's rules. The classes come
+  from the headers read with clang's aarch64 Linux layouts (`c_api(..., mach='arm64')`): `L` long double (binary128 in a
+  q register on Linux; a double on Apple arm64, x87 extended in memory on Intel), `wN`/`WN` a floating-point aggregate
+  of N floats/doubles (one v register per member on both arm64 sides; packed in xmm0/xmm1 on Intel, refused over 16
+  bytes there), `X<size>;` a result over 16 bytes through x8 (the stub keeps it in x16), integers past the eighth packed
+  at natural size on Apple arm64 and in 8-byte slots on Intel, char unsigned. A printf-like call (`F.`) is read by its
+  format: each conversion from the next x or v register or the caller's stack (Linux's variadic rule), passed on Apple
+  arm64 as 8-byte stack slots (Apple's variadic rule) and on Intel as registers then an overflow block in order (SysV);
+  a conversion only glibc has (%m) is formatted by the program's own vsnprintf through a Linux `va_list`
+  (`__stack, __gr_top, __vr_top, __gr_offs, __vr_offs`). A structure of mixed float and integer members by value is
+  refused by name at build time.
+- Proof without glibc (`tests/linux-a64/dyn`, in the selftest, Apple silicon, both slices, the x86_64 one under
+  Rosetta): the program and its own library (TLS read through a descriptor and initial-exec from the program, an ifunc
+  picked by AT_HWCAP, an init array, data through the GOT, a function-pointer table) and a bridged library answered by
+  a Mac dylib: long double in and out, a three-float and a two-double aggregate in and out, a 40-byte result through
+  x8, a ninth argument on the stack, and `br_format(buf, n, "%d|%s|%.2f|%Lf|%ld|%c|%x", ...)`. Output equal to
+  `dynprog.expect`, exit 9.
+- glibc, measured here without running it: `tests/linux-a64/glibc/gprog.c` (printf, malloc, libm, two pthreads with
+  TLS and a mutex, dlopen of `libgplug.so`, long double printf) builds against the pinned sysroot (`a64_sysroot`), and
+  `Link` places it with ld.so, libc, libm in their slots and finds `libgplug.so` to dlopen, nothing unresolved. Every
+  distinct instruction shape of Debian 13's arm64 ld.so (433), libm (497) and libc (933) lifts and compiles on both
+  slices (`tests/linux-a64/shapes.py`), except the guarded-control-stack, MOPS and POE instructions, which only run when
+  AT_HWCAP2 offers those (it does not) and stop by name if reached. Lifting all of libc (~300,000 instructions) is the
+  step not yet run: `DAISY_PY=<python 3.9+> sh tests/linux-a64/glibc/proof.sh` on a build Mac (one command: fetches the
+  pinned arm64 kit, takes the prebuilt test program in `tests/linux-a64/glibc/prebuilt` (no cross compiler or ld.lld
+  needed; `DAISY_A64_REBUILD=1` rebuilds it), lifts, runs, compares, prints PASS or the diff; stops first when swap is
+  over 85% or free memory under 10%). A first
+  partial run lifted libm (77,590 instructions, 18 s) and libc (299,878; 24 not lifted, all guarded-control-stack and
+  MOPS forms) and stopped compiling libc on a conditional branch whose not-taken path starts the next region; fixed
+  (`GuestLifter.cond_br`, with a selftest arm).
+
+**The processor features offered (AT_HWCAP, `la64.HWCAP_ON`).** FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS (LSE),
+FPHP, ASIMDHP, JSCVT, LRCPC, DCPOP, SHA3, ASIMDDP, SHA512, ASIMDFHM, ILRCPC, FLAGM, SB; AT_HWCAP2: DCPODP, FLAGM2, RNG.
+Each one but RNG is proved by `tests/linux-a64/featdiff.py` against the processor (an M1 Pro, 2026-12-08): its
+instructions run natively and lifted, 300 random register, flag and memory states each, every result compared, on the
+arm64 slice and the x86_64 slice. Found and fixed by it: the semantics' x86 lowering of `pmull .8h` and their
+`axflag`/`xaflag` (rewritten in la64), and FlagM's operands, which Apple's disassembly syntax does not print (read from
+the word). RNG (`rndr`) has no reference on an M1 and is offered as what it is: random bits and NZCV 0000. Not offered:
+FCMA (6 of 1,200 `fcmla` results differ in NaN cases: the selftest's negative control), ASIMDRDM, FRINT, SM3, SM4,
+I8MM, BF16 (not in the semantics), CPUID, SVE/SME, PACA/PACG/BTI/MTE, USCAT, SSBS, DIT. FPSR is the host's own
+(`la_get_fpsr`/`la_set_fpsr`: FPSR on arm64, MXCSR's flags on Intel), FPCR goes to the host's rounding and flush-to-zero
+(`__arm2x86_set_fpcr`). The larger NEON operations (SHA, FMLAL, BFDOT, FCVTXN) are C, vendored with the semantics
+(`linux/la_neon.c`).
+
+Proof (`tools/elf2mac.py --selftest`, Apple silicon, 2026-12-08): `tests/linux-a64/a64probe.c`, an arm64 Linux
+program with no C library (clang `--target=aarch64-linux-gnu` + ld.lld, `tests/linux-a64/build.sh`), fixed-address and
+static-pie, lifted and run natively: argv, recursion, variadic integers and doubles past the eight registers, a
+function-pointer table in data, a switch, unsigned `char`, x18 written and read, `tpidr_el0` written and read, double
+arithmetic, a jump table of label addresses (`br`), a SIGUSR1 handler through `rt_sigaction` + `kill`, a `clone`
+thread joined through the CLEARTID futex, exit_group(7). Every line equals `tests/linux-a64/a64probe.expect`, on the
+arm64 slice and on the x86_64 slice (under Rosetta here).
 
 ## 2a. glibc: ld.so is lifted, not replaced (decided 2026-12-07)
 
@@ -204,7 +299,7 @@ programs, Go programs (Go makes its own system calls, no libc) and a static glib
 | AT_FDCWD -100, AT_SYMLINK_NOFOLLOW 0x100, AT_REMOVEDIR 0x200, AT_EMPTY_PATH 0x1000 | -2, 0x20, 0x80, (fstat) | `dfd`, `at_flags` |
 | mmap MAP_ANONYMOUS 0x20, MAP_FIXED_NOREPLACE 0x100000, PROT_EXEC | MAP_ANON 0x1000, (hint + check), dropped | `LX_mmap` |
 | 4 KB pages | 16 KB on Apple silicon | munmap: whole host pages inside; mprotect: widen to grant, narrow to revoke |
-| struct stat (144 bytes, x86-64) | struct stat | `put_stat` (arm64 Linux's 128-byte layout when arm64 is wired) |
+| struct stat (144 bytes, x86-64) | struct stat | `put_stat` (arm64 Linux's 128-byte layout with lx_abi_a64, `put_stat_a64`) |
 | clock ids 0-9 | REALTIME, UPTIME_RAW (MONOTONIC: no sleep), MONOTONIC (BOOTTIME) | `clock_id` |
 | RLIMIT_NOFILE 7, NPROC 6, MEMLOCK 8, AS 9; RLIM_INFINITY ~0 | 8, 7, 6, 5; 2^63-1 | `rlim_res`, `lx_rlim` |
 | futex WAIT/WAKE/WAIT_BITSET | `os_sync_wait_on_address` (macOS 14.4) | `futex` |
@@ -447,7 +542,7 @@ so what matters is what they ask of the layer:
 - **16 KB pages:** MAP_FIXED at a 4 KB-only boundary cannot be honoured; partial-page mprotect/munmap are rounded.
 - **Linux-only kernel features:** io_uring, ptrace, namespaces/containers (Steam's pressure-vessel: take the game,
   not its runtime), kernel modules, /dev/dri direct GPU access, anti-cheat. Refused by name.
-- **x18 and tpidr_el0** for the arm64 re-link, and the Intel SIGSYS route: to measure before building.
+- **the Intel SIGSYS route**: to measure before building. (x18 and tpidr_el0 are settled for arm64: the route lifts.)
 - **Licences:** glibc and OpenAL Soft are LGPL (shipped as a kit with source); SDL, ANGLE, MoltenVK, SPIRV-Cross are
   permissive.
 
@@ -464,7 +559,7 @@ so what matters is what they ask of the layer:
   program stays Windows even with ELF files beside it.
 - The JSON line: `kind: "linux"`, `package` (deb, rpm, tar, appimage, folder, elf, ...), `folder` (the package's root,
   "/" when it runs), `exe` (the program's path inside it), `bits`, `machine`, `type`, `route` (elf2mac's: lift-x86_64,
-  lift-x86_64-dynamic, relink-arm64, lift-i386, refused), `title`, `needed`, `skipped`, `collisions`, and
+  lift-x86_64-dynamic, lift-arm64, lift-arm64-dynamic, lift-i386, refused), `title`, `needed`, `skipped`, `collisions`, and
   `candidates: [{exe, score, why}]` best first. DAISY_EXE picks another ELF inside the package; `--check-exe` accepts
   one; `--list` of a folder with no Windows program lists its ELF programs with `kind: "linux"`.
 - `app/convert.sh`: kind linux runs `elf2mac.py build <folder>/<exe> <out> --name <n> --root <folder>` (routes
@@ -571,6 +666,6 @@ pointer (string fast paths, x87 80-bit, 32-byte vectors). This also applies to e
 D3 code: (1) a real gcc `-static` glibc program and a Go program through `build` (no Linux toolchain on the laptop:
 build them on the PC or take distro binaries); (2) jump tables of absolute 8-byte entries in fixed-address code;
 (3) Intel: guard the arm-only builtins in `runtime/arm64/x86cpu.h` (`__builtin_arm_yield`, crc32c) and build
-universal from one lift; (4) the arm64 re-link (svc, tpidr_el0, x18, 16 KB re-spacing).
+universal from one lift; (4) run the arm64 glibc proof (section 1) and an arm64 Debian package end to end.
 D4: corpus of Linux-only programs (static busybox, a Go tool, SDL2 games' Linux builds, AppImages, .debs), one round
 on the PC (x86_64) and the M4 (arm64), results in DAISY-1.3.md.
