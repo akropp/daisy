@@ -70,7 +70,7 @@ SPECIAL = {
     'mono_dl_fallback_unregister': 'pairs with the above',
     'mono_set_find_plugin_callback': 'not forwarded: the engine answers with a Windows path to a PE file; the dl fallback finds plug-ins',
     'mono_unity_set_vprintf_func': 'the Mac va_list is formatted here; the engine gets "%s" and a Windows va_list of the finished text',
-    'mono_unity_install_unitytls_interface': 'not forwarded yet (the table layout comes from the fork\'s unitytls.h): HTTPS from scripts fails until it is',
+    'mono_unity_install_unitytls_interface': 'the runtime gets a table of Mac stand-ins for the engine\'s TLS functions (TLS_C); callbacks go back through Windows-convention stand-ins',
 }
 MONO_AOT_MODE_FULL = 3   # enum MonoAotMode: NONE 0, NORMAL 1, HYBRID 2, FULL 3, LLVMONLY 4, INTERP 5 (mono/mini/jit.h)
 NARGS = 8
@@ -223,8 +223,125 @@ static int vpf(const char *fmt, va_list ap) {
 static int g_fallback_handle;
 '''
 
+TLS_C = r'''
+/* ---- unitytls (docs/UNITY.md 4.2): the engine's TLS functions, which Mono.Unity's TLS provider calls through a table
+   the engine installs. The provider calls each entry with the Mac convention and the engine's functions take the
+   Windows one, so the runtime is given a table of Mac stand-ins (the prefix the provider reads: the invalid handle,
+   the default protocol range, then 31 functions in the order of Mono.UnityTls/UnityTls.cs). Every argument is an
+   integer, a pointer or an 8-byte structure (one register both ways), except the error state the first function
+   returns (16 bytes: by hidden pointer on Windows) and the read/write callbacks structure the two context makers take
+   (24 bytes: by address on Windows). The callbacks the provider passes are Mac functions (its [MonoPInvokeCallback]
+   methods); the engine is handed fixed Windows-convention stand-ins instead, with a record of the Mac function and the
+   provider's user data as their user data. */
+typedef struct { uint32_t magic, code; uint64_t reserved; } tls_err;      /* unitytls_errorstate */
+typedef struct { const void *read, *write; void *data; } tls_cbs;          /* unitytls_tlsctx_callbacks */
+#define TLS_NFN 31
+typedef struct { uint64_t invalid, range_default; const void *fn[TLS_NFN]; } tls_iface;
+_Static_assert(sizeof(tls_iface) == 16 + 8 * TLS_NFN, "unitytls_interface_struct: the prefix Mono.Unity reads");
+static const tls_iface *g_tls_eng; static tls_iface g_tls;
+/* a call into the engine with the Windows convention, seven 64-bit arguments (a callee reads what it takes) */
+static uint64_t eng7(const void *f, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t g, uint64_t h) {
+    w64_thread_attach();
+#if W64_LIFTED
+    const uint64_t v[7] = {a, b, c, d, e, g, h}; return a64_call64((uint64_t)(uintptr_t)f, 7, v);
+#else
+    return ((WINAPI64 uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))f)(a, b, c, d, e, g, h);
+#endif
+}
+#define TE(k) g_tls_eng->fn[k]
+/* one record per TLS context: the provider's Mac callbacks and their user data, found again by context */
+typedef struct tls_rec { tls_cbs io; const void *cert, *trace, *verify; void *cert_ud, *trace_ud, *verify_ud; uint64_t ctx; struct tls_rec *next; } tls_rec;
+static tls_rec *g_tls_recs; static pthread_mutex_t g_tls_m = PTHREAD_MUTEX_INITIALIZER;
+static tls_rec *tls_find(uint64_t ctx) { pthread_mutex_lock(&g_tls_m); tls_rec *r = g_tls_recs; while (r && r->ctx != ctx) r = r->next; pthread_mutex_unlock(&g_tls_m); return r; }
+static void tls_link(tls_rec *r) { pthread_mutex_lock(&g_tls_m); r->next = g_tls_recs; g_tls_recs = r; pthread_mutex_unlock(&g_tls_m); }
+static void tls_unlink(uint64_t ctx) {
+    pthread_mutex_lock(&g_tls_m); tls_rec **p = &g_tls_recs;
+    while (*p && (*p)->ctx != ctx) p = &(*p)->next;
+    tls_rec *r = *p; if (r) *p = r->next; pthread_mutex_unlock(&g_tls_m); free(r);
+}
+/* the engine calls these (Windows convention); each calls the provider's Mac function with the provider's user data */
+static WINAPI64 uint64_t tls_w_read(void *u, uint8_t *b, uint64_t n, void *e) { tls_rec *r = u; return ((uint64_t (*)(void *, uint8_t *, uint64_t, void *))r->io.read)(r->io.data, b, n, e); }
+static WINAPI64 uint64_t tls_w_write(void *u, uint8_t *b, uint64_t n, void *e) { tls_rec *r = u; return ((uint64_t (*)(void *, uint8_t *, uint64_t, void *))r->io.write)(r->io.data, b, n, e); }
+static WINAPI64 uint32_t tls_w_ctx_verify(void *u, uint64_t chain, void *e) { tls_rec *r = u; return ((uint32_t (*)(void *, uint64_t, void *))r->verify)(r->verify_ud, chain, e); }
+static WINAPI64 void tls_w_trace(void *u, void *ctx, const char *m, uint64_t n) { tls_rec *r = u; ((void (*)(void *, void *, const char *, uint64_t))r->trace)(r->trace_ud, ctx, m, n); }
+static WINAPI64 void tls_w_cert(void *u, void *ctx, const char *cn, uint64_t cnl, void *ca, uint64_t cal, void *chain, void *key, void *e) {
+    tls_rec *r = u; ((void (*)(void *, void *, const char *, uint64_t, void *, uint64_t, void *, void *, void *))r->cert)(r->cert_ud, ctx, cn, cnl, ca, cal, chain, key, e);
+}
+/* x509verify_default_ca / explicit_ca: the callback runs before the call returns, its record lives on the stack */
+typedef struct { const void *fn; void *ud; } tls_sync;
+static WINAPI64 uint32_t tls_w_verify(void *u, uint64_t cert, uint32_t result, void *e) { tls_sync *s = u; return ((uint32_t (*)(void *, uint64_t, uint32_t, void *))s->fn)(s->ud, cert, result, e); }
+
+#define TLS_A(n) TLS_A##n
+#define TLS_A1 uint64_t a
+#define TLS_A2 uint64_t a, uint64_t b
+#define TLS_A3 uint64_t a, uint64_t b, uint64_t c
+#define TLS_A4 uint64_t a, uint64_t b, uint64_t c, uint64_t d
+#define TLS_A5 uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e
+#define TLS_P(n) TLS_P##n
+#define TLS_P1 a, 0, 0, 0, 0, 0, 0
+#define TLS_P2 a, b, 0, 0, 0, 0, 0
+#define TLS_P3 a, b, c, 0, 0, 0, 0
+#define TLS_P4 a, b, c, d, 0, 0, 0
+#define TLS_P5 a, b, c, d, e, 0, 0
+/* the entries whose arguments all pass in one register: forwarded as they are */
+#define TLS_PLAIN(k, n) static uint64_t tls_##k(TLS_A(n)) { return eng7(TE(k), TLS_P(n)); }
+TLS_PLAIN(1, 2) TLS_PLAIN(2, 2) TLS_PLAIN(3, 5) TLS_PLAIN(4, 5) TLS_PLAIN(5, 1) TLS_PLAIN(6, 4) TLS_PLAIN(7, 2) TLS_PLAIN(8, 3)
+TLS_PLAIN(9, 1) TLS_PLAIN(10, 3) TLS_PLAIN(11, 4) TLS_PLAIN(12, 4) TLS_PLAIN(13, 1) TLS_PLAIN(18, 3) TLS_PLAIN(22, 4)
+TLS_PLAIN(23, 2) TLS_PLAIN(24, 2) TLS_PLAIN(25, 2) TLS_PLAIN(26, 4) TLS_PLAIN(27, 4) TLS_PLAIN(28, 2) TLS_PLAIN(30, 3)
+/* 0 errorstate_create: the 16-byte result comes back through a hidden first argument */
+static tls_err tls_0(void) { tls_err r; memset(&r, 0, sizeof r); eng7(TE(0), (uint64_t)(uintptr_t)&r, 0, 0, 0, 0, 0, 0); return r; }
+/* 14 x509verify_default_ca (chain, cn, cn length, callback, user data, error) */
+static uint64_t tls_14(uint64_t chain, uint64_t cn, uint64_t cnl, uint64_t cb, uint64_t ud, uint64_t e) {
+    tls_sync s = {(const void *)(uintptr_t)cb, (void *)(uintptr_t)ud};
+    return eng7(TE(14), chain, cn, cnl, cb ? (uint64_t)(uintptr_t)tls_w_verify : 0, cb ? (uint64_t)(uintptr_t)&s : ud, e, 0);
+}
+/* 15 x509verify_explicit_ca (chain, trusted CAs, cn, cn length, callback, user data, error) */
+static uint64_t tls_15(uint64_t chain, uint64_t ca, uint64_t cn, uint64_t cnl, uint64_t cb, uint64_t ud, uint64_t e) {
+    tls_sync s = {(const void *)(uintptr_t)cb, (void *)(uintptr_t)ud};
+    return eng7(TE(15), chain, ca, cn, cnl, cb ? (uint64_t)(uintptr_t)tls_w_verify : 0, cb ? (uint64_t)(uintptr_t)&s : ud, e);
+}
+/* the context makers: the callbacks go into the context's record; the engine gets the Windows stand-ins */
+static uint64_t tls_make(int k, uint64_t range, tls_cbs cbs, uint64_t c, uint64_t d, uint64_t e) {
+    tls_rec *r = calloc(1, sizeof *r); if (!r) return 0;
+    r->io = cbs; tls_cbs w = {cbs.read ? (const void *)tls_w_read : 0, cbs.write ? (const void *)tls_w_write : 0, r};
+    uint64_t ctx = eng7(TE(k), range, (uint64_t)(uintptr_t)&w, c, d, e, 0, 0);
+    if (!ctx) { free(r); return 0; }
+    r->ctx = ctx; tls_link(r); return ctx;
+}
+/* 16 create_server (range, callbacks, cert chain handle, key handle, error); 17 create_client (range, callbacks, cn, cn length, error) */
+static uint64_t tls_16(uint64_t range, tls_cbs cbs, uint64_t chain, uint64_t key, uint64_t e) { return tls_make(16, range, cbs, chain, key, e); }
+static uint64_t tls_17(uint64_t range, tls_cbs cbs, uint64_t cn, uint64_t cnl, uint64_t e) { return tls_make(17, range, cbs, cn, cnl, e); }
+/* 19 certificate, 20 trace, 21 x509verify: (context, callback, user data, error), kept in the context's record */
+static uint64_t tls_setcb(int k, uint64_t ctx, uint64_t cb, uint64_t ud, uint64_t e) {
+    tls_rec *r = tls_find(ctx);
+    if (!r || !cb) return eng7(TE(k), ctx, cb && !r ? 0 : cb, ud, e, 0, 0, 0);   /* no record: a context the provider did not make here */
+    const void *w = 0;
+    if (k == 19) { r->cert = (const void *)(uintptr_t)cb; r->cert_ud = (void *)(uintptr_t)ud; w = (const void *)tls_w_cert; }
+    if (k == 20) { r->trace = (const void *)(uintptr_t)cb; r->trace_ud = (void *)(uintptr_t)ud; w = (const void *)tls_w_trace; }
+    if (k == 21) { r->verify = (const void *)(uintptr_t)cb; r->verify_ud = (void *)(uintptr_t)ud; w = (const void *)tls_w_ctx_verify; }
+    return eng7(TE(k), ctx, (uint64_t)(uintptr_t)w, (uint64_t)(uintptr_t)r, e, 0, 0, 0);
+}
+static uint64_t tls_19(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { return tls_setcb(19, a, b, c, d); }
+static uint64_t tls_20(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { return tls_setcb(20, a, b, c, d); }
+static uint64_t tls_21(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { return tls_setcb(21, a, b, c, d); }
+/* 29 tlsctx_free: the engine's context first, then its record */
+static uint64_t tls_29(uint64_t ctx) { uint64_t r = eng7(TE(29), ctx, 0, 0, 0, 0, 0, 0); tls_unlink(ctx); return r; }
+static const void *const tls_mac[TLS_NFN] = {(const void *)tls_0, (const void *)tls_1, (const void *)tls_2, (const void *)tls_3,
+    (const void *)tls_4, (const void *)tls_5, (const void *)tls_6, (const void *)tls_7, (const void *)tls_8, (const void *)tls_9,
+    (const void *)tls_10, (const void *)tls_11, (const void *)tls_12, (const void *)tls_13, (const void *)tls_14, (const void *)tls_15,
+    (const void *)tls_16, (const void *)tls_17, (const void *)tls_18, (const void *)tls_19, (const void *)tls_20, (const void *)tls_21,
+    (const void *)tls_22, (const void *)tls_23, (const void *)tls_24, (const void *)tls_25, (const void *)tls_26, (const void *)tls_27,
+    (const void *)tls_28, (const void *)tls_29, (const void *)tls_30};
+/* the table the runtime is given: the engine's constants, a Mac stand-in wherever the engine has a function */
+static const tls_iface *tls_wrap(const void *engine_table) {
+    g_tls_eng = engine_table; g_tls.invalid = g_tls_eng->invalid; g_tls.range_default = g_tls_eng->range_default;
+    for (int k = 0; k < TLS_NFN; k++) g_tls.fn[k] = g_tls_eng->fn[k] ? tls_mac[k] : 0;
+    return &g_tls;
+}
+'''
+
 def bridge_c(names):
-    out = [BRIDGE_HEAD]
+    out = [BRIDGE_HEAD, TLS_C]
     for nm in names:
         if not re.fullmatch(r'(unity_)?mono_[a-z0-9_]+', nm): continue   # the fork's unity_mono_* are asked for too
         body = [f'REAL({nm});']
@@ -259,7 +376,8 @@ def bridge_c(names):
         elif nm in ('mono_unity_lock_dynamic_function_access_tables64', 'mono_unity_unlock_dynamic_function_access_tables64'):
             body = ['return 0;   /* the fork answers NULL off Windows: no dynamic function tables to walk */']
         elif nm == 'mono_unity_install_unitytls_interface':
-            body = ['static int once; if (!once++) fprintf(stderr, "mono_bridge: unitytls is not installed in this build; TLS from scripts fails until it is\\n");', 'return 0;']
+            body += ['/* the runtime gets the Mac stand-ins (TLS_C); the engine\'s table stays the engine\'s */',
+                     'return f_(a0 ? (uint64_t)(uintptr_t)tls_wrap((const void *)(uintptr_t)a0) : 0, 0, 0, 0, 0, 0, 0, 0);']
         else:
             for k in PATHS.get(nm, ()): body.append(f'a{k} = wpath(a{k});')
             if nm in MULTIPATH: body.append(f'a{MULTIPATH[nm]} = wpaths0(a{MULTIPATH[nm]});')
@@ -613,7 +731,7 @@ def selftest():
             for f in ('mono_bridge.c', 'mono_thunks.c'):
                 r = subprocess.run(['clang', '-fsyntax-only', '-arch', arch, '-Wno-everything', '-Werror=implicit-function-declaration', '-Werror=incompatible-pointer-types'] + inc + ['-I', T, f'{T}/{f}'], capture_output=True, text=True)
                 arm(f'{f} compiles for {arch}', r.returncode == 0, (r.stderr or r.stdout)[:600])
-        for f, want in (('mono_bridge.c', nW), ('mono_thunks.c', None)):
+        for f, want in (('mono_bridge.c', nW + len(re.findall(r'^static WINAPI64 ', TLS_C, re.M))), ('mono_thunks.c', None)):
             r = subprocess.run([sys.executable, '-I', '-B', H + '/tools/a64thunks.py', f'{T}/{f}', f'{T}/{f}.a64.c', '-I', T] + inc, capture_output=True, text=True)
             m = re.search(r': (\d+) thunks', r.stdout); n = int(m.group(1)) if m else -1
             if want is None: want = len(re.findall(r'static WINAPI64 ', t.split('#define DP')[0])) + sum(64 for _ in re.finditer(r'^#define DP\d+\(k\)', t, re.M))

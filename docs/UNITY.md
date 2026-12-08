@@ -122,8 +122,15 @@ and prints the fork's prototypes for the positions written from memory. What is 
   fallback (4.4); `mono_add_internal_call`: binds into the thunk table (4.3); `mono_dl_fallback_register` and
   `mono_set_find_plugin_callback`: not forwarded (the bridge's fallback does their work); `mono_unity_set_vprintf_func`:
   formats with the Mac `va_list`, hands the engine `"%s"` and a Windows `va_list` of the finished text;
-  `mono_unity_install_unitytls_interface`: not installed yet (the table's layout comes from the fork's `unitytls.h`),
-  so HTTPS from scripts fails, by name, until it is.
+  `mono_unity_install_unitytls_interface`: the runtime gets a table of Mac stand-ins (`TLS_C` in unity_gen.py; its
+  layout is the prefix `Mono.UnityTls/UnityTls.cs` reads: the invalid handle, the default protocol range, 31
+  functions). Each calls the engine's function with the Windows convention: the 16-byte error state comes back by
+  hidden pointer, the 24-byte read/write callbacks structure goes by address. The provider's callbacks (its
+  `[MonoPInvokeCallback]` methods, Mac code) reach the engine as fixed Windows-convention stand-ins whose user data is
+  a record of the Mac function and the provider's own user data: one record per TLS context (freed with it) for
+  read, write, certificate, trace and verify, a stack record for the two chain checks. The engine judges server
+  certificates with crypt32 (`CertGetCertificateChain`, `CertVerifyCertificateChainPolicy`, the ROOT store), which
+  `w64/cert.c` answers from the Mac's Security framework.
 On x86-64 W64() makes each entry `ms_abi`; on arm64 tools/a64thunks.py makes their dispatcher entries (selftest: 286
 of 286), and engine calls go through `a64_call64`.
 
@@ -244,7 +251,9 @@ assembly, stops naming any assembly without an image).
 2. `unity_gen.py check-headers` against the clone: settles the `UNSURE` callback positions and proves the bridge's
    integer-only premise.
 3. The first app: `daisy64.py <game> <exe> <name> --arch x86_64 --unity-aot <out>`, then the oracle arms of section 6.
-4. unitytls: wrap the engine's TLS table from the fork's `unitytls.h` (the bridge leaves it uninstalled today).
+4. unitytls: done offline (tests/unity/tls_bridge_test.sh against a Windows-convention fake engine,
+   tests/unity/cert_test.sh for crypt32); the oracle is an HTTPS request from a script (UnityWebRequest and
+   System.Net.WebClient) in the corpus game.
 5. Function pointers the scripts pass as `IntPtr` (`Marshal.GetFunctionPointerForDelegate`) rather than as a delegate
    argument reach native code as Mac addresses; only `@` arguments are converted. Count them in the census
    (calls to GetFunctionPointerForDelegate) and convert at that call.
