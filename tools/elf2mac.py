@@ -751,6 +751,14 @@ def rank(root, name=''):
     ar = os.path.join(root, 'AppRun')
     if os.path.isfile(ar) and inside(ar) and os.path.realpath(ar) not in elfs:
         follow(os.path.realpath(ar), 800, 'AppRun starts it')
+    # 2b a start script that runs "java ... -jar X.jar" (a game's bundled runtime): the program is the jar
+    for sc in scripts:
+        try: txt = open(sc, 'rb').read(1 << 16).decode('utf-8', 'replace')
+        except OSError: continue
+        for m in re.finditer(r'(\S*\bjavaw?)\s[^\n]*?-jar\s+["\']?([^\s"\']+\.jar)', txt):
+            jp = resolve(m.group(2), os.path.dirname(sc)); jv = resolve(m.group(1), os.path.dirname(sc))
+            if jp: java_jar.append(os.path.relpath(jp, root))
+            if jv: runtime.add(jv)
     # 3 start scripts: shell scripts at the top or in a bin folder, named like the package or "start"/"run"/"launch"
     for s in scripts:
         rel = os.path.relpath(s, root); stem = os.path.basename(s).lower().rsplit('.', 1)[0]
@@ -2155,6 +2163,9 @@ def selftest():
         arm('a program named "contest" is not a "test" helper (a bigger tool beside it loses); crash_reporter still is',
             cr['program'] == 'contest' and 'helper' in cr['candidates'][-1]['why'], json.dumps(cr['candidates'])[:300])
         pr = rank(tree('Pair', [('pair.x86', _elf(machine=3, cls=32) + b'\0' * 400000), ('pair.x86_64', static)]), 'pair')
+        sr = rank(tree('Mind', [('jre/bin/java', big), ('jre/lib/libjvm.so', big), ('desktop.jar', b'PK\3\4'),
+                                ('Mind', b'#!/bin/sh\ncd "$(dirname "$0")"\n./jre/bin/java -Xmx2g -jar desktop.jar "$@"\n')]), 'mind')
+        arm('a start script running "java -jar desktop.jar" records the jar, the bundled java is not the program', sr['java'] == ['desktop.jar'] and sr['candidates'][0]['score'] < 0, json.dumps(sr)[:300])
         arm('the 64-bit build of a pair wins over a bigger 32-bit one', pr['program'] == 'pair.x86_64', json.dumps(pr['candidates'])[:300])
 
         # AppImage type 2: the runtime is an ELF marked AI\x02, the squashfs starts where the ELF ends
