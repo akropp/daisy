@@ -370,7 +370,8 @@ trap 'rm -rf "$B"' EXIT
 known=$("$PY" -I -B -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2].lower(), ""))' "$K/kit/tools/known.json" "$exe" 2>/dev/null)   # start-up settings a known program needs
 [ -n "$known" ] || known=$(get args)   # else the arguments the store's launch entry gives it (GOG playTasks, Epic LaunchCommand)
 # libraries in sub-folders (add-ins the program loads by name: "plugins", Qt "platforms"...) are built in too
-plug=""; np=$(find "$top" -mindepth 2 -maxdepth 4 -iname '*.dll' 2>/dev/null | head -400 | wc -l); [ "$np" -gt 0 ] && [ "$np" -lt 400 ] && plug="--plugins"
+# (every one: a program with 400 or more silently had none built, and failed when it loaded one)
+plug=""; np=$(find "$top" -mindepth 2 -maxdepth 4 -iname '*.dll' 2>/dev/null | head -1 | wc -l); [ "$np" -gt 0 ] && plug="--plugins"
 # Direct3D 12 and the Direct3D 11 stages that go through it (tessellation, geometry shaders): requests a run of the
 # program recorded are built into converted shaders now, with the shader tools inside DAISY (kit/sc)
 sc=""; if [ -d "$D/learn" ] && ls "$D/learn" 2>/dev/null | grep -q '\.req'; then rm -rf "$B/sc"; cp -R "$D/learn" "$B/sc" && sc="--sc $B/sc"; fi
