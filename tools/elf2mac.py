@@ -1300,7 +1300,10 @@ def c_api(paths, export, decl='extern', mach='x86_64'):
                     # a composite over 16 bytes goes by reference (as an argument a pointer to a copy; as a result the
                     # caller's buffer in x8: X), up to 16 bytes of integers in one or two x registers
                     h = hfa(leaves)
-                    if h: return ('w' if h == 'f' else 'W') + str(len(leaves)), ''
+                    # the member count is the size over the member's size: counting leaves counted a nested record's own
+                    # line (struct {struct {float x, y;} p; float z;} read as 4 members) and each member of a union
+                    n_ = sz // (4 if h == 'f' else 8) if h else 0
+                    if h and 1 <= n_ <= 4 and sz == n_ * (4 if h == 'f' else 8): return ('w' if h == 'f' else 'W') + str(n_), ''
                     if fl: return None, f'{t} by value (mixed floating-point members)'
                     if sz > 16: return f'X{sz};', ''
                 if fl: return None, f'{t} by value (floating-point members)'
@@ -3050,10 +3053,16 @@ def a64_check(e, path):
 
 
 def a64_fingerprint():
-    """what a cached arm64 unit's compiled code depends on besides the library's bytes and slot"""
+    """what a cached arm64 unit's compiled code depends on besides the library's bytes and slot: the lifter, and the
+    code here that finds the unit's entry points (Elf, Module and Link read the seeds; build_a64 adds the code pointers).
+    Without the second, a change to how seeds are found kept serving units lifted with the old seeds, missing the
+    entries the new code finds (a computed jump then reaches no lifted code)."""
+    import inspect
     h = hashlib.sha256()
     for f in ('tools/a64lift/la64.py', 'tools/a64lift/a64sem.py', 'linux/la_cpu.h'):
         h.update(open(os.path.join(H, f), 'rb').read())
+    for f in (Elf, Module, Link, eh_scan, build_a64):
+        h.update(inspect.getsource(f).encode())
     h.update(subprocess.run(['clang', '--version'], capture_output=True, text=True).stdout.encode())
     return h.hexdigest()
 
@@ -3332,6 +3341,14 @@ def a64_arms(arm, d):
         sig.get('br_ldmul') == 'LLd' and sig.get('br_vadd') == 'w3w3w3' and sig.get('br_swap') == 'W2W2'
         and sig.get('br_bigmake') == 'X40;p' and sig.get('br_sum9') == 'pppppppppi' and sig.get('br_format') == 'ipiF.'
         and not any(v[1] for v in api.values()), sig)
+    nest = os.path.join(d, 'nest.h')
+    open(nest, 'w').write('typedef struct { struct { float x, y; } p; float z; } br_n3;\ntypedef struct { double a[2]; double c; } br_a3;\n'
+                          'typedef struct { union { float a; float b; } u; float c; } br_u2;\n'
+                          'extern br_n3 br_nest(br_n3 v);\nextern br_a3 br_arr(br_a3 v);\nextern br_u2 br_un(br_u2 v);\n')
+    sn = {k: v[0] for k, v in c_api([nest], r'br_\w+', 'extern', 'arm64').items()}
+    arm('an arm64 float aggregate counts its members by size: a union of two floats is one member (w2, not w3), a nested '
+        'record and an array member count each float',
+        sn.get('br_un') == 'w2w2' and sn.get('br_nest') == 'w3w3' and sn.get('br_arr') == 'W3W3', sn)
     mixed = os.path.join(d, 'mixed.h'); open(mixed, 'w').write('typedef struct { float a; int b; } br_mix;\nextern br_mix br_m(br_mix x);\n')
     api2 = c_api([mixed], r'br_\w+', 'extern', 'arm64')
     arm('a structure of mixed float and integer members by value is refused by name (negative control)',
