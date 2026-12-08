@@ -205,7 +205,7 @@ Each stop that was left in the code is a route to build, in this order:
 | Linux: arm64 ELF (relink), 32-bit (lift-i386), statically linked arm | convert.sh stops on any route but lift-x86_64: wire relink-arm64 and lift-i386 builds |
 | Linux programs on Intel Macs | elf2mac builds arm64 only: an x86-64 ELF on an Intel Mac is re-linked (same processor), not lifted |
 | Java in a Windows wrapper, Java with AWT/Swing | done 12-07: jar routed; AWT on macOS in Native Image is the gap to close |
-| packed programs (UPX, other W+X sections: pe64.py stops) | unpacked statically before the rewrite: UPX's NRV/LZMA streams decoded and the PE rebuilt (imports, relocations); other packers through their unpacked image (Detect It Easy names them) |
+| packed programs (UPX, other W+X sections: pe64.py stops) | UPX done 12-07 (upx -d in a clone); other packers: unpacked statically before the rewrite: UPX's NRV/LZMA streams decoded and the PE rebuilt (imports, relocations); other packers through their unpacked image (Detect It Easy names them) |
 | Flatpak bundles (elf2mac stops: OSTree) | read the OSTree static delta format directly (documented), no ostree tool |
 | anti-cheat kernels | the anti-cheat's user-mode half answered by DAISY's layer; kernel half has no Mac part to talk to |
 Done = the converted app runs fully on a real Mac (window, input, sound, saves), proved on a real run.
