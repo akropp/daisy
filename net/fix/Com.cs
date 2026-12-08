@@ -18,7 +18,7 @@ using Mono.Cecil.Cil;
 
 sealed class ComPass
 {
-    enum K { Blit, Bool, Str, Sb, Iface, Arr, Bad }
+    enum K { Blit, Bool, Str, Sb, Iface, Arr, HRef, Safe, Bad }   // HRef: HandleRef, Safe: a SafeHandle (both passed as their handle)
     sealed class P { public K k; public TypeReference t; public bool byref, isOut; public int strKind, boolSize; public string iid, why; }
 
     const string IUnknownIid = "00000000-0000-0000-c000-000000000046";
@@ -76,6 +76,11 @@ sealed class ComPass
             return Bad(p, "array " + type.FullName + (com && nt == NativeType.None ? " (SAFEARRAY)" : ""));
         }
         if (type.FullName == "System.Text.StringBuilder" && !p.byref) { p.k = K.Sb; return p; }
+        // a Windows handle in a wrapper (WPF's interop passes HandleRef and SafeHandle subclasses): the handle itself
+        if (type.FullName == "System.Runtime.InteropServices.HandleRef" && !p.byref) { p.k = K.HRef; return p; }
+        if (!p.byref && !type.IsValueType)
+            for (var bt = Res(type); bt != null; bt = bt.BaseType == null ? null : Res(bt.BaseType))
+                if (bt.FullName == "System.Runtime.InteropServices.SafeHandle") { p.k = K.Safe; return p; }
         if (type.MetadataType == MetadataType.Object)
         {
             if (nt == NativeType.IUnknown || nt == NativeType.IntF || nt == NativeType.IDispatch) { p.k = K.Iface; p.iid = nt == NativeType.IDispatch ? "00020400-0000-0000-c000-000000000046" : IUnknownIid; return p; }
@@ -141,7 +146,7 @@ sealed class ComPass
     bool EmitCaller(MethodDefinition m, int argBase, List<P> ps, P ret, bool preserveSig, Action<ILProcessor> pushThis, Action<ILProcessor, TypeReference, List<TypeReference>> call)
     {
         var il = m.Body.GetILProcessor(); m.Body.InitLocals = true;
-        var bad = ps.Concat(ret == null ? Array.Empty<P>() : new[] { ret }).FirstOrDefault(p => p.k == K.Bad || (p.k == K.Sb || p.k == K.Arr) && p == ret);
+        var bad = ps.Concat(ret == null ? Array.Empty<P>() : new[] { ret }).FirstOrDefault(p => p.k == K.Bad || (p.k == K.Sb || p.k == K.Arr || p.k == K.HRef || p.k == K.Safe) && p == ret);
         if (bad != null) { Throw(il, bad.why ?? bad.t.FullName); Unsupported++; Why.Add(bad.why ?? bad.t.FullName); return false; }
         var post = new List<Action>(); var natives = new List<TypeReference>(); var pushes = new List<Action>();
         if (pushThis != null) natives.Add(IntPtrT);
@@ -185,6 +190,18 @@ sealed class ComPass
                     if (!p.byref) { pushes.Add(() => il.Emit(OpCodes.Ldloc, n)); post.Add(() => { il.Emit(OpCodes.Ldloc, n); il.Emit(OpCodes.Call, H(rcw, "Rel")); }); }
                     else { pushes.Add(() => { il.Emit(OpCodes.Ldloca, n); il.Emit(OpCodes.Conv_U); }); post.Add(() => { Ld(il, m, a); il.Emit(OpCodes.Ldloc, n); il.Emit(OpCodes.Call, H(rcw, "Own")); il.Emit(OpCodes.Stind_Ref); }); }
                     break;
+                }
+                case K.HRef:
+                {
+                    var hr = Local(m, mod.ImportReference(p.t)); Ld(il, m, a); il.Emit(OpCodes.Stloc, hr);
+                    var gh = new MethodReference("get_Handle", IntPtrT, mod.ImportReference(p.t)) { HasThis = true };
+                    pushes.Add(() => { il.Emit(OpCodes.Ldloca, hr); il.Emit(OpCodes.Call, gh); }); break;
+                }
+                case K.Safe:
+                {
+                    var sht = new TypeReference("System.Runtime.InteropServices", "SafeHandle", mod, mod.TypeSystem.CoreLibrary);
+                    var dg = new MethodReference("DangerousGetHandle", IntPtrT, sht) { HasThis = true };
+                    pushes.Add(() => { Ld(il, m, a); il.Emit(OpCodes.Callvirt, dg); }); break;
                 }
                 case K.Arr:
                 {
@@ -287,7 +304,7 @@ sealed class ComPass
             if (im.IsStatic || !im.IsVirtual || baseSlot < 0) continue;
             bool ps = (im.ImplAttributes & MethodImplAttributes.PreserveSig) != 0;
             var pl = Params(im, true, true); var ret = Ret(im, true, true);
-            if (pl.Concat(ret == null ? Array.Empty<P>() : new[] { ret }).Any(p => p.k == K.Bad || p.k == K.Sb || p.k == K.Arr)) continue;   // the slot answers E_NOTIMPL
+            if (pl.Concat(ret == null ? Array.Empty<P>() : new[] { ret }).Any(p => p.k == K.Bad || p.k == K.Sb || p.k == K.Arr || p.k == K.HRef || p.k == K.Safe)) continue;   // the slot answers E_NOTIMPL
             var nret = !ps ? mod.TypeSystem.Int32 : ret == null ? mod.TypeSystem.Void : NativeOf(ret);
             if (ps && ret != null && ret.k != K.Blit && ret.k != K.Bool) continue;
             var md = new MethodDefinition("M" + slot + "_" + im.Name, MethodAttributes.Assembly | MethodAttributes.Static | MethodAttributes.HideBySig, nret);

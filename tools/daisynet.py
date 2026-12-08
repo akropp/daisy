@@ -807,6 +807,12 @@ def build(a, arch, out):
         try: named |= {n.lower() for n, _ in clrmeta.Meta(m).refs()}
         except (ValueError, struct.error, IndexError, KeyError): pass
     rsp += [f'--root:{os.path.splitext(os.path.basename(refs[n + ".dll"]))[0]}' for n in sorted(named) if n + '.dll' in refs]
+    # WPF loads its theme by name when the first window is made (PresentationFramework.<theme>: classic when the
+    # system has no visual styles, Aero2 and the rest otherwise); a compiled program has only what was compiled in
+    if 'presentationframework' in named or any('presentationframework.dll' == os.path.basename(m).lower() for m in mine):
+        themes = [k for k in refs if k.startswith('presentationframework.') and k.endswith('.dll')]
+        rsp += [f'--root:{os.path.splitext(os.path.basename(refs[k]))[0]}' for k in sorted(themes)]
+        if themes: print('daisynet: WPF themes compiled in: ' + ', '.join(os.path.basename(refs[k])[22:-4] for k in sorted(themes)))
     open(f'{work}/{name}.{arch}.rsp', 'w').write('\n'.join(rsp) + '\n')
     r = subprocess.run([ilc, f'@{work}/{name}.{arch}.rsp'], capture_output=True, text=True)
     if r.returncode and 'IL1013' in r.stdout + r.stderr and any('comstubs.xml' in x for x in rsp):
