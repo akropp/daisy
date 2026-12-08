@@ -392,6 +392,7 @@ void *w64_proc(void *h, const char *fn) {
        through a null pointer. A program's import of it from the api set still binds. */
     if (!strncasecmp((const char *)h, "kernel32", 8) && (!strcmp(fn, "WaitOnAddress") || !strcmp(fn, "WakeByAddressAll") || !strcmp(fn, "WakeByAddressSingle"))) return 0;
     if (standin((const char *)h)) return (void *)standin_zero;
+    { extern int w64_plugin_mode; if (!w64_plugin_mode && !strcmp(fn, "wine_get_version")) return 0; }   /* natives.c */
     return find_native(h, fn);
 }
 const w64_mod *w64_mod_at(uint64_t a) { for (int i = 0; i < g_nmods; i++) if (a - g_mods[i]->base < g_mods[i]->size) return g_mods[i]; return 0; }

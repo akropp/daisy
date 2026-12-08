@@ -1960,6 +1960,31 @@ def userland_kit(where=None, fetch=None):
     open(done, 'w').write(want); return where
 
 
+# ---------------------------------------------------------------- Linux plug-ins (linux/plug/lxplug.c)
+def plugscan(path):
+    """the Linux VST 2 plug-ins below path: x86-64 ELF shared objects that export VSTPluginMain"""
+    files = [path] if os.path.isfile(path) else [os.path.join(t, f) for t, _, fs in os.walk(path) for f in sorted(fs)]
+    out = []
+    for p in files:
+        if os.path.islink(p) or not os.path.isfile(p) or os.path.getsize(p) > (512 << 20): continue
+        try:
+            with open(p, 'rb') as h: hd = h.read(20)
+            if hd[:4] != b'\x7fELF' or hd[4] != 2 or struct.unpack_from('<HH', hd, 16) != (3, 62): continue
+            if b'VSTPluginMain\x00' in open(p, 'rb').read(): out.append(p)
+        except OSError: continue
+    return out
+
+
+def plugslot(helper, so_name, out):
+    """a copy of the prebuilt Linux plug-in helper with the plug-in's file name in its slot"""
+    b = bytearray(open(helper, 'rb').read()); mark = b'DAISY-LXPLUG-SLOT\x00'; k = b.find(mark)
+    nm = so_name.encode()
+    if k < 0 or b.find(mark, k + 1) >= 0: raise SystemExit(f'elf2mac: {helper} has no single plug-in slot')
+    if len(nm) >= 256 or b'/' in nm: raise SystemExit(f'elf2mac: plug-in file name {so_name!r} does not fit the slot')
+    if any(b[k + len(mark):k + 256]): raise SystemExit(f'elf2mac: {helper}: the slot is not 256 bytes of data')
+    b[k:k + 256] = nm + bytes(256 - len(nm)); open(out, 'wb').write(b); os.chmod(out, 0o755)
+
+
 def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cache=True):
     """an x86-64 Linux program -> a native Mac program at <out>/<name>: static as it is, dynamic linked at build time
     with the libraries its DT_NEEDED names, found in root (the unpacked package; default: the program's folder) and
@@ -2260,6 +2285,19 @@ def selftest():
     kd = os.path.join(d, 'kit'); asked = []
     try: userland_kit(kd, fetch=lambda u: asked.append(u) or b'not a deb'); kerr = ''
     except SystemExit as ex: kerr = str(ex)
+    pd = os.path.join(d, 'plugs'); os.makedirs(pd)
+    elfso = lambda extra: b'\x7fELF\x02\x01\x01' + bytes(9) + struct.pack('<HH', 3, 62) + bytes(40) + extra
+    open(os.path.join(pd, 'Verb.so'), 'wb').write(elfso(b'\x00VSTPluginMain\x00'))
+    open(os.path.join(pd, 'libz.so.1'), 'wb').write(elfso(b'\x00inflate\x00'))
+    open(os.path.join(pd, 'Win.dll'), 'wb').write(b'MZ' + b'\x00VSTPluginMain\x00')
+    arm('a Linux VST plug-in is found by its VSTPluginMain; a plain library and a Windows one are not',
+        [os.path.basename(x) for x in plugscan(pd)] == ['Verb.so'], plugscan(pd))
+    hp = os.path.join(pd, 'lxplug'); open(hp, 'wb').write(b'\x7fELF' + b'x' * 64 + b'DAISY-LXPLUG-SLOT\x00' + bytes(256 - 18) + b'tail')
+    plugslot(hp, 'Verb.so', hp + '.v'); hb = open(hp + '.v', 'rb').read()
+    try: plugslot(hp, 'x' * 300 + '.so', hp + '.w'); long_ok = False
+    except SystemExit: long_ok = True
+    arm("the plug-in's file name goes into the helper's slot, same size, and one too long for it is refused",
+        b'Verb.so\x00' in hb and len(hb) == os.path.getsize(hp) and hb.endswith(b'tail') and long_ok, (len(hb), long_ok))
     arm('a userland kit download that is not the pinned file is refused, from Debian and from the snapshot archive',
         'SHA-256 differs' in kerr and len(asked) == 2 and 'snapshot.debian.org/file/' in asked[1] and not os.path.exists(os.path.join(kd, '.daisy-kit')), kerr or asked)
     def put(n, b):
@@ -2479,6 +2517,11 @@ def main():
         print(json.dumps(rank(a[1], a[2] if len(a) > 2 else ''))); return 0
     if a[0] == 'identify' and len(a) == 2:
         print(json.dumps(identify(a[1]))); return 0
+    if a[0] == 'plugscan' and len(a) >= 2:
+        for p in plugscan(a[1]): print(p)
+        return 0
+    if a[0] == 'plugslot' and len(a) >= 4:
+        plugslot(a[1], a[2], a[3]); return 0
     if a[0] == 'build' and len(a) >= 3:
         opt = lambda k, dflt=None: a[a.index(k) + 1] if k in a else dflt
         build(a[1], a[2], opt('--name'), opt('--arch', 'arm64'), opt('--root'), opt('--kit'),

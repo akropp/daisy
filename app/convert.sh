@@ -104,13 +104,16 @@ SRC_Q=$(xattr -p com.apple.quarantine "$1" 2>/dev/null)
 PLUGS=(); PD=""
 winscan() { while IFS= read -r l; do PLUGS+=("win${l%% *}|${l#* }"); done < <("$PY" -I -B "$K/kit/tools/winplug.py" scan "$@" 2>/dev/null); }
 macscan() { while IFS= read -r p; do PLUGS+=("mac|$p"); done < <(find "$1" -maxdepth 3 -name '*.vst' -type d 2>/dev/null); }
+# Linux VST 2 plug-ins (x86-64 .so files exporting VSTPluginMain): lifted with DAISY's Linux helper (linux/plug/lxplug.c)
+lxscan() { while IFS= read -r p; do PLUGS+=("lx|$p"); done < <("$PY" -I -B "$K/kit/tools/elf2mac.py" plugscan "$1" 2>/dev/null); }
 noapps() { [ -z "$(find "$1" -maxdepth 3 \( -name '*.app' -o \( -iname '*.exe' ! -iname 'unins*' \) \) 2>/dev/null | head -1)" ]; }
 case "$1" in
 *.vst|*.vst/) PLUGS=("mac|${1%/}");;
 *.[dD][lL][lL]) winscan "$1";;
 *.[vV][sS][tT]3|*.[vV][sS][tT]3/) winscan "${1%/}";;   # a Windows VST 3 plug-in (a module, or its bundle)
+*.so) lxscan "$1";;
 *.[zZ][iI][pP])
-    mkdir -p "$W/unzip" && ditto -x -k "$1" "$W/unzip" 2>/dev/null && noapps "$W/unzip" && { macscan "$W/unzip"; winscan "$W/unzip"; };;
+    mkdir -p "$W/unzip" && ditto -x -k "$1" "$W/unzip" 2>/dev/null && noapps "$W/unzip" && { macscan "$W/unzip"; winscan "$W/unzip"; lxscan "$W/unzip"; };;
 *.[dD][mM][gG])
     PD=$(hdiutil attach -nobrowse -readonly -noautoopen "$1" 2>/dev/null | grep -o '/Volumes/.*' | head -1)
     if [ -n "$PD" ] && [ -z "$(find "$PD" -maxdepth 2 -name '*.app' -type d 2>/dev/null | head -1)" ]; then
@@ -118,7 +121,7 @@ case "$1" in
         [ ${#PLUGS[@]} -gt 0 ] || { cp -R "$PD/." "$W/dmg/" 2>/dev/null; winscan "$W/dmg"; }
     fi
     [ -n "$PD" ] && hdiutil detach "$PD" -quiet;;
-*)  if [ -d "$1" ] && noapps "$1"; then macscan "$1"; winscan "$1"; fi;;
+*)  if [ -d "$1" ] && noapps "$1"; then macscan "$1"; winscan "$1"; lxscan "$1"; fi;;
 esac
 plugins_run() {   # converts and installs everything in PLUGS, then ends the run
     PLUG="${DAISY_PLUGINS:-$HOME/Library/Audio/Plug-Ins}"; done_n=0; total=${#PLUGS[@]}; k=0; made=""
@@ -157,6 +160,18 @@ plugins_run() {   # converts and installs everything in PLUGS, then ends the run
             HELPER="$B/o/$nn.app/Contents/MacOS/$nn"
             [ -x "$HELPER" ] || { echo "SKIP $t: could not be rewritten ($(grep -m1 -E 'error|failed|not supported' "$B/build.log"))"; rm -rf "$B"; continue; }
             ln -s "$B/o/data" "$(dirname "$HELPER")/data"; DATA="$B/o/data";;
+        lx)
+            # the prebuilt Linux helper (kit/linux/lxplug) with this plug-in's file name in its slot, lifted with the
+            # plug-in by elf2mac; the plug-in's own folder is the package's lib/, so libraries it carries are found
+            nn=$(printf '%s' "$n" | tr -cd 'A-Za-z0-9'); [ -n "$nn" ] || nn=plugin; so=$(basename "$V")
+            [ -f "$K/kit/linux/lxplug" ] || { echo "SKIP $t: this DAISY has no Linux plug-in helper"; rm -rf "$B"; continue; }
+            echo "STAGE Rewriting $t"; echo "PROGRESS $((5 + 85 * (k - 1) / total))"
+            mkdir -p "$B/pkg/usr/bin"; ln -s "$(cd "$(dirname "$V")" && pwd)" "$B/pkg/lib"
+            "$PY" -I -B "$K/kit/tools/elf2mac.py" plugslot "$K/kit/linux/lxplug" "$so" "$B/pkg/usr/bin/$nn-lx" > "$B/build.log" 2>&1 \
+                && "$PY" -I -B "$K/kit/tools/elf2mac.py" build "$B/pkg/usr/bin/$nn-lx" "$B/o" --name "$nn-host" --root "$B/pkg" --dlopen "$so" \
+                     --arch "$([ "$PARCH" = universal ] && echo "$HOSTARCH" || echo "$PARCH")" >> "$B/build.log" 2>&1
+            HELPER="$B/o/$nn-host"
+            [ -x "$HELPER" ] || { echo "SKIP $t: could not be rewritten ($(grep -m1 -E 'PROBLEM|elf2mac:|error' "$B/build.log"))"; cp "$B/build.log" "$K/last-build.log" 2>/dev/null; rm -rf "$B"; continue; };;
         *)  rm -rf "$B"; continue;;
         esac
         # the rewritten plug-in on its own, once: it must open and answer with its identity before it is installed
@@ -444,7 +459,7 @@ fi
 if [ -d "$W/game" ]; then
     gexe=$( [ $rc = 0 ] && [ -n "$j" ] && get exe )
     if [ -z "$gexe" ] || printf '%s' "$gexe" | grep -qi 'unins\|setup\|install'; then
-        PLUGS=(); winscan "$W/game"; macscan "$W/game"; [ ${#PLUGS[@]} -gt 0 ] && plugins_run
+        PLUGS=(); winscan "$W/game"; macscan "$W/game"; lxscan "$W/game"; [ ${#PLUGS[@]} -gt 0 ] && plugins_run
     fi
 fi
 # intake says why it stopped (a lone program in Downloads, a DRM-locked program, nothing to unpack); else the general reason

@@ -7,10 +7,18 @@
    one, so its functions are called directly. Its editor is an X11 window, which a Mac host cannot show: the plug-in
    is offered without one and hosts show their own controls for its parameters.
 
-   Build (convert.sh): clang -target x86_64-linux-gnu --sysroot=<debian root> -fuse-ld=lld -O1 -pthread
-                       -DPLUG_SO='"<file>.so"' linux/plug/lxplug.c -ldl -o <name>-lx */
+   Built once, with DAISY (app/build_app.sh, kit/linux/lxplug):
+     clang -target x86_64-linux-gnu --sysroot=<Debian root> -fuse-ld=lld -O1 -pthread linux/plug/lxplug.c -ldl -lm
+   The converter writes the plug-in's file name into PLUG_SO's slot of a copy (elf2mac.py plugslot) and lifts that
+   copy with the plug-in, so the user's Mac needs no Linux compiler. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+/* the slot the converter fills: a marker, then zeros to 256 bytes (in the file, as initialised data) */
+#define PLUG_SLOT_MARK "DAISY-LXPLUG-SLOT"
+static volatile char plug_slot[256] = PLUG_SLOT_MARK;
+#ifndef PLUG_SO
+#define PLUG_SO ((const char *)plug_slot)
+#endif
 #include "../../m32/shim/plughost.h"
 
 typedef intptr_t (*dispfn)(void *, int32_t, int32_t, intptr_t, void *, float);
@@ -32,6 +40,7 @@ static void ed_place(int x, int y) { (void)x; (void)y; }
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     if (getenv("M32_SERVE")) ph_log_to_file();
+    if (!strcmp(PLUG_SO, PLUG_SLOT_MARK)) { fprintf(stderr, "vst: no plug-in named in this helper (elf2mac.py plugslot)\n"); return 1; }
     void *h = dlopen(PLUG_SO, RTLD_NOW | RTLD_LOCAL);
     if (!h) { fprintf(stderr, "vst: %s did not load: %s\n", PLUG_SO, dlerror()); return 1; }
     void *(*entry)(void *) = (void *(*)(void *))dlsym(h, "VSTPluginMain"); if (!entry) entry = (void *(*)(void *))dlsym(h, "main");

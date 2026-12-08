@@ -9,6 +9,12 @@ clang -arch x86_64 -arch arm64 -O2 -fobjc-arc -mmacosx-version-min=12.0 -ffile-p
 cp "$H/app/convert.sh" "$H/app/ui.html" "$H/assets/daisy.icns" "$C/Resources/"
 # linux/: the Linux layer elf2mac.py builds into every Linux program (it was not in the kit: no Linux conversion ran)
 rsync -aL --exclude __pycache__ --exclude '*.pyc' --exclude '.DS_Store' "$H/pe2mac" "$H/runtime" "$H/w64" "$H/m32" "$H/linux" "$C/Resources/kit/"
+# the Linux plug-in helper (linux/plug/lxplug.c), built once for Linux against Debian's glibc (DAISY_DEBROOT): the
+# converter fills its slot and lifts it with each Linux plug-in, so a user's Mac needs no Linux compiler
+if [ -n "${DAISY_DEBROOT:-}" ] && [ -e "$DAISY_DEBROOT/usr/lib/x86_64-linux-gnu/libc.so.6" ]; then
+    PATH="/opt/homebrew/opt/lld/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" clang -target x86_64-linux-gnu --sysroot="$DAISY_DEBROOT" -fuse-ld=lld -O1 -pthread \
+        "$H/linux/plug/lxplug.c" -ldl -lm -o "$C/Resources/kit/linux/lxplug" || { echo "build_app: the Linux plug-in helper did not build"; exit 1; }
+else echo "build_app: no DAISY_DEBROOT: this DAISY converts no Linux plug-ins"; fi
 # only the tools a conversion uses (convert.sh and what they import); the developer's scripts stay in the repository
 mkdir -p "$C/Resources/kit/tools"
 for t in a64thunks.py apiargs.json.gz anticheat.py build.py build_dx11lib.py build_m32.py build_shaderlib.py clickteam.py steam_appid.py steam_sdk.py gen_steam.py daisy64.py dxone.py exeicon.py gsmerge.py inno.py intake.py daisynet.py clrmeta.py known.json sendlogs.py shtool.c stagemerge.py winplug.py elf2mac.py unity.py unity_gen.py unity_aot.sh java2mac.py msi.py malscan.py; do
