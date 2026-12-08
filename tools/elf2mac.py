@@ -2730,19 +2730,27 @@ def lift_classes32():
             order = sorted(ins)
             JA = {'ja': 1, 'jae': 0, 'jbe': 1, 'jb': 0}
 
-            def bound(k):
+            def bound(k, ix):
+                # the range check must test the table's own index register: the nearest cmp/ja before the jump can
+                # belong to other code (a check on another variable a few instructions up), and its bound then cut
+                # the table short, leaving cases with no lifted code (a run stops on them)
                 for j in range(k - 1, max(-1, k - 16), -1):
                     b = ins[order[j]]
                     if b.mnemonic in JA and j > 0:
                         c = ins[order[j - 1]]
-                        if c.mnemonic == 'cmp' and c.operands[1].type == X.X86_OP_IMM:
+                        if c.mnemonic == 'cmp' and c.operands[1].type == X.X86_OP_IMM and c.operands[0].type == X.X86_OP_REG \
+                                and (ix is None or c.operands[0].reg == ix):
                             return (c.operands[1].imm & 0xffffffff) + JA[b.mnemonic]
                 return None
 
-            def walk(T, conv, r, k):
-                f, n = self.func_of(r), bound(k)
+            def walk(T, conv, r, k, ix=None):
+                f, n = self.func_of(r), bound(k, ix)
                 if f is None and n is None: return
-                for e in range(min(n if n is not None else 4096, 4096)):
+                # inside a function the exception tables bound, every case must be an instruction start of it, which
+                # stops the walk at the table's end; a bound from a range check is then only a floor (an extra block
+                # start is harmless, a missing case is not)
+                lim = 4096 if f is not None else n
+                for e in range(min(lim, 4096)):
                     v = self.u32(T + 4 * e)
                     if v is None: break
                     t = conv(v) & 0xffffffff
@@ -2755,7 +2763,7 @@ def lift_classes32():
                 if L.flow_mn(i.mnemonic) != 'jmp': continue
                 op = i.operands[0]
                 if op.type == X.X86_OP_MEM and not op.mem.base and op.mem.index and op.mem.scale == 4:
-                    walk(op.mem.disp & 0xffffffff, lambda v: v, r, k); continue
+                    walk(op.mem.disp & 0xffffffff, lambda v: v, r, k, op.mem.index); continue
                 if op.type != X.X86_OP_REG: continue
                 jr = op.reg
                 back = [ins[order[j]] for j in range(k - 1, max(-1, k - 10), -1)]
@@ -2769,14 +2777,14 @@ def lift_classes32():
                     if g is None or ld is None or ld.operands[1].type != X.X86_OP_MEM: continue
                     mm = ld.operands[1].mem
                     if mm.base == rg and mm.index and mm.scale == 4:
-                        walk((g + mm.disp) & 0xffffffff, lambda v, g=g: g + struct.unpack('<i', struct.pack('<I', v))[0], r, k)
+                        walk((g + mm.disp) & 0xffffffff, lambda v, g=g: g + struct.unpack('<i', struct.pack('<I', v))[0], r, k, mm.index)
                 elif o1.type == X.X86_OP_MEM and o1.mem.base == jr and o1.mem.index and o1.mem.scale == 4 and not o1.mem.disp:
                     # add rB, imm right after a call to a pc thunk (mov rB, [esp]; ret): rB = the add's address + imm
                     ai = next((b for b in back[1:] if b.mnemonic == 'add' and b.operands[0].type == X.X86_OP_REG
                                and b.operands[0].reg == jr and b.operands[1].type == X.X86_OP_IMM), None)
                     if ai is None: continue
                     T = (ai.address + ai.operands[1].imm) & 0xffffffff
-                    walk(T, lambda v, T=T: T + struct.unpack('<i', struct.pack('<I', v))[0], r, k)
+                    walk(T, lambda v, T=T: T + struct.unpack('<i', struct.pack('<I', v))[0], r, k, o1.mem.index)
             return out
 
     class Lifter32(L.Lifter):
@@ -2856,8 +2864,23 @@ def lift_classes32():
                 if self.is_mm(op) or (op.type == X.X86_OP_MEM and op.size == 8):
                     pre.append(f'mx{k}_.q[{q}] = {v64(op)};'); new.append(L.XV(f'mx{k}_'))
                 else: new.append(op)
-            if m.startswith('pack'):
+            if m.startswith('pack') or m.startswith(('phadd', 'phsub')):
+                # the 64-bit result is made from the destination, then the source: pack* saturates the destination's
+                # elements then the source's; phadd*/phsub* add or subtract the destination's pairs then the source's.
+                # With the source in the destination's high half, the 128-bit instruction's low half is exactly that
                 pre.append('mx0_.q[1] = mx1_.q[0];'); new[1] = L.XV('mx0_')
+            elif m == 'palignr':
+                # MMX palignr shifts the 16 bytes destination:source right; the 128-bit one shifts 32. With source:
+                # destination as the 128-bit source and a zero destination, the low 8 bytes are the MMX result (and
+                # zero past 16 bytes, as MMX gives)
+                pre.append('mx1_.q[1] = mx0_.q[0]; mx0_.q[0] = 0;')
+            elif m == 'pshufb':
+                # MMX pshufb picks from 8 bytes (index & 7, bit 7 zeroes); the 128-bit one from 16 (index & 15): bit 3
+                # of an index must not reach the zero high half
+                pre.append('mx1_.q[0] &= 0x8787878787878787ull;')
+            elif m in ('pextrw', 'pinsrw'):
+                # MMX takes the word number & 3 (the 128-bit form & 7, which would read or write the zero high half)
+                new[2] = _Imm32(new[2], new[2].imm & 3)
             body = h(i, new)
             if body is None: raise L.Unlifted(f'{m}: MMX')
             return pre + body + ([f'{mm(o[0])} = mx0_.q[{q}];'] if self.is_mm(o[0]) else []) + ['}']
@@ -2873,6 +2896,10 @@ def lift_classes32():
             with open(os.path.join(outdir, f'{prefix}.h'), 'a') as f:
                 f.write('#include "lx32_cpu.h"\n')
             return files
+
+    class _Imm32:
+        def __init__(self, op, imm): self._op, self.imm = op, imm
+        def __getattr__(self, k): return getattr(self._op, k)
 
     class _Mem32:
         def __init__(self, m, **kw): self._m, self._kw = m, kw
@@ -3182,6 +3209,20 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
     subprocess.run(['codesign', '-s', '-', '-f', exe], capture_output=True)
     print(f'built {exe} ({"+".join(slices)}) in {time.time() - t0:.0f} s')
     return exe
+
+
+def mmx_layout_arm(arm, d):
+    """the i386 lifter's MMX operand layouts (Lifter32.mmx) against the processor's own MMX: tests/linux/mmxlayout.c,
+    run natively on an Intel Mac or under Rosetta"""
+    exe = os.path.join(d, 'mmxlayout')
+    r = subprocess.run(['clang', '-arch', 'x86_64', '-mssse3', '-O1', os.path.join(H, 'tests', 'linux', 'mmxlayout.c'), '-o', exe],
+                       capture_output=True, text=True)
+    run = ([] if os.uname().machine == 'x86_64' else ['arch', '-x86_64']) + [exe]
+    if r.returncode or subprocess.run(['arch', '-x86_64', '/usr/bin/true'] if run[0] == 'arch' else ['true'], capture_output=True).returncode:
+        print('UNKNOWN the MMX layout check did not run (no x86_64 build or no Rosetta here)'); return
+    r = subprocess.run(run, capture_output=True, text=True, timeout=60)
+    arm('MMX phadd/phsub, palignr, pshufb and pextrw run as their 128-bit twins give the MMX results (and the old layouts are caught)',
+        r.returncode == 0 and r.stdout.startswith('PASS'), r.stdout.strip()[-300:])
 
 
 def a64_arms(arm, d):
@@ -3953,6 +3994,7 @@ def selftest():
         e = Elf(static, 'static')
         arm('ElfImage-style facts: entry and loads read back', e.entry == 0x1000 and e.phdrs[0]['type'] == PT_LOAD)
         a64_arms(arm, d)
+        mmx_layout_arm(arm, d)
     finally:
         shutil.rmtree(d, ignore_errors=True)
     print(f'{"PASS" if not fails else "FAIL"}: {len(fails)} failed')
