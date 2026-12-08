@@ -301,14 +301,12 @@ fi
 if [ $rc = 0 ] && [ -n "$j" ] && [ "$(get kind)" = linux ]; then
     lf=$(get folder); lexe=$(get exe); lroute=$(get route)
     case "$lroute" in lift-x86_64|lift-x86_64-dynamic) ;; *) echo "FAILED: $lexe is a Linux program DAISY cannot convert yet (${lroute:-unknown kind})"; exit 1;; esac
-    # elf2mac builds arm64 only so far (docs/LINUX.md 9, D3): an Intel Mac would get a program it cannot run
-    [ "$A64" = arm64 ] || { echo "FAILED: Linux programs are converted for Apple silicon Macs only so far"; exit 1; }
     t="${DAISY_TITLE:-$(get title)}"; [ -n "$t" ] || t=$(basename "$lexe"); t=$(printf '%s' "$t" | tr -d '/:')
     n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9' | cut -c1-24); [ -n "$n" ] || n=program
     case "$t" in ''|.|..|-*|*/*) t="$n";; esac   # the folder below is replaced: it must be a plain child of OUT
     D="$OUT/$t"; B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1; trap 'rm -rf "$B"' EXIT
     echo "STAGE Rewriting $(basename "$lexe")"; echo "PROGRESS 15"
-    "$PY" -I -B "$K/kit/tools/elf2mac.py" build "$lf/$lexe" "$B/o" --name "$n" --root "$lf" > "$B/build.log" 2>&1
+    "$PY" -I -B "$K/kit/tools/elf2mac.py" build "$lf/$lexe" "$B/o" --name "$n" --root "$lf" --arch "$([ "$PARCH" = universal ] && echo "$HOSTARCH" || echo "$PARCH")" > "$B/build.log" 2>&1
     [ -x "$B/o/$n" ] || { grep -E "PROBLEM|elf2mac:|error|not lifted" "$B/build.log" | head -8; echo "FAILED: the Linux program did not build"; exit 1; }
     echo "PROGRESS 90"; echo "STAGE Finishing"
     A="$B/$n.app/Contents"; mkdir -p "$A/MacOS" "$A/Resources"; mv "$B/o/$n" "$A/MacOS/$n"

@@ -1851,8 +1851,11 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
     """an x86-64 Linux program -> a native Mac program at <out>/<name>: static as it is, dynamic linked at build time
     with the libraries its DT_NEEDED names, found in root (the unpacked package; default: the program's folder) and
     then kit (the Linux userland kit); a glibc set's kit libraries come from the lift cache when they were lifted before"""
-    if arch != 'arm64':
-        raise SystemExit(f'elf2mac: --arch {arch}: this slice builds arm64 (the Intel route is in docs/LINUX.md)')
+    # The lifted program is C (lift_a64.py) over portable runtime headers: compiled for this Mac's processor. On an
+    # Intel Mac the same C is compiled for x86-64 (the Linux system calls and libraries are still rewritten onto the
+    # Mac's, nothing runs the Linux code as it was)
+    if arch not in ('arm64', 'x86_64'):
+        raise SystemExit(f'elf2mac: --arch {arch}: arm64 or x86_64')
     name = name or os.path.basename(elf)
     out = os.path.abspath(out); src = os.path.join(out, 'src'); shutil.rmtree(src, ignore_errors=True); os.makedirs(src)
     DiscElf, LinuxLifter = lift_classes()
@@ -1868,7 +1871,7 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
     inc = ['-I', os.path.join(H, 'runtime', 'arm64'), '-I', os.path.join(H, 'linux')]
     # no build-machine paths in the program (debug info and __FILE__ name the folders relative to these)
     pm = [f'-ffile-prefix-map={out}=.', f'-ffile-prefix-map={H}=daisy']
-    cc = ['clang', '-arch', 'arm64', '-mmacosx-version-min=14.4', '-c', '-Wno-everything'] + pm + inc
+    cc = ['clang', '-arch', arch, '-mmacosx-version-min=14.4', '-c', '-Wno-everything'] + pm + inc
 
     def compile_(f, opt, extra=()):
         o = f[:-2] + '.o'
@@ -1884,7 +1887,7 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
         cdir = None
         if cacheable and fp:
             m = mods[0]
-            cdir = os.path.join(LIFT_CACHE, hashlib.sha256(f'{fp} {hashlib.sha256(m.e.b).hexdigest()} {m.slot:#x}'.encode()).hexdigest()[:32])
+            cdir = os.path.join(LIFT_CACHE, hashlib.sha256(f'{fp} {arch} {hashlib.sha256(m.e.b).hexdigest()} {m.slot:#x}'.encode()).hexdigest()[:32])
             meta = os.path.join(cdir, 'unit.json')
             if os.path.isfile(meta):
                 info = json.load(open(meta))
@@ -1962,13 +1965,13 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
         objs.append(compile_(os.path.join(rt, n), ['-O1', '-fno-objc-arc'] + (['-I', xinc] if n.endswith('.c') and os.path.isdir(xinc) else [])))
     objs.append(compile_(os.path.join(src, 'lx_image.c'), ['-O1']))
     o = os.path.join(src, 'image.o')
-    r = subprocess.run(['clang', '-arch', 'arm64', '-c', 'image.s', '-o', o], cwd=src, capture_output=True, text=True)
+    r = subprocess.run(['clang', '-arch', arch, '-c', 'image.s', '-o', o], cwd=src, capture_output=True, text=True)
     if r.returncode: raise SystemExit('elf2mac: image: ' + r.stderr[-1000:])
     objs.append(o)
     exe = os.path.join(out, name)
     fw = []   # AudioToolbox: lx_audio.c; Cocoa, QuartzCore, CoreText, OpenGL: the X11 layer
     for f_ in ('AudioToolbox', 'Cocoa', 'QuartzCore', 'CoreText', 'OpenGL'): fw += ['-framework', f_]
-    r = subprocess.run(['clang', '-arch', 'arm64', '-mmacosx-version-min=14.4', '-o', exe] + objs + fw, capture_output=True, text=True)
+    r = subprocess.run(['clang', '-arch', arch, '-mmacosx-version-min=14.4', '-o', exe] + objs + fw, capture_output=True, text=True)
     if r.returncode: raise SystemExit('elf2mac: link: ' + r.stderr[-2000:])
     subprocess.run(['codesign', '-s', '-', '-f', exe], capture_output=True)
     print('built', exe)
