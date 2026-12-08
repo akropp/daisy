@@ -122,7 +122,6 @@ NO(advapi32, RegConnectRegistryW, 0, 53)
 NO(advapi32, EventRegister, 0, 0) NO(advapi32, EventUnregister, 0, 0) NO(advapi32, EventWriteTransfer, 0, 0) NO(advapi32, EventSetInformation, 0, 0) NO(advapi32, RegisterEventSourceW, 5, 0) NO(advapi32, RegisterEventSourceA, 5, 0) 
 W64(advapi32, CryptAcquireContextW, int, void **h, void *a, void *b, uint32_t t, uint32_t f) { *h = (void *)1; return 1; }
 NO(avicap32, capGetDriverDescriptionA, 0, 0) NO(shlwapi, SHLoadIndirectString, 0, 0x80004005) NO(dwrite, DWriteCreateFactory, 0, 0x80004005) NO(d2d1, D2D1CreateFactory, 0, 0x80004005)
-NO(crypt32, CertOpenSystemStoreW, 2, 0) NO(crypt32, CertOpenStore, 2, 0) NO(crypt32, CertEnumCertificatesInStore, 2, 0) NO(crypt32, CertCloseStore, 0, 1)
 
 W64(ole32, CoTaskMemAlloc, void *, uint64_t n) { return malloc(n); }
 W64(rpcrt4, UuidCreate, uint32_t, uint8_t *u) { arc4random_buf(u, 16); u[7] = (u[7] & 15) | 0x40; u[8] = (u[8] & 63) | 0x80; return 0; }

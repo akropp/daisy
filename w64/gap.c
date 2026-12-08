@@ -148,7 +148,7 @@ RET(advapi32, DeregisterEventSource, 1) RET(advapi32, ReportEventW, 1) RET(advap
 int w64_sid_member(const void *sid);   /* gap2.c: the accounts the program runs as */
 W64(advapi32, CheckTokenMembership, int, void *t, void *s, int *m) { *m = w64_sid_member(s); return 1; }
 #define CRY(n) FAIL(crypt32, n, 0x80092004)
-CRY(CertFindCertificateInStore) CRY(CertGetCertificateContextProperty) CRY(CertNameToStrW) CRY(CryptMsgClose) CRY(CryptMsgGetParam) CRY(CryptQueryObject) CRY(CertDuplicateCertificateContext) RET(crypt32, CertFreeCertificateContext, 1) CRY(CertGetEnhancedKeyUsage) CRY(CertGetIntendedKeyUsage) CRY(CertGetNameStringW) CRY(CertOpenSystemStoreA) CRY(CertAddEncodedCertificateToStore) RET(crypt32, CertFreeCertificateChain, 0) CRY(CertGetCertificateChain) CRY(CertVerifyCertificateChainPolicy)
+CRY(CertNameToStrW) CRY(CryptMsgClose) CRY(CryptMsgGetParam) CRY(CryptQueryObject) CRY(CertGetEnhancedKeyUsage) CRY(CertGetIntendedKeyUsage) CRY(CertGetNameStringW)   /* stores, chains and the chain policy: cert.c */
 RET(wintrust, WinVerifyTrust, 0x800b0100)
 /* ---- devices: none listed */
 RET(cfgmgr32, CM_Get_DevNode_PropertyW, 0x25) RET(cfgmgr32, CM_MapCrToWin32Err, 1168) RET(setupapi, CM_Get_Device_IDW, 0xd) RET(setupapi, CM_Get_Device_ID_ListW, 0xd) RET(setupapi, CM_Locate_DevNodeW, 0xd) W64(setupapi, CM_Get_Device_ID_List_SizeW, uint32_t, uint32_t *n, void *f, uint32_t fl) { *n = 1; return 0; }
