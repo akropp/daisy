@@ -12,8 +12,11 @@
                                                 an x86-64 Linux program -> a native arm64 Mac program (a dynamic one
                                                 linked at build time with its DT_NEEDED libraries from --root): its code
                                                 lifted by pe2mac/lift_a64.py (the same lifter as the Windows 64-bit
-                                                work), its system calls answered by linux/ (the Linux layer)
+                                                work), its system calls answered by linux/ (the Linux layer).
+                                                An i386 (32-bit) program takes the 32-bit lifter and the i386 layer
+                                                (linux/lx32_*.c, docs/LINUX.md 8b)
   elf2mac.py gen-header                         rewrite linux/lx_sysnr.h from SYSCALLS below
+  elf2mac.py gen-header32                       rewrite linux/lx32_sysnr.h from I386_SYSCALLS below
   elf2mac.py --selftest                         named arms: every format identified from tiny files made here, the
                                                 system call table, the header in step with it
 
@@ -29,6 +32,8 @@ OSABI = {0: 'sysv', 3: 'linux', 6: 'solaris', 9: 'freebsd', 12: 'openbsd'}
 PT_LOAD, PT_DYNAMIC, PT_INTERP, PT_NOTE, PT_PHDR, PT_TLS = 1, 2, 3, 4, 6, 7
 DT_NEEDED, DT_RELA, DT_RELASZ, DT_RELAENT, DT_STRTAB, DT_SONAME, DT_RPATH, DT_RUNPATH, DT_FLAGS_1 = 1, 7, 8, 9, 5, 14, 15, 29, 0x6ffffffb
 DT_VERNEED, DT_VERNEEDNUM, DT_JMPREL, DT_PLTRELSZ = 0x6ffffffe, 0x6fffffff, 23, 2
+DT_REL, DT_RELSZ, DT_PLTGOT = 17, 18, 3
+R_386_32, R_386_PC32, R_386_GLOB_DAT, R_386_JMP_SLOT, R_386_RELATIVE, R_386_IRELATIVE = 1, 2, 6, 7, 8, 42
 # what a library a program links says about the Linux layer it needs (docs/LINUX.md, D2)
 NEEDS = [('libSDL2', 'sdl2'), ('libSDL3', 'sdl3'), ('libSDL-1.2', 'sdl1'), ('libX11', 'x11'), ('libxcb', 'x11'),
          ('libwayland-client', 'wayland'), ('libGL.', 'gl'), ('libGLX', 'gl'), ('libEGL', 'egl'), ('libGLESv2', 'gles'),
@@ -136,13 +141,18 @@ class Elf:
         return out
 
     def symbols(self, kind='.symtab'):
-        """(name, value, size, type, bind, shndx) from .symtab or .dynsym (64-bit)"""
+        """(name, value, size, type, bind, shndx) from .symtab or .dynsym (Elf64_Sym: 24 bytes, Elf32_Sym: 16)"""
         for s in self.shdrs:
-            if s.get('name') != kind or self.cls != 64: continue
+            if s.get('name') != kind: continue
             strs = self.shdrs[s['link']]['offset']
-            for o in range(s['offset'], s['offset'] + s['size'] - 23, 24):
-                nm, info, _, shn, val, sz = struct.unpack_from('<IBBHQQ', self.b, o)
-                yield self._cstr(strs + nm), val, sz, info & 15, info >> 4, shn
+            if self.cls == 64:
+                for o in range(s['offset'], s['offset'] + s['size'] - 23, 24):
+                    nm, info, _, shn, val, sz = struct.unpack_from('<IBBHQQ', self.b, o)
+                    yield self._cstr(strs + nm), val, sz, info & 15, info >> 4, shn
+            else:
+                for o in range(s['offset'], s['offset'] + s['size'] - 15, 16):
+                    nm, val, sz, info, _, shn = struct.unpack_from('<IIIBBH', self.b, o)
+                    yield self._cstr(strs + nm), val, sz, info & 15, info >> 4, shn
 
     def kind(self):
         """static, static-pie, dynamic, pie (dynamic), shared-library, object, core"""
@@ -888,6 +898,63 @@ def gen_header():
             f'static const short lx_a64_ids[LX_A64_COUNT] __attribute__((unused)) = {{{rows(ar)}\n}};\n')
 
 
+# The i386 numbers (arch/x86/entry/syscalls/syscall_32.tbl) the i386 layer knows, by name: 1 = answered in
+# linux/lx32_sys.c or lx32_sig.c, 0 = named in its "not in the layer yet" message only. linux/lx32_sysnr.h is generated
+# from this (gen-header32); the selftest holds the two, and the layer's cases, to each other.
+I386_SYSCALLS = [
+    ('exit', 1, 1), ('fork', 2, 1), ('read', 3, 1), ('write', 4, 1), ('open', 5, 1), ('close', 6, 1), ('waitpid', 7, 1),
+    ('creat', 8, 1), ('link', 9, 1), ('unlink', 10, 1), ('execve', 11, 0), ('chdir', 12, 1), ('time', 13, 1),
+    ('chmod', 15, 1), ('lseek', 19, 1), ('getpid', 20, 1), ('getuid', 24, 1), ('alarm', 27, 1), ('pause', 29, 1),
+    ('access', 33, 1), ('kill', 37, 1), ('rename', 38, 1), ('mkdir', 39, 1), ('rmdir', 40, 1), ('dup', 41, 1),
+    ('pipe', 42, 1), ('times', 43, 1), ('brk', 45, 1), ('getgid', 47, 1), ('signal', 48, 0), ('geteuid', 49, 1),
+    ('getegid', 50, 1), ('ioctl', 54, 1), ('fcntl', 55, 1), ('setpgid', 57, 1), ('umask', 60, 1), ('dup2', 63, 1),
+    ('getppid', 64, 1), ('getpgrp', 65, 1), ('setsid', 66, 1), ('sigaction', 67, 1), ('sigsuspend', 72, 0),
+    ('getrlimit', 76, 1), ('getrusage', 77, 1), ('gettimeofday', 78, 1), ('symlink', 83, 1), ('readlink', 85, 1),
+    ('mmap', 90, 1), ('munmap', 91, 1), ('truncate', 92, 1), ('ftruncate', 93, 1), ('fchmod', 94, 1),
+    ('socketcall', 102, 0), ('setitimer', 104, 0), ('stat', 106, 0), ('lstat', 107, 0), ('fstat', 108, 0),
+    ('wait4', 114, 1), ('sysinfo', 116, 1), ('ipc', 117, 0), ('fsync', 118, 1), ('sigreturn', 119, 1), ('clone', 120, 1),
+    ('uname', 122, 1), ('modify_ldt', 123, 0), ('mprotect', 125, 1), ('sigprocmask', 126, 1), ('getpgid', 132, 1),
+    ('fchdir', 133, 1), ('personality', 136, 1), ('_llseek', 140, 1), ('getdents', 141, 0), ('_newselect', 142, 1),
+    ('flock', 143, 1), ('msync', 144, 1), ('readv', 145, 1), ('writev', 146, 1), ('getsid', 147, 1), ('fdatasync', 148, 1),
+    ('mlock', 150, 1), ('munlock', 151, 1), ('sched_getparam', 155, 1), ('sched_getscheduler', 157, 1),
+    ('sched_yield', 158, 1), ('sched_get_priority_max', 159, 1), ('sched_get_priority_min', 160, 1), ('nanosleep', 162, 1),
+    ('mremap', 163, 1), ('getresuid', 165, 1), ('poll', 168, 1), ('getresgid', 171, 1), ('prctl', 172, 1),
+    ('rt_sigreturn', 173, 1), ('rt_sigaction', 174, 1), ('rt_sigprocmask', 175, 1), ('rt_sigpending', 176, 1),
+    ('rt_sigtimedwait', 177, 0), ('rt_sigsuspend', 179, 1), ('pread64', 180, 1), ('pwrite64', 181, 1), ('chown', 182, 1),
+    ('getcwd', 183, 1), ('sigaltstack', 186, 1), ('sendfile', 187, 0), ('vfork', 190, 1), ('ugetrlimit', 191, 1),
+    ('mmap2', 192, 1), ('truncate64', 193, 1), ('ftruncate64', 194, 1), ('stat64', 195, 1), ('lstat64', 196, 1),
+    ('fstat64', 197, 1), ('lchown32', 198, 1), ('getuid32', 199, 1), ('getgid32', 200, 1), ('geteuid32', 201, 1),
+    ('getegid32', 202, 1), ('getgroups32', 205, 1), ('fchown32', 207, 1), ('getresuid32', 209, 1), ('getresgid32', 211, 1),
+    ('chown32', 212, 1), ('madvise', 219, 1), ('getdents64', 220, 1), ('fcntl64', 221, 1), ('gettid', 224, 1),
+    ('tkill', 238, 1), ('futex', 240, 1), ('sched_setaffinity', 241, 1), ('sched_getaffinity', 242, 1),
+    ('set_thread_area', 243, 1), ('get_thread_area', 244, 1), ('fadvise64', 250, 1), ('exit_group', 252, 1),
+    ('epoll_create', 254, 0), ('set_tid_address', 258, 1), ('clock_gettime', 265, 1), ('clock_getres', 266, 1),
+    ('clock_nanosleep', 267, 1), ('statfs64', 268, 1), ('fstatfs64', 269, 1), ('tgkill', 270, 1), ('utimes', 271, 1),
+    ('fadvise64_64', 272, 1), ('waitid', 284, 0), ('inotify_init', 291, 0), ('openat', 295, 1), ('mkdirat', 296, 1),
+    ('fchownat', 298, 1), ('fstatat64', 300, 1), ('unlinkat', 301, 1), ('renameat', 302, 1), ('linkat', 303, 1),
+    ('symlinkat', 304, 1), ('readlinkat', 305, 1), ('fchmodat', 306, 1), ('faccessat', 307, 1), ('pselect6', 308, 1),
+    ('ppoll', 309, 1), ('set_robust_list', 311, 1), ('get_robust_list', 312, 1), ('getcpu', 318, 1), ('utimensat', 320, 1),
+    ('eventfd', 323, 0), ('fallocate', 324, 1), ('eventfd2', 328, 0), ('epoll_create1', 329, 0), ('dup3', 330, 1),
+    ('pipe2', 331, 1), ('prlimit64', 340, 1), ('renameat2', 353, 1), ('getrandom', 355, 1), ('memfd_create', 356, 0),
+    ('socket', 359, 0), ('socketpair', 360, 0), ('connect', 362, 0), ('membarrier', 375, 1), ('statx', 383, 1),
+    ('arch_prctl', 384, 1), ('rseq', 386, 1), ('clock_gettime64', 403, 1), ('clock_getres_time64', 406, 1),
+    ('clock_nanosleep_time64', 407, 1), ('utimensat_time64', 412, 1), ('pselect6_time64', 413, 1), ('ppoll_time64', 414, 1),
+    ('rt_sigtimedwait_time64', 421, 0), ('futex_time64', 422, 1), ('clone3', 435, 1), ('close_range', 436, 1),
+    ('faccessat2', 439, 1),
+]
+
+
+def gen_header32():
+    """linux/lx32_sysnr.h: the i386 numbers by name, and each number's name for the layer's messages"""
+    top = max(n for _, n, _ in I386_SYSCALLS) + 1
+    names = ['0'] * top
+    for nm, n, _ in I386_SYSCALLS: names[n] = f'"{nm}"'
+    return ('/* generated by tools/elf2mac.py gen-header32 from its I386_SYSCALLS table - do not edit */\n#pragma once\n'
+            'enum {' + ''.join(f'\n    LX32_{nm} = {n},' for nm, n, _ in I386_SYSCALLS) + f'\n    LX32_NR_COUNT = {top}\n}};\n'
+            'static const char *const lx32_names[LX32_NR_COUNT] __attribute__((unused)) = {' +
+            ''.join(('\n    ' if k % 8 == 0 else ' ') + v + ',' for k, v in enumerate(names)) + '\n};\n')
+
+
 # ================================================================ the lift (x86-64 ELF -> C for arm64)
 LX_BASE = 0x10000000000   # 1 TB: free on Apple silicon (tools/daisy64.py: 0x180000000-0xac0000000 and 64-448 GB are the system's)
 
@@ -991,9 +1058,16 @@ def eh_targets(e):
     """landing pads: where the unwinder resumes a function to run a cleanup or a catch. Only the exception tables
     (.eh_frame's FDEs and each one's LSDA call-site table) name them, so descent from calls never reaches them. Returns
     file addresses (before the module is placed)."""
+    return eh_scan(e)[0]
+
+
+def eh_scan(e):
+    """(landing pads, functions): eh_targets' pads, and every FDE's [start, end) - each a whole function the compiler
+    described, which the 32-bit route decodes linearly (its case blocks included). File addresses."""
     sec = e.section('.eh_frame')
-    if not sec or not sec['size']: return []
-    b, out = e.b, []
+    if not sec or not sec['size']: return [], []
+    b, out, fdes = e.b, [], []
+    absw = '<Q' if e.cls == 64 else '<I'              # DW_EH_PE_absptr is a pointer of the file's own width
 
     def uleb(o):
         v = s = 0
@@ -1014,11 +1088,11 @@ def eh_targets(e):
         if f == 0x01: v, o2 = uleb(o)
         elif f == 0x09: v, o2 = sleb(o)
         else:
-            fmt = {0x00: '<Q', 0x02: '<H', 0x03: '<I', 0x04: '<Q', 0x0a: '<h', 0x0b: '<i', 0x0c: '<q'}.get(f)
+            fmt = {0x00: absw, 0x02: '<H', 0x03: '<I', 0x04: '<Q', 0x0a: '<h', 0x0b: '<i', 0x0c: '<q'}.get(f)
             if not fmt: raise ValueError(f'pointer encoding {enc:#x}')
             v = struct.unpack_from(fmt, b, o)[0]; o2 = o + struct.calcsize(fmt)
         if enc & 0x70 == 0x10: v += va
-        return v & (2 ** 64 - 1), o2
+        return v & (2 ** 64 - 1 if e.cls == 64 else 2 ** 32 - 1), o2
 
     o0, end, va0, cies = sec['offset'], sec['offset'] + sec['size'], sec['addr'], {}
     o = o0
@@ -1026,7 +1100,7 @@ def eh_targets(e):
         while o + 4 <= end:
             ln = struct.unpack_from('<I', b, o)[0]
             if ln == 0: break
-            if ln == 0xffffffff: return out          # 64-bit DWARF: not produced for x86-64 code
+            if ln == 0xffffffff: return out, fdes    # 64-bit DWARF: not produced for x86 code
             body, nxt = o + 4, o + 4 + ln
             cid = struct.unpack_from('<I', b, body)[0]
             if cid == 0:                              # CIE: the augmentation says how FDEs encode pointers and LSDA
@@ -1043,6 +1117,11 @@ def eh_targets(e):
                 cies[o] = (aug, fde_enc, lsda_enc)
             else:                                     # FDE: the function, and its LSDA if the CIE says it has one
                 cie = cies.get(body - cid)
+                if cie:
+                    p = body + 4
+                    f0, p = ptr(p, cie[1], va0 + p - o0)
+                    n0, _ = ptr(p, cie[1] & 0x0f, 0)
+                    if f0 and n0: fdes.append((f0, f0 + n0))
                 if cie and 'L' in cie[0]:
                     aug, fde_enc, lsda_enc = cie
                     p = body + 4
@@ -1068,7 +1147,7 @@ def eh_targets(e):
             o = nxt
     except (IndexError, ValueError, struct.error):
         pass                                          # a damaged table: the pads read so far are kept
-    return out
+    return out, fdes
 
 
 # ---------------------------------------------------------------- bridges to the Mac's own libraries
@@ -1267,7 +1346,8 @@ class Module:
     def __init__(self, path, data):
         self.path, self.e = path, Elf(data, path)
         e = self.e
-        if e.cls != 64 or e.machine != 62: raise SystemExit(f'{path}: not x86-64 ({EM.get(e.machine, e.machine)}, {e.cls}-bit)')
+        if (e.cls, e.machine) not in ((64, 62), (32, 3)):
+            raise SystemExit(f'{path}: not x86-64 or i386 ({EM.get(e.machine, e.machine)}, {e.cls}-bit)')
         loads = [p for p in e.phdrs if p['type'] == PT_LOAD]
         self.lo = min(p['vaddr'] for p in loads) & ~0xfff
         self.hi = (max(p['vaddr'] + p['memsz'] for p in loads) + 0xfff) & ~0xfff
@@ -1310,6 +1390,7 @@ class Module:
     def rela(self):
         """(offset, type, symbol index, addend) of every dynamic relocation, RELR included"""
         e, out = self.e, []
+        if e.cls == 32: return self.rel32()
         for tag, sz in ((DT_RELA, DT_RELASZ), (DT_JMPREL, DT_PLTRELSZ)):
             if tag in e.dyn and sz in e.dyn:
                 o = e.off(e.dyn[tag][0])
@@ -1328,10 +1409,33 @@ class Module:
                     where += 63 * 8
         return out
 
+    def rel32(self):
+        """an i386 module's relocations: REL (Elf32_Rel, 8 bytes: offset, info = symbol << 8 | type), the addend in
+        place (None here, as RELR's), then RELR with 32-bit words"""
+        e, out = self.e, []
+        for tag, sz in ((DT_REL, DT_RELSZ), (DT_JMPREL, DT_PLTRELSZ)):
+            if tag in e.dyn and sz in e.dyn:
+                o = e.off(e.dyn[tag][0])
+                for k in range(e.dyn[sz][0] // 8 if o is not None else 0):
+                    off, info = struct.unpack_from('<II', e.b, o + 8 * k)
+                    out.append((off, info & 0xff, info >> 8, None))
+        if DT_RELR in e.dyn and DT_RELRSZ in e.dyn:
+            o, where = e.off(e.dyn[DT_RELR][0]), 0
+            for k in range(e.dyn[DT_RELRSZ][0] // 4):
+                w = struct.unpack_from('<I', e.b, o + 4 * k)[0]
+                if not w & 1: out.append((w, R_386_RELATIVE, 0, None)); where = w + 4
+                else:
+                    for b in range(31):
+                        if w >> (b + 1) & 1: out.append((where + 4 * b, R_386_RELATIVE, 0, None))
+                    where += 31 * 4
+        return out
+
     def arr(self, tag, sz, img, base):
         """a pointer array (init, fini) as final addresses, read from the relocated image"""
         if tag not in self.e.dyn or sz not in self.e.dyn: return []
         a = self.e.dyn[tag][0] + self.bias - base
+        if self.e.cls == 32:
+            return [v for v in struct.unpack_from(f'<{self.e.dyn[sz][0] // 4}I', img, a) if v not in (0, 2 ** 32 - 1)]
         return [v for v in struct.unpack_from(f'<{self.e.dyn[sz][0] // 8}Q', img, a) if v not in (0, 2 ** 64 - 1)]
 
 
@@ -1931,18 +2035,19 @@ USERLAND = (
 KIT_DIR = os.environ.get('DAISY_LINUX_KIT') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian13')
 
 
-def userland_kit(where=None, fetch=None):
-    """the unpacked userland kit (a Linux "/" holding the USERLAND packages), fetched and checked on first use;
-    fetch(url) -> bytes is for the selftest"""
+def userland_kit(where=None, fetch=None, pkgs=None):
+    """the unpacked userland kit (a Linux "/" holding the USERLAND packages, or USERLAND32's for an i386 program),
+    fetched and checked on first use; fetch(url) -> bytes is for the selftest"""
     import urllib.request
-    where = where or KIT_DIR; done = os.path.join(where, '.daisy-kit')
-    want = '\n'.join(f for f, _, _, _ in USERLAND)
+    pkgs = pkgs or USERLAND
+    where = where or (KIT_DIR32 if pkgs is USERLAND32 else KIT_DIR); done = os.path.join(where, '.daisy-kit')
+    want = '\n'.join(f for f, _, _, _ in pkgs)
     if os.path.exists(done) and open(done).read() == want: return where
     def get(url):
         with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'DAISY'}), timeout=120) as r: return r.read()
     fetch = fetch or get
     os.makedirs(where, exist_ok=True)
-    for f, pool, sha256, sha1 in USERLAND:
+    for f, pool, sha256, sha1 in pkgs:
         data, tried = None, []
         for url in (f'https://deb.debian.org/debian/{pool}{f}', f'https://snapshot.debian.org/file/{sha1}'):
             try: b = fetch(url)
@@ -1994,6 +2099,9 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
     # Mac's, nothing runs the Linux code as it was)
     if arch not in ('arm64', 'x86_64'):
         raise SystemExit(f'elf2mac: --arch {arch}: arm64 or x86_64')
+    with open(elf, 'rb') as h: h0 = h.read(20)
+    if h0[:4] == b'\x7fELF' and h0[4] == 1 and struct.unpack_from('<H', h0, 18)[0] == 3:
+        return build32(elf, out, name, arch, root, kit, dlopen, cache)   # i386: the 32-bit lifter (docs/LINUX.md 8b)
     name = name or os.path.basename(elf)
     out = os.path.abspath(out); src = os.path.join(out, 'src'); shutil.rmtree(src, ignore_errors=True); os.makedirs(src)
     DiscElf, LinuxLifter = lift_classes()
@@ -2122,6 +2230,593 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
     return exe
 
 
+# ================================================================ the i386 route (docs/LINUX.md 8b)
+# A 32-bit x86 Linux program is lifted with the 32-bit lifter (pe2mac/lift_a64.py, bits 32: the one the 32-bit Windows
+# and Mac routes use) to C compiled for this Mac. Its memory is a 4 GB window (guest address x is pe2_mem + x), so every
+# module sits at a 32-bit address and a fixed-address program at its own: nothing in it moves. The Linux i386 ABI is the
+# runtime's (linux/lx32_*.c): int 0x80 system calls with i386 numbers and structure layouts, %gs as the thread pointer
+# (set_thread_area), i386 signal frames.
+I386_PIE_AT = 0x56555000     # where Linux puts an i386 PIE; a static-pie goes there too
+I386_LIB_AT = 0x60000000     # the package's own libraries, one after another on 1 MB boundaries
+I386_KIT_AT = 0xe0000000     # the userland kit's libraries in fixed slots (the lift cache: KIT_SLOTS32)
+I386_TOP = 0xf0000000        # nothing of the image may reach here: the runtime keeps the stack and its stubs above
+LIBDIRS32 = ('lib/i386-linux-gnu', 'usr/lib/i386-linux-gnu', 'lib32', 'usr/lib32', 'lib', 'usr/lib', 'usr/local/lib')
+GLIBC_SET32 = ('libc.so', 'libm.so', 'libpthread.so', 'libdl.so', 'librt.so', 'ld-linux.so.2', 'libstdc++.so', 'libgcc_s.so')
+# (name, MB): sizes measured on Debian 13's i386 libraries with room to grow (libc 2.24 MB, libstdc++ 2.41 MB)
+KIT_SLOTS32 = (('ld-linux.so.2', 1), ('libc.so.6', 4), ('libm.so.6', 2), ('libgcc_s.so.1', 1), ('libstdc++.so.6', 4),
+               ('libpthread.so.0', 1), ('libdl.so.2', 1), ('librt.so.1', 1), ('libresolv.so.2', 1), ('libutil.so.1', 1),
+               ('libanl.so.1', 1), ('libnss_files.so.2', 1), ('libnss_dns.so.2', 1))
+# the i386 userland kit: the same Debian 13 versions as USERLAND, i386 builds, pinned the same way (SHA-256, SHA-1)
+USERLAND32 = (
+    ('libc6_2.41-12+deb13u5_i386.deb', 'pool/main/g/glibc/', '8b29b5d68814a9dd4cbc37e2ddbae7cef608e54083a369e6545d7fcca76e813b', '756a0f0348f4de812deed96e1cc2581d3d67a961'),
+    ('libgcc-s1_14.2.0-19_i386.deb', 'pool/main/g/gcc-14/', 'a4c71fd856d2a48a7505a087b4186e3cca23f94603c05e3fb7c799b27e72f761', '8519c5d8e7703579cf537f6608fd5127f6eab842'),
+    ('libstdc++6_14.2.0-19_i386.deb', 'pool/main/g/gcc-14/', 'b6020260b92a97ac33ae58a73b16f3ab31fed7632e9b861f7cd5fc393facd6ed', '8778142c2ab11271ad9c9de696cdc93f4489aff5'),
+)
+KIT_DIR32 = os.environ.get('DAISY_LINUX_KIT32') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian13-i386')
+# what the Mac's own libraries answer for an x86-64 program (BRIDGES) cannot be answered for an i386 one yet: those
+# libraries hand back host pointers (a window, a surface's pixels) that a 32-bit program cannot hold, so every such
+# object needs a copy or a handle inside the 4 GB window first
+BRIDGE32_WHY = ('the Mac\'s own {lib} answers it only for 64-bit programs: a 32-bit program cannot hold the pointers '
+                'it returns (docs/LINUX.md 8b, bridges for i386)')
+
+
+def _span(e):
+    loads = [p for p in e.phdrs if p['type'] == PT_LOAD]
+    if not loads: raise SystemExit(f'{e.path}: no loadable segments')
+    return loads, min(p['vaddr'] for p in loads) & ~0xfff, (max(p['vaddr'] + p['memsz'] for p in loads) + 0xfff) & ~0xfff
+
+
+def _mod_bytes(e, loads, lo, hi):
+    """a module's span as it sits in memory before anything runs: file bytes where segments have them, zeroes elsewhere"""
+    b = bytearray(hi - lo)
+    for p in loads:
+        r = p['vaddr'] - lo; b[r:r + p['filesz']] = e.b[p['offset']:p['offset'] + p['filesz']]
+    return b
+
+
+def _code_ranges(e, loads, bias):
+    xs = [(s['addr'] + bias, s['addr'] + bias + s['size']) for s in e.shdrs if s['flags'] & 4 and s['flags'] & 2 and s['type'] == 1]
+    return xs or [(p['vaddr'] + bias, p['vaddr'] + bias + p['memsz']) for p in loads if p['flags'] & 1]
+
+
+def _got32(e):
+    """the GOT address i386 PIC code is relative to (_GLOBAL_OFFSET_TABLE_: what ebx holds after the pc thunk and
+    `add ebx, _GLOBAL_OFFSET_TABLE_ - .`), link-time: DT_PLTGOT, the symbol, .got.plt, .got - or None (Disc32 then
+    reads it from the code)"""
+    if DT_PLTGOT in e.dyn: return e.dyn[DT_PLTGOT][0]
+    hit = next((v for n, v, _, _, _, shn in e.symbols('.symtab') if n == '_GLOBAL_OFFSET_TABLE_' and shn), None)
+    if hit: return hit
+    sec = e.section('.got.plt') or e.section('.got')
+    return sec['addr'] if sec else None
+
+
+def _seeds32(e, b, lo, bias, code, lookup=None):
+    """(entries, functions) of one i386 module, guest addresses: function symbols, FDEs (each a whole function, swept
+    linearly), landing pads, init/fini arrays and DT_INIT/DT_FINI, relocation targets (REL: the addend is the word in
+    place, so a target is that word + bias), the lazy PLT entries a JMP_SLOT names before its first call, and with
+    lookup (a linked set) what a symbol reference binds to. b: the module's bytes from lo (its link-time base)."""
+    inside = lambda a: any(x <= a < y for x, y in code)
+    word = lambda va: struct.unpack_from('<I', b, va - lo)[0] if 0 <= va - lo <= len(b) - 4 else None
+    seeds, funcs = set(), []
+    for nm, val, sz, typ, bind, shn in list(e.symbols('.symtab')) + list(e.symbols('.dynsym')):
+        if typ in (2, 10) and val and shn:
+            seeds.add(val + bias)
+            if sz: funcs.append((val + bias, val + bias + sz))
+    pads, fdes = eh_scan(e)
+    seeds.update(p + bias for p in pads)
+    for f0, f1 in fdes:
+        seeds.add(f0 + bias); funcs.append((f0 + bias, f1 + bias))
+    for t, s_ in ((DT_INIT_ARRAY, DT_INIT_ARRAYSZ), (DT_FINI_ARRAY, DT_FINI_ARRAYSZ), (DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ)):
+        if t in e.dyn and s_ in e.dyn:
+            for k in range(e.dyn[s_][0] // 4):
+                v = word(e.dyn[t][0] + 4 * k)
+                if v not in (None, 0, 0xffffffff): seeds.add(v + (bias if e.type == 3 else 0))
+    for t in (DT_INIT, DT_FINI):
+        if t in e.dyn: seeds.add(e.dyn[t][0] + bias)
+    if e.entry: seeds.add(e.entry + bias)
+    m = Module.__new__(Module); m.e = e
+    for off, t, si, _ in Module.rel32(m):
+        if t in (R_386_RELATIVE, R_386_IRELATIVE, R_386_JMP_SLOT):
+            v = word(off)
+            if v is not None: seeds.add(v + bias)
+        elif t in (R_386_32, R_386_GLOB_DAT) and si and lookup:
+            hit = lookup(si)
+            if hit: seeds.add(hit)
+    return {s for s in seeds if inside(s)}, [(a, z) for a, z in funcs if inside(a)]
+
+
+class ElfImage32:
+    """a static i386 program (fixed-address or static-pie) in the 32-bit window: fixed-address at its own addresses,
+    static-pie at I386_PIE_AT with its relocations left to its own start-up code (glibc's _dl_relocate_static_pie adds
+    the load address to each REL word in place; adding it here too would add it twice). Guest addresses are window
+    offsets, so base is 0 and an rva is a guest address."""
+
+    def __init__(self, path):
+        data = open(path, 'rb').read()
+        self.elf = e = Elf(data, path); self.path = path
+        if (e.cls, e.machine) != (32, 3): raise SystemExit(f'{path}: not an i386 ELF ({EM.get(e.machine, e.machine)}, {e.cls}-bit)')
+        if e.interp: raise SystemExit(f'{path}: dynamically linked ({e.interp}): Link32')
+        if e.type not in (2, 3): raise SystemExit(f'{path}: not a program ({e.kind()})')
+        loads, lo, hi = _span(e)
+        self.bias = 0 if e.type == 2 else I386_PIE_AT - lo
+        if hi + self.bias > I386_TOP or lo + self.bias < 0x10000:
+            raise SystemExit(f'{path}: its segments ({lo + self.bias:#x}-{hi + self.bias:#x}) are outside the 32-bit window the runtime gives a program')
+        self.base, self.is64 = 0, False
+        self.chunks = [(lo + self.bias, _mod_bytes(e, loads, lo, hi))]
+        self.code = _code_ranges(e, loads, self.bias)
+        self.seeds, self.funcs = _seeds32(e, self.chunks[0][1], lo, self.bias, self.code)
+        g = _got32(e)
+        self.got = [(lo + self.bias, hi + self.bias, g + self.bias if g is not None else None)]
+        self.entry = self.start = e.entry + self.bias
+        ph = next((p for p in e.phdrs if p['type'] == PT_PHDR), None)
+        self.phdr = ph['vaddr'] + self.bias if ph else (e.phoff + loads[0]['vaddr'] - loads[0]['offset'] + self.bias
+                                                         if loads[0]['offset'] <= e.phoff else 0)
+        self.end = hi + self.bias
+        self.mods, self.ldso = [], None
+
+
+class Link32(Link):
+    """an i386 program and its libraries in the 32-bit window, as a glibc set (docs/LINUX.md 2a): ld.so is lifted with
+    them and links them at run time through the layer's open/read/mmap, so nothing is relocated here; the relocations
+    are read only to find code. The program sits at its own address (fixed-address) or at I386_PIE_AT, the package's
+    libraries from I386_LIB_AT, the kit's in their slots from I386_KIT_AT."""
+
+    def __init__(self, exe, root=None, kit=None, dlopen=(), work=None):
+        data = open(exe, 'rb').read()
+        self.exe = Module(exe, data); self.elf = e = self.exe.e; self.path = exe
+        if (e.cls, e.machine) != (32, 3): raise SystemExit(f'{exe}: not an i386 ELF')
+        self.root = os.path.realpath(root or os.path.dirname(exe))
+        self.roots = [self.root] + ([os.path.realpath(kit)] if kit else [])
+        self.problems, self.missing, self.unbridged = {}, [], []
+        self.mods = [self.exe]; byname = {}
+        self.bridge_ids, self.bridged, self.dlopened = [], [], []
+        self.work = work or tempfile.mkdtemp(prefix='elf2mac-')
+        self._index()
+        k = 0
+
+        def add(n, by, dl=False):
+            if n in BRIDGES and not self._find(n, by):
+                self.unbridged.append(n); return None
+            p = self._find(n, by)
+            if not p: return None
+            lib = Module(p, open(p, 'rb').read()); lib.dlopened = dl; lib.bridge = False
+            if (lib.e.cls, lib.e.machine) != (32, 3): raise SystemExit(f'{p}: not an i386 library, needed by {by.name}')
+            byname[n] = lib; byname[lib.name] = lib; self.mods.append(lib)
+            return lib
+
+        def closure():
+            nonlocal k
+            while k < len(self.mods):
+                m = self.mods[k]; k += 1
+                m.deps = []
+                for n in m.e.needed:
+                    if n in byname: m.deps.append(byname[n]); continue
+                    lib = add(n, m)
+                    if not lib: self.missing.append((n, m.name)); continue
+                    m.deps.append(lib)
+        closure()
+        for n, why in [(n, 'asked for') for n in dlopen] + self._dlopen_names():
+            if n in byname: continue
+            lib = add(os.path.basename(n), self.exe, True)
+            if lib: self.dlopened.append((lib.name, why)); closure()
+            elif why == 'asked for': self.missing.append((n, '--dlopen'))
+        if self.missing:
+            unb = [n for n, _ in self.missing if n in self.unbridged]
+            if unb: raise SystemExit('elf2mac: ' + '; '.join(BRIDGE32_WHY.format(lib=n) for n in unb))
+            kit_ = [n for n, _ in self.missing if n.startswith(GLIBC_SET32)]
+            raise SystemExit('elf2mac: libraries not found in the package: ' + ', '.join(f'{n} (for {w})' for n, w in self.missing)
+                             + ('; ' + ', '.join(kit_) + ' come from the Linux userland kit (docs/LINUX.md D2 step 3)' if kit_ else ''))
+        self.ldso = next((m for m in self.mods if m.name.startswith('ld-linux')), None)
+        if self.ldso is self.exe: raise SystemExit(f'{exe}: this is ld.so itself, not a program')
+        if self.ldso is None:
+            raise SystemExit(f'{exe}: an i386 program whose libraries do not include glibc\'s ld.so: only a glibc set is '
+                             'linked for 32-bit programs (docs/LINUX.md 8b)')
+        # layout
+        slots, sa = {}, I386_KIT_AT
+        for nm, mb in KIT_SLOTS32: slots[nm] = (sa, mb << 20); sa += mb << 20
+        at, used = I386_LIB_AT, []
+        for m in self.mods:
+            m.slot = None
+            if m is self.exe:
+                m.bias = 0 if e.type == 2 else I386_PIE_AT - m.lo
+            elif m.name in slots and m.hi - m.lo <= slots[m.name][1]:
+                m.slot = slots[m.name][0]; m.bias = m.slot - m.lo
+            else:
+                m.bias = at - m.lo; at = (at + (m.hi - m.lo) + 0xfffff) & ~0xfffff
+            a, z = m.lo + m.bias, m.hi + m.bias
+            if a < 0x10000 or z > I386_TOP: raise SystemExit(f'{m.path}: placed at {a:#x}-{z:#x}, outside the 32-bit window the runtime gives a program')
+            clash = next((n for n, x, y in used if x < z and a < y), None)
+            if clash: raise SystemExit(f'{m.name} ({a:#x}-{z:#x}) overlaps {clash}: the package\'s libraries run into the program or the kit slots')
+            used.append((m.name, a, z))
+        self.base, self.is64 = 0, False
+        self.chunks = [(m.lo + m.bias, _mod_bytes(m.e, m.loads, m.lo, m.hi)) for m in self.mods]
+        self.code, self.seeds, self.funcs, self.got = [], set(), [], []
+        for m, (_, b) in zip(self.mods, self.chunks):
+            mc = _code_ranges(m.e, m.loads, m.bias)
+            def lookup(si, m=m):
+                nm, val, ssz, styp, bind, shn = m.syms[si]
+                vi = m.versym[si] & 0x7fff
+                need = None if vi <= 1 else m.vdef.get(vi) if shn else (m.vneed.get(vi) or (None, None))[1]
+                hit = self.lookup(nm, need)
+                if hit is None and shn and styp != 6: hit = (m, val, ssz, styp)
+                return hit[1] + hit[0].bias if hit and hit[3] != 6 else None
+            s_, f_ = _seeds32(m.e, b, m.lo, m.bias, mc, lookup)
+            self.code += mc; self.seeds |= s_; self.funcs += f_
+            g = _got32(m.e)
+            self.got.append((m.lo + m.bias, m.hi + m.bias, g + m.bias if g is not None else None))
+        self.entry = e.entry + self.exe.bias
+        self.start = self.ldso.e.entry + self.ldso.bias
+        ph = next((p for p in e.phdrs if p['type'] == PT_PHDR), None)
+        self.phdr = ph['vaddr'] + self.exe.bias if ph else 0
+        self.end = self.exe.hi + self.exe.bias
+        self.irel, self.inits, self.tls, self.tls_size = [], [], [], 0   # all ld.so's at run time
+
+    def _find(self, name, by):
+        dirs = []
+        for rp in by.e.runpath:
+            for d in (rp or '').split(':'):
+                if d: dirs.append(d.replace('$ORIGIN', os.path.dirname(by.path)).replace('${ORIGIN}', os.path.dirname(by.path)))
+        dirs += [os.path.dirname(by.path), os.path.dirname(self.path)] + [os.path.join(r, d) for r in self.roots for d in LIBDIRS32]
+        for d in dirs:
+            if not d.startswith('/'): d = os.path.join(self.root, d)
+            p = os.path.join(d, name)
+            if os.path.isfile(p) and any(os.path.realpath(p).startswith(r) for r in self.roots) and _is_i386(p): return p
+        hits = [p for p in self.files.get(name, []) if os.path.isfile(p) and _is_i386(p)]
+        return hits[0] if hits else None
+
+    def shipped(self, m):
+        return m is not self.exe and m is not self.ldso
+
+
+def _is_i386(p):
+    """a package can hold both a 32-bit and a 64-bit copy of a library (lib/ and lib64/): only an i386 one links"""
+    try:
+        with open(p, 'rb') as f: h = f.read(20)
+        return h[:4] == b'\x7fELF' and h[4] == 1 and struct.unpack_from('<H', h, 18)[0] == 3
+    except OSError: return False
+
+
+def lift_classes32():
+    """Disc32 and Lifter32: code discovery for an i386 ELF and the 32-bit lifter with the Linux i386 ABI"""
+    sys.path.insert(0, H); sys.path.insert(0, os.path.join(H, 'pe2mac'))
+    from collections import defaultdict
+    import capstone
+    from capstone import x86_const as X
+    from pe2mac import lift_a64 as L
+    from pe2mac.rewrite import Slim
+
+    class Disc32:
+        """recursive descent from every entry, plus a linear sweep of every function the exception tables or the
+        symbols bound (gcc and glibc's assembly describe every function in .eh_frame on i386), which reaches the case
+        blocks of a switch; jump tables then make those cases block starts (a case reached only through the table
+        must be in the block map)"""
+
+        def __init__(self, src, only=None):
+            self.pe = src; self.elf = src.elf
+            self.cs = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32); self.cs.detail = True
+            self.insns, self.entries, self.problems, self.cases = {}, set(), defaultdict(list), set()
+            self.import_targets = ()
+            inside = (lambda a: any(x <= a < y for x, y in only)) if only else (lambda a: True)
+            self.code = sorted((a, b) for a, b in src.code if inside(a))
+            self.seeds = {s for s in src.seeds if inside(s)}
+            self.funcs = sorted({f for f in src.funcs if inside(f[0])})
+            self.chunks = sorted(src.chunks)
+            self.got, self.got_read = list(src.got), set()
+
+        def in_code(self, a): return any(x <= a < y for x, y in self.code)
+
+        def read(self, a, n):
+            for lo, b in self.chunks:
+                if lo <= a < lo + len(b): return bytes(b[a - lo:a - lo + n])
+            return b''
+
+        def u32(self, a):
+            b = self.read(a, 4)
+            return struct.unpack('<I', b)[0] if len(b) == 4 else None
+
+        def got_of(self, a):
+            for k, (x, y, g) in enumerate(self.got):
+                if not x <= a < y: continue
+                if g is None and k not in self.got_read:
+                    self.got_read.add(k); g = self.got_from_code(x, y)
+                    if g is not None: self.got[k] = (x, y, g)
+                return g
+            return None
+
+        def got_from_code(self, x, y):
+            """a module whose files name no GOT: `call thunk; add rB, imm` (the thunk: mov rB, [esp]; ret) sets rB to the
+            return address + imm, the GOT, in every PIC function; the most common value is it"""
+            seen = {}
+            for a, i in self.insns.items():
+                if not x <= a < y or i.mnemonic != 'call' or i.bytes[0] != 0xe8: continue
+                t = (a + i.size + struct.unpack_from('<i', i.bytes, 1)[0]) & 0xffffffff
+                th = self.read(t, 4)
+                nx = self.insns.get(a + i.size)
+                if len(th) == 4 and th[0] == 0x8b and th[2] == 0x24 and th[3] == 0xc3 and nx is not None and nx.mnemonic == 'add':
+                    o = nx.operands
+                    if o[1].type == X.X86_OP_IMM: v = (a + i.size + o[1].imm) & 0xffffffff; seen[v] = seen.get(v, 0) + 1
+            return max(seen, key=seen.get) if seen else None
+
+        def decode(self, start, end=None):
+            work = [start]
+            while work:
+                a = work.pop()
+                while self.in_code(a) and (end is None or a < end):
+                    if a in self.insns:
+                        if end is None: break
+                        a += self.insns[a].size; continue
+                    try: i = next(self.cs.disasm(self.read(a, 16), a, 1))
+                    except StopIteration:
+                        self.problems['undecodable'].append(a); break
+                    self.insns[a] = Slim(i, self.cs)
+                    m = L.flow_mn(i.mnemonic)
+                    if m in L.JCC or m in L.LOOPS or m in ('jmp', 'call', 'jecxz'):
+                        op = i.operands[0]
+                        if op.type == X.X86_OP_IMM:
+                            work.append(op.imm)
+                            if m == 'call': self.entries.add(op.imm)
+                    # a function's address as an immediate (non-PIC code: push offset handler, mov [esp+4], func)
+                    if i.mnemonic in ('push', 'mov') and i.operands[-1].type == X.X86_OP_IMM and self.in_code(i.operands[-1].imm & 0xffffffff):
+                        t = i.operands[-1].imm & 0xffffffff
+                        if t in self.fstarts: self.entries.add(t)
+                    if end is None and m in ('ret', 'jmp', 'int3', 'ud2', 'hlt'):
+                        break
+                    a += i.size
+                end = None
+
+        def discover(self):
+            self.fstarts = {f for f, _ in self.funcs} | self.seeds
+            for f0, f1 in self.funcs:
+                self.entries.add(f0); self.decode(f0, f1)
+            for s in sorted(self.seeds):
+                self.entries.add(s); self.decode(s)
+            for _ in range(4):
+                new = self.jump_tables() - self.entries
+                if not new: break
+                self.entries.update(new)
+                for t in new: self.decode(t)
+            # a GOT-relative address of code (lea eax, [ebx + f@GOTOFF]: a callback, ld.so's _dl_runtime_resolve) is an
+            # entry when it lands on an instruction start
+            for a, i in list(self.insns.items()):
+                if i.mnemonic != 'lea': continue
+                o = i.operands[1]
+                if o.type != X.X86_OP_MEM or not o.mem.base or o.mem.index: continue
+                g = self.got_of(a)
+                if g is not None and (g + o.mem.disp) & 0xffffffff in self.insns: self.entries.add((g + o.mem.disp) & 0xffffffff)
+            self.entries = {e for e in self.entries if e in self.insns}
+            self.stats = dict(seeds=len(self.seeds), functions=len(self.funcs), cases=len(self.cases))
+
+        def jump_tables(self):
+            """the case targets of every indirect jmp that reads a table:
+                 absolute (non-PIC)  jmp dword ptr [rI*4 + T]                              (target = entry)
+                 GOT-relative (PIC)  mov rX, [rG + rI*4 + D]; add rX, rG; jmp rX           (rG = the GOT: target = GOT + entry)
+                 table-relative      call thunk; add rB, T - .; add rB, [rB + rI*4]; jmp rB  (glibc's i386 string
+                                     functions, BRANCH_TO_JMPTBL_ENTRY: target = T + entry)
+            The walk stops at the first entry that leaves the code or lands more than 64 KB from the jump."""
+            out, ins = set(), self.insns
+            order = sorted(ins)
+
+            def walk(T, conv, r):
+                for e in range(512):
+                    v = self.u32(T + 4 * e)
+                    if v is None: break
+                    t = conv(v) & 0xffffffff
+                    if not self.in_code(t) or abs(t - r) > 0x10000: break
+                    out.add(t); self.cases.add(t)
+            for k, r in enumerate(order):
+                i = ins[r]
+                if L.flow_mn(i.mnemonic) != 'jmp': continue
+                op = i.operands[0]
+                if op.type == X.X86_OP_MEM and not op.mem.base and op.mem.index and op.mem.scale == 4:
+                    walk(op.mem.disp & 0xffffffff, lambda v: v, r); continue
+                if op.type != X.X86_OP_REG: continue
+                jr = op.reg
+                back = [ins[order[j]] for j in range(k - 1, max(-1, k - 10), -1)]
+                for j, b in enumerate(back):
+                    if b.mnemonic in ('ret', 'call') or L.flow_mn(b.mnemonic) == 'jmp': back = back[:j]; break
+                if not back or back[0].mnemonic != 'add' or back[0].operands[0].type != X.X86_OP_REG or back[0].operands[0].reg != jr: continue
+                o1 = back[0].operands[1]
+                if o1.type == X.X86_OP_REG:
+                    g = self.got_of(r); rg = o1.reg
+                    ld = next((b for b in back[1:] if b.mnemonic == 'mov' and b.operands[0].type == X.X86_OP_REG and b.operands[0].reg == jr), None)
+                    if g is None or ld is None or ld.operands[1].type != X.X86_OP_MEM: continue
+                    mm = ld.operands[1].mem
+                    if mm.base == rg and mm.index and mm.scale == 4:
+                        walk((g + mm.disp) & 0xffffffff, lambda v, g=g: g + struct.unpack('<i', struct.pack('<I', v))[0], r)
+                elif o1.type == X.X86_OP_MEM and o1.mem.base == jr and o1.mem.index and o1.mem.scale == 4 and not o1.mem.disp:
+                    # add rB, imm right after a call to a pc thunk (mov rB, [esp]; ret): rB = the add's address + imm
+                    ai = next((b for b in back[1:] if b.mnemonic == 'add' and b.operands[0].type == X.X86_OP_REG
+                               and b.operands[0].reg == jr and b.operands[1].type == X.X86_OP_IMM), None)
+                    if ai is None: continue
+                    T = (ai.address + ai.operands[1].imm) & 0xffffffff
+                    walk(T, lambda v, T=T: T + struct.unpack('<i', struct.pack('<I', v))[0], r)
+            return out
+
+    class Lifter32(L.Lifter):
+        """the 32-bit lifter with the Linux i386 ABI: `int 0x80` is a call into the layer (linux/lx32_sys.c), the thread
+        pointer is gs: (Windows' is fs:), and reading %gs gives the selector set_thread_area handed out"""
+
+        def __init__(self, rw):
+            super().__init__(rw, 32)
+
+        @staticmethod
+        def is_int80(i):
+            return L.flow_mn(i.mnemonic) == 'int' and i.operands and i.operands[0].type == X.X86_OP_IMM and i.operands[0].imm == 0x80
+
+        def leaders(self):
+            L_ = super().leaders()
+            for a, i in self.rw.insns.items():
+                if self.is_int80(i):
+                    L_.add(a)                   # a SA_RESTART handler runs the call again from the int 0x80 itself
+                    if a + i.size in self.rw.insns:
+                        L_.add(a + i.size)      # a clone child, and a signal frame's return, start after it
+            return L_
+
+        def ea(self, op, lea=False, insn=None):
+            m = op.mem
+            if m.segment == X.X86_REG_GS:
+                op = _Op32(op, _Mem32(m, segment=X.X86_REG_FS))      # the lifter's thread-pointer segment is c->fsbase
+            elif m.segment == X.X86_REG_FS and not lea:
+                raise L.Unlifted('fs: on Linux i386 (no thread pointer there)')
+            return super().ea(op, lea, insn)
+
+        def insn(self, rva, i):
+            self.cur = i
+            if L.opcode_byte(i) == 0x62 and i.mnemonic != 'bound':
+                raise L.Unlifted(f'{i.mnemonic}: EVEX')               # AVX-512: a64_cpuid offers none, as for x86-64
+            if i.mnemonic in ('rdsspd', 'incsspd'):
+                return [], False                                         # CET shadow stack: none, as on a CPU without it
+            if self.is_int80(i):
+                return [self.SYNC, f'if (lx32_int80(c, {self.gaddr(rva + i.size)})) {{ MUSTTAIL return a64_go(c); }}', self.RELOAD], False
+            if i.mnemonic == 'mov' and i.operands[1].type == X.X86_OP_REG and self.rname(i.operands[1]) == 'gs':
+                return [self.wr(i.operands[0], 'LX32_GS_SEL')], False
+            return super().insn(rva, i)
+
+        def emit(self, prefix, outdir, shard_blocks=4000):
+            files = super().emit(prefix, outdir, shard_blocks)
+            with open(os.path.join(outdir, f'{prefix}.h'), 'a') as f:
+                f.write('#include "lx32_cpu.h"\n')
+            return files
+
+    class _Mem32:
+        def __init__(self, m, **kw): self._m, self._kw = m, kw
+        def __getattr__(self, k): return self._kw[k] if k in self._kw else getattr(self._m, k)
+
+    class _Op32:
+        def __init__(self, op, mem): self._op, self.mem = op, mem
+        def __getattr__(self, k): return getattr(self._op, k)
+
+    return Disc32, Lifter32
+
+
+def lift_fingerprint32():
+    """lift_fingerprint for the i386 route: the same inputs, its own classes and runtime header"""
+    import inspect
+    h = hashlib.sha256(lift_fingerprint().encode())
+    h.update(open(os.path.join(H, 'linux', 'lx32_cpu.h'), 'rb').read())
+    h.update(open(os.path.join(H, 'pe2mac', 'rewrite.py'), 'rb').read())
+    for f in (lift_classes32, _seeds32, Link32, ElfImage32, eh_scan):
+        h.update(inspect.getsource(f).encode())
+    return h.hexdigest()
+
+
+def build32(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cache=True):
+    """an i386 Linux program -> a native Mac program at <out>/<name> (docs/LINUX.md 8b): static as it is, dynamic as a
+    glibc set with Debian's i386 ld.so, libc and the GCC runtime from the i386 userland kit when the package lacks them"""
+    if arch not in ('arm64', 'x86_64'):
+        raise SystemExit(f'elf2mac: --arch {arch}: arm64 or x86_64')
+    name = name or os.path.basename(elf)
+    out = os.path.abspath(out); src = os.path.join(out, 'src'); shutil.rmtree(src, ignore_errors=True); os.makedirs(src)
+    Disc32, Lifter32 = lift_classes32()
+    with open(elf, 'rb') as h: hd = h.read(1 << 20)
+    dyn = any(p['type'] == PT_INTERP for p in Elf(hd, elf, end_only=True).phdrs)
+    if dyn:
+        try: img = Link32(elf, root, kit, dlopen, work=os.path.join(src, 'work'))
+        except SystemExit as ex:
+            if kit or 'come from the Linux userland kit' not in str(ex): raise
+            kit = userland_kit(pkgs=USERLAND32); print(f'elf2mac: i386 glibc from the userland kit ({kit})')
+            img = Link32(elf, root, kit, dlopen, work=os.path.join(src, 'work'))
+        print(f'linked (i386): {", ".join(f"{m.name} at {m.bias + m.lo:#x}" for m in img.mods)}')
+        for n, why in img.dlopened: print(f'  dlopen: {n} ({why})')
+        units = [('lxa', [m for m in img.mods if m.slot is None], False)] + \
+                [(f'lk32_{hashlib.sha256(m.e.b).hexdigest()[:16]}', [m], True) for m in img.mods if m.slot is not None]
+    else:
+        img = ElfImage32(elf)
+        units = [('lxa', None, False)]
+    inc = ['-I', os.path.join(H, 'runtime', 'arm64'), '-I', os.path.join(H, 'runtime'), '-I', os.path.join(H, 'linux')]
+    pm = [f'-ffile-prefix-map={out}=.', f'-ffile-prefix-map={H}=daisy']
+    cc = ['clang', '-arch', arch, '-mmacosx-version-min=14.4', '-c', '-Wno-everything'] + pm + inc
+
+    def compile_(f, opt, extra=()):
+        o = f[:-2] + '.o'
+        r = subprocess.run(cc + list(extra) + opt + [f, '-o', o], capture_output=True, text=True)
+        if r.returncode: raise SystemExit(f'elf2mac: compile {os.path.basename(f)}:\n{r.stderr[-2000:]}')
+        return o
+
+    fp = lift_fingerprint32() if dyn and cache else None
+    lifted, prefixes = [], []
+    for prefix, mods, cacheable in units:
+        prefixes.append(prefix)
+        udir = os.path.join(src, prefix); os.makedirs(udir)
+        cdir = None
+        if cacheable and fp:
+            m = mods[0]
+            cdir = os.path.join(LIFT_CACHE, hashlib.sha256(f'{fp} i386 {arch} {hashlib.sha256(m.e.b).hexdigest()} {m.slot:#x}'.encode()).hexdigest()[:32])
+            meta = os.path.join(cdir, 'unit.json')
+            if os.path.isfile(meta):
+                info = json.load(open(meta))
+                lifted += [os.path.join(cdir, f) for f in info['objects']]
+                print(f'{m.name}: lifted code from the cache ({info["instructions"]} instructions in {info["blocks"]} blocks)')
+                continue
+        t0 = time.time()
+        only = [(m.lo + m.bias, m.hi + m.bias) for m in mods] if mods else None
+        rw = Disc32(img, only); rw.discover()
+        lf = Lifter32(rw)
+        files = lf.emit(prefix, udir)
+        bad = sum(len(v) for v in lf.unimpl.values())
+        what = ', '.join(m.name for m in mods) if mods else os.path.basename(elf)
+        print(f'{what}: i386 {img.elf.kind() if not mods else "unit " + prefix}, {lf.stats["instructions"]} instructions in {lf.stats["blocks"]} blocks, '
+              f'{rw.stats["functions"]} functions, {rw.stats["cases"]} switch cases'
+              + (f', {bad} not lifted: ' + ', '.join(f'{k} x{len(v)}' for k, v in sorted(lf.unimpl.items(), key=lambda kv: -len(kv[1]))[:8]) if bad else ''))
+        for k, v in sorted(rw.problems.items()): print(f'  PROBLEM {k}: {len(v)}')
+        objs = [compile_(f, CFLAGS_LIFT, ['-I', udir]) for f in files]
+        print(f'  {prefix}: lifted and compiled in {time.time() - t0:.0f} s')
+        if cdir:
+            tmp = cdir + f'.tmp{os.getpid()}'; shutil.rmtree(tmp, ignore_errors=True); os.makedirs(tmp)
+            for o in objs: shutil.copyfile(o, os.path.join(tmp, os.path.basename(o)))
+            json.dump(dict(module=mods[0].name, objects=[os.path.basename(o) for o in objs], instructions=lf.stats['instructions'],
+                           blocks=lf.stats['blocks']), open(os.path.join(tmp, 'unit.json'), 'w'))
+            shutil.rmtree(cdir, ignore_errors=True); os.makedirs(os.path.dirname(cdir), exist_ok=True); os.replace(tmp, cdir)
+        lifted += objs
+    with open(os.path.join(src, 'lx32_image.c'), 'w') as f:
+        f.write(c_image32(img, name, prefixes))
+    with open(os.path.join(src, 'image.s'), 'w') as f:
+        for k, (lo, b) in enumerate(img.chunks):
+            open(os.path.join(src, f'image{k}.bin'), 'wb').write(bytes(b))
+            f.write(f'.section __DATA,__lximg\n.p2align 14\n.globl _lx32_chunk_{k}\n_lx32_chunk_{k}:\n.incbin "image{k}.bin"\n')
+        for k, m in enumerate(img.mods):
+            if not img.shipped(m): continue
+            shutil.copyfile(m.path, os.path.join(src, f'file{k}.so'))
+            f.write(f'.section __TEXT,__lxfiles\n.p2align 4\n.globl _lx32_file_{k}\n_lx32_file_{k}:\n.incbin "file{k}.so"\n')
+    objs = list(lifted)
+    rt = os.path.join(src, 'rt'); os.makedirs(rt)
+    for n in ('lx32_rt.c', 'lx32_sys.c', 'lx32_sig.c'):
+        shutil.copyfile(os.path.join(H, 'linux', n), os.path.join(rt, n))
+        objs.append(compile_(os.path.join(rt, n), ['-O1']))
+    objs.append(compile_(os.path.join(src, 'lx32_image.c'), ['-O1']))
+    o = os.path.join(src, 'image.o')
+    r = subprocess.run(['clang', '-arch', arch, '-c', 'image.s', '-o', o], cwd=src, capture_output=True, text=True)
+    if r.returncode: raise SystemExit('elf2mac: image: ' + r.stderr[-1000:])
+    objs.append(o)
+    exe = os.path.join(out, name)
+    r = subprocess.run(['clang', '-arch', arch, '-mmacosx-version-min=14.4', '-o', exe] + objs, capture_output=True, text=True)
+    if r.returncode: raise SystemExit('elf2mac: link: ' + r.stderr[-2000:])
+    subprocess.run(['codesign', '-s', '-', '-f', exe], capture_output=True)
+    print('built', exe)
+    return exe
+
+
+def c_image32(img, name, prefixes):
+    """linux/lx32_image.c: the image's chunks, the block maps, and for a glibc set its modules (ld.so opens and maps the
+    shipped ones at run time, linux/lx32_sys.c)"""
+    q = lambda v: f'{v & 0xffffffff:#x}u'
+    mods = img.mods
+    out = ['/* generated by tools/elf2mac.py - do not edit */', '#include "lx32.h"']
+    out += [f'extern const uint8_t lx32_chunk_{k}[];' for k in range(len(img.chunks))]
+    out.append('static const lx32_chunk chunks[] = {' + ', '.join(f'{{{q(lo)}, {len(b)}u, lx32_chunk_{k}}}' for k, (lo, b) in enumerate(img.chunks)) + '};')
+    out += [f'extern const uint8_t lx32_file_{k}[];' for k, m in enumerate(mods) if img.shipped(m)]
+    out.append('static const lx32_mod mods[] = {' + (', '.join(
+        f'{{{json.dumps(m.name)}, {json.dumps(os.path.basename(m.path))}, {f"lx32_file_{k}" if img.shipped(m) else "0"}, '
+        f'{len(m.e.b) if img.shipped(m) else 0}u, {q(m.lo + m.bias)}, {q(m.hi + m.bias)}}}' for k, m in enumerate(mods)) or '{0, 0, 0, 0, 0, 0}') + '};')
+    out += [f'extern const lx32_moddesc {p}_mod;' for p in prefixes]
+    out.append('static const lx32_moddesc *const maps[] = {' + ', '.join(f'&{p}_mod' for p in prefixes) + '};')
+    ld = img.ldso
+    out.append(f'const lx32_image lx32_img = {{{q(img.entry)}, {q(img.start)}, {q(img.phdr or 0)}, {img.elf.phnum}u, {img.elf.phentsize}u, '
+               f'{json.dumps(name)}, {q(ld.bias) if ld else "0u"}, {q(img.end)}, {len(img.chunks)}u, chunks, {len(prefixes)}u, maps, '
+               f'{len(mods)}u, mods}};')
+    return '\n'.join(out) + '\n'
+
+
 # ================================================================ selftest
 def _elf(machine=62, cls=64, etype=2, interp=None, needed=(), soname=None, pie=False, versions=None, payload=b'', ident8=b''):
     """a tiny but well-formed ELF: one PT_LOAD over the whole file, optional PT_INTERP and PT_DYNAMIC
@@ -2160,6 +2855,52 @@ def _elf(machine=62, cls=64, etype=2, interp=None, needed=(), soname=None, pie=F
     b = bytearray(eh + ph + ip + strtab)
     b += b'\0' * (o_vr - len(b)) + vr; b += b'\0' * (o_dyn - len(b)) + dynb
     return bytes(b) + payload
+
+
+def _elf32(etype=2, vaddr=0x8048000, code=b'', data=b'', syms=(), rels=(), needed=(), soname=None, interp=None, machine=3, entry=0):
+    """a small i386 ELF for the i386 route's arms: one PT_LOAD over the whole file at vaddr, optional PT_INTERP and
+    PT_DYNAMIC (DT_STRTAB, DT_NEEDED, DT_SONAME, DT_REL), and sections: .text (code, executable), .data, .symtab.
+    syms: (name, offset in .text, size, type); rels: (offset in .data, type, symbol index); entry: offset in .text"""
+    dstr = bytearray(b'\0')
+    def ds(x):
+        o = len(dstr); dstr.extend(x.encode() + b'\0'); return o
+    ip = (interp.encode() + b'\0') if interp else b''
+    dyn = [(DT_NEEDED, ds(n)) for n in needed] + ([(DT_SONAME, ds(soname))] if soname else [])
+    have_dyn = bool(interp or needed or soname or rels)
+    nph = 1 + bool(ip) + have_dyn
+    o = 52 + 32 * nph
+    o_ip = o; o += len(ip)
+    o_text = (o + 15) & ~15; o = o_text + len(code)
+    o_data = (o + 15) & ~15; o = o_data + len(data)
+    o_rel = (o + 3) & ~3; relb = b''.join(struct.pack('<II', vaddr + o_data + off, si << 8 | t) for off, t, si in rels); o = o_rel + len(relb)
+    o_dstr = o; o += len(dstr) + 64
+    if rels: dyn += [(DT_REL, vaddr + o_rel), (DT_RELSZ, len(relb))]
+    dyn = [(DT_STRTAB, vaddr + o_dstr)] + dyn + [(0, 0)]
+    o_dyn = (o + 3) & ~3; dynb = b''.join(struct.pack('<iI', t, v) for t, v in dyn) if have_dyn else b''; o = o_dyn + len(dynb)
+    st = bytearray(b'\0'); sym = bytes(16)
+    for nm, off, sz, typ in syms:
+        k = len(st); st.extend(nm.encode() + b'\0'); sym += struct.pack('<IIIBBH', k, vaddr + o_text + off, sz, 1 << 4 | typ, 0, 1)
+    o_sym = (o + 3) & ~3; o = o_sym + len(sym); o_st = o; o += len(st)
+    sh = b'\0.text\0.data\0.symtab\0.strtab\0.shstrtab\0'; o_sh = o; o += len(sh)
+    o_shdr = (o + 3) & ~3
+    end = o_shdr + 40 * 6
+    b = bytearray(end)
+    b[0:52] = b'\x7fELF\x01\x01\x01\x00' + bytes(8) + struct.pack('<HHIIIIIHHHHHH', etype, machine, 1, vaddr + o_text + entry, 52, o_shdr, 0, 52, 32, nph, 40, 6, 5)
+    ph = struct.pack('<IIIIIIII', PT_LOAD, 0, vaddr, vaddr, end, end, 7, 0x1000)
+    if ip: ph += struct.pack('<IIIIIIII', PT_INTERP, o_ip, vaddr + o_ip, vaddr + o_ip, len(ip), len(ip), 4, 1)
+    if have_dyn: ph += struct.pack('<IIIIIIII', PT_DYNAMIC, o_dyn, vaddr + o_dyn, vaddr + o_dyn, len(dynb), len(dynb), 6, 4)
+    b[52:52 + len(ph)] = ph
+    b[o_ip:o_ip + len(ip)] = ip; b[o_text:o_text + len(code)] = code; b[o_data:o_data + len(data)] = data
+    b[o_rel:o_rel + len(relb)] = relb; b[o_dstr:o_dstr + len(dstr)] = dstr; b[o_dyn:o_dyn + len(dynb)] = dynb
+    b[o_sym:o_sym + len(sym)] = sym; b[o_st:o_st + len(st)] = st; b[o_sh:o_sh + len(sh)] = sh
+    shdrs = [bytes(40),
+             struct.pack('<IIIIIIIIII', 1, 1, 6, vaddr + o_text, o_text, len(code), 0, 0, 16, 0),
+             struct.pack('<IIIIIIIIII', 7, 1, 3, vaddr + o_data, o_data, len(data), 0, 0, 4, 0),
+             struct.pack('<IIIIIIIIII', 13, 2, 0, 0, o_sym, len(sym), 4, 1, 4, 16),
+             struct.pack('<IIIIIIIIII', 21, 3, 0, 0, o_st, len(st), 0, 0, 1, 0),
+             struct.pack('<IIIIIIIIII', 29, 3, 0, 0, o_sh, len(sh), 0, 0, 1, 0)]
+    b[o_shdr:end] = b''.join(shdrs)
+    return bytes(b), vaddr + o_text, vaddr + o_data
 
 
 def _ar_pack(members):
@@ -2496,6 +3237,111 @@ def selftest():
         arm('linux/lx_sysnr.h is the header this table makes (gen-header)', os.path.exists(hp) and open(hp).read() == gen_header())
         # a guard measured both ways: the case check must catch a case that is missing
         arm('the case check catches a missing case (negative control)', done != (cases - {'write'}))
+        # ---------------------------------------------------------------- the i386 route (docs/LINUX.md 8b)
+        b32, t32, d32 = _elf32(code=b'\x55\x89\xe5\x5d\xc3' + b'\x90' * 11 + b'\xc3', syms=[('main', 0, 5, 2), ('leaf', 16, 1, 2), ('table', 0, 0, 1)], entry=0)
+        e32 = Elf(b32, 'e32')
+        fs32 = [(n, v, sz, t) for n, v, sz, t, _, _ in e32.symbols('.symtab') if n]
+        arm('an Elf32 symbol table reads back: each function\'s name, address, size and type (16-byte entries)',
+            fs32 == [('main', t32, 5, 2), ('leaf', t32 + 16, 1, 2), ('table', t32, 0, 1)], fs32)
+        im = ElfImage32(put('s32', b32))
+        arm('a fixed-address i386 program stays where it was linked (no pointer in it moves); its entry and function symbols are seeds',
+            im.bias == 0 and im.chunks[0][0] == 0x8048000 and {t32, t32 + 16} <= im.seeds and (t32, t32 + 5) in im.funcs and im.entry == t32,
+            (hex(im.bias), sorted(map(hex, im.seeds))))
+        pb, pt, pd_ = _elf32(etype=3, vaddr=0, code=b'\x90\xc3', data=struct.pack('<I', 0) + struct.pack('<I', 0), rels=[(4, R_386_RELATIVE, 0)], entry=0)
+        pb = bytearray(pb); po = pd_ + 4; pb[po:po + 4] = struct.pack('<I', pt)     # the RELATIVE word: the link-time address of the code
+        im = ElfImage32(put('p32', bytes(pb)))
+        word = struct.unpack_from('<I', im.chunks[0][1], po)[0]
+        arm('a static-pie i386 program goes to 0x56555000; its REL words stay as linked (its own start-up adds the load address) and each one + the bias is a seed',
+            im.bias == I386_PIE_AT and word == pt and pt + I386_PIE_AT in im.seeds and im.entry == pt + I386_PIE_AT, (hex(im.bias), hex(word), sorted(map(hex, im.seeds))))
+        rl = Module(put('p32b', bytes(pb)), bytes(pb)).rela()
+        arm('an i386 module\'s relocations read as REL (8 bytes; type in the low byte, symbol above it), the addend left in place',
+            rl == [(po, R_386_RELATIVE, 0, None)], rl)
+        hb, _, _ = _elf32(vaddr=0xf8000000, code=b'\xc3')
+        try: ElfImage32(put('high32', hb)); herr = ''
+        except SystemExit as ex: herr = str(ex)
+        arm('an i386 program linked above the window\'s ceiling is refused, by name (negative control)', 'outside the 32-bit window' in herr, herr)
+        try: ElfImage32(put('x64', static)); xerr = ''
+        except SystemExit as ex: xerr = str(ex)
+        arm('an x86-64 file is never taken for an i386 one', 'not an i386 ELF' in xerr, xerr)
+        # a glibc set, from files laid out as Debian's i386 packages lay them out (and an x86-64 libc beside them)
+        root32 = os.path.join(d, 'root32'); kit32 = os.path.join(d, 'kit32')
+        for r_, sub in ((root32, 'usr/bin'), (kit32, 'usr/lib/i386-linux-gnu'), (kit32, 'usr/lib64')): os.makedirs(os.path.join(r_, sub), exist_ok=True)
+        pg, _, _ = _elf32(interp='/lib/ld-linux.so.2', needed=['libc.so.6'], code=b'\xc3')
+        open(os.path.join(root32, 'usr/bin/game32'), 'wb').write(pg)
+        open(os.path.join(kit32, 'usr/lib/i386-linux-gnu/libc.so.6'), 'wb').write(_elf32(etype=3, vaddr=0, soname='libc.so.6', needed=['ld-linux.so.2'], code=b'\xc3')[0])
+        open(os.path.join(kit32, 'usr/lib/i386-linux-gnu/ld-linux.so.2'), 'wb').write(_elf32(etype=3, vaddr=0, soname='ld-linux.so.2', code=b'\xc3', entry=0)[0])
+        open(os.path.join(kit32, 'usr/lib64/libc.so.6'), 'wb').write(so)
+        try: Link32(os.path.join(root32, 'usr/bin/game32'), root32, work=os.path.join(d, 'w32')); lerr = ''
+        except SystemExit as ex: lerr = str(ex)
+        arm('an i386 program whose package lacks its libc stops and says the userland kit has it', 'libc.so.6 (for game32)' in lerr and 'userland kit' in lerr, lerr)
+        L32 = Link32(os.path.join(root32, 'usr/bin/game32'), root32, kit32, work=os.path.join(d, 'w32'))
+        pos = {m.name: m.lo + m.bias for m in L32.mods}
+        arm('an i386 glibc set: the program at its own address, libc and ld.so in their kit slots, ld.so\'s entry first, the 64-bit libc beside them passed over',
+            pos.get('game32') == 0x8048000 and pos.get('libc.so.6') == I386_KIT_AT + (1 << 20) and pos.get('ld-linux.so.2') == I386_KIT_AT
+            and L32.start == pos['ld-linux.so.2'] + L32.ldso.e.entry and all(m.e.cls == 32 for m in L32.mods)
+            and [m.name for m in L32.mods if L32.shipped(m)] == ['libc.so.6'], {k: hex(v) for k, v in pos.items()})
+        sg, _, _ = _elf32(interp='/lib/ld-linux.so.2', needed=['libSDL2-2.0.so.0', 'libc.so.6'], code=b'\xc3')
+        open(os.path.join(root32, 'usr/bin/sdl32'), 'wb').write(sg)
+        try: Link32(os.path.join(root32, 'usr/bin/sdl32'), root32, kit32, work=os.path.join(d, 'w32')); serr = ''
+        except SystemExit as ex: serr = str(ex)
+        arm('an i386 program that needs a library only the Mac answers (SDL2) stops with the reason, not a missing file',
+            'libSDL2-2.0.so.0' in serr and 'cannot hold the pointers' in serr, serr)
+        # the i386 userland kit: pinned like the x86-64 one, in its own folder
+        kd32 = os.path.join(d, 'kit-i386'); asked32 = []
+        try: userland_kit(kd32, fetch=lambda u: asked32.append(u) or b'not a deb', pkgs=USERLAND32); k32err = ''
+        except SystemExit as ex: k32err = str(ex)
+        arm('an i386 userland kit download that is not the pinned file is refused; it asks for the i386 packages, kept apart from the x86-64 kit',
+            'SHA-256 differs' in k32err and asked32 and asked32[0].endswith('_i386.deb') and KIT_DIR32 != KIT_DIR
+            and all(f.endswith('_i386.deb') and len(h2) == 64 and len(h1) == 40 for f, _, h2, h1 in USERLAND32), k32err or asked32)
+        # the i386 system call table, its header, and the layer's cases, held to each other both ways
+        hp32 = os.path.join(H, 'linux', 'lx32_sysnr.h')
+        arm('linux/lx32_sysnr.h is the header I386_SYSCALLS makes (gen-header32)', os.path.exists(hp32) and open(hp32).read() == gen_header32())
+        nums = {n: k for n, k, _ in I386_SYSCALLS}
+        arm('the i386 table holds i386 numbers, not x86-64 ones (write 4, mmap2 192, set_thread_area 243, exit_group 252, clock_gettime64 403)',
+            (nums['write'], nums['mmap2'], nums['set_thread_area'], nums['exit_group'], nums['clock_gettime64']) == (4, 192, 243, 252, 403)
+            and len(nums) == len(set(nums.values())), nums.get('write'))
+        cases32 = set()
+        for f_ in ('lx32_sys.c', 'lx32_sig.c'):
+            cases32 |= set(re.findall(r'case LX32_(\w+):', open(os.path.join(H, 'linux', f_)).read()))
+        done32 = {n for n, _, ok in I386_SYSCALLS if ok}
+        arm('every i386 call the table marks answered has a case in lx32_sys.c or lx32_sig.c, and no case is unmarked',
+            cases32 == done32, f'missing {sorted(done32 - cases32)} unmarked {sorted(cases32 - done32)}')
+        arm('the i386 case check catches a missing case (negative control)', done32 != (cases32 - {'set_thread_area'}))
+        cv = open(os.path.join(H, 'app', 'convert.sh')).read()
+        arm('convert.sh hands an i386 Linux program (route lift-i386) to elf2mac like an x86-64 one',
+            re.search(r'case "\$lroute" in [^)]*lift-i386[^)]*\)', cv) is not None, 'no lift-i386 in the route case')
+        try:
+            import capstone  # noqa: F401
+            have_cs = True
+        except ImportError:
+            have_cs = False
+        if not have_cs:
+            print('UNKNOWN  the i386 lifter arms (jump tables, int 0x80, gs:): capstone is not installed in this Python')
+        else:
+            # PIC code as gcc writes it: call the pc thunk, add ebx (the GOT), a GOT-relative table, two cases
+            code = (b'\xe8\x1d\x00\x00\x00'            # 00 call thunk (0x22)
+                    b'\x81\xc3' + b'GGGG' +           # 05 add ebx, GOT - 0x05
+                    b'\x8b\x84\x8b' + b'DDDD' +       # 0b mov eax, [ebx + ecx*4 + D]
+                    b'\x01\xd8\xff\xe0' +            # 12 add eax, ebx; jmp eax
+                    b'\xb8\x01\x00\x00\x00\xc3' +  # 16 case 0
+                    b'\xb8\x02\x00\x00\x00\xc3' +  # 1c case 1
+                    b'\x8b\x1c\x24\xc3' +            # 22 thunk: mov ebx, [esp]; ret
+                    b'\xcd\x80\x65\xa1\x10\x00\x00\x00\x8c\xe8\xc3')   # 26 int 0x80; mov eax, gs:[0x10]; mov eax, gs; ret
+            jb, jt, jd = _elf32(code=code + bytes(16), data=bytes(16), syms=[('f', 0, 0x22, 2), ('thunk', 0x22, 4, 2), ('g', 0x26, 11, 2)])
+            got = jd; jb = bytearray(jb); to = jt - 0x8048000
+            jb[to + 7:to + 11] = struct.pack('<I', (got - (jt + 5)) & 0xffffffff)
+            jb[to + 14:to + 18] = struct.pack('<i', 0)                                # the table at the GOT itself
+            do = jd - 0x8048000
+            jb[do:do + 8] = struct.pack('<ii', jt + 0x16 - got, jt + 0x1c - got)
+            Disc32, Lifter32 = lift_classes32()
+            rw = Disc32(ElfImage32(put('j32', bytes(jb)))); rw.discover()
+            arm('Disc32 reads a GOT-relative jump table (the GOT taken from the code\'s pc thunk): both cases are entries',
+                {jt + 0x16, jt + 0x1c} <= rw.cases and {jt + 0x16, jt + 0x1c} <= rw.entries, sorted(map(hex, rw.cases)))
+            lf = Lifter32(rw); ld_ = os.path.join(d, 'lift32'); lf.emit('lxt', ld_)
+            txt = ''.join(open(os.path.join(ld_, f_)).read() for f_ in os.listdir(ld_) if f_.endswith('.c'))
+            arm('Lifter32: int 0x80 calls the i386 layer, gs: reads through the thread pointer, reading %gs gives the selector, and the address after int 0x80 starts a block',
+                'lx32_int80(c, ' in txt and 'c->fsbase' in txt and 'LX32_GS_SEL' in txt and f'lxt_B{jt + 0x28:08x}' in txt and not lf.unimpl,
+                (dict(lf.unimpl), 'lx32_int80' in txt, 'c->fsbase' in txt))
         # the image adapter on a real layout: a fixed-address and a position-independent program
         e = Elf(static, 'static')
         arm('ElfImage-style facts: entry and loads read back', e.entry == 0x1000 and e.phdrs[0]['type'] == PT_LOAD)
@@ -2511,6 +3357,8 @@ def main():
     if a[0] == '--selftest': return selftest()
     if a[0] == 'gen-header':
         open(os.path.join(H, 'linux', 'lx_sysnr.h'), 'w').write(gen_header()); print('wrote linux/lx_sysnr.h'); return 0
+    if a[0] == 'gen-header32':
+        open(os.path.join(H, 'linux', 'lx32_sysnr.h'), 'w').write(gen_header32()); print('wrote linux/lx32_sysnr.h'); return 0
     if a[0] == 'unpack' and len(a) == 3:
         print(json.dumps(unpack(a[1], a[2]))); return 0
     if a[0] == 'rank' and len(a) >= 2:
