@@ -191,9 +191,14 @@ def main(argv):
         cp.append(dst)
     own = [j for j in cp if not os.path.basename(j).startswith('lwjgl')]
     n = reflect_config(cp, own, os.path.join(work, 'reflect-config.json'))
+    # native code calling back into the program (a game library's input and audio callbacks) finds the same classes
+    shutil.copyfile(os.path.join(work, 'reflect-config.json'), os.path.join(work, 'jni-config.json'))
     cmd = [os.path.join(home, 'bin/native-image'), '-cp', ':'.join(cp), main_cls, '-o', os.path.join(a.out, name),
            '--no-fallback', '-H:+UnlockExperimentalVMOptions', '-H:+ReportExceptionStackTraces',
-           f'-H:ReflectionConfigurationFiles={work}/reflect-config.json', '--initialize-at-run-time=org.lwjgl',
+           f'-H:ReflectionConfigurationFiles={work}/reflect-config.json', f'-H:JNIConfigurationFiles={work}/jni-config.json',
+           # every resource of the program's jars (sprites, sounds, maps, the native libraries a game library unpacks
+           # from its own jar): Native Image includes none unless asked
+           '-H:IncludeResources=^(?!.*\\.class$).*$', '--initialize-at-run-time=org.lwjgl',
            '-Djava.awt.headless=false', '--enable-url-protocols=http,https']
     print(f'java2mac: {n} classes reachable by name; compiling (native-image)'); sys.stdout.flush()
     r = subprocess.run(cmd, cwd=work)

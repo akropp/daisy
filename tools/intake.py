@@ -8,7 +8,7 @@ intake.py --selftest: synthetic game folders, one named arm per rule.
 Linux programs (an ELF, an AppImage, .deb, .rpm, snap, makeself .run, or a tarball/folder holding ELF programs and no
 Windows one) are unpacked and ranked by elf2mac.py; the JSON then says kind "linux" (docs/LINUX.md section 8)."""
 import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
-import sys, os, re, subprocess, json, glob, struct, shutil, zlib
+import sys, os, re, subprocess, json, glob, struct, shutil, zlib, zipfile
 # never the game, whatever else says so: removing, repairing or installing Windows parts, crash and cheat services
 HARDEST = {'unins', 'redist', 'vcredist', 'dxsetup', 'prereq', 'dotnet', 'easyanticheat', 'eac_', 'battleye', 'beservice', '_be.exe', 'start_protected_game'}
 SKIP = ('unins', 'crash', 'redist', 'setup', 'vcredist', 'dxsetup', 'prereq', 'dotnet', 'launcher', 'config', 'updater', 'server', 'editor', 'helper', 'touchup', 'start_protected_game', 'easyanticheat', 'eac_', 'battleye', 'beservice', '_be.exe')
@@ -662,6 +662,10 @@ def selftest():
         putb('Mixed/mixed.exe', open(os.path.join(T, 'pe/wgame.exe'), 'rb').read()); putb('Mixed/mixed', static)
         rc, j, err = run([os.path.join(T, 'Mixed'), os.path.join(T, 'Mixed')])
         say(rc == 0 and j.get('kind') is None and j.get('exe') == 'mixed.exe', 'Linux: a folder with a Windows and a Linux build stays Windows', f"rc {rc}, kind {j.get('kind')}, exe {j.get('exe')}")
+        os.makedirs(os.path.join(T, 'JarDrop'), exist_ok=True)
+        with zipfile.ZipFile(os.path.join(T, 'JarDrop/Game.jar'), 'w') as z: z.writestr('META-INF/MANIFEST.MF', 'Manifest-Version: 1.0\nMain-Class: a.B\n')
+        rc, j, err = run([os.path.join(T, 'JarDrop/Game.jar'), os.path.join(T, 'JarDrop/out')])
+        say(rc == 0 and j.get('kind') == 'java' and j.get('jar') == 'Game.jar', 'a dropped jar with a Main-Class takes the Java route', f"rc {rc}, {j}")
         mk('Drop/GameSetup.exe', bits=32, size=2 * MB)
         rc, j, err = run([os.path.join(T, 'Drop/GameSetup.exe'), os.path.join(T, 'Drop/out')])
         say(rc == 0 and j.get('exe') == 'GameSetup.exe' and 'converting the installer itself' in err, 'an installer no reader unpacks is converted itself, and says so', f"rc {rc}, exe {j.get('exe')}, {err.strip()[-120:]}")
@@ -688,6 +692,20 @@ if sys.argv[1:2] == ['--list']:   # the app's candidate list, before converting:
     print(json.dumps(dict(candidates=listed(sys.argv[2], R, top=e0[0][1] if e0 else None), plausible=sum(c['tier'] == 2 for c in R)))); sys.exit(0)
 if sys.argv[1:2] == ['--check-exe']: print(chosen(sys.argv[2], sys.argv[3])); sys.exit(0)
 src, out = sys.argv[1], sys.argv[2]
+def java_main(j):
+    try:
+        with zipfile.ZipFile(j) as z: return b'Main-Class:' in z.read('META-INF/MANIFEST.MF')
+    except (KeyError, zipfile.BadZipFile, OSError): return False
+# a Java program dropped as its jar, or a folder whose only programs are jars: compiled ahead of time (java2mac.py)
+_jf = os.path.dirname(os.path.abspath(src)) if src.lower().endswith('.jar') else src if os.path.isdir(src) else None
+if _jf and not (os.path.isdir(src) and exes(src)):
+    _jars = [os.path.abspath(src)] if src.lower().endswith('.jar') else sorted(
+        (os.path.join(src, x) for x in os.listdir(src) if x.lower().endswith('.jar')), key=lambda x: -os.path.getsize(x))
+    _jars = [x for x in _jars if java_main(x)]
+    if _jars and not any(is_elf(os.path.join(t, f)) for t, _, fs in os.walk(_jf) for f in fs if 'jre' not in t and 'jdk' not in t):
+        print(json.dumps(dict(kind='java', package='jar', folder=_jf, jar=os.path.relpath(_jars[0], _jf), top=_jf,
+                              title=os.path.basename(_jars[0])[:-4], candidates=[dict(exe=os.path.relpath(x, _jf), score=0, why='a jar with a Main-Class') for x in _jars])))
+        sys.exit(0)
 lsniff = linux_sniff(src)
 if lsniff == 'package': print(json.dumps(linux(src, out, lsniff))); sys.exit(0)
 pick = None; lres = None
