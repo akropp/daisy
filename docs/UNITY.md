@@ -148,7 +148,11 @@ the Windows side passes anything not 1, 2, 4 or 8 bytes by address.
 name fails there and reaches the dl fallback; the bridge registers its own fallback in place of the engine's: load =
 `w64_module(name)`, symbol = the generated thunk for (dll, entry point, shape) with its slot bound to
 `w64_proc(handle, symbol)`. `__Internal` and `UnityPlayer` names resolve to the engine's exports the same way. A
-P/Invoke with an undecidable shape is refused by name at that moment.
+P/Invoke with an undecidable shape is refused by name at that moment. After each call the Windows function's last error (the thread block's
+LastError) is copied into errno, where the runtime's wrapper reads it for `SetLastError` P/Invokes: the game's Windows
+class library compares `Marshal.GetLastWin32Error()` with Win32 codes (its FileSystem.Windows reaches kernel32 this
+way: File.Exists, Directory, FileStream). Those calls never reach Mono's own `mono/native` (System.Native), which a
+Windows class library does not call at all.
 
 **4.5 Delegates handed to native code** (16 here). Full AOT already requires `[MonoPInvokeCallback]` and compiles
 the native-to-managed wrapper; that wrapper is System V. The P/Invoke thunk for a `@` argument replaces the
