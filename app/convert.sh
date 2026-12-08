@@ -365,7 +365,23 @@ if [ -n "$managed" ]; then
     [ -x "$M/$n" ] && printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>daisy.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/></dict></plist>' "$n" "$n" "$n" > "$B/$n.app/Contents/Info.plist"
     echo "PROGRESS 97"
 elif [ "$bits" = 64 ]; then
-MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0} DAISY_HOST=local DAISY_OUT="$B" DAISY_SYS="$K/kit/sys" "$PY" -I -B "$K/kit/tools/daisy64.py" "$f" "$exe" "$n" --top "$top" --arch "$A64" ${known:+--args "$known"} $plug $sc 2>&1 \
+# A Unity Mono game: its IL is compiled ahead of time with Unity's own Mono of the game's version (tools/unity_aot.sh,
+# docs/UNITY.md), cached per Unity version; a Unity game no route covers stops with Unity's own reason (it failed at
+# run time when its runtime tried to JIT). IL2CPP and non-Unity programs go on as before.
+ua=""; uj=$("$PY" -I -B "$K/kit/tools/unity.py" detect "$f" --json 2>/dev/null)
+uroute=$(printf '%s' "$uj" | "$PY" -I -c 'import json,sys
+try: print(json.load(sys.stdin).get("route", ""))
+except ValueError: print("")')
+if [ "$uroute" = aot ]; then
+    echo "STAGE Compiling the game's C# code (Unity, ahead of time)"
+    UC="$HOME/Library/Caches/DAISY/unity"; mkdir -p "$UC"
+    bash "$K/kit/tools/unity_aot.sh" "$f" "$UC" "$B/unity" --arch "$A64" > "$B/unity.log" 2>&1 \
+        || { tail -6 "$B/unity.log"; echo "FAILED: the Unity game's C# code did not compile"; exit 1; }
+    ua="--unity-aot $B/unity"
+elif [ "$uroute" = refuse ]; then
+    printf '%s' "$uj" | "$PY" -I -c 'import json,sys; print("FAILED: " + json.load(sys.stdin).get("why", "a Unity game DAISY cannot build yet"))'; exit 1
+fi
+MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0} DAISY_HOST=local DAISY_OUT="$B" DAISY_SYS="$K/kit/sys" "$PY" -I -B "$K/kit/tools/daisy64.py" "$f" "$exe" "$n" --top "$top" --arch "$A64" ${known:+--args "$known"} $plug $sc $ua 2>&1 \
   | /usr/bin/awk -v lf="$B/build.log" 'BEGIN { lo["rewrite"]=12; hi["rewrite"]=50; lo["data"]=50; hi["data"]=60; lo["compile"]=60; hi["compile"]=97
           name["data"]="Copying game files"; name["compile"]="Building the Mac app" }
        $1 == "@P" { if ($2 != last) { last = $2; if ($2 in name) print "STAGE " name[$2] }
