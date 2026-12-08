@@ -217,8 +217,19 @@ def main(argv):
         cmd += [f"-H:CCompilerOption=-isysroot", f"-H:CCompilerOption={os.environ['SDKROOT']}",
                 f"-H:NativeLinkerOption=-isysroot", f"-H:NativeLinkerOption={os.environ['SDKROOT']}"]
     print(f'java2mac: {n} classes reachable by name; compiling (native-image)'); sys.stdout.flush()
-    r = subprocess.run(cmd, cwd=work)
-    if r.returncode or not os.path.exists(os.path.join(a.out, name)): sys.exit(f'java2mac: native-image failed ({r.returncode})')
+    # A class that keeps an Unsafe offset in a field (a buffer's address field) has to be initialized while the
+    # image is built, where native-image recomputes the offset for the image; it names each such field, so the
+    # build is run again with those classes (Mindustry's arc.util.UnsafeBuffers), at most three times
+    early = []
+    for attempt in range(4):
+        full = cmd + ([f'--initialize-at-build-time={",".join(early)}'] if early else [])
+        r = subprocess.run(full, cwd=work, capture_output=True, text=True); sys.stdout.write(r.stdout[-6000:]); sys.stdout.flush()
+        if r.returncode == 0: break
+        more = sorted(set(re.findall(r'Wrapped field: HotSpotResolvedJavaFieldImpl<([\w.$]+)\.\w+ ', r.stdout + r.stderr)) - set(early))
+        if not more or 'used as an offset in an unsafe operation' not in r.stdout + r.stderr: break
+        print(f'java2mac: initialized while building (Unsafe offsets): {", ".join(more)}'); early += more
+    if r.returncode or not os.path.exists(os.path.join(a.out, name)):
+        sys.stderr.write(r.stderr[-3000:]); sys.exit(f'java2mac: native-image failed ({r.returncode})')
     print(f'java2mac: -> {os.path.join(a.out, name)}'); return 0
 
 
