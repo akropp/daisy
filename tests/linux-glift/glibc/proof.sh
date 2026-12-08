@@ -33,10 +33,13 @@ else
     cp "$here/prebuilt/$mach/gprog" "$here/prebuilt/$mach/gprog-static" "$pkg/usr/bin/"; cp "$here/prebuilt/$mach/libgplug.so" "$pkg/usr/lib/"
 fi
 prog=gprog; extra=""
+# a rerun must never report the last run: clear its results first
+rm -rf "$work/out" "$work/run.out" "$work/run.err" "$work/run.diff" "$work/build.log"
 if [ "$kind" = static ]; then prog=gprog-static
 else
     kit=$(nice -n 10 "$PY" -B -c "import sys; sys.path.insert(0, 'tools'); import elf2mac; print(elf2mac.userland_kit('$work/kit', mach='$mach'))" | tail -1)
-    [ -e "$kit/lib" ] || ln -s usr/lib "$kit/lib"; [ -e "$kit/lib64" ] || ln -s usr/lib64 "$kit/lib64"
+    # -L too: a link to a folder this kit lacks (usr/lib64) tests false with -e, and ln then stopped every rerun under set -e
+    { [ -e "$kit/lib" ] || [ -L "$kit/lib" ]; } || ln -s usr/lib "$kit/lib"; { [ -e "$kit/lib64" ] || [ -L "$kit/lib64" ]; } || ln -s usr/lib64 "$kit/lib64"
     extra="--root $pkg --kit $kit"
 fi
 nice -n 10 "$PY" -B tools/elf2mac.py build "$pkg/usr/bin/$prog" "$work/out" --name gprog --arch "$arch" $extra \
