@@ -16,7 +16,8 @@ dirtree (a(say)a(sayay)), dirmeta (uuua(ayay)) with big-endian uid/gid/mode, a f
 length-prefixed header (uuuusa(ayay)) and its content, the archive .filez (a length-prefixed (tuuuusa(ayay)) header,
 then raw deflate)."""
 import sys; sys.dont_write_bytecode = True
-import hashlib, lzma, os, re, struct, zlib
+import base64, hashlib, lzma, os, re, struct, zlib
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # ---------------------------------------------------------------- GVariant
 FIXED = {'y': 1, 'b': 1, 'n': 2, 'q': 2, 'i': 4, 'u': 4, 'h': 4, 'x': 8, 't': 8, 'd': 8}
@@ -318,9 +319,37 @@ def execute_part(store, objects, part):
     if ti != len(targets): raise Bad(f'a static delta part made {ti} of its {len(targets)} objects')
 
 
-def read_bundle(data):
+def delta_path(to_hex):
+    """where ostree keeps a delta to a commit made from nothing: deltas/ and the commit checksum in ostree's base64
+    (standard base64, '/' written '_', no padding), its first two characters a folder (ostree-core.c
+    static_delta_path_base). flatpak build-bundle puts the parts inline in the superblock's metadata under
+    <this>/<part number>, and the commit's detached metadata (its signatures) under <this>/commitmeta"""
+    b = base64.b64encode(bytes.fromhex(to_hex)).decode().rstrip('=').replace('/', '_')
+    return f'deltas/{b[:2]}/{b[2:]}'
+
+
+def sigs_of(detached):
+    """the OpenPGP signatures in a detached metadata or summary.sig dictionary (ostree.gpgsigs: aay)"""
+    v = detached.get('ostree.gpgsigs') if isinstance(detached, dict) else None
+    return [bytes(x) for x in v[1]] if v and v[0] == 'aay' else []
+
+
+def check_sigs(keys, sigs, data, what):
+    """the key id that signed data, or Bad: unverified signature (none, or none by a trusted key)"""
+    import openpgp
+    if not sigs: raise Bad(f'unverified signature: {what} carries no signature, and its key is given')
+    errs = []
+    for sg in sigs:
+        try: return openpgp.verify(keys, sg, data)
+        except openpgp.Bad as ex: errs.append(str(ex))
+    raise Bad(f'unverified signature on {what}: ' + '; '.join(errs))
+
+
+def read_bundle(data, unsigned_ok=False):
     """a .flatpak bundle -> (store, commit checksum, info): info has the ref, the app's metadata (a key file), origin,
-    runtime-repo, collection-id"""
+    runtime-repo, collection-id, and signed: the key id that signed the commit (with the keys the bundle carries, which
+    is what flatpak install --bundle trusts), 'unsigned' when the bundle carries no keys, or (unsigned_ok, the user's
+    DAISY_FLATPAK_UNSIGNED=1) 'NOT VERIFIED: why' when it carries keys and no signature they verify"""
     sb = gv_parse(T_SUPERBLOCK, data)
     meta, ts, frm, to, commit, deps, headers, fallback = sb
     if len(to) != 32: raise Bad('not a Flatpak bundle (the superblock names no commit)')
@@ -330,16 +359,35 @@ def read_bundle(data):
     store = Store()
     store.add_meta(COMMIT, to_hex, gv_build(T_COMMIT, commit))
     keys = {k: v for k, v in meta.items()}
+    base = delta_path(to_hex)
+    warnings = []
     for i, (ver, csum, size, usize, objects) in enumerate(headers):
         if ver > 0: raise Bad(f'static delta part version {ver}')
-        part_key = next((k for k in keys if k.startswith('deltas/') and k.split('/')[-1] == str(i)), None)
-        if part_key is None: raise Bad(f'static delta part {i} is not inline in the bundle')
+        part_key = f'{base}/{i}'
+        if part_key not in keys:
+            # not under the name ostree gives it: a part found by its number alone is taken with a warning
+            part_key = next((k for k in keys if k.startswith('deltas/') and k.split('/')[-1] == str(i)), None)
+            if part_key is None: raise Bad(f'static delta part {i} is not inline in the bundle (no {base}/{i})')
+            warnings.append(f'part {i} is under {part_key}, not {base}/{i}')
         pt, pv = keys[part_key]
         if pt != '(yay)': raise Bad(f'static delta part {i} has type {pt}')
         raw = bytes([pv[0]]) + pv[1]
         if len(csum) == 32 and hashlib.sha256(raw).digest() != csum: raise Bad(f'static delta part {i}: its SHA-256 differs')
         execute_part(store, objects, delta_part(raw))
     info = {k: v[1] for k, v in keys.items() if k in ('ref', 'metadata', 'origin', 'runtime-repo', 'collection-id') and v[0] == 's'}
+    info['warnings'] = warnings
+    gk = keys.get('gpg-keys')
+    if gk and gk[0] == 'ay' and gk[1]:
+        import openpgp
+        cm = keys.get(base + '/commitmeta')
+        try:
+            info['signed'] = check_sigs(openpgp.keyring(gk[1]), sigs_of(cm[1] if cm and cm[0] == 'a{sv}' else {}),
+                                        store.meta[to_hex][1], 'the bundle\'s commit')
+        except (Bad, openpgp.Bad) as ex:
+            if not unsigned_ok: raise Bad(f'{ex} (DAISY_FLATPAK_UNSIGNED=1 converts it anyway)')
+            info['signed'] = f'NOT VERIFIED: {ex}'
+    else:
+        info['signed'] = 'unsigned'
     return store, to_hex, info
 
 
@@ -347,10 +395,25 @@ def read_bundle(data):
 class Repo:
     """an OSTree repository by URL (https:// or file://), read the way ostree pull reads an archive repository"""
 
-    def __init__(self, url, get=None):
+    def __init__(self, url, get=None, keys=None, unsigned_ok=False):
+        """keys: the trusted OpenPGP keys (the .flatpakref's or .flatpakrepo's GPGKey): the summary (or summary.idx)
+        must carry a signature one of them made (its summary.sig), else Bad: unverified signature - unless unsigned_ok
+        (DAISY_FLATPAK_UNSIGNED=1), which goes on and says so in .signed. No keys: nothing to check (.signed 'unsigned')"""
         self.url = url.rstrip('/') + '/'
         self.get = get or self._urlopen
         self.store = Store()
+        self.keys, self.unsigned_ok, self.signed = keys, unsigned_ok, None
+
+    def _signed(self, name, data):
+        if not self.keys: self.signed = 'unsigned (no key given)'; return
+        try:
+            sig = gv_parse('a{sv}', self.get(self.url + name + '.sig')); what = name
+        except Exception as ex:
+            sig = {}; what = f'{name} ({name}.sig could not be read: {ex})'
+        try: self.signed = check_sigs(self.keys, sigs_of(sig), data, what)
+        except Bad as ex:
+            if not self.unsigned_ok: raise Bad(f'{ex} (DAISY_FLATPAK_UNSIGNED=1 converts it anyway)')
+            self.signed = f'NOT VERIFIED: {ex}'
 
     @staticmethod
     def _urlopen(url):
@@ -360,10 +423,11 @@ class Repo:
     def refs(self, arch=None):
         """{ref: commit checksum} from the summary, or from summary.idx and the subsummary of arch"""
         try:
-            idx = gv_parse(T_SUMMARY_IDX, self.get(self.url + 'summary.idx'))
+            idxb = self.get(self.url + 'summary.idx'); idx = gv_parse(T_SUMMARY_IDX, idxb)
         except Exception:
             idx = None
         if idx and idx[0]:
+            self._signed('summary.idx', idxb)        # the subsummaries are checked by the SHA-256 the index gives
             out = {}
             for name, (digest, _hist, _m) in idx[0].items():
                 if arch and name != arch and not name.startswith(arch + '-'): continue
@@ -373,7 +437,9 @@ class Repo:
                 if hashlib.sha256(s).hexdigest() != digest.hex(): raise Bad(f'subsummary {name}: its SHA-256 differs')
                 out.update({r: v[1].hex() for r, v in gv_parse(T_SUMMARY, s)[0]})
             return out
-        return {r: v[1].hex() for r, v in gv_parse(T_SUMMARY, self.get(self.url + 'summary'))[0]}
+        sb = self.get(self.url + 'summary')
+        self._signed('summary', sb)
+        return {r: v[1].hex() for r, v in gv_parse(T_SUMMARY, sb)[0]}
 
     def fetch(self, kind, csum):
         if not re.fullmatch(r'[0-9a-f]{64}', csum): raise Bad(f'a checksum {csum!r}')
@@ -391,9 +457,9 @@ class Repo:
     def fetch_file(self, csum): self.fetch(FILE, csum)
 
 
-def bundle_tree(path, root):
+def bundle_tree(path, root, unsigned_ok=False):
     """a .flatpak bundle written out into root (a _Root): (info, files, links)"""
-    store, commit, info = read_bundle(open(path, 'rb').read())
+    store, commit, info = read_bundle(open(path, 'rb').read(), unsigned_ok)
     ents = walk_commit(store, commit)
     nf, nl = write_tree(store, ents, root)
     return info, nf, nl

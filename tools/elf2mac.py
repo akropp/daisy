@@ -365,13 +365,16 @@ def _elf_needed(path):
     except (OSError, ValueError, struct.error): return []
 
 
-def flatpak_runtime_fetch(repo_url, ref, app_root, dest, get=None):
+def flatpak_runtime_fetch(repo_url, ref, app_root, dest, get=None, keys=None, unsigned_ok=False, sdk=None):
     """the libraries an app needs from its runtime, fetched from the runtime's repository by name: the DT_NEEDED of
     every ELF in the app, then of each library fetched, until none is new (a symbolic link's target comes with it).
     Only those files are fetched, each checked against its SHA-256; the rest of the runtime (hundreds of MB) is not.
-    Returns (runtime files folder, [names fetched], [names the runtime does not have])"""
+    A library DAISY answers with the Mac's own (BRIDGES: GL, X11, SDL, audio) or with nothing (ABSENT_LIBS: Wayland,
+    GBM, DRM) is not fetched; the C headers a bridge reads its functions from come from the app's Sdk (sdk=<ref> in its
+    metadata, the same repository), under <dest>/files/usr/include. Returns (runtime files folder, [names fetched],
+    [names the runtime does not have], {name: what answers it instead})"""
     ost = _ostree()
-    repo = ost.Repo(repo_url, get)
+    repo = ost.Repo(repo_url, get, keys, unsigned_ok)
     refs = repo.refs(ref.split('/')[2] if ref.count('/') >= 2 else None)
     if ref not in refs: raise ost.Bad(f'the runtime {ref} is not in {repo_url}')
     ents = ost.walk_commit(repo.store, refs[ref], repo.fetch)
@@ -379,7 +382,7 @@ def flatpak_runtime_fetch(repo_url, ref, app_root, dest, get=None):
     byname = {}
     for path, kind, _, fc in ents:
         if kind == 'file' and os.path.dirname(path) in libdirs: byname.setdefault(os.path.basename(path), (path, fc))
-    todo, have, missing = [], set(), []
+    todo, have, missing, instead = [], set(), [], {}
     for top, _, files in os.walk(app_root):
         for fn in files: todo += _elf_needed(os.path.join(top, fn))
     R = _Root(dest)
@@ -387,6 +390,8 @@ def flatpak_runtime_fetch(repo_url, ref, app_root, dest, get=None):
         n = todo.pop()
         if n in have: continue
         have.add(n)
+        if n in BRIDGES: instead[n] = f'the Mac\'s {BRIDGES[n]["name"]} (a bridge)'; continue
+        if n in ABSENT_LIBS: instead[n] = 'absent: ' + ABSENT_LIBS[n]; continue
         if n not in byname: missing.append(n); continue
         path, fc = byname[n]
         repo.fetch_file(fc)
@@ -397,8 +402,34 @@ def flatpak_runtime_fetch(repo_url, ref, app_root, dest, get=None):
         ost.write_tree(repo.store, [e for e in ents if e[0] == path or (e[1] == 'dir' and path.startswith(e[0] + '/'))], R)
         f = os.path.join(R.root, path)
         if os.path.isfile(f) and not os.path.islink(f): todo += _elf_needed(f)
+    # the bridges' headers, from the Sdk: usr/include/<x> there is files/include/<x>
+    heads = sorted({h[len('usr/include/'):] for n in instead if n in BRIDGES for h in BRIDGES[n]['headers']})
+    if heads and sdk:
+        try:
+            srefs = repo.refs(sdk.split('/')[1] if sdk.count('/') >= 2 else None)   # <id>/<arch>/<branch>
+            sref = 'runtime/' + sdk
+            if sref in srefs:
+                sents = ost.walk_commit(repo.store, srefs[sref], repo.fetch)
+                pick = lambda p: p.startswith('files/include/') and any(p[len('files/include/'):] == h or p[len('files/include/'):].startswith(h.rstrip('/') + '/') for h in heads)
+                sel = [('files/usr/include/' + e[0][len('files/include/'):] if e[0].startswith('files/include/') else e[0], *e[1:])
+                       for e in sents if e[1] == 'dir' or pick(e[0])]
+                ost.write_tree(repo.store, [e for e in sel if e[1] != 'dir' or any(x[0].startswith(e[0] + '/') for x in sel if x[1] == 'file')],
+                               R, None, repo.fetch_file)
+                instead['(headers)'] = f'{len([e for e in sel if e[1] == "file"])} from {sref}'
+            else: instead['(headers)'] = f'{sref} is not in the repository: the bridges need their headers in --kit'
+        except ost.Bad as ex: instead['(headers)'] = f'not fetched: {ex}'
     R.finish()
-    return os.path.join(R.root, 'files'), sorted(have - set(missing)), sorted(missing)
+    return os.path.join(R.root, 'files'), sorted(have - set(missing) - set(instead)), sorted(missing), instead
+
+
+def flatpak_keys(b64):
+    """the trusted OpenPGP keys of a .flatpakref/.flatpakrepo GPGKey (base64 of a binary keyring), or None"""
+    if not b64: return None
+    import base64
+    sys.path.insert(0, os.path.join(H, 'tools'))
+    import openpgp
+    try: return openpgp.keyring(base64.b64decode(b64))
+    except (ValueError, openpgp.Bad) as ex: raise SystemExit(f'elf2mac: the GPGKey is not an OpenPGP key: {ex}')
 
 
 def flatpak_arch():
@@ -492,7 +523,8 @@ def identify(path):
         if name.endswith('.flatpakref'):
             ref = _keyfile(b[:65536].decode('utf-8', 'replace')).get('Flatpak Ref', {})
             return dict(kind='flatpakref', path=path, flatpak_id=ref.get('Name', ''), url=ref.get('Url', ''), branch=ref.get('Branch', 'stable'),
-                        runtime_repo=ref.get('RuntimeRepo', ''), route='fetch the app from its OSTree repository, then its runtime\'s libraries')
+                        runtime_repo=ref.get('RuntimeRepo', ''), gpgkey=ref.get('GPGKey', ''),
+                        route='fetch the app from its OSTree repository, then its runtime\'s libraries')
         return dict(kind='flatpak', path=path, route='the OSTree static delta inline in the bundle, then files/ (the app\'s /app)')
     if b[:2] == b'#!' and (b'makeself' in b[:20000].lower() or name.endswith('.run')):
         return dict(kind='makeself', path=path, route='the archive after the shell header (offset from its script), then tar')
@@ -814,18 +846,19 @@ def unpack(path, out):
             elif kind in ('flatpak', 'flatpakref'):
                 ost = _ostree()
                 try:
+                    unsigned_ok = os.environ.get('DAISY_FLATPAK_UNSIGNED') == '1'
                     if kind == 'flatpak':
-                        binfo, nf, nl = ost.bundle_tree(path, R)
-                        res.update(flatpak_ref=binfo.get('ref', ''), objects=nf + nl)
+                        binfo, nf, nl = ost.bundle_tree(path, R, unsigned_ok)
+                        res.update(flatpak_ref=binfo.get('ref', ''), objects=nf + nl, signed=binfo.get('signed'), warnings=binfo.get('warnings'))
                     else:
                         arch = flatpak_arch()
-                        repo = ost.Repo(info['url'])
+                        repo = ost.Repo(info['url'], None, flatpak_keys(info.get('gpgkey')), unsigned_ok)
                         refs = repo.refs()     # every arch's (a subsummary each, when the repository is indexed)
                         ref = next((r for r in (f'app/{info["flatpak_id"]}/{a}/{info["branch"]}' for a in (arch, 'x86_64', 'aarch64')) if r in refs), None)
                         if not ref: raise ost.Bad(f'app/{info["flatpak_id"]}/<arch>/{info["branch"]} is not in {info["url"]}')
                         ents = ost.walk_commit(repo.store, refs[ref], repo.fetch)
                         nf, nl = ost.write_tree(repo.store, ents, R, None, repo.fetch_file)
-                        res.update(flatpak_ref=ref, objects=nf + nl)
+                        res.update(flatpak_ref=ref, objects=nf + nl, signed=repo.signed)
                 except ost.Bad as ex:
                     raise SystemExit(f'elf2mac: {os.path.basename(path)}: {ex}')
             else:
@@ -838,17 +871,23 @@ def unpack(path, out):
             app['kind'], app['path'] = kind, path
             app['flatpak_ref'], app['objects'] = res.get('flatpak_ref', ''), res.get('objects', 0)
             app['files'], app['skipped'], app['collisions'] = res['files'], res['skipped'], res['collisions']
+            app['signed'], app['warnings'] = res.get('signed'), res.get('warnings') or []
             rt = app.get('runtime')
             if kind == 'flatpakref' and rt and not app.get('kit'):
                 # the runtime's libraries the app needs, from the runtime's repository (RuntimeRepo names a .flatpakrepo,
                 # whose Url is the repository; else the app's own), fetched by name
-                url = info['url']
+                url, rkey = info['url'], info.get('gpgkey')
                 if info.get('runtime_repo'):
-                    try: url = _keyfile(ost.Repo._urlopen(info['runtime_repo']).decode('utf-8', 'replace')).get('Flatpak Repo', {}).get('Url', url)
+                    try:
+                        rr = _keyfile(ost.Repo._urlopen(info['runtime_repo']).decode('utf-8', 'replace')).get('Flatpak Repo', {})
+                        url, rkey = rr.get('Url', url), rr.get('GPGKey', rkey)
                     except Exception as ex: app['runtime_repo_error'] = str(ex)
+                meta_ = _keyfile(open(os.path.join(os.path.dirname(app['root']), 'metadata'), encoding='utf-8', errors='replace').read())
                 try:
-                    kit, got, miss = flatpak_runtime_fetch(url, 'runtime/' + rt, app['root'], out.rstrip('/') + '-runtime')
-                    app.update(kit=kit, runtime_found=True, runtime_fetched=got, runtime_missing=miss)
+                    kit, got, miss, inst = flatpak_runtime_fetch(url, 'runtime/' + rt, app['root'], out.rstrip('/') + '-runtime', None,
+                                                                 flatpak_keys(rkey), os.environ.get('DAISY_FLATPAK_UNSIGNED') == '1',
+                                                                 (meta_.get('Application') or {}).get('sdk'))
+                    app.update(kit=kit, runtime_found=True, runtime_fetched=got, runtime_missing=miss, runtime_instead=inst)
                 except (ost.Bad, OSError) as ex:
                     app['runtime_error'] = str(ex)
             return app
@@ -1237,6 +1276,13 @@ BRIDGES = {
     'libGL.so.1': dict(name='gl', headers=['usr/include/KHR/khrplatform.h', 'usr/include/X11/X.h', 'usr/include/X11/Xlib.h',
                                             'usr/include/X11/Xutil.h', 'usr/include/GL/gl.h', 'usr/include/GL/glext.h',
                                             'usr/include/GL/glx.h', 'usr/include/GL/glxext.h'], export=r'glX?\w+', decl='GLAPI|extern'),
+    # glvnd's split of libGL (libOpenGL: the GL entry points; libGLX: the glX ones), which Flatpak runtimes' Mesa and
+    # many recent programs link instead of libGL.so.1: the same Mac OpenGL
+    'libOpenGL.so.0': dict(name='gl', headers=['usr/include/KHR/khrplatform.h', 'usr/include/GL/gl.h', 'usr/include/GL/glext.h'],
+                           export=r'gl\w+', decl='GLAPI|extern'),
+    'libGLX.so.0': dict(name='gl', headers=['usr/include/KHR/khrplatform.h', 'usr/include/X11/X.h', 'usr/include/X11/Xlib.h',
+                                             'usr/include/X11/Xutil.h', 'usr/include/GL/gl.h', 'usr/include/GL/glx.h',
+                                             'usr/include/GL/glxext.h'], export=r'glX\w+', decl='GLAPI|extern'),
     # X11: the layer's own Xlib on AppKit (linux/lx_x11.c, lx_x11mac.m). extra: functions only the layer hands out
     # (XImage's function pointers, which Xlib's macros call), with their argument classes
     'libX11.so.6': dict(name='x11', headers=['usr/include/X11/X.h', 'usr/include/X11/Xlib.h', 'usr/include/X11/Xutil.h',
@@ -1275,7 +1321,8 @@ def lib_sources(link, root=None, kit=None):
     rr = os.path.realpath(root or link.root); kk = os.path.realpath(kit) if kit else None
     for m in link.mods[1:]:
         p = os.path.realpath(m.path)
-        w = ('bridged to the Mac' if getattr(m, 'bridge', False) else 'the package' if p.startswith(rr + os.sep)
+        w = ('bridged to the Mac' if getattr(m, 'bridge', False) else 'absent on the Mac (answers 0)' if getattr(m, 'absent', False)
+             else 'the package' if p.startswith(rr + os.sep)
              else 'DAISY\'s pinned Debian kit' if p.startswith(os.path.realpath(KIT_DIR)) or p.startswith(os.path.realpath(KIT_DIR_A64))
              else 'the Flatpak runtime' if kk and p.startswith(kk + os.sep) and os.path.exists(os.path.join(os.path.dirname(rr), 'metadata'))
              else 'the second library folder' if kk and p.startswith(kk + os.sep) else 'elsewhere')
@@ -1598,6 +1645,45 @@ LIBC_SAME = {'SDL_sscanf': 'sscanf', 'SDL_vsscanf': 'vsscanf', 'SDL_snprintf': '
              'SDL_qsort': 'qsort', 'SDL_bsearch': 'bsearch', 'SDL_setenv': 'setenv', 'SDL_getenv': 'getenv'}
 
 
+# Libraries the Mac has nothing under: Wayland (no compositor; DAISY's display is X11 on AppKit, linux/lx_x11.c) and
+# the Linux kernel's GPU interfaces (GBM, DRM: Mesa's, never a program's own business on the Mac). A program that links
+# them gets a library of the same name whose every function answers 0 (wl_display_connect: NULL, no display) and whose
+# data symbols are zero; GTK, SDL, Qt and the rest then take X11. A program that only speaks Wayland finds no display
+# and says so itself.
+ABSENT_LIBS = {'libwayland-client.so.0': 'Wayland (no compositor on the Mac: the program is given X11 instead)',
+               'libwayland-cursor.so.0': 'Wayland cursors', 'libwayland-egl.so.1': 'Wayland EGL windows',
+               'libwayland-server.so.0': 'a Wayland compositor', 'libgbm.so.1': 'GBM (Mesa\'s kernel buffers)',
+               'libdrm.so.2': 'DRM (the Linux kernel\'s GPU interface)'}
+
+
+def make_absent(soname, want, work, mach='x86_64'):
+    """a library named soname whose functions answer 0 and whose data is zero: want is {symbol: (version, type, size)}
+    of what the program's modules ask of it (their undefined symbols that name it)"""
+    s = ['.text']
+    for nm, (ver, typ, sz) in sorted(want.items()):
+        if typ == 1:   # data (a Wayland interface description): zero bytes of its size
+            # an import through the GOT records no size: 64 bytes covers a struct wl_interface (40 on 64-bit) and the like
+            n_ = max(sz, 64)
+            s += ['.data', '.p2align 4', f'.globl {nm}', f'.type {nm},@object', f'.size {nm}, {n_}', f'{nm}:', f'  .zero {n_}', '.text']
+        else:
+            s += [f'.globl {nm}', f'.type {nm},@function', f'{nm}:'] + (['  mov x0, #0', '  ret'] if mach == 'arm64' else ['  xorl %eax, %eax', '  ret'])
+    os.makedirs(work, exist_ok=True)
+    asm, obj, so = (os.path.join(work, soname + x) for x in ('.s', '.o', ''))
+    open(asm, 'w').write('\n'.join(s) + '\n')
+    vs = []
+    vers = sorted({v for v, _, _ in want.values() if v})
+    if vers:
+        script = os.path.join(work, soname + '.map')
+        open(script, 'w').write(''.join(f'{v} {{ global: {" ".join(n + ";" for n, (vv, _, _) in sorted(want.items()) if vv == v)} }};\n' for v in vers)
+                                + 'LX_ABSENT { global: *; };\n')
+        vs = ['--version-script', script]
+    for cmd in (['clang', '-target', MACH[mach]['target'], '-c', asm, '-o', obj],
+                [shutil.which('ld.lld') or 'ld.lld', '-shared', '-soname', soname, '--hash-style=both', '-o', so, obj] + vs):
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode: raise SystemExit(f'elf2mac: absent {soname}: {r.stderr[-1500:]}')
+    return so
+
+
 def make_bridge(soname, spec, kit, ids, work, versions=None, mach='x86_64'):
     """the stub library for a bridged soname: one exported function per name in the headers, each a system call the
     layer answers (LX_BRIDGE_NR + id). ids: the running list of (name, signature, why, library) it appends to."""
@@ -1753,7 +1839,7 @@ class Link:
         self.roots = [self.root] + ([os.path.realpath(kit)] if kit else [])
         self.problems, self.missing = {}, []
         self.mods = [self.exe]; byname = {}
-        self.bridge_ids, self.bridged = [], []
+        self.bridge_ids, self.bridged, self.absent = [], [], []
         self.work = work or tempfile.mkdtemp(prefix='elf2mac-')
         self._index()
         k = 0
@@ -1769,12 +1855,21 @@ class Link:
                         if not shn and vi in m.vneed and m.vneed[vi][0] == n: want[nm] = m.vneed[vi][1]
                 p, nfun, nref = make_bridge(n, BRIDGES[n], self.roots, self.bridge_ids, os.path.join(self.work, 'bridge'), want, self.mach)
                 self.bridged.append((n, BRIDGES[n]['name'], nfun, nref))
+            elif n in ABSENT_LIBS:
+                want = {}
+                for m in self.mods:
+                    for k, (nm, val, sz, typ, bind, shn) in enumerate(m.syms):
+                        vi = m.versym[k] & 0x7fff
+                        if not shn and nm and vi in m.vneed and m.vneed[vi][0] == n: want[nm] = (m.vneed[vi][1], typ, sz)
+                        elif not shn and nm and vi <= 1 and n in m.e.needed and nm.startswith(('wl_', 'gbm_', 'drm')): want.setdefault(nm, (None, typ, sz))
+                p = make_absent(n, want, os.path.join(self.work, 'absent'), self.mach)
+                self.absent.append((n, ABSENT_LIBS[n], len(want)))
             else:
                 p = self._find(n, by)
             if not p: return None
             lib = Module(p, open(p, 'rb').read())
             if lib.mach != self.mach: raise SystemExit(f'elf2mac: {p} is {lib.mach}, the program is {self.mach}')
-            lib.dlopened = dl; lib.bridge = n in BRIDGES and bridges; lib.bridge_name = n
+            lib.dlopened = dl; lib.bridge = n in BRIDGES and bridges; lib.bridge_name = n; lib.absent = n in ABSENT_LIBS
             byname[n] = lib; byname[lib.name] = lib; self.mods.append(lib)
             return lib
 
@@ -2473,6 +2568,7 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
               f'{len(link.inits)} start-up functions, {len(link.irel)} IRELATIVE, TLS {link.tls_size} bytes in {len(link.tls)} modules')
         for n, why in link.dlopened: print(f'  dlopen: {n} ({why})')
         for w, ns in lib_sources(link, link.root, link.roots[1] if len(link.roots) > 1 else None).items(): print(f'  from {w}: {", ".join(ns)}')
+        for n, why_a, nsym in link.absent: print(f'  absent: {n}: {why_a}; its {nsym} functions answer 0')
         for n, what, nfun, nref in link.bridged: print(f'  bridged: {n} -> the Mac\'s {what} ({nfun} functions, {nref} refused by name: variadic, structures by value)')
         for k, v in sorted(link.problems.items()):
             print(f'  PROBLEM {k}: {len(v)}: ' + ', '.join(map(str, v[:12])))
@@ -3342,6 +3438,7 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
               + ('; ld.so does the relocations' if link.ldso else ''))
         for n, why_ in link.dlopened: print(f'  dlopen: {n} ({why_})')
         for w, ns in lib_sources(link, link.root, link.roots[1] if len(link.roots) > 1 else None).items(): print(f'  from {w}: {", ".join(ns)}')
+        for n, why_a, nsym in link.absent: print(f'  absent: {n}: {why_a}; its {nsym} functions answer 0')
         for n, what, nfun, nref in link.bridged: print(f'  bridged: {n} -> the Mac\'s {what} ({nfun} functions, {nref} refused by name)')
         for k, v in sorted(link.problems.items()): print(f'  PROBLEM {k}: {len(v)}: ' + ', '.join(map(str, v[:12])))
         seeds_all = {link.base + x for x in link.seeds}
@@ -3467,6 +3564,33 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
     return exe
 
 
+def absent_arms(arm, d):
+    """Wayland and the kernel's GPU libraries are absent on the Mac: a program that links them gets a library of the
+    same name whose functions answer 0 and whose data is zero, so it takes X11; glvnd's libOpenGL/libGLX are the GL
+    bridge"""
+    arm('glvnd\'s libOpenGL.so.0 and libGLX.so.0 go to the Mac\'s OpenGL like libGL.so.1',
+        BRIDGES.get('libOpenGL.so.0', {}).get('name') == 'gl' and BRIDGES.get('libGLX.so.0', {}).get('name') == 'gl', '')
+    w = os.path.join(d, 'wl'); os.makedirs(w)
+    open(os.path.join(w, 'wl.c'), 'w').write('struct wl_interface { const char *name; int version; int n[4]; void *p[2]; };\n'
+                                             'const struct wl_interface wl_registry_interface = {"wl_registry", 1};\n'
+                                             'void *wl_display_connect(const char *n) { (void)n; return (void *)1; }\n')
+    open(os.path.join(w, 'prog.c'), 'w').write('struct wl_interface { const char *name; int version; int n[4]; void *p[2]; };\n'
+                                               'extern const struct wl_interface wl_registry_interface;\nvoid *wl_display_connect(const char *);\n'
+                                               'long _start(void) { return (long)wl_display_connect(0) + wl_registry_interface.version; }\n')
+    cc = ['clang', '--target=x86_64-linux-gnu', '-nostdlib', '-fuse-ld=lld', '-O1']
+    r1 = subprocess.run(cc + ['-fPIC', '-shared', '-Wl,-soname,libwayland-client.so.0', os.path.join(w, 'wl.c'), '-o', os.path.join(w, 'libwayland-client.so.0')], capture_output=True, text=True)
+    r2 = subprocess.run(cc + ['-fPIE', '-pie', '-Wl,-dynamic-linker,/lib/ld-none.so', os.path.join(w, 'prog.c'), os.path.join(w, 'libwayland-client.so.0'), '-o', os.path.join(w, 'prog')], capture_output=True, text=True)
+    if r1.returncode or r2.returncode: print('UNKNOWN the Wayland program did not build: ' + (r1.stderr + r2.stderr)[-200:]); return
+    os.remove(os.path.join(w, 'libwayland-client.so.0'))          # the package does not carry it: the absent one answers
+    L = Link(os.path.join(w, 'prog'), w, work=os.path.join(w, 'work'))
+    m = next((x for x in L.mods if x.name == 'libwayland-client.so.0'), None)
+    syms = {nm: (typ, sz) for nm, val, sz, typ, bind, shn in (m.syms if m else []) if shn}
+    arm('a program linking libwayland-client gets an absent one: wl_display_connect a function answering 0, '
+        'wl_registry_interface zeroed data of its size; the build log says why',
+        m is not None and getattr(m, 'absent', False) and syms.get('wl_display_connect', (0,))[0] == 2 and syms.get('wl_registry_interface', (0, 0))[0] == 1
+        and syms['wl_registry_interface'][1] >= 40 and L.absent and 'Wayland' in L.absent[0][1], (syms, L.absent))
+
+
 def flatpak_arms(arm, d):
     """an installed Flatpak app, as a copy of a Flatpak installation holds it: found from the installation, from the
     app's folder and from its deploy folder; its files/ the root, files/bin/<command> first, its runtime the second
@@ -3521,9 +3645,14 @@ def flatpak_ostree_arms(arm, d):
     import ostree as O
     t = os.path.join(H, 'tests', 'linux', 'flatpak'); src = os.path.join(d, 'fpsrc'); fo = os.path.join(d, 'fpout')
     os.makedirs(os.path.join(src, 'app', 'files', 'bin')); rl = os.path.join(src, 'runtime', 'files', 'lib', 'x86_64-linux-gnu'); os.makedirs(rl)
-    open(os.path.join(src, 'app', 'metadata'), 'w').write('[Application]\nname=org.example.Hello\nruntime=org.example.Platform/x86_64/1\ncommand=hello\n')
+    open(os.path.join(src, 'app', 'metadata'), 'w').write('[Application]\nname=org.example.Hello\nruntime=org.example.Platform/x86_64/1\n'
+                                                       'sdk=org.example.Sdk/x86_64/1\ncommand=hello\n')
     hp = os.path.join(src, 'app', 'files', 'bin', 'hello')
-    open(hp, 'wb').write(_elf(etype=3, interp='/lib64/ld-linux-x86-64.so.2', needed=['libfoo.so.1'], pie=True, payload=b'P' * 300)); os.chmod(hp, 0o755)
+    open(hp, 'wb').write(_elf(etype=3, interp='/lib64/ld-linux-x86-64.so.2', needed=['libfoo.so.1', 'libGL.so.1', 'libwayland-client.so.0'],
+                              pie=True, payload=b'P' * 300)); os.chmod(hp, 0o755)
+    for n in ('libGL.so.1', 'libwayland-client.so.0'): open(os.path.join(rl, n), 'wb').write(b'M' * 3000)   # Mesa's, Wayland's
+    for h in ('GL/gl.h', 'GL/glext.h', 'GL/glx.h', 'GL/glxext.h', 'KHR/khrplatform.h', 'X11/X.h', 'X11/Xlib.h', 'X11/Xutil.h', 'other/unrelated.h'):
+        hp_ = os.path.join(src, 'sdk', 'files', 'include', h); os.makedirs(os.path.dirname(hp_), exist_ok=True); open(hp_, 'w').write('/* */\n')
     open(os.path.join(rl, 'libfoo.so.1.0'), 'wb').write(_elf(etype=3, soname='libfoo.so.1', needed=['libbar.so.2'], payload=b'F' * 100))
     os.symlink('libfoo.so.1.0', os.path.join(rl, 'libfoo.so.1'))
     open(os.path.join(rl, 'libbar.so.2'), 'wb').write(_elf(etype=3, soname='libbar.so.2', payload=b'B' * 100))
@@ -3542,6 +3671,9 @@ def flatpak_ostree_arms(arm, d):
     arm('a .flatpakref: the app fetched from its repository (summary.idx, a gzip subsummary), and from its runtime only the '
         'libraries it needs, by name (a link and its target, a library\'s own needs), each checked',
         rf.get('kind') == 'flatpakref' and rf.get('runtime_fetched') == ['libbar.so.2', 'libfoo.so.1', 'libfoo.so.1.0']
+        and not os.path.exists(os.path.join(kit, 'lib', 'x86_64-linux-gnu', 'libGL.so.1'))
+        and 'bridge' in (rf.get('runtime_instead') or {}).get('libGL.so.1', '') and 'Wayland' in (rf.get('runtime_instead') or {}).get('libwayland-client.so.0', '')
+        and os.path.isfile(os.path.join(kit, 'usr', 'include', 'GL', 'gl.h')) and not os.path.exists(os.path.join(kit, 'usr', 'include', 'other'))
         and os.path.isfile(os.path.join(kit, 'lib', 'x86_64-linux-gnu', 'libbar.so.2'))
         and not os.path.exists(os.path.join(kit, 'lib', 'x86_64-linux-gnu', 'libunused.so.9')),
         (rf.get('kind'), kit, rf.get('runtime_fetched'), rf.get('runtime_missing'), rf.get('runtime_error')))
@@ -3572,7 +3704,21 @@ def flatpak_ostree_arms(arm, d):
     gv = os.path.join(d, 'gvcheck')
     pc = subprocess.run(['pkg-config', '--cflags', '--libs', 'glib-2.0'], capture_output=True, text=True)
     if pc.returncode or subprocess.run(['clang', '-O1', os.path.join(t, 'gvcheck.c'), '-o', gv] + pc.stdout.split(), capture_output=True).returncode:
-        print('UNKNOWN GLib is not here: the GVariant writer was not checked against GLib'); return
+        print('UNKNOWN GLib is not here: the GVariant writer was not checked against GLib')
+    else:
+        _glib_arm(arm, d, O, fo, repo, sb, gv)
+    # the inline part's name: exactly ostree's (deltas/<base64 of the commit>/<n>)
+    cks = O.read_bundle(open(os.path.join(fo, 'hello.flatpak'), 'rb').read())[1]
+    names = [k for k in dict(sb[0]) if k.startswith('deltas/')]
+    arm('the bundle\'s inline parts are found under ostree\'s exact names (deltas/<base64 of the commit>/<n>), no warning',
+        sorted(names) == [f'{O.delta_path(cks)}/0', f'{O.delta_path(cks)}/1'] and not b.get('warnings'), names)
+    meta = dict(sb[0]); k0 = f'{O.delta_path(cks)}/0'; meta['deltas/' + cks[:2] + '/' + cks[2:] + '/0'] = meta.pop(k0)
+    _, _, inf = O.read_bundle(O.gv_build(O.T_SUPERBLOCK, (meta,) + tuple(sb[1:])))
+    arm('a part under another name is taken by its number, with a warning naming both', any('not ' + k0 in w for w in inf.get('warnings', [])), inf.get('warnings'))
+    _flatpak_sig_arms(arm, d, O, src, t)
+
+
+def _glib_arm(arm, d, O, fo, repo, sb, gv):
     import lzma as _lz
     checks = [(os.path.join(fo, 'hello.flatpak'), O.T_SUPERBLOCK), (os.path.join(repo, 'summary'), O.T_SUMMARY),
               (os.path.join(repo, 'summary.idx'), O.T_SUMMARY_IDX)]
@@ -3587,6 +3733,62 @@ def flatpak_ostree_arms(arm, d):
     bad = [x for x in res if x[1] != ['normal=1']]
     arm(f'GLib reads every object ostree.py wrote ({len(checks)}: superblock, parts, summary, summary.idx, commit, dirtrees, dirmetas) as normal form',
         not bad and len(checks) >= 8, bad[:4])
+
+
+def _flatpak_sig_arms(arm, d, O, src, t):
+    """GnuPG (where it is installed) makes real keys and signatures; tools/openpgp.py checks them, and the Flatpak paths
+    take or refuse what they sign. Without GnuPG: UNKNOWN (the checker itself needs no GnuPG)"""
+    import openpgp as P, shutil as _sh
+    gpg = _sh.which('gpg')
+    if not gpg: print('UNKNOWN GnuPG is not here: OpenPGP signatures were not checked against real ones'); return
+    home = os.path.join(d, 'gpg'); os.makedirs(home, mode=0o700)
+    g = lambda *a, **k: subprocess.run([gpg, '--batch', '--quiet', '--homedir', home, '--passphrase', ''] + list(a), capture_output=True, **k)
+    g('--quick-gen-key', 'Repo RSA <rsa@example.invalid>', 'rsa3072', 'sign', 'never')
+    g('--quick-gen-key', 'Repo Ed <ed@example.invalid>', 'ed25519', 'cert', 'never')
+    fed = next(l.split(':')[9] for l in g('--list-keys', '--with-colons', 'Repo Ed').stdout.decode().splitlines() if l.startswith('fpr'))
+    g('--quick-add-key', fed, 'ed25519', 'sign', 'never')
+    data = os.urandom(3000); ok, why = True, []
+    for uid in ('Repo RSA', 'Repo Ed'):
+        sig = g('--local-user', uid, '--detach-sign', '-o', '-', input=data).stdout
+        keys = P.keyring(g('--export', uid).stdout)
+        try: P.verify(keys, sig, data)
+        except P.Bad as ex: ok = False; why.append(f'{uid}: {ex}')
+        bad = bytearray(sig); bad[-3] ^= 1                         # the signature's number, not its hash prefix
+        try: P.verify(keys, bytes(bad), data); ok = False; why.append(f'{uid}: a damaged signature verified')
+        except P.Bad: pass
+    other = P.keyring(g('--export', 'Repo Ed').stdout)
+    try: P.verify(other, g('--local-user', 'Repo RSA', '--detach-sign', '-o', '-', input=data).stdout, data); ok = False; why.append('another key verified')
+    except P.Bad: pass
+    arm('openpgp.py checks GnuPG\'s own RSA and Ed25519 (signing subkey, bound) signatures, and refuses a damaged one and another key\'s',
+        ok, why)
+    # signed Flatpak data: summaries and the bundle's commit
+    so = os.path.join(d, 'fpsig')
+    r = subprocess.run([sys.executable, '-B', os.path.join(t, 'mk.py'), src, so, '--sign', home, 'Repo RSA'], capture_output=True, text=True)
+    if r.returncode: arm('signed synthetic Flatpak data is made', False, r.stderr[-300:]); return
+    rb = unpack(os.path.join(so, 'hello.flatpak'), os.path.join(d, 'fps-b'))
+    rr = unpack(os.path.join(so, 'hello.flatpakref'), os.path.join(d, 'fps-r'))
+    arm('a signed bundle\'s commit and a signed repository\'s summary.idx and summary are checked against the keys given (GPGKey)',
+        re.fullmatch(r'[0-9a-f]{16}', str(rb.get('signed'))) and re.fullmatch(r'[0-9a-f]{16}', str(rr.get('signed'))), (rb.get('signed'), rr.get('signed')))
+    s1 = os.path.join(so, 'repo', 'summary.idx.sig'); keep = open(s1, 'rb').read()
+    open(s1, 'wb').write(O.gv_build('a{sv}', {'ostree.gpgsigs': ('aay', [g('--local-user', 'Repo Ed', '--detach-sign', '-o', '-', input=open(os.path.join(so, 'repo', 'summary.idx'), 'rb').read()).stdout])}))
+    try: unpack(os.path.join(so, 'hello.flatpakref'), os.path.join(d, 'fps-r2')); err = ''
+    except SystemExit as ex: err = str(ex)
+    arm('a summary signed by a key the ref does not give is refused: unverified signature (negative control)', 'unverified signature' in err, err[:200])
+    os.remove(s1)
+    try: unpack(os.path.join(so, 'hello.flatpakref'), os.path.join(d, 'fps-r3')); err = ''
+    except SystemExit as ex: err = str(ex)
+    os.environ['DAISY_FLATPAK_UNSIGNED'] = '1'
+    try: r4 = unpack(os.path.join(so, 'hello.flatpakref'), os.path.join(d, 'fps-r4'))
+    finally: del os.environ['DAISY_FLATPAK_UNSIGNED']
+    open(s1, 'wb').write(keep)
+    arm('a missing signature is refused by name; DAISY_FLATPAK_UNSIGNED=1 converts it and says NOT VERIFIED',
+        'unverified signature' in err and 'DAISY_FLATPAK_UNSIGNED' in err and str(r4.get('signed', '')).startswith('NOT VERIFIED'), (err[:120], r4.get('signed')))
+    sb = O.gv_parse(O.T_SUPERBLOCK, open(os.path.join(so, 'hello.flatpak'), 'rb').read())
+    meta = dict(sb[0]); cm = next(k for k in meta if k.endswith('/commitmeta'))
+    meta[cm] = ('a{sv}', {'ostree.gpgsigs': ('aay', [g('--local-user', 'Repo RSA', '--detach-sign', '-o', '-', input=b'something else').stdout])})
+    try: O.read_bundle(O.gv_build(O.T_SUPERBLOCK, (meta,) + tuple(sb[1:]))); err = ''
+    except O.Bad as ex: err = str(ex)
+    arm('a bundle whose commit signature does not cover its commit is refused (negative control)', 'unverified signature' in err, err[:160])
 
 
 def x86_bridge_arms(arm, d):
@@ -4507,6 +4709,7 @@ def selftest():
         mmx_layout_arm(arm, d)
         x86_bridge_arms(arm, d)
         flatpak_arms(arm, d)
+        absent_arms(arm, d)
     finally:
         shutil.rmtree(d, ignore_errors=True)
     print(f'{"PASS" if not fails else "FAIL"}: {len(fails)} failed')
