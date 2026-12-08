@@ -3396,6 +3396,10 @@ def selftest():
         arm('every i386 call the table marks answered has a case in lx32_sys.c or lx32_sig.c, and no case is unmarked',
             cases32 == done32, f'missing {sorted(done32 - cases32)} unmarked {sorted(cases32 - done32)}')
         arm('the i386 case check catches a missing case (negative control)', done32 != (cases32 - {'set_thread_area'}))
+        cpu32 = open(os.path.join(H, 'linux', 'lx32_rt.c')).read()
+        cpuid = cpu32[cpu32.index('void a64_cpuid'):cpu32.index('uint64_t a64_rdtsc')]
+        arm('the i386 cpuid offers no RTM/HLE or PKU (leaf 7 is not answered), so glibc never picks xbegin or rdpkru',
+            'leaf == 7' not in cpuid and 'leaf == 0) { a = 7' in cpuid and '1u << 11' not in cpuid, cpuid[:120])
         cv = open(os.path.join(H, 'app', 'convert.sh')).read()
         arm('convert.sh hands an i386 Linux program (route lift-i386) to elf2mac like an x86-64 one',
             re.search(r'case "\$lroute" in [^)]*lift-i386[^)]*\)', cv) is not None, 'no lift-i386 in the route case')
@@ -3447,7 +3451,9 @@ def selftest():
             lf = Lifter32(rw); ld_ = os.path.join(d, 'lift32m'); lf.emit('lxm', ld_)
             txt = ''.join(open(os.path.join(ld_, f_)).read() for f_ in os.listdir(ld_) if f_.endswith('.c'))
             arm('Lifter32 lifts MMX (paddb, punpckhbw from memory, packssdw, pmovmskb, movq/movd, emms) onto c->mm[], nothing left unlifted',
-                not lf.unimpl and 'c->mm[0] = mx0_.q[1]' in txt and 'mx0_.q[1] = mx1_.q[0]' in txt and 'ST64(M, ' in txt, dict(lf.unimpl))
+                not lf.unimpl and 'c->mm[0] = mx0_.q[1]' in txt and 'mx0_.q[1] = mx1_.q[0]' in txt
+                and re.search(r'ST64o?\(M, [^;]*c->mm\[0\]', txt) is not None,   # (an ordered store, ST64o, under the default TSO order)
+                (dict(lf.unimpl), 'c->mm[0] = mx0_.q[1]' in txt, 'mx0_.q[1] = mx1_.q[0]' in txt, re.findall(r'ST64o?\(M, [^;]*;', txt)[:2]))
             arm('a jmp through a register no table explains makes every instruction of its function a block start (computed goto)',
                 rw.stats['computed'] == 1 and {mt + 0x19, mt + 0x1a} <= rw.entries, (rw.stats, sorted(map(hex, rw.entries))))
         # the image adapter on a real layout: a fixed-address and a position-independent program

@@ -175,7 +175,9 @@ void a64_trap(cpu_t *c, greg_t a, int kind) {
 }
 void a64_cpuid(cpu_t *c) {
     /* the instruction set the 32-bit lifter implements: up to SSE4.1 and POPCNT, no AVX; the same family/model as the
-       x86-64 layer offers. glibc's i386 string functions choose their SSE2/SSSE3 variants from this. */
+       x86-64 layer offers. glibc's i386 string functions choose their SSE2/SSSE3 variants from this. Leaf 7 answers all
+       zeros: no RTM/HLE (glibc's lock elision would run xbegin/xend/xabort) and no PKU (rdpkru), which the lifter does
+       not carry; if reached anyway they stop by name (a64_unimpl: "instruction not lifted at ...: xbegin"). */
     uint32_t leaf = c->r[EAX], a = 0, b = 0, cx = 0, d = 0;
     if (leaf == 0) { a = 7; b = 0x756e6547; d = 0x49656e69; cx = 0x6c65746e; }
     else if (leaf == 1) { a = 0x000306a9; b = 0x00010800; cx = 1u << 0 | 1u << 9 | 1u << 19 | 1u << 23; d = LX32_HWCAP; }
