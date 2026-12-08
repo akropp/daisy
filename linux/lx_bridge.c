@@ -39,7 +39,9 @@ typedef double (*ffn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t
 static const struct { const char *lib, *env, *files[3]; int64_t missing; } hosts[] = {
     {"sdl2", "DAISY_SDL2", {"libSDL2-2.0.0.dylib", "libSDL2.dylib", 0}, 0},
     {"gl", "DAISY_GL", {"/System/Library/Frameworks/OpenGL.framework/OpenGL", 0, 0}, 0},
-    {"vulkan", "DAISY_VULKAN", {"libvulkan.1.dylib", "libMoltenVK.dylib", 0}, -3},   /* VK_ERROR_INITIALIZATION_FAILED */
+    /* MoltenVK itself, first: through the Vulkan loader it is a portability driver the loader lists only to programs
+       that ask for portability enumeration, which a Linux program never does (vkCreateInstance answered -9) */
+    {"vulkan", "DAISY_VULKAN", {"libMoltenVK.dylib", "libvulkan.1.dylib", 0}, -3},   /* VK_ERROR_INITIALIZATION_FAILED */
     {"egl", "DAISY_EGL", {"libEGL.dylib", 0, 0}, 0},
     {"alsa", "", {"self", 0, 0}, 0},
     {"pulse", "", {"self", 0, 0}, 0},

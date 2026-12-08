@@ -310,6 +310,9 @@ if [ $rc = 0 ] && [ -n "$j" ] && [ "$(get kind)" = linux ]; then
     [ -x "$B/o/$n" ] || { grep -E "PROBLEM|elf2mac:|error|not lifted" "$B/build.log" | head -8; echo "FAILED: the Linux program did not build"; exit 1; }
     echo "PROGRESS 90"; echo "STAGE Finishing"
     A="$B/$n.app/Contents"; mkdir -p "$A/MacOS" "$A/Resources"; mv "$B/o/$n" "$A/MacOS/$n"
+    # the Mac libraries the bridged calls go to (SDL2, MoltenVK for Vulkan), from DAISY's own Frameworks: the Linux
+    # layer looks in the app's Frameworks folder (a Mac without Homebrew has neither)
+    mkdir -p "$A/Frameworks"; for l in libSDL2-2.0.0.dylib libMoltenVK.dylib; do [ -f "$R/../Frameworks/$l" ] && cp "$R/../Frameworks/$l" "$A/Frameworks/"; done
     # the package's files: what the layer's path map (docs/LINUX.md 5, not built yet) will serve as /usr/share/<pkg>, /opt/<pkg>
     rsync -a "${lf%/}/" "$A/Resources/root/" || { echo "FAILED: could not copy the package's files"; exit 1; }
     printf '<?xml version="1.0"?><plist version="1.0"><dict/></plist>' > "$A/Info.plist"

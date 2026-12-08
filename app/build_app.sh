@@ -45,6 +45,11 @@ rm -rf "$T"
 for a in x86_64 arm64; do /usr/bin/python3 -c 'import sys; p=sys.argv[1]; b=open(p,"rb").read(); w=bytes.fromhex("47454d494e49"); n=b.count(w); assert n==1, n; open(p,"wb").write(b.replace(w,w[:3]+b"1"+w[4:]))' "$C/Resources/py/$a/bin/python3.12" || exit 1; done
 find "$C/Resources/py" -name '*.pyc' -delete; find "$C/Resources/py" -name __pycache__ -type d -empty -delete
 mkdir -p "$C/Resources/bin"; cp "$X/7z/7zz" "$C/Resources/bin/"; cp "$X/7z/License.txt" "$C/Resources/bin/7zz-License.txt"
+# MoltenVK 1.4.2 (Apache-2.0): the Mac's Vulkan for converted Linux and Windows Vulkan programs (linux/lx_bridge.c
+# finds it in the app's Frameworks folder)
+mkdir -p "$C/Frameworks"; cp "$X/moltenvk/libMoltenVK.dylib" "$C/Frameworks/"; cp "$X/moltenvk/LICENSE" "$C/Frameworks/MoltenVK-LICENSE"
+# SDL 2.32.10 (zlib licence), the official universal build: the Mac's SDL2 for converted Linux programs
+cp "$X/sdl2/libSDL2-2.0.0.dylib" "$C/Frameworks/"; cp "$X/sdl2/LICENSE.txt" "$C/Frameworks/SDL2-LICENSE.txt"
 # UPX 4.2.4 (GPL-2.0+ with the UPX exception, a separate program run at build time): unpacks UPX-packed programs
 cp "$X/upx/upx" "$C/Resources/bin/"; cp "$X/upx/LICENSE" "$C/Resources/bin/upx-LICENSE"; cp "$X/upx/COPYING" "$C/Resources/bin/upx-COPYING"
 # the HLSL compiler a converted program uses for D3DCompile (vkd3d-shader 1.19, LGPL; convert.sh copies it into the app)
