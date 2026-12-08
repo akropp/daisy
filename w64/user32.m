@@ -369,6 +369,7 @@ int w64_screen_pixels(uint32_t **px, int *W, int *H) {
     *px = buf; *W = bw; *H = bh; pthread_mutex_unlock(&mu); return 1;
 }
 
+w64win *w64_test_list;   /* ctl.h's list view sets it in every build; the test hook below reads it (64-bit only) */
 #ifndef DAISY_W32
 /* ---- notification-area ("tray") icons become menu-bar items. A tray-only program (Flameshot, sync and clipboard
    tools) had no way in at all: Shell_NotifyIcon answered yes and showed nothing. A click is sent back to the
@@ -428,7 +429,6 @@ W64(shell32, Shell_NotifyIconW, int, uint32_t m, const uint8_t *d) {
    window after <ms> (hex or decimal virtual-key codes; 0x28 Down, 9 Tab, 0x0d Return). The keys go into this program's
    own message queue only, never to the system. Unset, nothing runs. */
 static int test_onscreen(w64win *w) { while (w->parent) w = w->parent; NSWindow *n = w->win; return n && n.isVisible; }   /* a read only: a sync to the main queue waited forever on the program's own loop */   /* its top-level window is on screen (not WinForms' hidden parking window) */
-w64win *w64_test_list;
 static int64_t test_rank(w64win *w) { int64_t r = (int64_t)w->rw * w->rh; if (!strcasecmp(w->cls, "SysListView32") && w->ctl && ((lview *)w->ctl)->n > 0) r += 1ll << 40; return r; }   /* a list with items first */
 static void *test_keys(void *a) {
     const char *e = a; int ms = atoi(e); const char *p = strchr(e, ':'); usleep((useconds_t)ms * 1000); w64win *tgt = 0;   /* the window "@" chose: the program may move its focus meanwhile */
