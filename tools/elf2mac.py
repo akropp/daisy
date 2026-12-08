@@ -285,11 +285,33 @@ def _rpm(b):
     return tags, o
 
 
+BE_EM = {21: 'ppc64', 20: 'ppc', 22: 's390x', 8: 'mips', 2: 'sparc', 43: 'sparc64', 183: 'arm64'}
+
+
+def big_endian_elf(b, path):
+    """a big-endian ELF (Elf reads only little-endian ones): its facts and the refusal that names it. 64-bit POWER
+    big-endian is ELFv1 (Debian's ppc64, older distributions): function descriptors in .opd instead of code addresses,
+    a TOC pointer each call loads from the descriptor, and big-endian memory throughout. Lifting it is a front end of its
+    own (every load and store byte-swapped on the Mac's little-endian memory, every indirect call through a descriptor),
+    which DAISY does not have: it stops here, by name"""
+    cls = {1: 32, 2: 64}.get(b[4], 0)
+    etype, em = struct.unpack_from('>HH', b, 16)
+    flags = struct.unpack_from('>I', b, 48)[0] if cls == 64 and len(b) >= 52 else 0
+    mach = BE_EM.get(em, f'em{em}')
+    abi = ' ELFv1' if em == 21 and (flags & 3) in (0, 1) else ' ELFv2' if em == 21 else ''
+    why = (f'refused: big-endian {mach}{abi} ({cls}-bit) has no route' +
+           (': function descriptors and big-endian memory need a front end of their own (DAISY lifts ppc64le, ELFv2)' if em == 21 else ''))
+    return dict(kind='elf', path=path, cls=cls, machine=mach, endian='big', type={2: 'static', 3: 'pie'}.get(etype, str(etype)), route=why)
+
+
 def _candidates(members):
     """programs in a package's file list: ELF executables (not libraries), best first"""
     out = []
     for name, mode, hd in members:
         if hd[:4] != b'\x7fELF': continue
+        if len(hd) > 18 and hd[5] == 2:                     # big-endian: listed with its machine, its route refuses it
+            em = struct.unpack_from('>H', hd, 18)[0]
+            out.append((9, name, BE_EM.get(em, str(em)) + ' (big-endian)')); continue
         try: e = Elf(hd + b'\0' * 64, name, end_only=True)
         except ValueError: continue
         if e.type not in (2, 3): continue
@@ -486,6 +508,7 @@ def identify(path):
         # AppImage: type 2 marks itself "AI\x02" in e_ident and carries a squashfs right after the ELF runtime;
         # type 1 "AI\x01" carries an ISO 9660 image. The runtime is small, so its headers are in the head; the image
         # after it is never read here.
+        if len(b) > 52 and b[5] == 2: return big_endian_elf(b, path)
         e0 = Elf(b, path, end_only=True)
         with open(path, 'rb') as h: h.seek(e0.end); sq = h.read(96)
         if b[8:11] == b'AI\x02' or sq[:4] == b'hsqs':
@@ -1381,11 +1404,13 @@ KIT_SLOTS_PPC64 = (('ld64.so.2', 4), ('libc.so.6', 8), ('libm.so.6', 4), ('libgc
                    ('libanl.so.1', 2), ('libnss_files.so.2', 2), ('libnss_dns.so.2', 2))
 # riscv64 and ppc64le (tools/glift): glibc relocates them itself at run time (ld.so lifted with the rest); the
 # relocation numbers are for reading a program's dynamic section, as for the others. TLS variant I on both.
-MACH['riscv64'] = dict(em=243, target='riscv64-linux-gnu', slots=KIT_SLOTS_RV64, tls='I',
+# tcb: where the first TLS block starts past tp's TCB; tpbias: tp's distance past that point (ppc64's 0x7000); dtv:
+# DTPREL's bias (the psABIs': riscv64 0x800, ppc64 0x8000)
+MACH['riscv64'] = dict(em=243, target='riscv64-linux-gnu', slots=KIT_SLOTS_RV64, tls='I', tcb=0, tpbias=0, dtv=0x800,
                        libdirs=('lib/riscv64-linux-gnu', 'usr/lib/riscv64-linux-gnu', 'lib64', 'usr/lib64', 'lib', 'usr/lib', 'usr/local/lib'),
                        rel=dict(NONE=0, ABS64=2, COPY=4, GLOB_DAT=2, JUMP_SLOT=5, RELATIVE=3, DTPMOD=7, DTPOFF=9, TPOFF=11,
                                 TLSDESC=12, IRELATIVE=58))
-MACH['ppc64le'] = dict(em=21, target='powerpc64le-linux-gnu', slots=KIT_SLOTS_PPC64, tls='I',
+MACH['ppc64le'] = dict(em=21, target='powerpc64le-linux-gnu', slots=KIT_SLOTS_PPC64, tls='I', tcb=0, tpbias=0x7000, dtv=0x8000,
                        libdirs=('lib/powerpc64le-linux-gnu', 'usr/lib/powerpc64le-linux-gnu', 'lib64', 'usr/lib64', 'lib', 'usr/lib', 'usr/local/lib'),
                        rel=dict(NONE=0, ABS64=38, COPY=19, GLOB_DAT=20, JUMP_SLOT=21, RELATIVE=22, DTPMOD=68, DTPOFF=78, TPOFF=73,
                                 TLSDESC=-1, IRELATIVE=248))
@@ -1679,8 +1704,12 @@ def c_api(paths, export, decl='extern', mach='x86_64'):
         kw = lambda x: ' '.join(re.sub(r'\b(struct|enum|union)\s+', ' ', x).split())   # whole words: GLenum stays GLenum
         t = kw(t)
         for _ in range(8):
-            if t == 'long double': return 'L', ''   # arm64: binary128 in a q register; x86-64: x87 80-bit in memory
-            if mach == 'arm64' and t == 'char': return 'b', ''          # char is unsigned on arm64 Linux
+            if t == 'long double':
+                # arm64: binary128 in a q register; x86-64: x87 80-bit in memory. riscv64 passes binary128 in a pair of
+                # integer registers and ppc64le IBM double-double or binary128 by how glibc was built: not carried there
+                if mach in ('riscv64', 'ppc64le'): return None, 'long double'
+                return 'L', ''
+            if mach in ('arm64', 'riscv64', 'ppc64le') and t == 'char': return 'b', ''   # char is unsigned on these
             if t in C_TYPES: return C_TYPES[t], ''
             if t in handles: return 'p', ''
             # xcb's small structures by value: a cookie is one 32-bit sequence number; an iterator {data, rem, index}
@@ -1696,6 +1725,37 @@ def c_api(paths, export, decl='extern', mach='x86_64'):
                 # Linux and the Mac); larger ones and ones holding floats are classified differently by the two ABIs
                 sz, fl, leaves, al, offs = layouts.get(t, (0, True, [], 8, []))
                 if not sz: return None, f'{t} by value (its layout was not read)'
+                if mach == 'riscv64':
+                    # LP64D (the RISC-V psABI): a structure of one or two floating-point members, all float or all double,
+                    # is flattened into fa registers (w/W + count); one of a float and an integer member would ride in an fa
+                    # and an a register (not carried); any other up to 16 bytes in one or two a registers; over 16 bytes by
+                    # reference (as a result the caller's buffer, its pointer the first argument: X)
+                    h = hfa(leaves); es = 4 if h == 'f' else 8
+                    n_ = sz // es if h else 0
+                    if h and n_ in (1, 2) and sz == n_ * es: return ('w' if h == 'f' else 'W') + str(n_), ''
+                    # three or four floats: riscv64 passes their bytes in two a registers, the Mac (an aggregate of
+                    # floats) in float registers: E<size>:ii:f<n>; carries the bytes across
+                    if h == 'f' and n_ in (3, 4) and sz == n_ * 4: return f'E{sz}:ii:f{n_};', ''
+                    if h == 'd' and n_ in (3, 4) and sz == n_ * 8:
+                        return None, f'{t} by value (three or four doubles: riscv64 by reference, the Mac in registers)'
+                    if sz > 16: return f'X{sz};', ''
+                    plain = [x for x in leaves if not x.startswith(('struct', 'union'))]
+                    if fl and len(plain) == 2 and sum(x in ('float', 'double') for x in plain) == 1:
+                        return None, f'{t} by value (riscv64 passes its float and integer members in an fa and an a register)'
+                    return ('p' if sz <= 8 else 'Q'), ''
+                if mach == 'ppc64le':
+                    # ELFv2: a homogeneous floating-point aggregate rides in consecutive FPRs, one member each (up to 8; the
+                    # Mac's ABIs carry 4, so more are refused); any other structure up to 16 bytes in one or two GPRs; over 16
+                    # bytes its bytes in GPRs and the parameter save area as an argument (refused) and, as a result, the
+                    # caller's buffer, its pointer in r3 (X)
+                    h = hfa(leaves); es = 4 if h == 'f' else 8
+                    n_ = sz // es if h else 0
+                    if h and 1 <= n_ <= 4 and sz == n_ * es: return ('w' if h == 'f' else 'W') + str(n_), ''
+                    plain = [x for x in leaves if not x.startswith(('struct', 'union'))]
+                    if 4 < len(plain) <= 8 and len(set(plain)) == 1 and plain[0] in ('float', 'double'):
+                        return None, f'{t} by value (a floating-point aggregate of {len(plain)} members: POWER passes it in FPRs)'
+                    if sz > 16: return f'X{sz};', ''
+                    return ('p' if sz <= 8 else 'Q'), ''
                 if mach == 'arm64':
                     # AAPCS64 on both sides: a floating-point aggregate of 1-4 members rides in v registers (w/W + count),
                     # a composite over 16 bytes goes by reference (as an argument a pointer to a copy; as a result the
@@ -1754,6 +1814,8 @@ def c_api(paths, export, decl='extern', mach='x86_64'):
             t = p if re.search(r'[\*\]]\s*$', p) or len(p.split()) == 1 or p in C_TYPES else re.sub(r'\s*\w+\s*(\[[^\]]*\])?$', lambda q: '*' if q.group(1) else '', p)
             c, why = cls(t)
             if why: whys.append(why)
+            if mach == 'ppc64le' and c and c.startswith('X'):
+                whys.append(f'a structure of {c[1:-1]} bytes by value (POWER passes its bytes, the Mac a pointer)')
             sig.append('pp' if c == 'Q' else 'p' if c and c.startswith('X') else c or '?')
         if 'va_list' in params: whys.append('va_list')
         # integers past the eighth go on the Mac's stack, packed at their natural size (lx_bridge.c); floats past v7 not
@@ -1802,10 +1864,129 @@ def asm_safe(want, what):
     return out
 
 
+
+# ---------------------------------------------------------------- stub libraries for riscv64 and ppc64le
+# The x86-64 and arm64 routes assemble their stub libraries (bridges, absent stand-ins) with clang and ld.lld, which
+# know those targets on every Mac; Apple's clang has no riscv64 or ppc64le target, so for these two machines the stub
+# library is written here directly: a minimal ELF shared object ld.so loads like any other (SysV hash, dynamic symbols
+# with symbol versions, no relocations, no TOC: each stub touches only its own registers).
+def _elf_hash(name):
+    h = 0
+    for ch in name.encode():
+        h = ((h << 4) + ch) & 0xffffffff; g = h & 0xf0000000
+        if g: h ^= g >> 24
+        h &= ~g & 0xffffffff
+    return h
+
+
+def stub_code(mach, kind, nr=0):
+    """the machine words of one stub: kind 'bridge' (a system call the layer answers, LX_BRIDGE_NR + id in nr) or
+    'zero' (answers 0)"""
+    W = lambda *ws: b''.join(struct.pack('<I', w) for w in ws)
+    if mach == 'riscv64':
+        if kind == 'zero': return W(0x00000513, 0x00008067)                        # li a0, 0; ret
+        # mv t0, a7 (a7 is the eighth integer argument; the bridge reads it from t0); a7 = nr; ecall; ret
+        hi = ((nr + 0x800) >> 12) & 0xfffff; lo = (nr - (hi << 12)) & 0xfff
+        return W((17 << 15) | (5 << 7) | 0x13, (hi << 12) | (17 << 7) | 0x37, (lo << 20) | (17 << 15) | (17 << 7) | 0x1b,
+                 0x00000073, 0x00008067)
+    if mach == 'ppc64le':
+        if kind == 'zero': return W(0x38600000, 0x4e800020)                        # li r3, 0; blr
+        # r0 = nr (lis; ori: r0 is the system call number and no argument); sc; blr
+        return W((15 << 26) | ((nr >> 16) & 0xffff), (24 << 26) | (nr & 0xffff), 0x44000002, 0x4e800020)
+    raise SystemExit(f'elf2mac: no stub code for {mach}')
+
+
+def elf_so(mach, soname, funcs, objs, versions=None, catchall='LX_BRIDGE'):
+    """a shared object for riscv64 or ppc64le: funcs [(name, code)], objs [(name, size)] of zero bytes, versions
+    {name: version} (each name in its version node, the rest in catchall). Returns its bytes."""
+    em, flags = {'riscv64': (243, 5), 'ppc64le': (21, 2)}[mach]     # RVC + double-float ABI; ELFv2
+    dynstr = bytearray(b'\0'); stroff = {}
+    def st(x):
+        if x not in stroff: stroff[x] = len(dynstr); dynstr.extend(x.encode() + b'\0')
+        return stroff[x]
+    st(soname)
+    syms = [(n, 'f', c) for n, c in funcs] + [(n, 'o', sz) for n, sz in objs]
+    for n, _, _ in syms: st(n)
+    vnames = []
+    if versions is not None:
+        vnames = sorted({v for v in versions.values() if v}) + [catchall]
+        for v in vnames: st(v)
+    nsym = len(syms) + 1
+    al = lambda x, a: (x + a - 1) // a * a
+    off = 64 + 3 * 56
+    o_hash = al(off, 8); nb = max(1, nsym); off = o_hash + 4 * (2 + nb + nsym)
+    o_sym = al(off, 8); off = o_sym + 24 * nsym
+    o_str = off; off += len(dynstr)
+    o_ver = al(off, 2); off = o_ver + 2 * nsym
+    o_vd = al(off, 8); off = o_vd + (28 * (1 + len(vnames)) if vnames else 0)
+    o_text = al(off, 16); tpos = {}; t = bytearray()
+    for n, kind, c in syms:
+        if kind == 'f': t.extend(b'\0' * (al(len(t), 16) - len(t))); tpos[n] = o_text + len(t); t.extend(c)
+    text_end = o_text + len(t)
+    o_data = al(text_end, 16); DV = 0x10000                    # the RW segment: vaddr = offset + 64 KB (page-congruent)
+    dpos, d = {}, 0
+    for n, kind, sz in syms:
+        if kind == 'o': d = al(d, 16); dpos[n] = o_data + d; d += max(sz, 1)
+    o_dyn = al(o_data + d, 16)
+    dyn = [(14, stroff[soname]), (4, o_hash), (5, o_str), (6, o_sym), (10, len(dynstr)), (11, 24)]
+    if vnames: dyn += [(0x6ffffff0, o_ver), (0x6ffffffc, o_vd), (0x6ffffffd, 1 + len(vnames))]
+    dyn += [(0, 0)]
+    dyn_end = o_dyn + 16 * len(dyn)
+    shstr = bytearray(b'\0'); sho = {}
+    for n in ('.hash', '.dynsym', '.dynstr', '.gnu.version', '.gnu.version_d', '.text', '.data', '.dynamic', '.shstrtab'):
+        sho[n] = len(shstr); shstr.extend(n.encode() + b'\0')
+    o_shstr = dyn_end; o_sh = al(o_shstr + len(shstr), 8)
+    b = bytearray(o_sh + 64 * 10)
+    # header and program headers
+    b[0:16] = b'\x7fELF\x02\x01\x01' + bytes(9)
+    struct.pack_into('<HHIQQQIHHHHHH', b, 16, 3, em, 1, 0, 64, o_sh, flags, 64, 56, 3, 64, 10, 9)
+    struct.pack_into('<IIQQQQQQ', b, 64, 1, 5, 0, 0, 0, text_end, text_end, DV)
+    struct.pack_into('<IIQQQQQQ', b, 120, 1, 6, o_data, o_data + DV, o_data + DV, dyn_end - o_data, dyn_end - o_data, DV)
+    struct.pack_into('<IIQQQQQQ', b, 176, 2, 6, o_dyn, o_dyn + DV, o_dyn + DV, dyn_end - o_dyn, dyn_end - o_dyn, 8)
+    # hash: every symbol in its bucket's chain
+    buckets, chains = [0] * nb, [0] * nsym
+    for k, (n, _, _) in enumerate(syms, 1):
+        h = _elf_hash(n) % nb; chains[k] = buckets[h]; buckets[h] = k
+    struct.pack_into(f'<II{nb}I{nsym}I', b, o_hash, nb, nsym, *buckets, *chains)
+    vidx = {v: 2 + k for k, v in enumerate(vnames)}
+    for k, (n, kind, c) in enumerate(syms, 1):
+        if kind == 'f': val, size, info, shn = tpos[n], len(c), (1 << 4) | 2, 6
+        else: val, size, info, shn = dpos[n] + DV, c, (1 << 4) | 1, 7
+        struct.pack_into('<IBBHQQ', b, o_sym + 24 * k, stroff[n], info, 0, shn, val, size)
+        if vnames: struct.pack_into('<H', b, o_ver + 2 * k, vidx.get((versions or {}).get(n) or catchall, vidx[catchall]))
+    b[o_str:o_str + len(dynstr)] = dynstr
+    for k, v in enumerate([soname] + vnames):
+        last = k == len(vnames)
+        struct.pack_into('<HHHHIII', b, o_vd + 28 * k, 1, 1 if k == 0 else 0, k + 1, 1, _elf_hash(v), 20, 0 if last else 28)
+        struct.pack_into('<II', b, o_vd + 28 * k + 20, stroff[v], 0)
+    b[o_text:text_end] = t
+    for k, (tag, v) in enumerate(dyn):
+        struct.pack_into('<qQ', b, o_dyn + 16 * k, tag, v)
+    b[o_shstr:o_shstr + len(shstr)] = shstr
+    sh = [(0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+          (sho['.hash'], 5, 2, o_hash, o_hash, 4 * (2 + nb + nsym), 2, 0, 8, 4),
+          (sho['.dynsym'], 11, 2, o_sym, o_sym, 24 * nsym, 3, 1, 8, 24),
+          (sho['.dynstr'], 3, 2, o_str, o_str, len(dynstr), 0, 0, 1, 0),
+          (sho['.gnu.version'], 0x6fffffff, 2, o_ver, o_ver, 2 * nsym if vnames else 0, 2, 0, 2, 2),
+          (sho['.gnu.version_d'], 0x6ffffffd, 2, o_vd, o_vd, 28 * (1 + len(vnames)) if vnames else 0, 3, 1 + len(vnames) if vnames else 0, 8, 0),
+          (sho['.text'], 1, 6, o_text, o_text, len(t), 0, 0, 16, 0),
+          (sho['.data'], 1, 3, o_data + DV, o_data, d, 0, 0, 16, 0),
+          (sho['.dynamic'], 6, 3, o_dyn + DV, o_dyn, 16 * len(dyn), 3, 0, 8, 16),
+          (sho['.shstrtab'], 3, 0, 0, o_shstr, len(shstr), 0, 0, 1, 0)]
+    for k, e_ in enumerate(sh): struct.pack_into('<IIQQQQIIQQ', b, o_sh + 64 * k, *e_)
+    return bytes(b)
+
 def make_absent(soname, want, work, mach='x86_64'):
     """a library named soname whose functions answer 0 and whose data is zero: want is {symbol: (version, type, size)}
     of what the program's modules ask of it (their undefined symbols that name it)"""
     want = asm_safe(want, f'absent {soname}')
+    if mach in ('riscv64', 'ppc64le'):
+        os.makedirs(work, exist_ok=True); so = os.path.join(work, soname)
+        z = stub_code(mach, 'zero')
+        open(so, 'wb').write(elf_so(mach, soname, [(n, z) for n, (_, typ, _) in sorted(want.items()) if typ != 1],
+                                    [(n, max(sz, 64)) for n, (_, typ, sz) in sorted(want.items()) if typ == 1],
+                                    {n: v for n, (v, _, _) in want.items()} if any(v for v, _, _ in want.values()) else None, 'LX_ABSENT'))
+        return so
     s = ['.text']
     for nm, (ver, typ, sz) in sorted(want.items()):
         if typ == 1:   # data (a Wayland interface description): zero bytes of its size
@@ -1840,6 +2021,16 @@ def make_bridge(soname, spec, kit, ids, work, versions=None, mach='x86_64'):
     api = c_api(paths, spec['export'], spec.get('decl', 'extern'), mach)
     api.update({n: (sig, '') for n, sig in spec.get('extra', {}).items()})
     if not api: raise SystemExit(f'elf2mac: {soname}: no functions read from {", ".join(paths)}')
+    if mach in ('riscv64', 'ppc64le'):
+        fs = []
+        for nm in sorted(api):
+            k = len(ids); ids.append((nm, api[nm][0], api[nm][1], spec['name']))
+            fs.append((nm, stub_code(mach, 'bridge', LX_BRIDGE_NR + k)))
+        os.makedirs(work, exist_ok=True); so = os.path.join(work, soname)
+        vv = {nm: v for nm, v in versions.items() if nm in api} if versions else None
+        if versions: vv.update({f'__lx_version_{k}': v for k, v in enumerate(sorted(set(versions.values()) - set(vv.values())))})
+        open(so, 'wb').write(elf_so(mach, soname, fs, [], (vv if versions else None), 'LX_BRIDGE'))
+        return so, len(api), sum(1 for v in api.values() if v[1])
     s = ['.text']
     for nm in sorted(api):
         k = len(ids); ids.append((nm, api[nm][0], api[nm][1], spec['name']))
@@ -1993,10 +2184,6 @@ class Link:
         k = 0
 
         def add(n, by, dl=False):
-            if (bridges and n in BRIDGES or n in ABSENT_LIBS) and self.mach in ('riscv64', 'ppc64le'):
-                # the Mac library bridges and the absent stand-ins are built for x86-64 and arm64 programs; a riscv64 or
-                # ppc64le program that needs one stops here by name (docs/LINUX.md 1b)
-                raise SystemExit(f'elf2mac: {n}: the {self.mach} route has no Mac bridge or stand-in for this library yet')
             if bridges and n in BRIDGES:
                 # answered by the Mac's own library: a stub of the same soname, never the package's file (its code
                 # would need X11, ALSA, PulseAudio, a GPU driver: the things the Mac has its own of)
@@ -2088,7 +2275,9 @@ class Link:
         # then each library's below the one before. Variant I (arm64): tp points at a 16-byte TCB, the program's block
         # starts at tp + 16 rounded up to its alignment (its local-exec offsets assume that), each library's after it.
         # In load order; module numbers count from 1 (DTPMOD64). tls_size: the area's bytes on its side of tp
-        off, self.tls = (0 if self.M['tls'] == 'II' else 16), []
+        # riscv64: tp is the first block's start (no TCB above it); ppc64: tp is 0x7000 past the TCB's end, where the
+        # first block starts (MACH tcb, tpbias)
+        off, self.tls = (0 if self.M['tls'] == 'II' else self.M.get('tcb', 16)), []
         for m in self.mods:
             if not m.tls or self.ldso: continue     # glibc: ld.so lays out TLS itself
             al = max(m.tls['align'], 1)
@@ -2097,7 +2286,7 @@ class Link:
                 m.tpoff = -off
             else:
                 off = (off + al - 1) // al * al
-                m.tpoff = off; off += m.tls['memsz']
+                m.tpoff = off - self.M.get('tpbias', 0); off += m.tls['memsz']
             self.tls.append(m); m.tlsmod = len(self.tls)
         self.tls_size = off
         self.irel, self.seeds = [], set()
@@ -2251,9 +2440,9 @@ class Link:
                 elif t == T['COPY']:                                 # the program owns the data, initialised from the library
                     if dm is not None: self.img[P - self.base:P - self.base + sz] = self.img[S - self.base:S - self.base + sz]
                 elif t == T['DTPMOD']: put(P, dm.tlsmod if dm else 0)
-                elif t == T['DTPOFF']: put(P, S + add)
+                elif t == T['DTPOFF']: put(P, S + add - self.M.get('dtv', 0))
                 elif t == T['TPOFF']: put(P, (dm.tpoff if dm else 0) + S + add)
-                elif t == T['TLSDESC'] and not x86:
+                elif t == T['TLSDESC'] and self.mach == 'arm64':
                     # a TLS descriptor {resolver, argument}: every block is static here, so the resolver is the runtime's
                     # "return the argument" (linux/la_rt.c LX_STUB_TLSDESC) and the argument is the offset from tp
                     put(P, LX_STUB_BASE + 16 * LX_STUB_TLSDESC); put(P + 8, (dm.tpoff if dm else 0) + S + add)
@@ -2729,6 +2918,8 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
     # Intel Mac the same C is compiled for x86-64 (the Linux system calls and libraries are still rewritten onto the
     # Mac's, nothing runs the Linux code as it was)
     with open(elf, 'rb') as h: hd0 = h.read(20)
+    if hd0[:4] == b'\x7fELF' and len(hd0) >= 20 and hd0[5] == 2:
+        raise SystemExit(f'elf2mac: {elf}: ' + big_endian_elf(open(elf, 'rb').read(64), elf)['route'])
     if hd0[:4] == b'\x7fELF' and len(hd0) >= 20 and hd0[4] == 2 and struct.unpack_from('<H', hd0, 18)[0] in LIFT_ISA:
         return build_a64(elf, out, name, arch, root, kit, dlopen, cache)   # arm64, riscv64, ppc64le: lifted per slice
     if arch not in ('arm64', 'x86_64'):
@@ -3760,13 +3951,13 @@ def a64_check(e, path):
 # the lifted routes: the arm64 one (tools/a64lift, vendored semantics) and the two tools/glift front ends. mod: the
 # lifter module; rt: the runtime's C (linux/la_rt.c built with define for the machine); hdr: the register file
 LIFT_ISA = {
-    183: dict(mod='la64', dir='a64lift', mach='arm64', define=[], hdr='la_cpu.h', cache='-a64',
+    183: dict(mod='la64', bridge='lx_bridge.c', dir='a64lift', mach='arm64', define=[], hdr='la_cpu.h', cache='-a64',
               rt=('la_rt.c', 'la_neon.c', 'lx_sys.c', 'lx_common.c'),
               files=('tools/a64lift/la64.py', 'tools/a64lift/a64sem.py', 'linux/la_cpu.h')),
-    243: dict(mod='rv64', dir='glift', mach='riscv64', define=['-DLA_ISA_RV64'], hdr='rv_cpu.h', cache='-rv64',
+    243: dict(mod='rv64', bridge='lg_bridge.c', dir='glift', mach='riscv64', define=['-DLA_ISA_RV64'], hdr='rv_cpu.h', cache='-rv64',
               rt=('la_rt.c', 'rv_fp.c', 'lx_sys.c', 'lx_common.c'),
               files=('tools/glift/core.py', 'tools/glift/rv64.py', 'linux/rv_cpu.h')),
-    21: dict(mod='ppc64', dir='glift', mach='ppc64le', define=['-DLA_ISA_PPC64'], hdr='pp_cpu.h', cache='-ppc64',
+    21: dict(mod='ppc64', bridge='lg_bridge.c', dir='glift', mach='ppc64le', define=['-DLA_ISA_PPC64'], hdr='pp_cpu.h', cache='-ppc64',
              rt=('la_rt.c', 'pp_vec.c', 'lx_sys.c', 'lx_common.c'),
              files=('tools/glift/core.py', 'tools/glift/ppc64.py', 'linux/pp_cpu.h', 'linux/pp_vec_ops.h')),
 }
@@ -3821,9 +4012,6 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
             if kit or 'come from the Linux userland kit' not in str(ex): raise
             kit = userland_kit(mach=I['mach']); print(f'elf2mac: glibc from the {I["mach"]} userland kit ({kit})')
             link = Link(elf, root, kit, dlopen, work=os.path.join(src, 'work'))
-        if e.machine != 183 and not link.ldso:
-            raise SystemExit(f'elf2mac: {elf}: a {I["mach"]} program with libraries but without glibc is not in this route yet '
-                             '(its relocations would be applied here; glibc programs relocate themselves through the lifted ld.so)')
         print(f'linked: {", ".join(f"{m.name} at {m.bias + m.lo:#x}" for m in link.mods)}; init order {link.init_order}; '
               f'{len(link.inits)} start-up functions, {len(link.irel)} IRELATIVE, TLS {link.tls_size} bytes in {len(link.tls)} modules'
               + ('; ld.so does the relocations' if link.ldso else ''))
@@ -3924,10 +4112,10 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
                     f'const uint64_t la_hwcap = {la64.HWCAP:#x}ull, la_hwcap2 = {la64.HWCAP2:#x}ull;\n' +
                     (f'const uint64_t rv_hwprobe_ext = {la64.RV_HWPROBE_EXT:#x}ull;\n' if hasattr(la64, 'RV_HWPROBE_EXT') else ''))
         objs.append(cc(os.path.join(sd, 'la_image.c'), ['-O1'] + inc + I['define']))
-        rt = list(I['rt']) + (['lx_bridge.c', 'lx_audio.c'] if link and e.machine == 183 else [])
+        rt = list(I['rt']) + ([I['bridge'], 'lx_audio.c'] if link else [])
         for n in rt: objs.append(cc(os.path.join(H, 'linux', n), ['-O1'] + inc + I['define']))
         fw = []
-        if link and e.machine == 183:
+        if link:
             # the X11 layer, as the x86-64 route builds it: its Xlib half with the kit's own X11 and GL headers
             xinc = os.path.join(src, 'x11inc')
             for r in (link.roots[1:] + link.roots[:1]):
@@ -4159,6 +4347,111 @@ def glift_arms(arm, d):
         stray = [w for _, w in inf['unlifted'] if 'POWER9' not in w and 'scv' not in w and 'mfspr 131' not in w]
         arm(f'every instruction shape in Debian\'s {mach} libc, libm and libstdc++ ({len(ins)} shapes) lifts and compiles; '
             f'only POWER9-and-later and transactional-memory ones stop by name', not errs and not stray, (errs[:2], stray[:6]))
+
+
+def glift_bridge_arms(arm, d, host):
+    """riscv64 and ppc64le with libraries: the stub libraries written without an assembler, each machine's calling
+    convention read from C headers (and refused by name where the Mac's differs), a program with its own library and a
+    bridged one through the build-time linker (TLS by each psABI, an ifunc, an init) on both slices, the Wayland
+    stand-in, a planted wrong class caught, and a big-endian ppc64 (ELFv1) program named and refused"""
+    import contextlib
+    for mach, words in (('riscv64', (0x00088293, 0x4c5808b7, 0x0038889b, 0x00000073, 0x00008067)),
+                        ('ppc64le', (0x3c004c58, 0x60000003, 0x44000002, 0x4e800020))):
+        code = stub_code(mach, 'bridge', LX_BRIDGE_NR + 3)
+        arm(f'the {mach} bridge stub is the system call LX_BRIDGE_NR + id' + (' (the eighth argument kept in t0)' if mach == 'riscv64' else ' (in r0, no argument)'),
+            struct.unpack(f'<{len(code) // 4}I', code) == words, [hex(w) for w in struct.unpack(f'<{len(code) // 4}I', code)])
+        so = os.path.join(d, f'stub-{mach}.so')
+        open(so, 'wb').write(elf_so(mach, 'libx.so.1', [('f1', code), ('f2', stub_code(mach, 'zero'))], [('o1', 40)],
+                                    {'f1': 'X_1', 'o1': 'X_2', '__v': 'X_3'}, 'LX_BRIDGE'))
+        m = Module(so, open(so, 'rb').read())
+        got = {nm: (typ, m.vdef.get(m.versym[k] & 0x7fff)) for k, (nm, val, sz, typ, bind, shn) in enumerate(m.syms) if nm}
+        arm(f'a {mach} stub library written here reads back as a shared object: functions and data with their versions, '
+            f'every version node the program asks for (an unused one too), the soname',
+            got == {'f1': (2, 'X_1'), 'f2': (2, 'LX_BRIDGE'), 'o1': (1, 'X_2')} and 'X_3' in m.vdef.values() and m.name == 'libx.so.1'
+            and m.mach == mach, (got, m.vdef, m.name))
+    # each machine's classes from a header
+    hd = os.path.join(d, 'gbr.h')
+    open(hd, 'w').write('typedef struct { double a, b; } g_dd;\ntypedef struct { float x, y, z; } g_f3;\n'
+                        'typedef struct { float f; int i; } g_fi;\ntypedef struct { long v[5]; } g_big;\n'
+                        'typedef struct { double a, b, c; } g_d3;\ntypedef struct { float a, b, c, d, e; } g_f5;\n'
+                        'extern g_dd gb_dd(g_dd v);\nextern g_f3 gb_f3(g_f3 v);\nextern g_fi gb_fi(g_fi v);\nextern g_big gb_big(long s);\n'
+                        'extern void gb_bigarg(g_big v);\nextern long double gb_ld(long double v);\nextern char gb_ch(char c);\n'
+                        'extern void gb_d3(g_d3 v);\nextern void gb_f5(g_f5 v);\n')
+    rv = {k: v for k, v in c_api([hd], r'gb_\w+', 'extern', 'riscv64').items()}
+    pp = {k: v for k, v in c_api([hd], r'gb_\w+', 'extern', 'ppc64le').items()}
+    arm('riscv64 classes: two doubles in fa registers, three floats as integer-register bytes to a Mac aggregate, a '
+        'float and an integer member refused, 40 bytes through the caller\'s buffer, char unsigned',
+        rv['gb_dd'] == ('W2W2', '') and rv['gb_f3'] == ('E12:ii:f3;E12:ii:f3;', '') and 'fa and an a register' in rv['gb_fi'][1]
+        and rv['gb_big'] == ('X40;p', '') and rv['gb_ch'] == ('bb', '') and 'by reference' in rv['gb_d3'][1], rv)
+    arm('ppc64le classes: aggregates of floats in FPRs, a mixed one in a GPR, a structure over 16 bytes by value refused '
+        'as an argument, five floats refused; long double refused on both (negative controls)',
+        pp['gb_dd'] == ('W2W2', '') and pp['gb_f3'] == ('w3w3', '') and pp['gb_fi'] == ('pp', '') and pp['gb_big'] == ('X40;p', '')
+        and 'POWER passes its bytes' in pp['gb_bigarg'][1] and '5 members' in pp['gb_f5'][1]
+        and 'long double' in rv['gb_ld'][1] and 'long double' in pp['gb_ld'][1], pp)
+    # the programs: tests/linux-glift/dyn, rebuilt when this Mac has the cross compiler, else the prebuilt ones
+    t = os.path.join(H, 'tests', 'linux-glift', 'dyn'); a64 = os.path.join(H, 'tests', 'linux-a64', 'dyn')
+    want = open(os.path.join(t, 'dynprog.expect')).read()
+    slices = [host] + (['x86_64'] if host == 'arm64' and subprocess.run(['arch', '-x86_64', '/usr/bin/true'], capture_output=True).returncode == 0 else [])
+    BRIDGES['libdaisybr.so.1'] = dict(name='daisytest', headers=['usr/include/daisybr.h'], export=r'br_\w+')
+    try:
+        for mach in ('riscv64', 'ppc64le'):
+            dd = os.path.join(d, f'gdyn-{mach}')
+            r = subprocess.run(['sh', os.path.join(t, 'build.sh'), mach, dd], capture_output=True, text=True)
+            if r.returncode: shutil.rmtree(dd, ignore_errors=True); shutil.copytree(os.path.join(t, 'prebuilt', mach), dd)
+            L = Link(os.path.join(dd, 'dynprog'), dd, work=os.path.join(dd, 'w'))
+            tp = {m.name: m.tpoff for m in L.tls}
+            wtp = {'riscv64': {'dynprog': 0, 'libdyn.so': 8}, 'ppc64le': {'dynprog': -0x7000, 'libdyn.so': -0x7000 + 8}}[mach]
+            lib_ = next(m for m in L.mods if m.name == 'libdyn.so'); T = MACH[mach]['rel']
+            dtp = [struct.unpack_from('<Q', L.img, off + lib_.bias - L.base)[0] for off, ty, si, add in lib_.rela() if ty == T['DTPOFF']]
+            arm(f'{mach} with libraries, no glibc: TLS blocks where its psABI puts them (tp offsets {wtp}), DTPREL biased by '
+                f'{MACH[mach]["dtv"]:#x}, an IRELATIVE pair and an init, nothing unresolved',
+                tp == wtp and dtp and all(v == (-MACH[mach]['dtv']) & (2 ** 64 - 1) for v in dtp) and len(L.irel) == 1 and len(L.inits) == 1
+                and not L.problems and not L.ldso, (tp, [hex(v) for v in dtp], L.irel, L.problems))
+            for a in slices:
+                lib = os.path.join(dd, f'libdaisybr_{a}.dylib')
+                subprocess.run(['clang', '-arch', a, '-dynamiclib', '-O1', '-I', a64, os.path.join(a64, 'daisybr_mac.c'), '-o', lib], check=True)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    exe = build_a64(os.path.join(dd, 'dynprog'), os.path.join(dd, 'o-' + a), 'dynprog', a, root=dd, cache=False)
+                r = subprocess.run((['arch', '-x86_64'] if a != host else []) + [exe], capture_output=True, text=True, timeout=60, env=dict(os.environ, DAISY_TESTLIB=lib))
+                arm(f'a dynamic {mach} program with its own library and a bridged one, lifted for {a}' + (' (under Rosetta)' if a != host else '')
+                    + ', prints its expected lines and exits 9', r.stdout == want and r.returncode == 9,
+                    f'rc={r.returncode} {r.stderr[-200:]} diff: ' + ' | '.join(x for x in r.stdout.splitlines() if x + '\n' not in want)[:300])
+            # negative control: br_vadd's three floats carried as plain integer words (the Mac reads float registers)
+            orig = c_api
+            def planted(paths, export, decl='extern', mach_='x86_64'):
+                out = orig(paths, export, decl, mach_)
+                if 'br_vadd' in out: out['br_vadd'] = ('pppp', '')
+                return out
+            globals()['c_api'] = planted
+            try:
+                lib = os.path.join(dd, f'libdaisybr_{host}.dylib')
+                with contextlib.redirect_stdout(io.StringIO()):
+                    exe = build_a64(os.path.join(dd, 'dynprog'), os.path.join(dd, 'o-plant'), 'dynprog', host, root=dd, cache=False)
+                r = subprocess.run([exe], capture_output=True, text=True, timeout=60, env=dict(os.environ, DAISY_TESTLIB=lib))
+            finally:
+                globals()['c_api'] = orig
+            arm(f'negative control ({mach}): the same structure carried with the wrong class gives another vadd line',
+                'vadd_x1000 70302000' not in r.stdout and 'sum9 936' in r.stdout, r.stdout[-300:])
+            # the Wayland stand-in
+            Lw = Link(os.path.join(dd, 'wlprog'), dd, work=os.path.join(dd, 'ww'))
+            with contextlib.redirect_stdout(io.StringIO()):
+                exe = build_a64(os.path.join(dd, 'wlprog'), os.path.join(dd, 'o-wl'), 'wlprog', host, root=dd, cache=False)
+            r = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+            arm(f'a {mach} program linking libwayland-client gets the absent stand-in (written here): no display, zeroed '
+                f'interface data, and the build log says why', r.stdout == 'wl 0 0\n' and r.returncode == 9 and Lw.absent
+                and 'Wayland' in Lw.absent[0][1], (r.returncode, r.stdout, r.stderr[-200:], Lw.absent))
+    finally:
+        BRIDGES.pop('libdaisybr.so.1', None)
+    # big-endian ppc64 (ELFv1): named and refused, never taken for something else
+    be = bytearray(64); be[0:4] = b'\x7fELF'; be[4] = 2; be[5] = 2; be[6] = 1
+    struct.pack_into('>HH', be, 16, 2, 21); struct.pack_into('>I', be, 48, 1)
+    pth = os.path.join(d, 'be-ppc64'); open(pth, 'wb').write(bytes(be) + bytes(64))
+    f = identify(pth)
+    try: build(pth, os.path.join(d, 'be-out')); berr = ''
+    except SystemExit as ex: berr = str(ex)
+    arm('a big-endian ppc64 program (ELFv1) is identified with its machine and refused by name, by identify and by build',
+        f.get('machine') == 'ppc64' and f.get('endian') == 'big' and 'ELFv1' in f['route'] and f['route'].startswith('refused')
+        and 'ELFv1' in berr, (f, berr))
 
 def absent_arms(arm, d):
     """Wayland and the kernel's GPU libraries are absent on the Mac: a program that links them gets a library of the
@@ -5393,6 +5686,7 @@ def selftest():
         a64_arms(arm, d)
         arm32_arms(arm, d)
         glift_arms(arm, d)
+        glift_bridge_arms(arm, d, 'arm64' if os.uname().machine == 'arm64' else 'x86_64')
         mmx_layout_arm(arm, d)
         mmx_lifted_arm(arm, d)
         x86_bridge_arms(arm, d)

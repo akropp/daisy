@@ -25,6 +25,7 @@ _Static_assert(offsetof(la_cpu, pc) == 256 && offsetof(la_cpu, frm) == 264 && of
 #define LA_SYSNR(c) ((c)->x[17])
 #define LA_FARG(c, k) ((c)->f[10 + (k)])
 #define LA_TP_BIAS 0                       /* glibc: tp is the end of the TCB (TLS_TCB_OFFSET 0) */
+#define LA_DTV_BIAS 0x800                /* DTPREL's bias: __tls_get_addr adds it back */
 #define LA_MINSIGSTKSZ 2048
 #define LA_REDZONE 0
 

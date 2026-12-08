@@ -35,6 +35,7 @@ _Static_assert(offsetof(la_cpu, pc) == 256 && offsetof(la_cpu, lr) == 264 && off
 #define LA_FPR(c, n) (*(double *)(void *)&(c)->vsr[n][8])
 #define LA_FPRBITS(c, n) (*(uint64_t *)(void *)&(c)->vsr[n][8])
 #define LA_TP_BIAS 0x7000                  /* glibc: r13 is the TCB's end plus 0x7000 (TLS_TCB_OFFSET) */
+#define LA_DTV_BIAS 0x8000                /* DTPREL's bias: __tls_get_addr adds it back */
 #define LA_MINSIGSTKSZ 8192
 #define LA_REDZONE 512                     /* the kernel's gap below the stack pointer (the ABI's 288-byte red zone) */
 

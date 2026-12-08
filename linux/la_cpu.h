@@ -27,6 +27,7 @@ _Static_assert(offsetof(la_cpu, sp) == 248 && offsetof(la_cpu, pc) == 256 && off
 #define LA_A(c, k) ((c)->x[k])
 #define LA_SYSNR(c) ((c)->x[8])
 #define LA_TP_BIAS 0
+#define LA_DTV_BIAS 0                /* DTPREL's bias: __tls_get_addr adds it back */
 #define LA_MINSIGSTKSZ 5120
 #define LA_REDZONE 0
 

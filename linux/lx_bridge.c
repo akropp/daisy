@@ -466,8 +466,30 @@ int64_t lx_bridge(cpu_t *c, uint32_t id) {
      floating-point aggregates (wN/WN: N floats/doubles) ride one member per v register on both arm64 sides; a result
        over 16 bytes (X<size>;) goes to the caller's buffer, whose address Linux passes in x8 (the stub kept it in x16)
    Structures over 16 bytes as arguments go by reference on both sides (a pointer: no conversion). */
-#include "la_cpu.h"
 #include <math.h>
+/* the conversions of a printf format, in order: 'i' an integer or pointer, 'd' a double, 'L' a long double; 0 when the
+   format has one the Mac's printf would read differently (glibc's %m, wide or unknown conversions) */
+static int format_classes(const char *f, char *cls, int max) {
+    int n = 0;
+    for (; *f; f++) {
+        if (*f != '%') continue;
+        f++;
+        if (*f == '%') continue;
+        while (*f && strchr("-+ #0'", *f)) f++;
+        if (*f == '*') { if (n >= max) return -1; cls[n++] = 'i'; f++; } else while (*f >= '0' && *f <= '9') f++;
+        if (*f == '.') { f++; if (*f == '*') { if (n >= max) return -1; cls[n++] = 'i'; f++; } else while (*f >= '0' && *f <= '9') f++; }
+        int ld = 0;
+        while (*f && strchr("hlLqjzt", *f)) { if (*f == 'L') ld = 1; f++; }
+        if (!*f || n >= max) return -1;
+        if (strchr("diouxXcspn", *f)) cls[n++] = 'i';
+        else if (strchr("eEfFgGaA", *f)) cls[n++] = ld ? 'L' : 'd';
+        else return -1;
+    }
+    return n;
+}
+
+#if !defined(LA_ISA_RV64) && !defined(LA_ISA_PPC64)
+#include "la_cpu.h"
 /* an x86-64 program links this file without linux/la_rt.c: these stand in (weak), never reached, as la_bridge is only
    called from la_rt.c's la_svc (an x86-64 link of every Linux program failed on them without these) */
 __attribute__((weak)) uint64_t la_guest_call(uint64_t fn, const uint64_t *args, int n, const uint64_t *fargs, int nf, uint64_t *fret) {
@@ -502,27 +524,6 @@ static void ld2q(long double v, uint8_t q[16]) {
         else { int sh = 1 - be; s64 = sh < 64 ? s64 >> sh : 0; hi |= s64 >> 15; lo = s64 << 49; }   /* subnormal */
     }
     memcpy(q, &lo, 8); memcpy(q + 8, &hi, 8);
-}
-
-/* the conversions of a printf format, in order: 'i' an integer or pointer, 'd' a double, 'L' a long double; 0 when the
-   format has one the Mac's printf would read differently (glibc's %m, wide or unknown conversions) */
-static int format_classes(const char *f, char *cls, int max) {
-    int n = 0;
-    for (; *f; f++) {
-        if (*f != '%') continue;
-        f++;
-        if (*f == '%') continue;
-        while (*f && strchr("-+ #0'", *f)) f++;
-        if (*f == '*') { if (n >= max) return -1; cls[n++] = 'i'; f++; } else while (*f >= '0' && *f <= '9') f++;
-        if (*f == '.') { f++; if (*f == '*') { if (n >= max) return -1; cls[n++] = 'i'; f++; } else while (*f >= '0' && *f <= '9') f++; }
-        int ld = 0;
-        while (*f && strchr("hlLqjzt", *f)) { if (*f == 'L') ld = 1; f++; }
-        if (!*f || n >= max) return -1;
-        if (strchr("diouxXcspn", *f)) cls[n++] = 'i';
-        else if (strchr("eEfFgGaA", *f)) cls[n++] = ld ? 'L' : 'd';
-        else return -1;
-    }
-    return n;
 }
 
 /* the guest's va_list (Linux AAPCS64: __stack, __gr_top, __vr_top, __gr_offs, __vr_offs) over the registers and stack
@@ -782,3 +783,4 @@ int64_t la_bridge(la_cpu *c, uint32_t id) {
         return (int64_t)((gfn)p)(CARGS);
     }
 }
+#endif   /* the arm64 guest; riscv64 and ppc64le: linux/lg_bridge.c */

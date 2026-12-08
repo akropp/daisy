@@ -109,7 +109,8 @@ static void stub(la_cpu *c, int k) {
         const uint64_t *ti = (const uint64_t *)(uintptr_t)LA_A(c, 0);
         const lx_link *L = lx_img_desc.link;
         if (!L || ti[0] < 1 || ti[0] > L->ntls) { fprintf(stderr, "linux: __tls_get_addr for module %llu\n", (unsigned long long)ti[0]); _exit(70); }
-        LA_A(c, 0) = LA_TP(c) + (uint64_t)L->tls[ti[0] - 1].tpoff + ti[1]; c->pc = LA_LR(c); return;
+        /* DTPREL is biased by LA_DTV_BIAS on riscv64 (0x800) and ppc64 (0x8000): the address adds it back */
+        LA_A(c, 0) = LA_TP(c) + (uint64_t)L->tls[ti[0] - 1].tpoff + ti[1] + LA_DTV_BIAS; c->pc = LA_LR(c); return;
     }
     case STUB_TLSDESC:                /* a static TLS descriptor's resolver: the offset from tp is its argument */
         LA_A(c, 0) = *(const uint64_t *)(uintptr_t)(LA_A(c, 0) + 8); c->pc = LA_LR(c); return;
@@ -736,8 +737,24 @@ static int64_t rv_hwprobe(uint64_t pairs, uint64_t n) {
     return 0;
 }
 #endif
+#if defined(LA_ISA_RV64) || defined(LA_ISA_PPC64)
+/* linux/lg_bridge.c, linked with a program that has libraries; a static program has no bridged library, and this
+   stands in (weak) for the number nothing can reach */
+__attribute__((weak)) int64_t lg_bridge(la_cpu *c, uint32_t id) {
+    (void)c; fprintf(stderr, "linux: bridged call %u in a program without bridged libraries\n", id); fflush(0); _exit(79);
+}
+#endif
 int la_svc(la_cpu *c, uint64_t next) {
     uint64_t nr = LA_SYSNR(c);
+#if defined(LA_ISA_RV64) || defined(LA_ISA_PPC64)
+    if (nr - LX_BRIDGE_NR < 0x10000) {
+        /* a bridged library's stub: the Mac's own function, its result as it is (never an errno) */
+        la_cur = c; c->pc = next;
+        in_layer = 1; int64_t r = lg_bridge(c, (uint32_t)(nr - LX_BRIDGE_NR)); in_layer = 0;
+        LA_A(c, 0) = (uint64_t)r;
+        return 0;
+    }
+#endif
 #if defined(LA_ISA_A64)
     if (nr - LX_BRIDGE_NR < 0x10000) {
         /* a bridged library's stub (mov x16, x8; mov x8, LX_BRIDGE_NR + id; svc #0; ret): the Mac's own function */
@@ -866,16 +883,17 @@ int main(int argc, char **argv) {
            the libraries through the layer, relocates, lays out TLS and runs the inits itself */
         c->pc = d->link->ldso_entry;
     } else if (d->link) {
-#if !defined(LA_ISA_A64)
-        fprintf(stderr, "linux: a %s program linked without glibc is not in this route\n", LA_ISA_NAME); return 70;
-#endif
         /* linked at build time without glibc: TLS first (a resolver or constructor may use it), then the IRELATIVE
            resolvers (x0 = AT_HWCAP | _IFUNC_ARG_HWCAP, x1 = the __ifunc_arg_t), then the inits, then the entry */
         const lx_link *L = d->link;
         LA_TP(c) = tls_tp();
         static uint64_t ifarg[3]; ifarg[0] = 24; ifarg[1] = la_hwcap; ifarg[2] = la_hwcap2;
         for (uint32_t k = 0; k < L->nirel; k++) {
+#if defined(LA_ISA_A64)
             uint64_t a[2] = {la_hwcap | (1ull << 62), (uint64_t)(uintptr_t)ifarg};
+#else
+            uint64_t a[2] = {la_hwcap, la_hwcap2};          /* riscv64 and ppc64: the resolver is told AT_HWCAP (and HWCAP2) */
+#endif
             *(uint64_t *)(uintptr_t)L->irel[k][0] = la_guest_call(L->irel[k][1], a, 2, 0, 0, 0);
         }
         for (uint32_t k = 0; k < L->ninit; k++) {
@@ -894,10 +912,16 @@ int main(int argc, char **argv) {
    reserved word), each module's block at tp + tpoff with its initial image, the rest zero */
 static uint64_t tls_tp(void) {
     const lx_link *L = lx_img_desc.link;
-    uint64_t al = 16;
-    for (uint32_t k = 0; k < L->ntls; k++) if (L->tls[k].align > al) al = L->tls[k].align;
-    uint8_t *m = calloc(1, L->tls_size + 2 * al);
-    uint64_t tp = ((uint64_t)(uintptr_t)m + al - 1) & ~(al - 1);
+    uint64_t al = 16; int64_t lo = 0, hi = (int64_t)L->tls_size;
+    /* a block may sit below tp (ppc64: 0x7000 below it, past the TCB's end): the area spans every block, with 4 KB
+       spare under the lowest for the TCB a C library keeps there */
+    for (uint32_t k = 0; k < L->ntls; k++) {
+        if (L->tls[k].align > al) al = L->tls[k].align;
+        if (L->tls[k].tpoff < lo) lo = L->tls[k].tpoff;
+        if (L->tls[k].tpoff + (int64_t)L->tls[k].memsz > hi) hi = L->tls[k].tpoff + (int64_t)L->tls[k].memsz;
+    }
+    uint8_t *m = calloc(1, (uint64_t)(hi - lo) + 4096 + 2 * al);
+    uint64_t tp = ((uint64_t)(uintptr_t)m + 4096 + (uint64_t)-lo + al - 1) & ~(al - 1);
     for (uint32_t k = 0; k < L->ntls; k++)
         memcpy((void *)(uintptr_t)(tp + (uint64_t)L->tls[k].tpoff), (const void *)(uintptr_t)L->tls[k].init, L->tls[k].filesz);
     return tp;

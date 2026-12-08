@@ -266,9 +266,29 @@ sigaction, which has no restorer on riscv64; each kernel's signal frame; the aux
 compiles to the same code as before but for its "not in the layer yet" message.
 
 **glibc.** A dynamic program goes through `Link` with Debian's ld.so lifted and relocating at run time (section 2a),
-from the pinned riscv64 and ppc64el kits (`USERLAND_RV64`, `USERLAND_PPC64`). Not in this route yet, each stopping by
-name: a program linked without glibc but with libraries (the build-time relocation the arm64 route has), the Mac
-library bridges (SDL2, GL, X11) and the absent stand-ins (Wayland, GBM, DRM), which are built for x86-64 and arm64.
+from the pinned riscv64 and ppc64el kits (`USERLAND_RV64`, `USERLAND_PPC64`).
+
+**Libraries without glibc, bridges, stand-ins (written 2026-12-08).** A program with its own libraries and no glibc is
+relocated at build time by `Link`, as on arm64, with each psABI's TLS (`MACH` `tcb`, `tpbias`, `dtv`): riscv64's tp is
+the first block's start and DTPREL is biased by 0x800; ppc64's r13 is 0x7000 past the first block and DTPREL is biased
+by 0x8000 (`__tls_get_addr`, `linux/la_rt.c`, adds the bias back); IRELATIVE resolvers get AT_HWCAP (and HWCAP2).
+The Mac-library bridges (SDL2, GL, EGL, Vulkan, X11, ALSA, PulseAudio) and the absent stand-ins (Wayland, GBM, DRM)
+are stub libraries written by `elf_so` (Apple's clang has no riscv64 or ppc64le target, so no assembler or linker is
+involved): a riscv64 stub is `mv t0, a7; li a7, LX_BRIDGE_NR + id; ecall; ret` (the eighth argument kept in t0), a
+ppc64le one `lis/ori r0, LX_BRIDGE_NR + id; sc; blr`, with the symbol versions the program asks for.
+`linux/lg_bridge.c` reads each machine's convention by the classes `c_api` derives for it: riscv64 LP64D (a0-a7 and
+the stack, fa0-fa7 with NaN-boxed floats, one or two floating-point members flattened into fa registers, three or
+four floats as integer-register bytes handed to the Mac as an aggregate of floats, over 16 bytes by reference, a large
+result into the caller's buffer named by the first argument); ppc64le ELFv2 (parameter save area slots with r3-r10 the
+first eight, f1-f13 in double format with their slots skipped, homogeneous aggregates of up to four members one per
+FPR, a large result through r3); printf-like calls formatted natively when the format allows, else by the program's
+own vsnprintf over a va_list built from its registers and stack. Refused by name at build time, each with its reason:
+long double (riscv64 binary128 in a register pair; ppc64le IBM or IEEE by build), riscv64's float-plus-integer and
+three-or-four-double structures by value, ppc64le's structures over 16 bytes by value and floating-point aggregates
+of five to eight members; and, as on the other routes, a callback's floating-point arguments are not carried.
+Big-endian ppc64 (ELFv1: function descriptors, a TOC per call, big-endian memory) is identified with its machine and
+refused by name (`big_endian_elf`): a route for it would be a front end of its own (every load and store byte-swapped,
+every indirect call through a descriptor), not done.
 
 Proof (`tools/elf2mac.py --selftest`, Apple silicon, 2026-12-08): `tests/linux-rv64/rvprobe.c` and
 `tests/linux-ppc64/ppprobe.c`, programs with no C library (clang `--target=riscv64-linux-gnu` and
@@ -877,7 +897,9 @@ build them on an Intel Mac or take distro binaries); (2) jump tables of absolute
 universal from one lift; (4) run the arm64 glibc proof (section 1) and an arm64 Debian package end to end.
 D3b riscv64 and ppc64le (section 1b): (1) run `tests/linux-glift/glibc/proof.sh` for both machines, static then
 dynamic, on a build Mac (and the x86_64 slice on the Mac Pro); (2) threads in the probes (`clone` with a TLS register
-the program sets itself); (3) the bridges and absent stand-ins for these machines; (4) the vector extension (RVV) and
+the program sets itself); (3) done 2026-12-08: bridges, absent stand-ins, libraries without glibc (tests/linux-glift/dyn),
+big-endian ppc64 named and refused; left: callbacks with floating-point arguments, the refused by-value forms above, a
+real SDL2/GL program end to end; (4) the vector extension (RVV) and
 POWER9 (ISA 3.0) if a real program needs them, each told to the program only once it is lifted.
 D4: corpus of Linux-only programs (static busybox, a Go tool, SDL2 games' Linux builds, AppImages, .debs), one round
 on an Intel Mac (x86_64) and an Apple-silicon Mac (arm64), results in DAISY-1.3.md.
