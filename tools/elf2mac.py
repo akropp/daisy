@@ -556,7 +556,10 @@ def _makeself_offset(fh):
 def _7z(src, root, typ=None):
     if not os.path.exists(SEVENZ): raise SystemExit('elf2mac: unpack needs 7-Zip (7zz), which intake.py also uses')
     r = subprocess.run([SEVENZ, 'x', '-y', '-bd', '-o' + root] + (['-t' + typ] if typ else []) + [src], capture_output=True, text=True)
-    if r.returncode: raise SystemExit(f'elf2mac: 7zz could not open {os.path.basename(src)}: {(r.stdout + r.stderr)[-600:]}')
+    # exit 1 is 7-Zip's warning (a link or attribute it could not set) with the files extracted: an extraction that
+    # worked was wiped on it. 2 and above are errors.
+    if r.returncode > 1 or (r.returncode == 1 and not os.listdir(root)):
+        raise SystemExit(f'elf2mac: 7zz could not open {os.path.basename(src)}: {(r.stdout + r.stderr)[-600:]}')
 
 
 def _pkg_name(path, info):
@@ -715,6 +718,7 @@ def rank(root, name=''):
         return found
 
     names = {name.lower()} if name else set()
+    java_jar, runtime = [], set()
     # 1 .desktop entries: what the package says starts it
     for d in sorted(desktops):
         try: txt = open(d, encoding='utf-8', errors='replace').read(1 << 16)
@@ -733,6 +737,13 @@ def rank(root, name=''):
         if not ex or typ != 'Application': continue
         toks = _exec_tokens(ex)
         if not toks: continue
+        # "java -jar game.jar": the program is the jar, the bundled java beside it is a runtime (it was picked and
+        # lifted as the game). Recorded for the caller, which refuses with that reason until the Java route exists.
+        if os.path.basename(toks[0]).lower() in ('java', 'javaw') and '-jar' in toks[1:-1]:
+            jar = toks[toks.index('-jar') + 1]; java_jar.append(jar)
+            jr = resolve(toks[0], os.path.dirname(d))
+            if jr: runtime.add(jr)
+            continue
         names.add(os.path.basename(toks[0]).lower())
         r = resolve(toks[0], os.path.dirname(d))
         if r: follow(r, 1000 - (300 if hidden else 0), f'the .desktop entry {os.path.relpath(d, root)} starts it (Exec={ex.strip()})')
@@ -759,15 +770,21 @@ def rank(root, name=''):
             pts += 150; why.append('its name holds the package name')
         if any(rel.startswith(d + '/') for d in PATHDIRS) or '/bin/' in '/' + rel: pts += 100; why.append('in a bin folder')
         if re.search(r'(^|/)(lib|lib64|libexec)/', rel): pts -= 200; why.append('in a library folder')
-        h = next((w for w in HELPER if w in fn), None)
-        if h and credit.get(rp, (0,))[0] < 800: pts -= 900; why.insert(0, f'"{h}" in its name: a helper, not the program')
+        # a helper word at the start of a word of the name (crash_reporter, chrome-sandbox), never inside one:
+        # "contest", "latest" and "updatedgame" were helpers; and never in the program named after the package
+        h = next((w for w in HELPER if re.search(r'(^|[^a-z0-9])' + re.escape(w), fn)), None)
+        own = any(n and (stem == n or fn == n) for n in names)
+        if h and not own and credit.get(rp, (0,))[0] < 800: pts -= 900; why.insert(0, f'"{h}" in its name: a helper, not the program')
+        if rp in runtime: pts -= 2000; why.insert(0, 'the Java runtime a .desktop entry runs the program with')
+        # the 64-bit build of a pair (game.x86 and game.x86_64 beside each other)
+        if mach in ('x86_64', 'arm64'): pts += 200
         if fn == 'apprun': pts -= 500; why.insert(0, "the AppImage's launcher (it runs the .desktop program)")
         if mach not in ('x86_64', 'arm64', 'i386'): pts -= 2000; why.insert(0, f'{mach}: no route')
         sz = os.path.getsize(rp); pts += min(60, sz.bit_length() * 2)
         why.append(f'{mach} {kind}, {sz / 1048576:.1f} MB')
         out.append(dict(path=rel, score=pts, why=', '.join(why), machine=mach, type=kind))
     out.sort(key=lambda c: (-c['score'], c['path']))
-    return dict(candidates=out, program=out[0]['path'] if out else None,
+    return dict(candidates=out, program=out[0]['path'] if out else None, java=java_jar,
                 desktop=sorted(os.path.relpath(d, root) for d in desktops))
 
 
@@ -2124,6 +2141,21 @@ def selftest():
         f = identify(put('m', musl))
         arm('a musl program reads libc musl', f.get('libc') == 'musl', f.get('libc'))
         arm('a file that is not ELF is not called ELF', identify(put('txt', b'hello world, not a program' * 4))['kind'] == 'unknown')
+        # ranking (review 12-07): java -jar, helper words inside names, 64-bit pairs
+        def tree(name, files):
+            r0 = os.path.join(d, name)
+            for rel, data in files:
+                q = os.path.join(r0, rel); os.makedirs(os.path.dirname(q), exist_ok=True); open(q, 'wb').write(data); os.chmod(q, 0o755)
+            return r0
+        big = _elf(etype=2, payload=b'\x90' * 400000)
+        jr = rank(tree('JGame', [('jre/bin/java', big), ('game.jar', b'PK\3\4'),
+                                 ('jgame.desktop', b'[Desktop Entry]\nType=Application\nName=JGame\nExec=jre/bin/java -jar game.jar\n')]), 'jgame')
+        arm('Exec=java -jar: the jar is recorded and the bundled java is not the program', jr['java'] == ['game.jar'] and jr['candidates'][0]['score'] < 0, json.dumps(jr)[:300])
+        cr = rank(tree('Contest', [('contest', static), ('bin/levelpack', big), ('bin/crash_reporter', big)]), 'contest')
+        arm('a program named "contest" is not a "test" helper (a bigger tool beside it loses); crash_reporter still is',
+            cr['program'] == 'contest' and 'helper' in cr['candidates'][-1]['why'], json.dumps(cr['candidates'])[:300])
+        pr = rank(tree('Pair', [('pair.x86', _elf(machine=3, cls=32) + b'\0' * 400000), ('pair.x86_64', static)]), 'pair')
+        arm('the 64-bit build of a pair wins over a bigger 32-bit one', pr['program'] == 'pair.x86_64', json.dumps(pr['candidates'])[:300])
 
         # AppImage type 2: the runtime is an ELF marked AI\x02, the squashfs starts where the ELF ends
         sq = b'hsqs' + struct.pack('<IIIIHHHHHH', 1, 0, 131072, 0, 4, 17, 0, 0, 0, 0) + b'\0' * 64

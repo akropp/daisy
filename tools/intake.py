@@ -405,6 +405,8 @@ def linux(src, out, sniff, need=True, res=None):
         rel = os.path.relpath(q, rr); c = next((x for x in C if x['path'] == rel), None)
         C = [dict(c or dict(path=rel, score=0, why='', machine='', type=''), why='chosen by you' + (', ' + c['why'] if c and c['why'] else ''))] + [x for x in C if x['path'] != rel]
         print(f'intake: converting the chosen program {rel}', file=sys.stderr)
+    if res.get('java') and not os.environ.get('DAISY_EXE', '').strip():
+        sys.exit(f"a Java program ({res['java'][0]}): DAISY has no Java route yet, only the bundled Java runtime would be converted")
     if not C:
         if need: sys.exit('no Linux program found in ' + os.path.basename(src.rstrip('/')))
         return None
