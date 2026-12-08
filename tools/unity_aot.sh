@@ -100,15 +100,30 @@ say "fork $BRANCH at $COMMIT"
 # to the clean clone; each is checked before it is applied, and a clone with half a patch is never built
 # tools/unity_patches holds the ones every build needs (newer macOS SDKs); UNITY_MONO_PATCHES names another folder
 PATCHES="${UNITY_MONO_PATCHES:-$H/tools/unity_patches}"
+PSUM=$(cat "$PATCHES"/*.patch 2>/dev/null | shasum -a 256 | cut -c1-16)
+# every patch applied to the clone is kept beside it (.daisy-applied/); when the set changes (a patch edited or
+# removed), those copies come off again newest first, so an old version of a patch never stays in the build and a
+# changed one is not refused for clashing with its old self. Only DAISY's own patches are taken off.
+AP="$SRC/.daisy-applied"
+if [ "$DRY" != 1 ] && [ -d "$AP" ] && [ "$(cat "$AP/set" 2>/dev/null)" != "$PSUM" ]; then
+    say "the patch set changed: the patches applied before come off first"
+    for p in $(ls -r "$AP"/*.patch 2>/dev/null); do
+        run git -C "$SRC" apply -R "$p" || die "could not take $(basename "$p") off the clone: delete $SRC to start clean"
+    done
+    run rm -rf "$AP"
+fi
 if [ -d "$PATCHES" ]; then
+    [ "$DRY" = 1 ] || mkdir -p "$AP"
     for p in "$PATCHES"/*.patch; do
         [ -e "$p" ] || continue
         if [ "$DRY" = 1 ] || ! git -C "$SRC" apply --reverse --check "$p" 2>/dev/null; then
-            run git -C "$SRC" apply --check "$p" && run git -C "$SRC" apply "$p"
+            { run git -C "$SRC" apply --check "$p" && run git -C "$SRC" apply "$p"; } || [ "$DRY" = 1 ] \
+                || die "$(basename "$p") does not apply to the clone (an older version of it may be in: delete $SRC to start clean)"
         fi
+        [ "$DRY" = 1 ] || cp "$p" "$AP/"
     done
+    [ "$DRY" = 1 ] || printf '%s\n' "$PSUM" > "$AP/set"
 fi
-PSUM=$(cat "$PATCHES"/*.patch 2>/dev/null | shasum -a 256 | cut -c1-16)
 
 # the garbage collector: Unity's runtime is Boehm (bdwgc); the configure option for it changed name over the years
 gcflags() {
