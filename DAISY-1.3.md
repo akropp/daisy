@@ -239,4 +239,5 @@ regressions in the 32-bit window layer (W64_LINK, menu.h err -> libc err(3) exit
 Windows VST 3 as input (tests/w64/vst3host.h): Airwindows Consolidated (64-bit) converts to VST 3 + VST 2 + AU on the
 M4: validator 47/47, auval SUCCEEDED, audio processed (its reverb). Fixed on the way: a 64-bit plug-in DLL's
 default base 0x180000000 is in Apple silicon's shared-cache range (daisy64 moves it), plug-in names with spaces.
-Open: the Intel run of a VST 3 input; old Mac .component (i386 AU) input; CLAP output; editors of VST 3 inputs seen on screen.
+CLAP output too (clapshim.c): clap-validator 0 failed on the M4. Open: the Intel run of all four formats (running);
+old Mac .component (i386 AU) input; editors of VST 3 inputs seen on screen.
