@@ -148,10 +148,13 @@ plugins_run() {   # converts and installs everything in PLUGS, then ends the run
             [ -x "$HELPER" ] || { echo "SKIP $t: could not be rewritten ($(grep -m1 -E 'error|FAILED|not supported' "$B/build.log"))"; rm -rf "$B"; continue; }
             ln -s ../data "$B/o/data"; DATA="$B/data";;
         win64)
+            # the build's own name: letters and digits (its build script took "Airwindows Consolidated" as two words);
+            # the installed bundles keep the plug-in's name
+            nn=$(printf '%s' "$n" | tr -cd 'A-Za-z0-9'); [ -n "$nn" ] || nn=plugin
             echo "STAGE Rewriting $t"; echo "PROGRESS $((5 + 85 * (k - 1) / total))"
             "$PY" -I -B "$K/kit/tools/winplug.py" stage "$V" "$B/data" || { echo "SKIP $t: could not copy its files"; rm -rf "$B"; continue; }
-            MACOSX_DEPLOYMENT_TARGET=13.0 DAISY_HOST=local DAISY_OUT="$B/o" DAISY_SYS="$K/kit/sys" "$PY" -I -B "$K/kit/tools/daisy64.py" "$B/data" "$(basename "$V")" "$n" --plugin --arch "$PARCH" > "$B/build.log" 2>&1
-            HELPER="$B/o/$n.app/Contents/MacOS/$n"
+            MACOSX_DEPLOYMENT_TARGET=13.0 DAISY_HOST=local DAISY_OUT="$B/o" DAISY_SYS="$K/kit/sys" "$PY" -I -B "$K/kit/tools/daisy64.py" "$B/data" "$(basename "$V")" "$nn" --plugin --arch "$PARCH" > "$B/build.log" 2>&1
+            HELPER="$B/o/$nn.app/Contents/MacOS/$nn"
             [ -x "$HELPER" ] || { echo "SKIP $t: could not be rewritten ($(grep -m1 -E 'error|failed|not supported' "$B/build.log"))"; rm -rf "$B"; continue; }
             ln -s "$B/o/data" "$(dirname "$HELPER")/data"; DATA="$B/o/data";;
         *)  rm -rf "$B"; continue;;
