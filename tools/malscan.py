@@ -42,6 +42,16 @@ def code_files(path):
             if n >= 50000: return
 
 
+def about(rule):
+    """what a matched rule says it finds, for the person deciding (ReversingLabs' meta: tc_detection_name, malware,
+    tc_detection_type, category, description; read from the rule files): the family, its kind, its description"""
+    m = {k: v for k, v in (rule.get('meta') or []) if isinstance(k, str)}
+    fam = str(m.get('tc_detection_name') or m.get('malware') or rule.get('identifier', '')).replace('_', ' ')
+    kind = str(m.get('tc_detection_type') or m.get('category') or '').lower()
+    return dict(rule=rule.get('identifier'), family=fam, kind=kind, category=str(m.get('category', '')).lower(),
+                description=str(m.get('description', '')))
+
+
 def scan(path):
     """{'status': 'clean'|'found'|'unknown', 'matches': [{file, rules}], 'files': n, 'why': ...}"""
     yr, rules = tools()
@@ -51,14 +61,14 @@ def scan(path):
         for k, p in enumerate(code_files(path)):
             ln = os.path.join(t, f'{k}_{os.path.basename(p)}'); os.symlink(os.path.abspath(p), ln); back[ln] = p
         if not back: return dict(status='clean', matches=[], files=0)
-        r = subprocess.run([yr, 'scan', '-C', rules, t, '-r', '--output-format', 'ndjson', '-w'], capture_output=True, text=True)
+        r = subprocess.run([yr, 'scan', '-C', rules, t, '-r', '--output-format', 'ndjson', '-w', '-m'], capture_output=True, text=True)
         out = []
         for line in r.stdout.splitlines():
             try: j = json.loads(line)
             except ValueError: continue
             if j.get('rules'):
                 out.append(dict(file=os.path.relpath(back.get(j.get('path'), j.get('path', '')), path if os.path.isdir(path) else os.path.dirname(path)),
-                                rules=[x.get('identifier') for x in j['rules']]))
+                                rules=[x.get('identifier') for x in j['rules']], about=[about(x) for x in j['rules']]))
         if r.returncode and not out: return dict(status='unknown', matches=[], files=len(back), why=(r.stderr or '').strip()[-300:])
         return dict(status='found' if out else 'clean', matches=out, files=len(back))
     finally: shutil.rmtree(t, ignore_errors=True)
@@ -76,7 +86,9 @@ def selftest():
         arm('a game with no known malware is clean (and data files are not scanned)', r['status'] == 'clean' and r['files'] == 1, r)
         open(os.path.join(g, 'bin', 'helper.dll'), 'wb').write(b'MZ\0\0' + b'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*')
         r = scan(g)
-        arm('the EICAR test string in a library is found, by file and rule', r['status'] == 'found' and r['matches'] == [{'file': 'bin/helper.dll', 'rules': ['DAISY_TEST_EICAR']}], r)
+        arm('the EICAR test string in a library is found, by file and rule, with what the rule says it finds',
+            r['status'] == 'found' and len(r['matches']) == 1 and r['matches'][0]['file'] == 'bin/helper.dll' and r['matches'][0]['rules'] == ['DAISY_TEST_EICAR']
+            and r['matches'][0]['about'][0]['family'] == 'EICAR test file', r)
         os.environ['DAISY_RULES'] = os.path.join(T, 'none.yarc'); r = scan(g); del os.environ['DAISY_RULES']
         arm('no rules: the scan says unknown, never clean', r['status'] == 'unknown', r)
     finally: shutil.rmtree(T, ignore_errors=True)

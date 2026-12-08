@@ -38,7 +38,8 @@ install_app() {   # install_app <title> <work folder>: the .app in $1.app moves 
     local full="" net="${NET:-}" ent="$2/.entitlements.plist"
     case "$DAISY_FULL_ACCESS" in 1) : > "$2/full-access";; 0) rm -f "$2/full-access";; esac   # the app's checkbox; unset keeps it
     [ -e "$2/full-access" ] && full=1
-    case "$SRC_PATH" in */steamapps/common/*) full=1;; esac
+    [ -n "$FLAGGED_ALLOWED" ] && full=""   # a program the malware check flagged is never given full access
+    case "$SRC_PATH" in */steamapps/common/*) [ -z "$FLAGGED_ALLOWED" ] && full=1;; esac
     # the program's own files only: the app also holds DAISY's layers, which name every network library
     # (its data folder on the Windows routes, the package in the app on the Linux route; build leftovers beside them
     # hold DAISY's own layers too)
@@ -57,7 +58,8 @@ install_app() {   # install_app <title> <work folder>: the .app in $1.app moves 
           printf '<key>com.apple.security.temporary-exception.files.%s.read-write</key><array><string>%s/</string></array>\n' "$ek" "$ev"
           printf '</dict></plist>\n'; } > "$ent"
         codesign -s - -f --deep --entitlements "$ent" "$APPS/$1.app" >/dev/null 2>&1 || codesign -s - -f --entitlements "$ent" "$APPS/$1.app" >/dev/null 2>&1
-        echo "NOTE It runs in a sandbox: its own files${net:+ and the network}, and files you choose. If it needs more, mark it for full access in DAISY."
+        if [ -n "$FLAGGED_ALLOWED" ]; then echo "NOTE It runs in a sandbox: its own files${net:+ and the network}, and files you choose."
+        else echo "NOTE It runs in a sandbox: its own files${net:+ and the network}, and files you choose. If it needs more, mark it for full access in DAISY."; fi
     else
         codesign -s - -f --deep "$APPS/$1.app" >/dev/null 2>&1 || codesign -s - -f "$APPS/$1.app" >/dev/null 2>&1
     fi
@@ -317,18 +319,24 @@ src=$(du -sk "$1" | cut -f1); [ -d "$1" ] || src=$((src * 5 / 2)); [ "$src" -gt 
 ( while sleep 1; do n=$(du -sk "$W/game" 2>/dev/null | cut -f1); echo "PROGRESS $((2 + 10 * ${n:-0} / src > 11 ? 11 : 2 + 10 * ${n:-0} / src))"; done ) & mon=$!
 j=$("$PY" -I -B "$K/kit/tools/intake.py" "$1" "$W/game" 2>"$W/intake.err"); rc=$?; kill $mon 2>/dev/null; wait $mon 2>/dev/null; j=$(printf '%s\n' "$j" | tail -1)
 get() { "$PY" -I -B -c 'import json,sys; v=json.loads(sys.argv[1]).get(sys.argv[2]); print("" if v is None else v)' "$j" "$1"; }
-# Known malware stops here, before anything is built (tools/malscan.py, docs/SECURITY.md): every program, library and
-# jar of what was unpacked, against open malware rules. The one refusal DAISY makes; the user can still convert it on
-# purpose (Option-click Convert: DAISY_ALLOW_FLAGGED=1). A scan that cannot run stops too: never taken as clean.
+# Known malware is caught here, before anything is built (tools/malscan.py, docs/SECURITY.md): every program, library
+# and jar of what was unpacked, against open malware rules. A match stops the conversion and hands the app what was
+# found ("FLAGGED <json>"); the app explains it and asks, with Don't Allow as the default. Allow Anyway runs again with
+# DAISY_ALLOW_FLAGGED=1: the scan still runs, and a flagged program is always sandboxed (Full access is ignored for
+# it), so a false alarm costs nothing and a real one stays boxed in. A scan that cannot run stops too (never clean).
 SCANDIR=$( [ $rc = 0 ] && [ -n "$j" ] && { get top; } ); [ -n "$SCANDIR" ] || SCANDIR=$( [ $rc = 0 ] && [ -n "$j" ] && get folder )
-if [ -n "$SCANDIR" ] && [ -z "$DAISY_ALLOW_FLAGGED" ]; then
+FLAGGED_ALLOWED=""
+if [ -n "$SCANDIR" ]; then
     echo "STAGE Checking for known malware"
     sr=$("$PY" -I -B "$K/kit/tools/malscan.py" "$SCANDIR" --json 2>/dev/null); src=$?
-    if [ "$src" = 1 ]; then
-        what=$(printf '%s' "$sr" | "$PY" -I -c 'import json,sys; m=json.load(sys.stdin)["matches"]; print("; ".join(x["file"] + ": " + ", ".join(x["rules"]) for x in m[:3]) + (" and %d more" % (len(m) - 3) if len(m) > 3 else ""))')
-        echo "FAILED: DAISY found known malware in this download ($what). Nothing was converted. To convert it anyway, hold Option and click Convert."; exit 1
-    elif [ "$src" != 0 ]; then
-        echo "FAILED: DAISY could not check this download for malware (its scanner is missing or damaged). Reinstall DAISY, or hold Option and click Convert to convert it unchecked."; exit 1
+    if [ "$src" = 1 ] && [ -z "$DAISY_ALLOW_FLAGGED" ]; then
+        echo "FLAGGED $(printf '%s' "$sr" | tr -d '\n')"
+        what=$(printf '%s' "$sr" | "$PY" -I -c 'import json,sys; m=json.load(sys.stdin)["matches"]; print("; ".join(x["file"] + ": " + ", ".join(a["family"] for a in x["about"]) for x in m[:3]) + (" and %d more" % (len(m) - 3) if len(m) > 3 else ""))')
+        echo "FAILED: DAISY found what looks like known malware ($what). Nothing was converted. To convert it anyway, run again with DAISY_ALLOW_FLAGGED=1."; exit 1
+    elif [ "$src" = 1 ]; then
+        FLAGGED_ALLOWED=1; echo "NOTE You chose to convert a program DAISY flagged as malware. It always runs in the sandbox."
+    elif [ "$src" != 0 ] && [ -z "$DAISY_ALLOW_FLAGGED" ]; then
+        echo "FAILED: DAISY could not check this download for malware (its scanner is missing or damaged). Reinstall DAISY, or run again with DAISY_ALLOW_FLAGGED=1 to convert it unchecked."; exit 1
     fi
 fi
 # a Java program (intake.py says kind "java"): the jar compiled ahead of time into a Mac program (tools/java2mac.py,

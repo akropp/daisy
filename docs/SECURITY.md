@@ -5,8 +5,11 @@ rewrite makes it new code that no antivirus signature knows. DAISY therefore box
 
 ## 1. The input is scanned before it is converted
 `tools/malscan.py` checks every program, library and archive member DAISY is about to convert against open malware
-rules (YARA). A match stops the conversion and names what was found; the user can convert it anyway only by choosing
-so explicitly. This is the one place DAISY refuses a program.
+rules (YARA). A match stops the conversion and DAISY shows a warning: each flagged file, the malware family or kind
+the rule names and its description, what a match means (signatures are specific but can now and then match safe
+software), and two choices. **Don't Allow** is the default (Return): nothing is converted or changed. **Allow
+Anyway** converts it, and a program the check flagged always runs in the sandbox, whatever Full access says, so a
+false alarm costs nothing and a real one stays boxed in.
 
 ## 2. A download stays a download
 The quarantine macOS puts on a downloaded file (`com.apple.quarantine`) is copied onto the app DAISY builds from it.

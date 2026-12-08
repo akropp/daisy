@@ -3,10 +3,12 @@
 #import <WebKit/WebKit.h>
 
 @class App;
+NSAlert *flaggedAlert(NSString *json);
 @interface App : NSObject <NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSOpenSavePanelDelegate>
 @property NSWindow *win; @property WKWebView *web; @property NSURL *src; @property NSTask *task; @property NSString *done; @property int checkRc;
 @property BOOL loaded, checked, converting; @property NSTimer *poll;
 @property BOOL fullAccess;   // the game runs without the sandbox (the user's choice, docs/SECURITY.md)
+@property BOOL allowFlagged;   // the user chose Allow Anyway for what the malware check flagged (this conversion only)
 @property NSURL *gameDir; @property NSString *exeChoice;   // a dropped folder, and the program chosen in it (relative), if not DAISY's pick
 - (void)chosen:(NSURL *)u;
 @end
@@ -119,18 +121,60 @@ static NSString *js(NSString *s) {   // a JSON string literal
     NSOpenPanel *p = [NSOpenPanel openPanel]; p.canChooseDirectories = YES; p.canChooseFiles = YES; p.message = @"Choose a Windows game or program (its .exe, folder, installer or archive), an old Mac app, or audio plug-ins (.vst, .dll, a folder or zip of them)";
     [p beginSheetModalForWindow:self.win completionHandler:^(NSModalResponse r) { if (r == NSModalResponseOK) [self chosen:p.URL]; }];
 }
+/* The malware check matched (tools/malscan.py): say which files, what each matched and what that means, and let the
+   user decide. Don't Allow is the default (Return); Allow Anyway converts it, sandboxed whatever else is
+   chosen (convert.sh). */
+- (void)warnFlagged:(NSString *)json {
+    NSAlert *al = flaggedAlert(json);
+    __weak App *me = self;
+    [al beginSheetModalForWindow:self.win completionHandler:^(NSModalResponse rc) {
+        if (rc != NSAlertSecondButtonReturn) return;   /* Don't Allow (Return) */
+        me.allowFlagged = YES;
+        [me call:@"document.getElementById('convert').click()"];   /* the normal Convert path, with the choice */
+    }];
+}
+NSAlert *flaggedAlert(NSString *json) {
+    NSDictionary *r = [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    NSArray *m = [r isKindOfClass:NSDictionary.class] && [r[@"matches"] isKindOfClass:NSArray.class] ? r[@"matches"] : @[];
+    NSMutableString *list = [NSMutableString new]; NSUInteger shown = 0; BOOL cert = NO;
+    for (NSDictionary *x in m) {
+        if (![x isKindOfClass:NSDictionary.class]) continue;
+        for (NSDictionary *a in ([x[@"about"] isKindOfClass:NSArray.class] ? x[@"about"] : @[])) {
+            if (shown++ >= 6) continue;
+            NSString *kind = [a[@"kind"] length] ? [NSString stringWithFormat:@" (%@)", a[@"kind"]] : @"";
+            if ([[a[@"category"] description] containsString:@"cert"] || [[a[@"kind"] description] containsString:@"cert"]) cert = YES;
+            [list appendFormat:@"\u2022 %@ \u2014 %@%@%@%@\n", x[@"file"], a[@"family"], kind, [a[@"description"] length] ? @": " : @"", a[@"description"] ?: @""];
+        }
+    }
+    if (shown > 6) [list appendFormat:@"\u2022 and %lu more\n", (unsigned long)(shown - 6)];
+    NSAlert *al = [NSAlert new]; al.alertStyle = NSAlertStyleCritical;
+    al.messageText = @"DAISY thinks this download may contain malware";
+    al.informativeText = [NSString stringWithFormat:
+        @"Before converting, DAISY checks every program against known-malware signatures (open rules from ReversingLabs). These files matched:\n\n%@\n"
+        @"What this means: %@ Signatures like these are specific, but they can match safe software now and then, for example a tool that "
+        @"bundles code also found in malware, or a security or system tool. Cracked and pirated downloads are where real matches turn up most.\n\n"
+        @"Don't Allow: nothing is converted and nothing on your Mac is changed. Choose this if you are not sure where the download came from.\n\n"
+        @"Allow Anyway: DAISY converts it, and it always runs in a sandbox, cut off from your other files, and macOS checks it again the first time you open it.",
+        list, cert ? @"the file is signed with a code-signing certificate known to have been stolen or used to sign malware, or it contains code patterns of a known malware family."
+                   : @"the file contains code patterns that belong to the malware family named."];
+    NSButton *no = [al addButtonWithTitle:@"Don't Allow"]; no.keyEquivalent = @"\r";
+    NSButton *yes = [al addButtonWithTitle:@"Allow Anyway"]; yes.keyEquivalent = @""; if (@available(macOS 11.0, *)) yes.hasDestructiveAction = YES;
+    return al;
+}
 - (void)convert {
     if (!self.src || self.converting) return; self.converting = YES; self.done = nil; __weak App *me = self; __block NSString *fail = nil;
     NSMutableString *all = [NSMutableString new];   // the whole run, kept next to the tools for a failed conversion
     NSMutableString *notes = [NSMutableString new];
-    /* Option-click: convert even what the malware check flagged (the user's explicit choice, this conversion only) */
     NSMutableDictionary *env = [NSMutableDictionary new]; if (self.exeChoice) env[@"DAISY_EXE"] = self.exeChoice;
-    if (NSEvent.modifierFlags & NSEventModifierFlagOption) env[@"DAISY_ALLOW_FLAGGED"] = @"1";
+    if (self.allowFlagged) env[@"DAISY_ALLOW_FLAGGED"] = @"1";   /* Allow Anyway, from the malware warning */
+    self.allowFlagged = NO;
+    __block NSString *flagged = nil;
     env[@"DAISY_FULL_ACCESS"] = self.fullAccess ? @"1" : @"0";   /* the checkbox decides, each conversion */
     [self run:@[self.src.path] env:env.count ? env : nil line:^(NSString *l) { if (![l hasPrefix:@"PROGRESS "]) [all appendFormat:@"%@\n", l];
         if ([l hasPrefix:@"DONE "]) me.done = [l substringFromIndex:5];
         else if ([l hasPrefix:@"FAILED: "]) fail = [l substringFromIndex:8];
         else if ([l hasPrefix:@"NOTE "]) [notes appendFormat:@" %@", [l substringFromIndex:5]];   /* sandbox, quarantine */
+        else if ([l hasPrefix:@"FLAGGED "]) flagged = [l substringFromIndex:8];   /* the malware check's findings (JSON) */
         else if ([l hasPrefix:@"STAGE "]) [me call:[NSString stringWithFormat:@"daisy.stage(%@)", js([l substringFromIndex:6])]];
         else if ([l hasPrefix:@"PROGRESS "]) [me call:[NSString stringWithFormat:@"daisy.progress(%d)", [l substringFromIndex:9].intValue]];
     } then:^(int rc) { me.converting = NO;
@@ -145,7 +189,9 @@ static NSString *js(NSString *s) {   // a JSON string literal
         }
         NSString *msg = plugs ?: me.done ? [NSString stringWithFormat:@"Done. %@ is in %@.%@", me.done.lastPathComponent, me.done.stringByDeletingLastPathComponent.stringByAbbreviatingWithTildeInPath, notes]
                                 : [@"Conversion failed: " stringByAppendingString:fail ?: @"the converter stopped unexpectedly"];
+        if (flagged && !me.done) msg = @"Not converted: DAISY's malware check flagged this download.";
         [me call:[NSString stringWithFormat:@"daisy.finish(%@,%@)", me.done ? @"true" : @"false", js(msg)]];
+        if (flagged && !me.done) [me warnFlagged:flagged];
     }];
 }
 // The Send logs button: the converter zips DAISY's own logs (names and home folder taken out) and uploads them.
