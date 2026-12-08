@@ -347,6 +347,17 @@ if ls "$f"/[sS]team_api*.dll >/dev/null 2>&1 && [ ! -f "$f/steam_appid.txt" ]; t
     [ -n "$aid" ] && printf '%s\n' "$aid" > "$f/steam_appid.txt" 2>/dev/null
 fi
 [ "$bits" = 64 ] || [ "$bits" = 32 ] || { echo "FAILED: $exe is not a 32-bit or 64-bit Windows program"; exit 1; }
+# Programs and libraries packed with UPX (their code is compressed and unpacks itself at start): unpacked with UPX's
+# own unpacker in an APFS clone of the game folder (the user's files are never changed), then rewritten from there
+packed=$("$PY" -I -B "$K/kit/tools/intake.py" --packed "$top" 2>/dev/null)
+if [ -n "$packed" ]; then
+    echo "STAGE Unpacking packed programs"
+    U="$W/unpacked"; rm -rf "$U"; cp -cR "${top%/}" "$U" 2>/dev/null || cp -R "${top%/}" "$U" || { echo "FAILED: could not copy the game to unpack it"; exit 1; }
+    rel="${f#"${top%/}"}"; f="$U$rel"; top="$U"
+    printf '%s\n' "$packed" | while IFS= read -r p; do
+        upx -d -q "$U/$p" >> "$W/upx.log" 2>&1 || echo "upx: $p was not unpacked" >> "$W/upx.log"
+    done
+fi
 echo "PROGRESS 12"
 
 # the title is what the user dropped: a folder's name, an archive's or installer's name, or a bare .exe's folder

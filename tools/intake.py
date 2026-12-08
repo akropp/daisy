@@ -741,6 +741,17 @@ if sys.argv[1:2] == ['--list']:   # the app's candidate list, before converting:
     # sends no choice, and a helper-word program ranked first by score (tier 0) was listed there and never converted
     e0 = exes(sys.argv[2])
     print(json.dumps(dict(candidates=listed(sys.argv[2], R, top=e0[0][1] if e0 else None), plausible=sum(c['tier'] == 2 for c in R)))); sys.exit(0)
+if sys.argv[1:2] == ['--packed']:   # the programs and libraries UPX packed (convert.sh unpacks them in a clone with upx -d)
+    for t, _, fs in os.walk(sys.argv[2]):
+        for n in fs:
+            x = os.path.join(t, n)
+            if n.lower().endswith(('.exe', '.dll')) and pe(x):
+                sec = sections(x)
+                try:
+                    with open(x, 'rb') as h: hd = h.read(4096)
+                except OSError: hd = b''
+                if 'upx0' in sec or 'upx1' in sec or b'UPX!' in hd: print(os.path.relpath(x, sys.argv[2]))
+    sys.exit(0)
 if sys.argv[1:2] == ['--check-exe']: print(chosen(sys.argv[2], sys.argv[3])); sys.exit(0)
 src, out = sys.argv[1], sys.argv[2]
 def java_main(j):
