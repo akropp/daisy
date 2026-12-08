@@ -73,6 +73,7 @@ void w64_seh_init(void); void w64_seh_thread(void); int w64_run(const w64_mod *m
 void  w64_init(void);                       /* once, main thread */
 void  w64_thread_attach(void);              /* each thread, before it runs Windows code */
 int   w64_load(const w64_mod *m);           /* bind imports, TLS, DllMain; 0 on success */
+void  w64_prepare(const w64_mod *m, int argc, char **argv);   /* the program's module and arguments, before loading */
 void *w64_export(const w64_mod *m, const char *name);
 const char *w64_tmpdir(void);              /* this user's own temporary folder, ends in '/' */
 uint8_t *w64_teb(void);

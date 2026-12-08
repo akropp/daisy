@@ -161,6 +161,8 @@ open(B + '/src/mods.c', 'w').write('#include "w64/w64.h"\n' + 'const char *const
 _t = opt('--top') or folder; _s = os.path.relpath(folder, _t); _s = '' if _s == '.' else _s
 if '--plugin' in sys.argv:   # a VST 2 plug-in DLL: the helper its shim starts (tests/w64/plug_main.c)
     open(B + '/src/exe_main.c', 'w').write(open(H + '/tests/w64/plug_main.c').read())
+    os.makedirs(B + '/src/tests/w64', exist_ok=True)   # the VST 3 host the helper uses for a VST 3 plug-in
+    shutil.copy(H + '/tests/w64/vst3host.h', B + '/src/tests/w64/vst3host.h')
 else:
     # C string literals: a store's launch arguments carry quotes and backslashes (-conf "..\\game.conf")
     _c = lambda v: (v or '').replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')

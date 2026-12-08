@@ -108,6 +108,7 @@ noapps() { [ -z "$(find "$1" -maxdepth 3 \( -name '*.app' -o \( -iname '*.exe' !
 case "$1" in
 *.vst|*.vst/) PLUGS=("mac|${1%/}");;
 *.[dD][lL][lL]) winscan "$1";;
+*.[vV][sS][tT]3|*.[vV][sS][tT]3/) winscan "${1%/}";;   # a Windows VST 3 plug-in (a module, or its bundle)
 *.[zZ][iI][pP])
     mkdir -p "$W/unzip" && ditto -x -k "$1" "$W/unzip" 2>/dev/null && noapps "$W/unzip" && { macscan "$W/unzip"; winscan "$W/unzip"; };;
 *.[dD][mM][gG])
