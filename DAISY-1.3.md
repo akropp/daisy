@@ -223,6 +223,25 @@ Still open: legacy and 32-bit Unity Mono; Linux i386 and arm64 ELF; Flatpak; Ste
 code at run time; float or >16-byte structures by value in the Linux bridge; Java AWT on macOS; real-game proof of
 each route (Greenshot, WPF hello, Mindustry running now).
 
+## Closed 12-08 (each with its proof)
+- No interpreter anywhere: the Unity Mono runtime is built --enable-minimal=jit,interpreter, images --aot=full, the
+  bridge sets MONO_AOT_MODE_FULL, and the build refuses a runtime holding interpreter code (checked: only the stub
+  table that aborts remains). Patch 07 lets it link without the IL generator.
+- Unity Mono on Intel: x86_64 runtime and compiler from Unity's fork, Jenga 140 of 140 images (Mac Pro).
+- Unity paths: Mono's file layer maps C:\daisy and other drives (patch 06), and <cwd>/C:/... from GetFullPath (08);
+  module names and argv[0] keep their real case (Mono loaded one assembly twice under two cases).
+- Unity network and TLS: curl's loopback socket pair (Winsock completes loopback as Windows does: 0 of 300 failed),
+  crypt32 chains and the SSL policy on the Security framework, unitytls table bridged; Marshal function pointers
+  both ways (patches 09, 10).
+- Linux i386 ELF (lift-i386): dynamic glibc program with libc, libm, pthreads and TLS lifted and run (PASS, M4).
+- Linux arm64 ELF (lift-arm64, -dynamic): glibc program with libm and a dlopen'd library lifted and run (PASS, M6),
+  thread-directed signals, precise fault frames, sigaltstack, signals in loops and blocking calls.
+- Microphone: waveIn and WASAPI capture on Core Audio; apps that call capture get the entitlement, every app the
+  usage text. Greenshot: every plug-in loads (WebRequestHandler, Newtonsoft without dynamic code, LoadFrom, GetType
+  ignoring case, WinRT ApiInformation and OCR answered no, assemblies rooted by their real name).
+- Host chip from the CPU (hw.optional.arm64), not uname -m (an older Mac on macOS 27 answers MacPro6,1).
+- Code review of every 12-08 commit by a second reader: 11 bugs found and fixed (see git log 12-08).
+
 ## Malware guard (Owner 12-07): built
 Scan before converting (tools/malscan.py), quarantine carried, App Sandbox by default with a Full access checkbox,
 forbidden cross-process/driver calls checked (tools/security_check.py). docs/SECURITY.md. Proof in a rebuilt DAISY.app pending.
