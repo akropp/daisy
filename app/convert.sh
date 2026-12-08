@@ -56,10 +56,14 @@ install_app() {   # install_app <title> <work folder>: the .app in $1.app moves 
     # the program's own files only: the app also holds DAISY's layers, which name every network library
     # (its data folder on the Windows routes, the package in the app on the Linux route; build leftovers beside them
     # hold DAISY's own layers too)
-    [ -z "$net" ] && uses_net $( [ -d "$2/data" ] && echo "$2/data" ) $( [ -d "$1.app/Contents/Resources/root" ] && echo "$1.app/Contents/Resources/root" ) && net=1
+    # the folders to scan, as an array: a game's folder sits under "Application Support", and the unquoted
+    # $( ... ) this replaced split that path at its space, so the scan found nothing and a networked game was
+    # sandboxed without the network (Jenga: curl could not even make its loopback pair, EPERM)
+    local scan=(); [ -d "$2/data" ] && scan+=("$2/data"); [ -d "$1.app/Contents/Resources/root" ] && scan+=("$1.app/Contents/Resources/root")
+    [ -z "$net" ] && [ ${#scan[@]} -gt 0 ] && uses_net "${scan[@]}" && net=1
     # a program that records sound may ask for the microphone: macOS still asks the user the first time (the usage
     # text below is what it shows); a program with no capture call gets neither the entitlement nor the text
-    local mic=""; uses_mic $( [ -d "$2/data" ] && echo "$2/data" ) $( [ -d "$1.app/Contents/Resources/root" ] && echo "$1.app/Contents/Resources/root" ) && mic=1
+    local mic=""; [ ${#scan[@]} -gt 0 ] && uses_mic "${scan[@]}" && mic=1
     # the usage text goes into every app: macOS ends a process that opens the microphone without one, and a capture
     # call the scan above cannot see (a name built at run time, a library loaded later) must not end the program. The
     # text is only shown when a program records; the sandbox entitlement below stays with the programs found.
