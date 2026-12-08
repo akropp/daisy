@@ -39,6 +39,11 @@ def unpack(f, d, depth=0):
         # text (TrackMania Nations Forever), so the general unpackers below get their turn
         inno_err = (r.stderr or r.stdout).strip()[-300:]
     else: inno_err = ''
+    # an MSI through its own tables (msi.py): real names and folders, and its shortcuts; 7-Zip gave table keys
+    if f.lower().endswith('.msi'):
+        r = subprocess.run([sys.executable, '-I', '-B', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'msi.py'), f, d], capture_output=True, text=True)
+        if r.returncode == 0 and any(x != '.daisy-shortcuts.json' for x in os.listdir(d)): return
+        print(f'intake: msi.py: {(r.stderr or r.stdout).strip()[-300:]}; trying 7-Zip', file=sys.stderr)
     for c in [['7zz', 'x', '-y', '-o' + d, f], ['/usr/bin/tar', '-xf', f, '-C', d], ['unshield', '-d', d, 'x', f]]:
         if not shutil.which(c[0]): continue
         shutil.rmtree(d); os.makedirs(d)
@@ -214,11 +219,12 @@ def rank(d):
     """Every Windows program in the folder, best first: [{g, b, score, tier, why}]. tier 2 = may be the game,
     1 = a helper by name or description (picked only when nothing else is there), 0 = a SKIP or tool name (listed for
     the user, never picked). The game's own launch data ranks first, then engine layout, then the older rules."""
-    root = os.path.normpath(d); F = {k: [] for k in ('exe', 'gog', 'item', 'egm', 'lnk', 'vdf', 'acf', 'appid')}
+    root = os.path.normpath(d); F = {k: [] for k in ('exe', 'gog', 'item', 'egm', 'lnk', 'vdf', 'acf', 'appid', 'msisc')}
     for q, ds, fs in os.walk(root):
         ds[:] = sorted(x for x in ds if not x.startswith('.') or x.lower() == '.egstore')   # glob's rule: no hidden folders
         for n in sorted(fs):
             l = n.lower(); p = os.path.join(q, n)
+            if n == '.daisy-shortcuts.json': F['msisc'].append(p); continue   # msi.py: the MSI's own shortcuts
             if n.startswith('.'): continue   # AppleDouble ._x.exe files on external disks
             # .EXE as well: glob matched the extension case-sensitively, so GAME.EXE was never seen
             if l.endswith('.exe'): F['exe'].append(p)
@@ -267,6 +273,12 @@ def rank(d):
     # an installer's Start-menu or Desktop shortcut, extracted with the game
     for p in F['lnk']:
         for x in lnk(p): give(x, os.path.dirname(p), 1 << 45, "the installer's shortcut")
+    for p in F['msisc']:   # an MSI's Shortcut table (msi.py): the program its Start-menu entry starts, with its arguments
+        for sc in js(p).get('shortcuts') or []:
+            if not isinstance(sc, dict) or not sc.get('path'): continue
+            give(sc['path'], os.path.dirname(p), 1 << 45, "the installer's shortcut")
+            if sc.get('arguments'):
+                for g in match(sc['path'], os.path.dirname(p), cands, root): LAUNCH_ARGS[g] = str(sc['arguments'])
     # Steam: installscript.vdf names the game's program (firewall and registry entries); appmanifest has its name
     for p in F['vdf']:
         for x in re.findall(r'"([^"]*\.exe)"', text(p), re.I): give(x, os.path.dirname(p), 1 << 44, "named in Steam's install script")

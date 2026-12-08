@@ -11,9 +11,11 @@ cp "$H/app/convert.sh" "$H/app/ui.html" "$H/assets/daisy.icns" "$C/Resources/"
 rsync -aL --exclude __pycache__ --exclude '*.pyc' --exclude '.DS_Store' "$H/pe2mac" "$H/runtime" "$H/w64" "$H/m32" "$H/linux" "$C/Resources/kit/"
 # only the tools a conversion uses (convert.sh and what they import); the developer's scripts stay in the repository
 mkdir -p "$C/Resources/kit/tools"
-for t in a64thunks.py apiargs.json.gz anticheat.py build.py build_dx11lib.py build_m32.py build_shaderlib.py clickteam.py steam_appid.py steam_sdk.py gen_steam.py daisy64.py dxone.py exeicon.py gsmerge.py inno.py intake.py daisynet.py clrmeta.py known.json sendlogs.py shtool.c stagemerge.py winplug.py elf2mac.py unity.py unity_gen.py unity_aot.sh java2mac.py; do
+for t in a64thunks.py apiargs.json.gz anticheat.py build.py build_dx11lib.py build_m32.py build_shaderlib.py clickteam.py steam_appid.py steam_sdk.py gen_steam.py daisy64.py dxone.py exeicon.py gsmerge.py inno.py intake.py daisynet.py clrmeta.py known.json sendlogs.py shtool.c stagemerge.py winplug.py elf2mac.py unity.py unity_gen.py unity_aot.sh java2mac.py msi.py; do
     cp "$H/tools/$t" "$C/Resources/kit/tools/" || { echo "missing tools/$t" >&2; exit 1; }
 done
+# MSI reading (msi.py): pymsi (MIT) and olefile (BSD), with their licences
+rsync -a --exclude __pycache__ --exclude '*.pyc' "$H/tools/vendor" "$C/Resources/kit/tools/"
 mkdir -p "$C/Resources/kit/tests/w64"; cp "$H/tests/d3d11/post.m" "$C/Resources/kit/tests/d3d11/"; cp "$H/tests/w64/exe_main.c" "$H/tests/w64/plug_main.c" "$C/Resources/kit/tests/w64/"   # a program's entry, a 64-bit plug-in's entry
 rsync -a "${DAISY_SYS:-$HOME/Work/pe2mac-data/z64/sys}/" "$C/Resources/kit/sys/"
 # .NET programs: netfix (a universal Mac tool) and DAISY.Compat.dll, built from net/ with the .NET SDK (net/build.sh);
@@ -34,7 +36,7 @@ for a in x86_64:x86_64 arm64:aarch64; do   # only what the tools import (pyslim.
     unzip -qo "$w" -d "$T/cs-${a%%:*}"
     # an Intel Mac cannot run the arm64 Python: there the x86_64 one makes the list and the arm64 files are copied
     run="$p"; tgt=""; if [ "${a%%:*}" = arm64 ] && [ "$(uname -m)" = x86_64 ]; then run="$X/inst/cpython-3.12.14-macos-x86_64-none"; tgt="$p"; fi
-    PYSLIM_TARGET="$tgt" PYTHONPATH="$T/cs-${a%%:*}" arch -$( [ -n "$tgt" ] && echo x86_64 || echo ${a%%:*}) "$run/bin/python3" -B "$H/app/pyslim.py" "$run" "$d" "$T/stub.py" "$H/tools/intake.py" "$H/tools/gsmerge.py" "$H/pe2mac/dxbc.py" "$H/tools/build_m32.py" "$H/pe2mac/macho32.py" "$H/tools/dxone.py" "$H/tools/inno.py" "$H/tools/build.py" "$H/pe2mac/rewrite.py" "$H/tools/daisy64.py" "$H/tools/build_dx11lib.py" "$H/tools/build_shaderlib.py" "$H/tools/anticheat.py" "$H/tools/sendlogs.py" "$H/tools/clickteam.py" "$H/tools/daisynet.py" "$H/tools/clrmeta.py" "$H/tools/elf2mac.py" "$H/tools/unity.py" "$H/tools/unity_gen.py" "$H/tools/java2mac.py" >/dev/null
+    PYSLIM_TARGET="$tgt" PYTHONPATH="$T/cs-${a%%:*}" arch -$( [ -n "$tgt" ] && echo x86_64 || echo ${a%%:*}) "$run/bin/python3" -B "$H/app/pyslim.py" "$run" "$d" "$T/stub.py" "$H/tools/intake.py" "$H/tools/gsmerge.py" "$H/pe2mac/dxbc.py" "$H/tools/build_m32.py" "$H/pe2mac/macho32.py" "$H/tools/dxone.py" "$H/tools/inno.py" "$H/tools/build.py" "$H/pe2mac/rewrite.py" "$H/tools/daisy64.py" "$H/tools/build_dx11lib.py" "$H/tools/build_shaderlib.py" "$H/tools/anticheat.py" "$H/tools/sendlogs.py" "$H/tools/clickteam.py" "$H/tools/daisynet.py" "$H/tools/clrmeta.py" "$H/tools/elf2mac.py" "$H/tools/unity.py" "$H/tools/unity_gen.py" "$H/tools/java2mac.py" "$H/tools/msi.py" >/dev/null
     rm -rf "$d/lib/python3.12/site-packages"; mkdir -p "$d/lib/python3.12/site-packages"; cp -R "$T/cs-${a%%:*}/capstone" "$d/lib/python3.12/site-packages/"
 done
 rm -rf "$T"
