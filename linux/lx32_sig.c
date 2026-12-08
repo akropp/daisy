@@ -32,6 +32,9 @@
 #ifdef LX32_ARM
 #include "lr32_lift.h"
 #endif
+#ifdef LX32_MIPS
+void lm32_start(cpu_t *c);
+#endif
 
 enum { LX_EINTR = 4, LX_ECHILD = 10, LX_EAGAIN = 11, LX_ENOMEM = 12, LX_EINVAL = 22, LX_ENOSYS = 38, LX_ESRCH = 3 };
 enum { SA_NOCLDSTOP_L = 1, SA_SIGINFO_L = 4, SA_RESTORER_L = 0x04000000, SA_ONSTACK_L = 0x08000000,
@@ -75,6 +78,13 @@ static lx32_thread *by_tid(int tid) {
 static void fault(int sig, siginfo_t *si, void *uc) {
     (void)uc;
     uint64_t a = (uint64_t)(uintptr_t)si->si_addr, w = (uint64_t)(uintptr_t)pe2_mem;
+#ifdef LX32_MIPS
+    /* the MIPS lift stores pc before every access (glift PRECISE): the fault names its instruction */
+    if (a - w < 0x100000000ull && lx32_self && lx32_self->c)
+        fprintf(stderr, "linux: memory fault at guest address %#x (%s, pc %#x); the program's own handler for it is not run here\n",
+                (uint32_t)(a - w), sig == SIGBUS ? "SIGBUS" : "SIGSEGV", (uint32_t)LX32_PC(lx32_self->c));
+    else
+#endif
     if (a - w < 0x100000000ull)
         fprintf(stderr, "linux: memory fault at guest address %#x (%s); a 32-bit program's own handler for it is not run: the 32-bit "
                         "lifter keeps no precise state at each access (docs/LINUX.md 8b)\n", (uint32_t)(a - w), sig == SIGBUS ? "SIGBUS" : "SIGSEGV");
@@ -112,7 +122,9 @@ lx32_thread *lx32_thread_main(cpu_t *c) {
 void lx32_run(lx32_thread *t) {
     lx32_self = t;
     setjmp(t->base);              /* a synchronous signal comes back here with a fresh host stack */
-#ifdef LX32_ARM
+#if defined(LX32_MIPS)
+    lm32_start(t->c);
+#elif defined(LX32_ARM)
     lr32_go(t->c);
 #else
     a64_go(t->c);
@@ -156,7 +168,10 @@ static int64_t do_clone(cpu_t *c, uint32_t fl, uint32_t stack, uint32_t ptid, ui
     memcpy(nc, c, sizeof *nc);
     LX32_RET(nc) = 0; LX32_PC(nc) = next; nc->depth = 0;
     if (stack) LX32_SP(nc) = stack;
-#ifdef LX32_ARM
+#if defined(LX32_MIPS)
+    if (fl & CLONE_SETTLS_L) nc->m.tp = tls;                                       /* MIPS: UserLocal itself */
+    nc->m.r[7] = 0;                                                                /* a3: no error */
+#elif defined(LX32_ARM)
     if (fl & CLONE_SETTLS_L) nc->tp = tls;                                         /* ARM: the thread pointer itself */
 #else
     if (fl & CLONE_SETTLS_L) nc->fsbase = r32((const uint8_t *)G2H(tls) + 4);   /* struct user_desc: base_addr */
@@ -237,7 +252,30 @@ static int64_t send_self(lx32_thread *t, int s) {
 }
 
 /* ---------------------------------------------------------------- delivery */
-#ifdef LX32_ARM
+#if defined(LX32_MIPS)
+/* The MIPS o32 frames (arch/mips/kernel/signal.c, sizes measured from the o32 headers). Both start with 24 bytes of
+   argument save space. sigframe (no SA_SIGINFO): the sigcontext at 24, the mask (16 bytes) at 616. rt_sigframe:
+   siginfo at 24 (128: signo, code, errno), the ucontext at 152: flags, link, uc_stack (sp, size, flags), the sigcontext
+   at 24 (sc_pc at 8, sc_regs[32] at 16, sc_fpregs[32] at 272 (FR=1), sc_fpc_csr at 532, sc_used_math at 540, sc_mdhi
+   at 552, sc_mdlo at 560: 592 bytes), uc_sigmask at 616. The handler gets a0 = the signal (MIPS number), a1 = &info,
+   a2 = &uc (the sigcontext without SA_SIGINFO), sp = the frame, ra = the return through sigreturn, t9 = pc = the
+   handler. The layer numbers signals generically inside; the frame carries MIPS's. */
+#define FRAME_RT (24u + 128u + 632u)
+#define FRAME_L (24u + 592u + 16u)
+static void put_sc(uint8_t *sc, const cpu_t *c, uint32_t pc) {
+    memset(sc, 0, 592);
+    uint64_t v = pc; memcpy(sc + 8, &v, 8);
+    memcpy(sc + 16, c->m.r, 256); memcpy(sc + 272, c->m.f, 256);
+    w32(sc + 532, (uint32_t)mp_fcsr((la_cpu *)&c->m, 0, 0)); w32(sc + 540, 1);
+    memcpy(sc + 552, &c->m.hi, 8); memcpy(sc + 560, &c->m.lo, 8);
+}
+static void get_sc(const uint8_t *sc, cpu_t *c) {
+    uint64_t pc; memcpy(&pc, sc + 8, 8); c->m.pc = (uint32_t)pc;
+    memcpy(c->m.r, sc + 16, 256); c->m.r[0] = 0; memcpy(c->m.f, sc + 272, 256);
+    mp_fcsr(&c->m, 1, r32(sc + 532));
+    memcpy(&c->m.hi, sc + 552, 8); memcpy(&c->m.lo, sc + 560, 8);
+}
+#elif defined(LX32_ARM)
 /* The ARM frames (arch/arm/kernel/signal.c). rt_sigframe: siginfo (128), then a sigframe: ucontext (744) and retcode (8).
    ucontext: uc_flags, uc_link, uc_stack (12), sigcontext at 20 (trap_no, error_code, oldmask, r0-r10, fp, ip, sp, lr, pc,
    cpsr, fault_address: 21 words), uc_sigmask at 104 (8 bytes and 120 unused), uc_regspace at 232: the VFP block (magic
@@ -316,7 +354,37 @@ static int frame(cpu_t *c, lx32_thread *t, int s, uint32_t eip, uint64_t oldmask
     uint32_t sp = LX32_SP(c);
     int on = t->ss_size && sp - t->ss_sp < t->ss_size;
     if ((fl & SA_ONSTACK_L) && t->ss_size && !on) sp = t->ss_sp + t->ss_size;
-#ifdef LX32_ARM
+#if defined(LX32_MIPS)
+    {
+        int rt = (fl & SA_SIGINFO_L) != 0;
+        uint32_t f = (sp - (rt ? FRAME_RT : FRAME_L)) & ~7u;
+        if (f < 0x10000 || !lx32_mapped(f, rt ? FRAME_RT : FRAME_L)) {
+            fprintf(stderr, "linux: no room for signal %d's frame on the stack at %#x\n", s, sp); fflush(0); _exit(128 + 11);
+        }
+        uint8_t *F = G2H(f), *sc = rt ? F + 152 + 24 : F + 24, *mk = rt ? F + 152 + 616 : F + 616;
+        lx32_siginfo *si = &t->info[s];
+        int ms = lm32_sig_out(s);
+        if (rt) {
+            uint8_t *I = F + 24;
+            /* MIPS numbers SI_TIMER -3 and SI_MESGQ -4 (generic -2, -3) */
+            int code = si->code == -2 ? -3 : si->code == -3 ? -4 : si->code;
+            memset(I, 0, 128); w32(I, (uint32_t)ms); w32(I + 4, (uint32_t)code);
+            if (s == 4 || s == 5 || s == 7 || s == 8 || s == 11) w32(I + 12, si->addr);
+            else if (si->code == -2) { w32(I + 12, (uint32_t)si->timerid); w32(I + 16, (uint32_t)si->overrun); w32(I + 20, si->value); }
+            else { w32(I + 12, (uint32_t)si->pid); w32(I + 16, getuid()); }
+            uint8_t *uc = F + 152;
+            memset(uc, 0, 24);
+            w32(uc + 8, t->ss_sp); w32(uc + 12, t->ss_size); w32(uc + 16, t->ss_size ? (on ? 1u : 0u) : 2u);
+        }
+        put_sc(sc, c, eip);
+        uint64_t mm = lm32_set_out(oldmask); memcpy(mk, &mm, 8); memset(mk + 8, 0, 8);
+        c->m.r[4] = (uint32_t)ms; c->m.r[5] = rt ? f + 24 : 0; c->m.r[6] = (uint32_t)(sc - (rt ? 24 : 0) - pe2_mem);
+        c->m.r[29] = f; c->m.r[31] = LX32_STUB(rt ? LX32_STUB_RT_SIGRETURN : LX32_STUB_SIGRETURN);
+        c->m.r[25] = c->m.pc = h;
+        (void)rest;
+        lm32_norm(c);
+    }
+#elif defined(LX32_ARM)
     {
         int rt = (fl & SA_SIGINFO_L) != 0;
         uint32_t f = (sp - (rt ? FRAME_RT : FRAME_L)) & ~7u;
@@ -388,7 +456,11 @@ int lx32_deliver_restart(cpu_t *c, lx32_thread *t, uint32_t next, uint32_t nr, i
     if (!p) return 0;
     int s = __builtin_ctzll(p) + 1;
     uint32_t eip = next;
-#ifdef LX32_ARM
+#if defined(LX32_MIPS)
+    if (r == -LX_EINTR && lx32_restartable(nr) && act[s].handler > 1 && (act[s].flags & SA_RESTART_L)) {
+        c->m.r[2] = c->orig_v0; c->m.r[7] = c->orig_a3; eip = at;            /* v0 the number again, a3 as it was */
+    }
+#elif defined(LX32_ARM)
     if (r == -LX_EINTR && lx32_restartable(nr) && act[s].handler > 1 && (act[s].flags & SA_RESTART_L)) { c->r[0] = c->orig_r0; eip = at; }
 #else
     if (r == -LX_EINTR && lx32_restartable(nr) && act[s].handler > 1 && (act[s].flags & SA_RESTART_L)) { c->r[EAX] = nr; eip = at; }
@@ -412,7 +484,14 @@ void lx32_sync_signal(cpu_t *c, int s, const lx32_siginfo *si, uint32_t eip) {
 int lx32_sigreturn(cpu_t *c, int rt) {
     lx32_thread *t = lx32_self;
     uint32_t sp = LX32_SP(c); uint64_t mask;
-#ifdef LX32_ARM
+#if defined(LX32_MIPS)
+    {   /* the frame is at sp: the handler returned with its sp back */
+        const uint8_t *F = G2H(sp), *mk = rt ? F + 152 + 616 : F + 616;
+        get_sc(rt ? F + 152 + 24 : F + 24, c);
+        uint64_t mm; memcpy(&mm, mk, 8); mask = lm32_set_in(mm);
+        lm32_norm(c);
+    }
+#elif defined(LX32_ARM)
     get_uc(G2H(rt ? sp + 128 : sp), c, &mask);      /* the frame is at sp: the restorer runs with the handler's sp back */
 #else
     if (rt) {
@@ -468,7 +547,7 @@ int64_t lx32_sig_call(uint32_t nr, const uint32_t *a, cpu_t *c, uint32_t next, i
     case LX32_clone3: return -LX_ENOSYS;          /* glibc falls back to clone */
     case LX32_gettid: return t->tid;
     case LX32_set_tid_address: t->clear_tid = a[0]; return t->tid;
-#ifndef LX32_ARM
+#if !defined(LX32_ARM) && !defined(LX32_MIPS)
     case LX32_set_thread_area: {
         /* struct user_desc: entry_number, base_addr, limit, flags. One TLS entry per thread: GDT 12 */
         uint8_t *u = G2H(a[0]);

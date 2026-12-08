@@ -23,6 +23,7 @@
   elf2mac.py gen-header                         rewrite linux/lx_sysnr.h from SYSCALLS below
   elf2mac.py gen-header32                       rewrite linux/lx32_sysnr.h from I386_SYSCALLS below
   elf2mac.py gen-header-arm                     rewrite linux/lr32_sysnr.h from ARM_SYSCALLS below
+  elf2mac.py gen-header-mips                    rewrite linux/lm32_sysnr.h from MIPS_O32_SYSCALLS below
   elf2mac.py --selftest                         named arms: every format identified from tiny files made here, the
                                                 system call table, the header in step with it
 
@@ -217,7 +218,7 @@ def route(f):
         # little-endian MIPS (big-endian is refused before this, by name): n64 (64-bit) is lifted by tools/glift
         # (mips64.py); o32 (32-bit, mipsel) has no route yet - its 32-bit layer and lift are named in docs/LINUX.md 1c
         if f['cls'] == 64: return 'lift-mips64el' + ('' if f['type'] in ('static', 'static-pie') else '-dynamic')
-        return 'refused: mipsel (o32, 32-bit MIPS) has no route yet: its 4 GB layer and o32 system calls are not written'
+        return 'lift-mipsel'
     if f['cls'] == 64 and f['machine'] in ('riscv64', 'ppc64le'):
         # lifted the same way, by tools/glift (rv64.py, ppc64.py): decoded here, never run as it was
         if f['type'] in ('static', 'static-pie'): return 'lift-' + f['machine']
@@ -1337,6 +1338,69 @@ ARM_SYSCALLS = [
 ]
 
 
+# the MIPS o32 numbers (asm/unistd_o32.h, less 4000) of every call the 32-bit layer has, by name, with the layer's
+# (i386) name where it differs. lm32_rt.c reshapes the arguments o32 lays out differently: 64-bit arguments start at
+# an even register, so pread64, pwrite64, truncate64, ftruncate64, fadvise64 and readahead carry a padding word; a
+# fifth and later argument is on the stack (sp + 16); mmap's offset is in bytes (mmap2's in pages); accept, send and
+# recv are accept4, sendto and recvfrom with zeros; pipe answers both descriptors in v0 and v1. set_thread_area and
+# cacheflush are answered there too.
+MIPS_O32_SYSCALLS = [
+    ('exit', 1), ('fork', 2), ('read', 3), ('write', 4), ('open', 5), ('close', 6), ('waitpid', 7), ('creat', 8),
+    ('link', 9), ('unlink', 10), ('execve', 11), ('chdir', 12), ('time', 13), ('chmod', 15), ('lseek', 19),
+    ('getpid', 20), ('getuid', 24), ('alarm', 27), ('pause', 29), ('access', 33), ('kill', 37), ('rename', 38),
+    ('mkdir', 39), ('rmdir', 40), ('dup', 41), ('pipe', 42), ('times', 43), ('brk', 45), ('getgid', 47), ('signal',
+    48), ('geteuid', 49), ('getegid', 50), ('ioctl', 54), ('fcntl', 55), ('setpgid', 57), ('umask', 60), ('dup2',
+    63), ('getppid', 64), ('getpgrp', 65), ('setsid', 66), ('sigaction', 67), ('sigsuspend', 72), ('getrlimit', 76,
+    'ugetrlimit'), ('getrusage', 77), ('gettimeofday', 78), ('symlink', 83), ('readlink', 85), ('mmap', 90,
+    'mmap2'), ('munmap', 91), ('truncate', 92), ('ftruncate', 93), ('fchmod', 94), ('socketcall', 102),
+    ('setitimer', 104), ('stat', 106), ('lstat', 107), ('fstat', 108), ('wait4', 114), ('sysinfo', 116), ('ipc',
+    117), ('fsync', 118), ('sigreturn', 119), ('clone', 120), ('uname', 122), ('modify_ldt', 123), ('mprotect',
+    125), ('sigprocmask', 126), ('getpgid', 132), ('fchdir', 133), ('personality', 136), ('_llseek', 140),
+    ('getdents', 141), ('_newselect', 142), ('flock', 143), ('msync', 144), ('readv', 145), ('writev', 146),
+    ('getsid', 151), ('fdatasync', 152), ('mlock', 154), ('munlock', 155), ('sched_getparam', 159),
+    ('sched_getscheduler', 161), ('sched_yield', 162), ('sched_get_priority_max', 163), ('sched_get_priority_min',
+    164), ('nanosleep', 166), ('mremap', 167), ('accept', 168, 'accept4'), ('bind', 169), ('connect', 170),
+    ('getpeername', 171), ('getsockname', 172), ('getsockopt', 173), ('listen', 174), ('recv', 175, 'recvfrom'),
+    ('recvfrom', 176), ('recvmsg', 177), ('send', 178, 'sendto'), ('sendmsg', 179), ('sendto', 180), ('setsockopt',
+    181), ('shutdown', 182), ('socket', 183), ('socketpair', 184), ('getresuid', 186), ('poll', 188), ('getresgid',
+    191), ('prctl', 192), ('rt_sigreturn', 193), ('rt_sigaction', 194), ('rt_sigprocmask', 195), ('rt_sigpending',
+    196), ('rt_sigtimedwait', 197), ('rt_sigsuspend', 199), ('pread64', 200), ('pwrite64', 201), ('chown', 202),
+    ('getcwd', 203), ('sigaltstack', 206), ('sendfile', 207), ('mmap2', 210), ('truncate64', 211), ('ftruncate64',
+    212), ('stat64', 213), ('lstat64', 214), ('fstat64', 215), ('madvise', 218), ('getdents64', 219), ('fcntl64',
+    220), ('gettid', 222), ('tkill', 236), ('futex', 238), ('sched_setaffinity', 239), ('sched_getaffinity', 240),
+    ('exit_group', 246), ('epoll_create', 248), ('set_tid_address', 252), ('fadvise64', 254, 'fadvise64_64'),
+    ('statfs64', 255), ('fstatfs64', 256), ('timer_create', 257), ('timer_settime', 258), ('timer_gettime', 259),
+    ('timer_getoverrun', 260), ('timer_delete', 261), ('clock_gettime', 263), ('clock_getres', 264),
+    ('clock_nanosleep', 265), ('tgkill', 266), ('utimes', 267), ('waitid', 278), ('set_thread_area', 283),
+    ('inotify_init', 284), ('openat', 288), ('mkdirat', 289), ('fchownat', 291), ('fstatat64', 293), ('unlinkat',
+    294), ('renameat', 295), ('linkat', 296), ('symlinkat', 297), ('readlinkat', 298), ('fchmodat', 299),
+    ('faccessat', 300), ('pselect6', 301), ('ppoll', 302), ('set_robust_list', 309), ('get_robust_list', 310),
+    ('getcpu', 312), ('utimensat', 316), ('eventfd', 319), ('fallocate', 320), ('timerfd_create', 321),
+    ('timerfd_gettime', 322), ('timerfd_settime', 323), ('eventfd2', 325), ('epoll_create1', 326), ('dup3', 327),
+    ('pipe2', 328), ('accept4', 334), ('prlimit64', 338), ('renameat2', 351), ('getrandom', 353), ('memfd_create',
+    354), ('membarrier', 358), ('statx', 366), ('rseq', 367), ('clock_gettime64', 403), ('clock_getres_time64',
+    406), ('clock_nanosleep_time64', 407), ('timer_gettime64', 408), ('timer_settime64', 409), ('timerfd_gettime64',
+    410), ('timerfd_settime64', 411), ('utimensat_time64', 412), ('pselect6_time64', 413), ('ppoll_time64', 414),
+    ('rt_sigtimedwait_time64', 421), ('futex_time64', 422), ('clone3', 435), ('close_range', 436), ('faccessat2',
+    439),
+]
+
+
+def gen_header_mips():
+    """linux/lm32_sysnr.h: the o32 numbers (less 4000) by name, each one's name, and the layer's (i386) number for it"""
+    i386 = {nm: n for nm, n, _ in I386_SYSCALLS}
+    top = max(e[1] for e in MIPS_O32_SYSCALLS) + 1
+    names, ids = ['0'] * top, ['0'] * top
+    for e in MIPS_O32_SYSCALLS:
+        names[e[1]] = f'"{e[0]}"'; ids[e[1]] = str(i386[e[2] if len(e) > 2 else e[0]])
+    rows = lambda v: ''.join(('\n    ' if k % 12 == 0 else ' ') + x + ',' for k, x in enumerate(v))
+    return ('/* generated by tools/elf2mac.py gen-header-mips from its MIPS_O32_SYSCALLS table - do not edit */\n#pragma once\n'
+            'enum {' + ''.join(f'\n    LM32_{e[0]} = {e[1]},' for e in MIPS_O32_SYSCALLS) + f'\n    LM32_COUNT = {top}\n}};\n'
+            'static const char *const lm32_names[LM32_COUNT] __attribute__((unused)) = {' + rows(names) + '\n};\n'
+            '/* the layer\'s own (i386, linux/lx32_sysnr.h) number for each o32 number (less 4000); 0: not in the layer */\n'
+            'static const short lm32_ids[LM32_COUNT] __attribute__((unused)) = {' + rows(ids) + '\n};\n')
+
+
 def gen_header_arm():
     """linux/lr32_sysnr.h: the ARM EABI numbers by name, each one's name, and the layer's (i386) number for it"""
     i386 = {nm: n for nm, n, _ in I386_SYSCALLS}
@@ -2106,7 +2170,7 @@ class Module:
     def __init__(self, path, data):
         self.path, self.e = path, Elf(data, path)
         e = self.e
-        if (e.cls, e.machine) not in ((64, 62), (64, 183), (32, 3), (32, 40), (64, 243), (64, 21), (64, 8)):
+        if (e.cls, e.machine) not in ((64, 62), (64, 183), (32, 3), (32, 40), (64, 243), (64, 21), (64, 8), (32, 8)):
             raise SystemExit(f'{path}: not x86-64, arm64, riscv64, ppc64le, i386 or 32-bit ARM ({EM.get(e.machine, e.machine)}, {e.cls}-bit)')
         # the 64-bit machines' relocation numbers by meaning (MACH); an i386 module's are read by rel32 and Link32
         self.mach = MACH_OF.get(e.machine, 'i386'); self.R = MACH[self.mach]['rel'] if self.mach in MACH else {}
@@ -2894,7 +2958,7 @@ def a64_sysroot(where=None, fetch=None):
 def glift_sysroot(mach, where=None, fetch=None):
     """a riscv64 or ppc64le Linux sysroot for building the glibc proof's programs: the userland kit plus the machine's
     development packages, with Debian's merged /lib -> usr/lib (and /lib64 -> usr/lib64, where ppc64el keeps ld64.so.2)"""
-    dev = {'riscv64': RV64_DEV, 'ppc64le': PPC64_DEV, 'mips64el': MIPS64_DEV}[mach]
+    dev = {'riscv64': RV64_DEV, 'ppc64le': PPC64_DEV, 'mips64el': MIPS64_DEV, 'mipsel': MIPSEL_DEV + A64_DEV[2:]}[mach]
     where = userland_kit(where or os.path.expanduser(f'~/Library/Caches/DAISY/linux-kit/debian13-{mach}-dev'), fetch, mach, USERLAND[mach] + dev)
     for ln, to in (('lib', 'usr/lib'), ('lib64', 'usr/lib64')):
         if not os.path.lexists(os.path.join(where, ln)): os.symlink(to, os.path.join(where, ln))
@@ -2982,6 +3046,8 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
         return build32(elf, out, name, arch, root, kit, dlopen, cache)   # i386: the 32-bit lifter (docs/LINUX.md 8b)
     if h0[:4] == b'\x7fELF' and h0[4] == 1 and struct.unpack_from('<H', h0, 18)[0] == 40:
         return build_arm(elf, out, name, arch, root, kit, dlopen, cache)   # 32-bit ARM: la32 (docs/LINUX.md 8d)
+    if h0[:4] == b'\x7fELF' and h0[4] == 1 and struct.unpack_from('<H', h0, 18)[0] == 8:
+        return build_mipsel(elf, out, name, arch, root, kit, dlopen, cache)   # o32 MIPS: glift in window mode (1c)
     name = name or os.path.basename(elf)
     out = os.path.abspath(out); src = os.path.join(out, 'src'); shutil.rmtree(src, ignore_errors=True); os.makedirs(src)
     DiscElf, LinuxLifter = lift_classes()
@@ -3992,6 +4058,244 @@ def build_arm(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
     return exe
 
 
+# ================================================================ the 32-bit MIPS route (o32, mipsel; docs/LINUX.md 1c)
+# A mipsel program (Debian's mipsel port: MIPS32 release 2, o32, the FPU in "any" mode, FPXX) is lifted by the mips64el
+# front end in window mode (tools/glift/mips64.py with core.WINDOW: MIPS32 is the 32-bit subset of MIPS64, a 32-bit
+# value kept sign-extended in a 64-bit register, every address an offset into the 32-bit window) and runs on the shared
+# 32-bit Linux layer built with LX32_MIPS: o32 system calls by name onto the layer's (linux/lm32_rt.c), MIPS signal
+# numbers and frames, UserLocal (rdhwr $29) as the thread pointer. Placement is the i386 route's: a fixed-address
+# program at its own address, nothing moved. A glibc set is linked by Debian 12's lifted ld.so.1 at run time.
+MIPSEL_LIBDIRS = ('lib/mipsel-linux-gnu', 'usr/lib/mipsel-linux-gnu', 'lib', 'usr/lib', 'usr/local/lib')
+MIPSEL_GLIBC_SET = ('libc.so', 'libm.so', 'libpthread.so', 'libdl.so', 'librt.so', 'ld.so.1', 'libstdc++.so', 'libgcc_s.so')
+MIPSEL_KIT_SLOTS = (('ld.so.1', 1), ('libc.so.6', 4), ('libm.so.6', 2), ('libgcc_s.so.1', 1), ('libstdc++.so.6', 4),
+                    ('libpthread.so.0', 1), ('libdl.so.2', 1), ('librt.so.1', 1), ('libresolv.so.2', 1), ('libutil.so.1', 1),
+                    ('libanl.so.1', 1), ('libnss_files.so.2', 1), ('libnss_dns.so.2', 1))
+# mipsel left Debian with 13: Debian 12's (bookworm) packages, pinned as the others (SHA-256 as bookworm's mipsel
+# index lists it, SHA-1 for snapshot.debian.org)
+USERLAND_MIPSEL = (
+    ('libc6_2.36-9+deb12u14_mipsel.deb', 'pool/main/g/glibc/', 'c1857cd91fd59d63c8fbd75b7a64397af81153d5a9972dfd2872e6764fbbb6a1', '5ba1f0fd6230cc69637ce157e598d16187b951c0'),
+    ('libgcc-s1_12.2.0-14+deb12u1_mipsel.deb', 'pool/main/g/gcc-12/', '7f37e54a4d555eaf1bc7752b83768fcda526032755ffada77cd1ad79be181afc', 'e793d96910847063ec49152f31bdf3ca38eb5ae3'),
+    ('libstdc++6_12.2.0-14+deb12u1_mipsel.deb', 'pool/main/g/gcc-12/', '71d9fddc165ae23ba9861fc57c87e6f450ba457044345a7ab4804a56c32046c9', 'd03f800d2eaac48fa994d6f3ca240756d5a6e7e7'),
+)
+MIPSEL_DEV = (
+    ('libc6-dev_2.36-9+deb12u14_mipsel.deb', 'pool/main/g/glibc/', '97f8f0ba46d20f4ea4cdd4b182032ce37c0a23c0de8408fc08299b4fe23f2edd', '79fa764ef0c06a6a9f89b927c30e3131285f5bbc'),
+    ('libgcc-12-dev_12.2.0-14+deb12u1_mipsel.deb', 'pool/main/g/gcc-12/', '3255a03db0fda8ff201c949de2dc48dc9a0cb2b138216e00c1db5293db9fe054', '240d954ac65566c0bfbe100c0caeeb443e57cf4e'),
+)
+KIT_DIR_MIPSEL = os.environ.get('DAISY_LINUX_KIT_MIPSEL') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian12-mipsel')
+USERLAND['mipsel'] = USERLAND_MIPSEL; KIT_DIRS['mipsel'] = KIT_DIR_MIPSEL     # the glibc proof's kit and sysroot (glift_sysroot)
+DT_MIPS_LOCAL_GOTNO, DT_MIPS_GOTSYM, DT_MIPS_SYMTABNO = 0x7000000a, 0x70000013, 0x70000011
+
+
+def mipsel_kit(where=None, fetch=None):
+    return userland_kit(where or KIT_DIR_MIPSEL, fetch, 'mipsel', USERLAND_MIPSEL)
+
+
+def mipsel_check(e, path):
+    """why a 32-bit MIPS ELF cannot be built, or None: o32, little-endian (big-endian is refused before), and an FPU
+    mode the lift carries (64-bit FPU registers: FPXX, which Debian builds, or FP64; an FP32 object pairs the halves of a
+    double in two registers)"""
+    if e.type not in (2, 3): return f'{path}: ELF type {e.type} is not a program'
+    fl = struct.unpack_from('<I', e.b, 36)[0]
+    if fl & 0x20: return f'{path}: an n32 MIPS program (64-bit registers, 32-bit pointers): only o32 is lifted for 32-bit MIPS'
+    if (fl >> 12) & 0xf not in (0, 1): return f'{path}: a 32-bit MIPS ELF with ABI {(fl >> 12) & 0xf} (only o32 is lifted)'
+    if fl & 0x06000000: return f'{path}: MIPS16 or microMIPS code, which is not lifted (only the 32-bit instruction set is)'
+    abf = next((s for s in e.shdrs if s['type'] == 0x7000002a), None)             # .MIPS.abiflags
+    if abf and abf['size'] >= 24:
+        fp = e.b[abf['offset'] + 7]
+        if fp in (1, 2):   # Val_GNU_MIPS_ABI_FP_DOUBLE: FP32 (doubles in even/odd pairs)
+            return f'{path}: an FP32 (FR=0) MIPS program: its doubles are pairs of 32-bit FPU registers, which the lift (64-bit FPU registers) does not carry'
+    return None
+
+
+def _seeds_mips32(e, b, lo, bias, code):
+    """(seeds, functions) of one o32 module, at placed addresses: function symbols, the .eh_frame function starts, the
+    entry, the init/fini arrays and DT_INIT/DT_FINI, every word of the module's data that points into its code (the
+    local GOT, the global GOT's lazy stubs, the init arrays, function pointers in tables), and the stub sections"""
+    sys.path.insert(0, os.path.join(H, 'tools', 'glift'))
+    import core as gc
+    inside = lambda a: any(x <= a < y for x, y in code)
+    seeds = {v + bias for v, _ in gc.symbol_starts(e.b)} | {v + bias for v in gc.fde_starts(e.b)} | {v + bias for v in gc.stub_starts(e.b)}
+    if e.entry: seeds.add(e.entry + bias)
+    for t in (DT_INIT, DT_FINI):
+        if t in e.dyn: seeds.add(e.dyn[t][0] + bias)
+    for p in e.phdrs:
+        if p['type'] != PT_LOAD or p['flags'] & 1: continue
+        a0 = p['vaddr'] - lo
+        for o in range(a0 + (-a0 & 3), a0 + p['filesz'] - 3, 4):
+            v = struct.unpack_from('<I', b, o)[0]
+            if inside(v + bias): seeds.add(v + bias)
+    return {s for s in seeds if inside(s)}, []
+
+
+class MipsImage:
+    """a static o32 program (fixed-address or static-pie) in the window, placed as ElfImage32 places an i386 one"""
+
+    def __init__(self, path):
+        data = open(path, 'rb').read()
+        self.elf = e = Elf(data, path); self.path = path
+        if (e.cls, e.machine) != (32, 8): raise SystemExit(f'{path}: not a 32-bit MIPS ELF ({EM.get(e.machine, e.machine)}, {e.cls}-bit)')
+        if e.interp: raise SystemExit(f'{path}: dynamically linked ({e.interp}): LinkMips')
+        loads, lo, hi = _span(e)
+        self.bias = 0 if e.type == 2 else I386_PIE_AT - lo
+        if hi + self.bias > I386_TOP or lo + self.bias < 0x10000:
+            raise SystemExit(f'{path}: its segments ({lo + self.bias:#x}-{hi + self.bias:#x}) are outside the 32-bit window the runtime gives a program')
+        self.chunks = [(lo + self.bias, _mod_bytes(e, loads, lo, hi))]
+        self.code = _code_ranges(e, loads, self.bias)
+        self.seeds, self.funcs = _seeds_mips32(e, self.chunks[0][1], lo, self.bias, self.code)
+        self.entry = self.start = e.entry + self.bias
+        ph = next((p for p in e.phdrs if p['type'] == PT_PHDR), None)
+        self.phdr = ph['vaddr'] + self.bias if ph else (e.phoff + loads[0]['vaddr'] - loads[0]['offset'] + self.bias
+                                                         if loads[0]['offset'] <= e.phoff else 0)
+        self.end = hi + self.bias
+        self.mods, self.ldso = [], None
+        self.units = [('lma', [(path, self.bias)], (lo + self.bias, hi + self.bias), None)]
+
+    def shipped(self, m): return False
+
+
+class LinkMips(Link32):
+    """an o32 program and its libraries as a glibc set: Link32 with MIPS's machine, library folders and kit slots"""
+    EM, ARCH, LIBDIRS, SLOTS, GLIBC_SET = 8, 'MIPS', MIPSEL_LIBDIRS, MIPSEL_KIT_SLOTS, MIPSEL_GLIBC_SET
+
+    def seeds_of(self, m, b, code, lookup):
+        return _seeds_mips32(m.e, b, m.lo, m.bias, code)
+
+    @property
+    def units(self):
+        """(prefix, [(file, bias)], (lo, hi), module): the program and the package's libraries are one unit each; each
+        kit library in its slot is its own, cacheable"""
+        return [((f'lm_{hashlib.sha256(m.e.b).hexdigest()[:16]}' if m.slot is not None else f'lmu{k}'), [(m.path, m.bias)],
+                 (m.lo + m.bias, m.hi + m.bias), m) for k, m in enumerate(self.mods)]
+
+
+def mipsel_fingerprint():
+    """what a cached o32 unit's compiled code depends on besides the library's bytes and slot"""
+    import inspect
+    h = hashlib.sha256()
+    for f in ('tools/glift/core.py', 'tools/glift/mips64.py', 'linux/mp_cpu.h', 'linux/lm32_cpu.h'):
+        h.update(open(os.path.join(H, f), 'rb').read())
+    for f in (Elf, Module, Link32, LinkMips, _seeds_mips32, MipsImage, build_mipsel):
+        h.update(inspect.getsource(f).encode())
+    h.update(subprocess.run(['clang', '--version'], capture_output=True, text=True).stdout.encode())
+    return h.hexdigest()
+
+
+def build_mipsel(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cache=True):
+    """a 32-bit MIPS (o32, mipsel) Linux program -> a native Mac program at <out>/<name> (docs/LINUX.md 1c): static as it
+    is, dynamic as a glibc set with Debian 12's mipsel ld.so.1, libc and the GCC runtime from the mipsel userland kit
+    when the package lacks them"""
+    from concurrent.futures import ThreadPoolExecutor
+    if arch not in ('arm64', 'x86_64'): raise SystemExit(f'elf2mac: --arch {arch}: arm64 or x86_64')
+    sys.path.insert(0, os.path.join(H, 'tools', 'glift'))
+    import core as gc, mips64
+    hdr = Elf(open(elf, 'rb').read(), elf)
+    why = mipsel_check(hdr, elf)
+    if why: raise SystemExit('elf2mac: ' + why)
+    name = name or os.path.basename(elf)
+    out = os.path.abspath(out); src = os.path.join(out, 'src'); shutil.rmtree(src, ignore_errors=True); os.makedirs(src)
+    t0 = time.time()
+    if hdr.interp:
+        try: img = LinkMips(elf, root, kit, dlopen, work=os.path.join(src, 'work'))
+        except SystemExit as ex:
+            if kit or 'come from the Linux userland kit' not in str(ex): raise
+            kit = mipsel_kit(); print(f'elf2mac: mipsel glibc from the userland kit ({kit})')
+            img = LinkMips(elf, root, kit, dlopen, work=os.path.join(src, 'work'))
+        for m in img.mods:
+            w = mipsel_check(m.e, m.path)
+            if w and 'not a program' not in w: raise SystemExit('elf2mac: ' + w)
+        print(f'linked (MIPS): {", ".join(f"{m.name} at {m.bias + m.lo:#x}" for m in img.mods)}')
+        for n, why_ in img.dlopened: print(f'  dlopen: {n} ({why_})')
+        units = img.units
+    else:
+        img = MipsImage(elf)
+        units = img.units
+    lin = os.path.join(H, 'linux')
+    pm = [f'-ffile-prefix-map={out}=.', f'-ffile-prefix-map={H}=daisy']
+    cc = ['clang', '-arch', arch, '-mmacosx-version-min=14.4', '-c', '-Wno-everything', '-DLX32_MIPS'] + pm + ['-I', lin]
+
+    def compile_(f, opt, extra=()):
+        o = f.rsplit('.', 1)[0] + '.o'
+        r = subprocess.run(cc + list(extra) + opt + [f, '-o', o], capture_output=True, text=True)
+        if r.returncode: raise SystemExit(f'elf2mac: compile {os.path.basename(f)}:\n{r.stderr[-2000:]}')
+        return o
+
+    fp = mipsel_fingerprint() if hdr.interp and cache else None
+    lifted, prefixes, spans = [], [], []
+    jobs = max(1, min(8, (os.cpu_count() or 2) - 1))
+    gc.WINDOW = True
+    try:
+        for prefix, files, (ulo, uhi), m in units:
+            prefixes.append(prefix)
+            cdir = None
+            if m is not None and m.slot is not None and fp:
+                cdir = os.path.join(LIFT_CACHE + '-mipsel', hashlib.sha256(f'{fp} {arch} {hashlib.sha256(m.e.b).hexdigest()} {m.slot:#x}'.encode()).hexdigest()[:32])
+                meta = os.path.join(cdir, 'unit.json')
+                if os.path.isfile(meta):
+                    info = json.load(open(meta))
+                    lifted += [os.path.join(cdir, f) for f in info['objects']]; spans.append((prefix, ulo, uhi))
+                    print(f'{m.name}: lifted code from the cache ({info["instructions"]} instructions)')
+                    continue
+            t1 = time.time()
+            mips64.STARTS.clear()
+            insns = []
+            for path, bias in files: insns += mips64.disassemble(path, bias)
+            insns.sort(key=lambda t: t[0])
+            at = {x for x, n_, _ in insns if n_ not in mips64.DATA}
+            if not at: raise SystemExit(f'elf2mac: {files[0][0]}: no code')
+            seeds = {s for s in img.seeds if s in at} | mips64.code_pointers(insns, at)
+            ue = img.start if img.start in at else (img.entry if img.entry in at else min(seeds or at))
+            mods_ir, info = mips64.lift(insns, seeds, ue, arch, tab=f'la_entries_{prefix}')
+            what = m.name if m is not None else os.path.basename(elf)
+            print(f'{what} (MIPS o32, {arch}): {info["instructions"]} instructions in {info["regions"]} regions, {info["entries"]} entry points'
+                  + (f', {len(info["unlifted"])} not lifted' if info['unlifted'] else ''))
+            for pc, w in info['unlifted'][:12]: print(f'  not lifted at {pc:#x}: {w}')
+            ud = os.path.join(src, prefix); os.makedirs(ud)
+            irs = []
+            for fn, text in mods_ir:
+                p_ = os.path.join(ud, fn); open(p_, 'w').write(text); irs.append(p_)
+            with ThreadPoolExecutor(jobs) as ex:
+                uo = list(ex.map(lambda p_: compile_(p_, ['-O2', '-Wno-override-module'] + mips64.cflags(arch)), irs))
+            print(f'  {prefix}: lifted and compiled in {time.time() - t1:.0f} s')
+            if cdir:
+                tmp = cdir + f'.tmp{os.getpid()}'; shutil.rmtree(tmp, ignore_errors=True); os.makedirs(tmp)
+                for o in uo: shutil.copyfile(o, os.path.join(tmp, os.path.basename(o)))
+                json.dump(dict(objects=[os.path.basename(o) for o in uo], instructions=info['instructions']), open(os.path.join(tmp, 'unit.json'), 'w'))
+                shutil.rmtree(cdir, ignore_errors=True); os.makedirs(os.path.dirname(cdir), exist_ok=True); os.replace(tmp, cdir)
+                uo = [os.path.join(cdir, os.path.basename(o)) for o in uo]
+            lifted += uo; spans.append((prefix, ulo, uhi))
+    finally:
+        gc.WINDOW = False
+        mips64.STARTS.clear()
+    with open(os.path.join(src, 'lx32_image.c'), 'w') as f:
+        f.write(c_image32(img, name, prefixes) +
+                ''.join(f'extern const la_entry la_entries_{p}[]; extern const uint64_t la_entries_{p}_n;\n'
+                        f'const lx32_moddesc {p}_mod = {{{lo_:#x}ull, {hi_:#x}ull, la_entries_{p}, &la_entries_{p}_n}};\n' for p, lo_, hi_ in spans))
+    with open(os.path.join(src, 'image.s'), 'w') as f:
+        for k, (lo, b) in enumerate(img.chunks):
+            open(os.path.join(src, f'image{k}.bin'), 'wb').write(bytes(b))
+            f.write(f'.section __DATA,__lximg\n.p2align 14\n.globl _lx32_chunk_{k}\n_lx32_chunk_{k}:\n.incbin "image{k}.bin"\n')
+        for k, m in enumerate(img.mods):
+            if not img.shipped(m): continue
+            shutil.copyfile(m.path, os.path.join(src, f'file{k}.so'))
+            f.write(f'.section __TEXT,__lxfiles\n.p2align 4\n.globl _lx32_file_{k}\n_lx32_file_{k}:\n.incbin "file{k}.so"\n')
+    objs = list(lifted)
+    rt = os.path.join(src, 'rt'); os.makedirs(rt)
+    for n in ('lx32_rt.c', 'lx32_sys.c', 'lx32_sig.c', 'lx_common.c', 'lm32_rt.c', 'mp_fp.c'):
+        shutil.copyfile(os.path.join(lin, n), os.path.join(rt, n))
+        objs.append(compile_(os.path.join(rt, n), ['-O1']))
+    objs.append(compile_(os.path.join(src, 'lx32_image.c'), ['-O1']))
+    o = os.path.join(src, 'image.o')
+    r = subprocess.run(['clang', '-arch', arch, '-c', 'image.s', '-o', o], cwd=src, capture_output=True, text=True)
+    if r.returncode: raise SystemExit('elf2mac: image: ' + r.stderr[-1000:])
+    objs.append(o)
+    exe = os.path.join(out, name)
+    r = subprocess.run(['clang', '-arch', arch, '-mmacosx-version-min=14.4', '-o', exe] + objs, capture_output=True, text=True)
+    if r.returncode: raise SystemExit('elf2mac: link: ' + r.stderr[-2000:])
+    subprocess.run(['codesign', '-s', '-', '-f', exe], capture_output=True)
+    print(f'built {exe} in {time.time() - t0:.0f} s')
+    return exe
+
+
 # ---------------------------------------------------------------- arm64 Linux programs (tools/a64lift/la64.py)
 def a64_check(e, path):
     """why an arm64 ELF cannot be built, or None"""
@@ -4514,6 +4818,95 @@ def glift_bridge_arms(arm, d, host):
         and 'ELFv1' in berr, (f, berr))
 
 
+
+def glift_mipsel_arms(arm, d, host):
+    """the mipsel (o32) route: the system call table, the signal numbering both ways, the refusals (n32, FP32, MIPS16 or
+    microMIPS), the no-libc probe lifted in window mode and run on both slices (a planted wrong NaN caught), and every
+    instruction shape in Debian 12's mipsel libraries lifted and compiled in window mode when the kit is here"""
+    import contextlib, re as re_
+    sys.path.insert(0, os.path.join(H, 'tools', 'glift'))
+    import core as gc, mips64
+    hp = os.path.join(H, 'linux', 'lm32_sysnr.h')
+    arm('linux/lm32_sysnr.h is the header MIPS_O32_SYSCALLS makes (gen-header-mips)', os.path.exists(hp) and open(hp).read() == gen_header_mips())
+    on = {e[0]: e[1] for e in MIPS_O32_SYSCALLS}
+    want = dict(read=3, write=4, pipe=42, rt_sigaction=194, mmap2=210, fstat64=215, exit_group=246, set_thread_area=283, openat=288)
+    i386 = {n for n, _, _ in I386_SYSCALLS}
+    arm('the o32 table holds o32 numbers less 4000 (write 4, rt_sigaction 194, mmap2 210, exit_group 246, set_thread_area 283, '
+        'openat 288), one name per number, each naming a call the 32-bit layer has',
+        all(on.get(k) == v for k, v in want.items()) and len(on) == len(set(on.values()))
+        and all((e[2] if len(e) > 2 else e[0]) in i386 for e in MIPS_O32_SYSCALLS), {k: on.get(k) for k in want})
+    src = open(os.path.join(H, 'linux', 'lm32_rt.c')).read()
+    tab = lambda n: [int(x) for x in re_.search(n + r'\[32\] = \{([^}]*)\}', src).group(1).replace('\n', ' ').split(',')]
+    m2g, g2m = tab('m2g'), tab('g2m')
+    mips = dict(USR1=16, USR2=17, CHLD=18, WINCH=20, URG=21, IO=22, STOP=23, TSTP=24, CONT=25, BUS=10, SYS=12, PWR=19)
+    gen = dict(USR1=10, USR2=12, CHLD=17, WINCH=28, URG=23, IO=29, STOP=19, TSTP=20, CONT=18, BUS=7, SYS=31, PWR=30)
+    arm('signal numbers: MIPS -> generic and back are inverse permutations of 1-31, and name the same signals (USR1 16/10, '
+        'CHLD 18/17, STOP 23/19, CONT 25/18, BUS 10/7, SYS 12/31, ...)',
+        sorted(m2g[1:]) == list(range(1, 32)) and all(g2m[m2g[k]] == k for k in range(1, 32)) and all(m2g[mips[n]] == gen[n] for n in mips),
+        (m2g, g2m))
+    pre = os.path.join(H, 'tests', 'linux-mipsel', 'prebuilt', 'mlprobe')
+    b = bytearray(open(pre, 'rb').read())
+    rd_ = os.path.join(d, 'mlr'); os.makedirs(rd_, exist_ok=True)
+    def variant(nm, fix):
+        x = bytearray(b); fix(x); p_ = os.path.join(rd_, nm); open(p_, 'wb').write(x); return mipsel_check(Elf(bytes(x), p_), p_) or ''
+    def fp32(x):
+        e_ = Elf(bytes(x), 'x'); s_ = next(s for s in e_.shdrs if s['type'] == 0x7000002a); x[s_['offset'] + 7] = 1
+    ok_ = mipsel_check(Elf(bytes(b), pre), pre)
+    n32 = variant('n32', lambda x: struct.pack_into('<I', x, 36, struct.unpack_from('<I', x, 36)[0] | 0x20))
+    mm = variant('mm', lambda x: struct.pack_into('<I', x, 36, struct.unpack_from('<I', x, 36)[0] | 0x02000000))
+    f32 = variant('fp32', fp32)
+    arm('the o32 FPXX probe is accepted; an n32 program, microMIPS code and an FP32 (paired-register doubles) program are '
+        'each refused by name', ok_ is None and 'n32' in n32 and 'microMIPS' in mm and 'FP32' in f32, (ok_, n32, mm, f32))
+    t = os.path.join(H, 'tests', 'linux-mipsel'); pd = os.path.join(d, 'mipsel'); os.makedirs(pd, exist_ok=True)
+    r = subprocess.run(['sh', os.path.join(t, 'build.sh'), pd], capture_output=True, text=True)
+    srcd = pd if r.returncode == 0 else os.path.join(t, 'prebuilt')
+    want_out = open(os.path.join(t, 'mlprobe.expect')).read()
+    with contextlib.redirect_stdout(io.StringIO()):
+        exe = build_mipsel(os.path.join(srcd, 'mlprobe'), os.path.join(pd, 'o'), 'probe', host, cache=False)
+    r = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+    arm(f'the mipsel probe lifted for {host} passes every check (delay slots, HI/LO, release 2 bit fields, unaligned, ll/sc, '
+        f'the legacy NaN, unfused madd, FCC branches, rdhwr, a3 errors in MIPS numbers, pipe in v0/v1, mmap2\'s stack '
+        f'arguments, stat64, SIGUSR1 = 16, MIPS sigaction and mask bits) and exits 7',
+        r.stdout == want_out and r.returncode == 7, f'rc={r.returncode} {r.stderr[-200:]} ' + ' | '.join(x for x in r.stdout.splitlines() if x.startswith('BAD'))[:300])
+    if host == 'arm64' and subprocess.run(['arch', '-x86_64', '/usr/bin/true'], capture_output=True).returncode == 0:
+        with contextlib.redirect_stdout(io.StringIO()):
+            exe = build_mipsel(os.path.join(srcd, 'mlprobe'), os.path.join(pd, 'o-x86'), 'probe', 'x86_64', cache=False)
+        r = subprocess.run(['arch', '-x86_64', exe], capture_output=True, text=True, timeout=60)
+        arm('the same mipsel probe lifted for x86_64 (under Rosetta here) passes and exits 7', r.stdout == want_out and r.returncode == 7,
+            f'rc={r.returncode} {r.stderr[-200:]}')
+    saved = mips64.NAN_D; mips64.NAN_D = 0x7ff8000000000000
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            exe = build_mipsel(os.path.join(srcd, 'mlprobe'), os.path.join(pd, 'o-plant'), 'probe', host, cache=False)
+        r = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+    finally:
+        mips64.NAN_D = saved
+    arm('negative control: the host\'s NaN in place of MIPS\'s legacy one turns that check BAD and the mipsel probe fails',
+        'BAD default-nan' in r.stdout and r.returncode == 1, r.stdout[-200:])
+    kit = KIT_DIR_MIPSEL
+    libs = [next((os.path.join(kit, sub, 'mipsel-linux-gnu', n) for sub in ('lib', 'usr/lib')
+                  if os.path.isfile(os.path.join(kit, sub, 'mipsel-linux-gnu', n))), '') for n in ('libc.so.6', 'libm.so.6', 'libstdc++.so.6', 'ld.so.1')]
+    if not all(libs):
+        print(f'UNKNOWN the mipsel shape census did not run: no mipsel userland kit in {kit} (tools/elf2mac.py mipsel_kit fetches it)')
+        return
+    samples = {}
+    for k_, f in enumerate(libs):
+        for a, n, i in mips64.disassemble(f, k_ << 28):
+            if n in gc.DATA: continue
+            ds = i.f.get('ds')
+            samples.setdefault((n, i.kind, ds.name if ds else None, i.f.get('likely'), i.f.get('cond'), i.f.get('hw')), i)
+    ins = sorted(samples.values(), key=lambda i: i.addr)
+    gc.WINDOW = True
+    try: ms, inf = mips64.lift([(i.addr, i.name, i) for i in ins], {i.addr for i in ins}, ins[0].addr, host)
+    finally: gc.WINDOW = False; mips64.STARTS.clear()
+    errs = []
+    for n, t_ in ms:
+        pth = os.path.join(d, f'census-mipsel-{n}'); open(pth, 'w').write(t_)
+        r = subprocess.run(['clang', '-target', f'{host}-apple-macos14.4', '-O0', '-c', '-x', 'ir', pth, '-o', pth + '.o', '-Wno-override-module'], capture_output=True, text=True)
+        if r.returncode: errs.append(r.stderr[-300:])
+    arm(f'every instruction shape in Debian 12\'s mipsel libc, libm, libstdc++ and ld.so ({len(ins)} shapes) lifts and compiles '
+        f'in window mode, nothing stops by name', not errs and not inf['unlifted'], (errs[:2], inf['unlifted'][:6]))
+
 def glift_reach_arms(arm, d):
     """code a loaded pointer reaches, not a decoded call: a far call (auipc + jalr) names its target an entry; the stub
     sections (riscv64 .plt, ppc64 .glink lazy stubs) are entries; and the negative control: without them, the same
@@ -4572,8 +4965,8 @@ def glift_mips_arms(arm, d, host):
     f32 = identify(put('m32', _elf(machine=8, cls=32, etype=2)))
     be = bytearray(64); be[0:4] = b'\x7fELF'; be[4] = 2; be[5] = 2; be[6] = 1; struct.pack_into('>HH', be, 16, 2, 8)
     fbe = identify(put('mbe', bytes(be) + bytes(64)))
-    arm('a mips64el ELF takes the mips64el route; 32-bit mipsel and big-endian MIPS are refused by name',
-        f64['route'] == 'lift-mips64el' and f32['route'].startswith('refused: mipsel') and fbe['route'].startswith('refused: big-endian mips'),
+    arm('a mips64el ELF takes the mips64el route, a 32-bit mipsel one the mipsel route; big-endian MIPS is refused by name',
+        f64['route'] == 'lift-mips64el' and f32['route'] == 'lift-mipsel' and fbe['route'].startswith('refused: big-endian mips'),
         (f64['route'], f32['route'], fbe['route']))
     t = os.path.join(H, 'tests', 'linux-mips64'); pd = os.path.join(d, 'mips64'); os.makedirs(pd, exist_ok=True)
     r = subprocess.run(['sh', os.path.join(t, 'build.sh'), pd], capture_output=True, text=True)
@@ -4957,12 +5350,12 @@ def arm32_arms(arm, d):
         len(USERLAND_ARMHF) == 3 and all(f.endswith('_armhf.deb') and len(h2) == 64 and len(h1) == 40 for f, _, h2, h1 in USERLAND_ARMHF)
         and len({KIT_DIR_ARM, KIT_DIR32, KIT_DIR, KIT_DIR_A64}) == 4, [f for f, *_ in USERLAND_ARMHF])
     lin = os.path.join(H, 'linux'); errs = []
-    for f_ in ('lx32_rt.c', 'lx32_sys.c', 'lx32_sig.c', 'lr32_rt.c'):
-        for flags in ((['-DLX32_ARM'],) + (([],) if f_ != 'lr32_rt.c' else ())):
+    for f_ in ('lx32_rt.c', 'lx32_sys.c', 'lx32_sig.c', 'lr32_rt.c', 'lm32_rt.c'):
+        for flags in ([['-DLX32_MIPS']] if f_ == 'lm32_rt.c' else [['-DLX32_ARM']] if f_ == 'lr32_rt.c' else [['-DLX32_ARM'], ['-DLX32_MIPS'], []]):
             r = subprocess.run(['clang', '-fsyntax-only', '-Wno-everything', '-I', lin, '-I', os.path.join(H, 'runtime'),
                                 '-I', os.path.join(H, 'runtime', 'arm64')] + flags + [os.path.join(lin, f_)], capture_output=True, text=True)
             if r.returncode: errs.append(f'{f_} {" ".join(flags) or "i386"}: {r.stderr.strip()[-200:]}')
-    arm('the shared 32-bit layer compiles for i386 and for ARM (LX32_ARM)', not errs, errs)
+    arm('the shared 32-bit layer compiles for i386, for ARM (LX32_ARM) and for MIPS o32 (LX32_MIPS)', not errs, errs)
     pre = os.path.join(H, 'tests', 'linux-arm32', 'prebuilt')
     for nm in ('a32probe-thumb', 'a32probe-arm'):
         p_ = os.path.join(pre, nm)
@@ -5858,6 +6251,7 @@ def selftest():
         glift_bridge_arms(arm, d, 'arm64' if os.uname().machine == 'arm64' else 'x86_64')
         glift_mips_arms(arm, d, 'arm64' if os.uname().machine == 'arm64' else 'x86_64')
         glift_reach_arms(arm, d)
+        glift_mipsel_arms(arm, d, 'arm64' if os.uname().machine == 'arm64' else 'x86_64')
         mmx_layout_arm(arm, d)
         mmx_lifted_arm(arm, d)
         x86_bridge_arms(arm, d)
@@ -5882,6 +6276,8 @@ def main():
         open(os.path.join(H, 'linux', 'lx32_sysnr.h'), 'w').write(gen_header32()); print('wrote linux/lx32_sysnr.h'); return 0
     if a[0] == 'gen-header-arm':
         open(os.path.join(H, 'linux', 'lr32_sysnr.h'), 'w').write(gen_header_arm()); print('wrote linux/lr32_sysnr.h'); return 0
+    if a[0] == 'gen-header-mips':
+        open(os.path.join(H, 'linux', 'lm32_sysnr.h'), 'w').write(gen_header_mips()); print('wrote linux/lm32_sysnr.h'); return 0
     if a[0] == 'unpack' and len(a) == 3:
         print(json.dumps(unpack(a[1], a[2]))); return 0
     if a[0] == 'rank' and len(a) >= 2:

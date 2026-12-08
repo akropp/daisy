@@ -27,7 +27,11 @@ uint32_t lx32_stack_size = 8u << 20;   /* Linux's default RLIMIT_STACK */
 enum { AT_NULL = 0, AT_PHDR = 3, AT_PHENT = 4, AT_PHNUM = 5, AT_PAGESZ = 6, AT_BASE = 7, AT_FLAGS = 8, AT_ENTRY = 9,
        AT_UID = 11, AT_EUID = 12, AT_GID = 13, AT_EGID = 14, AT_PLATFORM = 15, AT_HWCAP = 16, AT_CLKTCK = 17,
        AT_SECURE = 23, AT_RANDOM = 25, AT_HWCAP2 = 26, AT_EXECFN = 31 };
-#ifdef LX32_ARM
+#if defined(LX32_MIPS)
+/* a MIPS32 release 2 processor with an FPU in 64-bit mode: no AT_HWCAP bits (they name release 6 and MSA) */
+#define LX32_HWCAP 0u
+#define LX32_PLATFORM "mips"
+#elif defined(LX32_ARM)
 #include "lr32_lift.h"
 /* AT_HWCAP for an ARM program (arch/arm/include/uapi/asm/hwcap.h): what tools/a32lift/la32.py carries. HALF THUMB
    FAST_MULT VFP EDSP TLS VFPv3 IDIVA IDIVT VFPD32. Not offered: NEON (la32 stops on Advanced SIMD; glibc then takes
@@ -138,7 +142,7 @@ static void window_init(void) {
     claim(LX32_STUB_BASE, 0xffffffffu);
 }
 
-#ifndef LX32_ARM   /* the i386 lifter's runtime calls; an ARM program's are linux/lr32_rt.c */
+#if !defined(LX32_ARM) && !defined(LX32_MIPS)   /* the i386 lifter's runtime calls; ARM's are lr32_rt.c, MIPS's lm32_rt.c */
 /* ---------------------------------------------------------------- the dispatcher */
 static __attribute__((noreturn)) void no_code(cpu_t *c, uint32_t a) {
     uint32_t sp = c->r[ESP];
@@ -279,7 +283,12 @@ int main(int argc, char **argv) {
     cpu_t *c = aligned_alloc(64, (sizeof(cpu_t) + 63) & ~(size_t)63);
     if (!c) die("no memory");
     memset(c, 0, sizeof *c);
-#ifdef LX32_ARM
+#if defined(LX32_MIPS)
+    /* v0: an atexit function from a dynamic linker, 0 = none; t9 = pc = the entry (position-independent start-up code
+       computes $gp from t9); FCSR 0 (round to nearest, no traps) */
+    c->m.r[29] = sp; c->m.r[2] = 0; c->m.pc = c->m.r[25] = d->start;
+    lx32_run(lx32_thread_main(c));
+#elif defined(LX32_ARM)
     /* r0: an atexit function from a dynamic linker, 0 = none (ELF_PLAT_INIT); pc the entry, bit 0 = Thumb as e_entry
        says; the kernel user helpers' version word (five helpers) at the top of the vector page */
     c->r[13] = sp; c->r[0] = 0; c->r[15] = d->start;

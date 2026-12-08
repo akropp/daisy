@@ -25,6 +25,9 @@ M64 = (1 << 64) - 1
 # PRECISE: registers and pc in la_cpu before every instruction that can fault; BACKEDGE: a signal check on every loop
 # branch. Both on in every build; the selftest turns each off once to show what it is for
 PRECISE, BACKEDGE = True, True
+# WINDOW: the program is 32-bit and lives in the 32-bit Linux layer's 4 GB window (linux/lx32.h): every address is an
+# offset from pe2_mem, and the signal flag is that layer's (lx32_sig_flag). Set by the front end's caller.
+WINDOW = False
 
 # kinds of instruction (Insn.kind) and what control does after the instruction's own IR
 #   seq     falls through                      jump    direct, unconditional          cond    direct, emit -> i1
@@ -99,15 +102,17 @@ class Ctx:
         self.e(f'store {ty} {val}, ptr {p}, align 1')
 
     def ld(self, ty, a):
-        p = self.v(f'inttoptr i64 {a} to ptr')
-        return self.v(f'load {ty}, ptr {p}, align 1')
+        return self.v(f'load {ty}, ptr {self.ptr(a)}, align 1')
 
     def st(self, ty, a, val):
-        p = self.v(f'inttoptr i64 {a} to ptr')
-        self.e(f'store {ty} {val}, ptr {p}, align 1')
+        self.e(f'store {ty} {val}, ptr {self.ptr(a)}, align 1')
 
     def ptr(self, a):
-        return self.v(f'inttoptr i64 {a} to ptr')
+        if not WINDOW: return self.v(f'inttoptr i64 {a} to ptr')
+        # a 32-bit program's address is an offset into its 4 GB window (pe2_mem, the 32-bit Linux layer's): its low
+        # 32 bits, whatever the register's upper half holds (MIPS keeps 32-bit values sign-extended)
+        m = self.v('load ptr, ptr @pe2_mem, align 8, !invariant.load !1')
+        return self.v(f'getelementptr i8, ptr {m}, i64 {self.v(f"and i64 {a}, 4294967295")}')
 
     def call(self, rty, fn, args):
         a = ', '.join(args)
@@ -268,7 +273,7 @@ class Region:
         lab = f'E{n}'
         if t in self.inside:
             if BACKEDGE and t <= src:
-                return lab, [f'{lab}:', '  %sf{0} = load volatile i32, ptr @lx_sig_flag'.format(n), f'  %sz{n} = icmp ne i32 %sf{n}, 0',
+                return lab, [f'{lab}:', f'  %sf{n} = load volatile i32, ptr @{"lx32_sig_flag" if WINDOW else "lx_sig_flag"}', f'  %sz{n} = icmp ne i32 %sf{n}, 0',
                              f'  br i1 %sz{n}, label %S{n}, label %L{t:x}, !prof !0', f'S{n}:'] + self._exit(dirty, used, t)
             return f'L{t:x}', []
         return lab, [f'{lab}:'] + self._exit(dirty, used, t)
@@ -349,8 +354,9 @@ def module_head(isa, arch):
     triple = 'arm64-apple-macosx14.4.0' if arch == 'arm64' else 'x86_64-apple-macosx14.4.0'
     # lx_sig_flag (linux/la_rt.c): some thread may have a deliverable signal; !0: a loop's check is rarely taken.
     # Everything a module defines is its own (internal) or a region (R_<address>, unique per unit's addresses)
-    return (f'target triple = "{triple}"\n' + '\n'.join(RT_DECL + isa.DECL) + '\n@lx_sig_flag = external global i32\n'
-            '!0 = !{!"branch_weights", i32 1, i32 4000}\n')
+    flag = 'lx32_sig_flag' if WINDOW else 'lx_sig_flag'
+    return (f'target triple = "{triple}"\n' + '\n'.join(RT_DECL + isa.DECL) + f'\n@lx_sig_flag = external global i32\n'.replace('lx_sig_flag', flag)
+            + ('@pe2_mem = external global ptr\n!1 = !{}\n' if WINDOW else '') + '!0 = !{!"branch_weights", i32 1, i32 4000}\n')
 
 
 def lift(isa, insns, seeds, entry, arch, shard=40000, tab='la_entries', extra_starts=()):
@@ -434,16 +440,41 @@ def image(e, data, rel_relative, rel_irelative):
     return bias, lo, len(img), img, seeds, problems
 
 
+def is32(data): return data[4] == 1
+
+
+def shdrs(data):
+    """the section headers of an ELF32 or ELF64 file as (name, type, flags, addr, offset, size, link, info, align,
+    entsize), and a function giving a section's name"""
+    if is32(data):
+        shoff, = struct.unpack_from('<I', data, 32)
+        shentsize, shnum, shstrndx = struct.unpack_from('<HHH', data, 46)
+        sh = [struct.unpack_from('<IIIIIIIIII', data, shoff + kk * shentsize) for kk in range(shnum if shoff else 0)]
+    else:
+        shoff, = struct.unpack_from('<Q', data, 40)
+        shentsize, shnum, shstrndx = struct.unpack_from('<HHH', data, 58)
+        sh = [struct.unpack_from('<IIQQQQIIQQ', data, shoff + kk * shentsize) for kk in range(shnum if shoff else 0)]
+    so = sh[shstrndx][4] if sh else 0
+    return sh, (lambda x: data[so + x:data.index(b'\0', so + x)].decode())
+
+
 def exec_ranges(data):
-    """the executable PT_LOAD segments of an ELF64 file: [(vaddr, file bytes)], and its type and entry"""
-    if data[:4] != b'\x7fELF' or data[4] != 2: raise SystemExit('glift: not a 64-bit ELF')
+    """the executable PT_LOAD segments of an ELF64 (or ELF32) file: [(vaddr, file bytes)], and its type and entry"""
+    if data[:4] != b'\x7fELF' or data[4] not in (1, 2): raise SystemExit('glift: not an ELF')
     etype, = struct.unpack_from('<H', data, 16)
-    entry, phoff = struct.unpack_from('<QQ', data, 24)
-    phentsize, phnum = struct.unpack_from('<HH', data, 54)
+    if is32(data):
+        entry, phoff = struct.unpack_from('<II', data, 24)
+        phentsize, phnum = struct.unpack_from('<HH', data, 42)
+    else:
+        entry, phoff = struct.unpack_from('<QQ', data, 24)
+        phentsize, phnum = struct.unpack_from('<HH', data, 54)
     segs, loads = [], []
     for kk in range(phnum):
         o = phoff + kk * phentsize
-        ptype, flags, off, vaddr, _, filesz, memsz, _ = struct.unpack_from('<IIQQQQQQ', data, o)
+        if is32(data):
+            ptype, off, vaddr, _, filesz, memsz, flags, _ = struct.unpack_from('<IIIIIIII', data, o)
+        else:
+            ptype, flags, off, vaddr, _, filesz, memsz, _ = struct.unpack_from('<IIQQQQQQ', data, o)
         if ptype == 1:
             loads.append((vaddr, memsz))
             if flags & 1: segs.append((vaddr, data[off:off + filesz]))
@@ -460,11 +491,7 @@ def stub_starts(data, step=4):
     """every step-aligned address in the executable stub sections (file addresses): each is a place a slot in the GOT
     or the PLT may hold, so each is a region start"""
     try:
-        shoff, = struct.unpack_from('<Q', data, 40)
-        shentsize, shnum, shstrndx = struct.unpack_from('<HHH', data, 58)
-        sh = [struct.unpack_from('<IIQQQQIIQQ', data, shoff + kk * shentsize) for kk in range(shnum)]
-        so = sh[shstrndx][4]
-        name = lambda x: data[so + x:data.index(b'\0', so + x)].decode()
+        sh, name = shdrs(data)
         return {s[3] + o for s in sh if s[1] == 1 and s[2] & 4 and name(s[0]) in STUB_SECTIONS for o in range(0, s[5], step)}
     except (struct.error, IndexError, ValueError):
         return set()
@@ -474,11 +501,7 @@ def fde_starts(data):
     """the start of every function the .eh_frame section describes (file addresses), for region starts and for a
     decoder that must not run on from one function into the next across padding"""
     try:
-        shoff, = struct.unpack_from('<Q', data, 40)
-        shentsize, shnum, shstrndx = struct.unpack_from('<HHH', data, 58)
-        sh = [struct.unpack_from('<IIQQQQIIQQ', data, shoff + kk * shentsize) for kk in range(shnum)]
-        so = sh[shstrndx][4]
-        name = lambda x: data[so + x:data.index(b'\0', so + x)].decode()
+        sh, name = shdrs(data)
         eh = next((s for s in sh if name(s[0]) == '.eh_frame'), None)
     except (struct.error, IndexError, ValueError):
         return set()
@@ -497,6 +520,7 @@ def fde_starts(data):
         fmt = enc & 0x0f
         if fmt == 0x0b: v = struct.unpack_from('<i', b, p)[0]; n = 4
         elif fmt == 0x03: v = struct.unpack_from('<I', b, p)[0]; n = 4
+        elif fmt == 0x00 and is32(data): v = struct.unpack_from('<I', b, p)[0]; n = 4      # absptr: the address size
         elif fmt in (0x00, 0x04, 0x0c): v = struct.unpack_from('<Q', b, p)[0]; n = 8
         else: return None, p
         if enc & 0x70 == 0x10: v += base + p
@@ -537,14 +561,13 @@ def symbol_starts(data):
     """function symbols of the file (.symtab and .dynsym), file addresses"""
     out = set()
     try:
-        shoff, = struct.unpack_from('<Q', data, 40)
-        shentsize, shnum, _ = struct.unpack_from('<HHH', data, 58)
-        sh = [struct.unpack_from('<IIQQQQIIQQ', data, shoff + kk * shentsize) for kk in range(shnum)]
+        sh, _ = shdrs(data)
         for s in sh:
             if s[1] not in (2, 11): continue
-            off, size, ent = s[4], s[5], s[9] or 24
+            off, size, ent = s[4], s[5], s[9] or (16 if is32(data) else 24)
             for kk in range(size // ent):
-                nm, info, other, shn, val, sz = struct.unpack_from('<IBBHQQ', data, off + kk * ent)
+                if is32(data): nm, val, sz, info, other, shn = struct.unpack_from('<IIIBBH', data, off + kk * ent)
+                else: nm, info, other, shn, val, sz = struct.unpack_from('<IBBHQQ', data, off + kk * ent)
                 if info & 0xf == 2 and shn and val: out.add((val, other))
     except (struct.error, IndexError):
         pass
@@ -552,19 +575,16 @@ def symbol_starts(data):
 
 
 def code_ranges(data):
-    """the code of an ELF64 file: its executable sections (.init, .plt, .text, .fini...) when it has section headers,
+    """the code of an ELF file: its executable sections (.init, .plt, .text, .fini...) when it has section headers,
     else its executable PT_LOAD segments. The segments also hold the ELF header, symbol tables and read-only data
     (on riscv64 and ppc64le the first PT_LOAD is both), which decoded as instructions would only be noise."""
     segs, _, _, _ = exec_ranges(data)
     try:
-        shoff, = struct.unpack_from('<Q', data, 40)
-        shentsize, shnum, _ = struct.unpack_from('<HHH', data, 58)
         out = []
-        for kk in range(shnum if shoff else 0):
-            nm, typ, flags, addr, off, size = struct.unpack_from('<IIQQQQ', data, shoff + kk * shentsize)
+        for nm, typ, flags, addr, off, size, *_ in shdrs(data)[0]:
             if typ == 1 and flags & 4 and flags & 2 and size: out.append((addr, data[off:off + size]))   # PROGBITS, EXECINSTR, ALLOC
         if out: return sorted(out)
-    except struct.error:
+    except (struct.error, IndexError, ValueError):
         pass
     return segs
 

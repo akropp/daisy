@@ -39,7 +39,12 @@ uint64_t mp_fcsr(la_cpu *c, int op, uint64_t v) {
 uint64_t mp_unaligned(int code, uint64_t ea, uint64_t rt) {
     int dw = code == 2 || code == 3 || code == 6 || code == 7, n = dw ? 8 : 4;
     uint64_t base = ea & ~(uint64_t)(n - 1); int b = (int)(ea & (uint64_t)(n - 1));
+#ifdef LX32_MIPS
+    extern uint8_t *pe2_mem;
+    uint8_t *m = pe2_mem + (uint32_t)base;                  /* o32: an offset in the 32-bit window */
+#else
     uint8_t *m = (uint8_t *)(uintptr_t)base;
+#endif
     uint8_t reg[8]; memcpy(reg, &rt, 8);
     int left = code == 0 || code == 2 || code == 4 || code == 6;
     if (code < 4) {

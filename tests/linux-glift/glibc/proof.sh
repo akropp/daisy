@@ -1,5 +1,5 @@
 #!/bin/sh
-# tests/linux-glift/glibc/proof.sh <riscv64|ppc64le|mips64el> [static|dynamic] [work folder] [arm64|x86_64]: the glibc proof of
+# tests/linux-glift/glibc/proof.sh <riscv64|ppc64le|mips64el|mipsel> [static|dynamic] [work folder] [arm64|x86_64]: the glibc proof of
 # the riscv64 or ppc64le route, one command, from the worktree (the arm64 one is tests/linux-a64/glibc/proof.sh).
 #   static   prebuilt/<machine>/gprog-static: glibc linked into the program, one unit (riscv64 about 110,000
 #            instructions, ppc64le about 180,000: minutes, under a gigabyte)
@@ -12,8 +12,8 @@
 # machine is short of memory (swap over 85% used, or under 10% free).
 set -e
 here=$(cd "$(dirname "$0")" && pwd); top=$(cd "$here/../../.." && pwd)
-mach=${1:?riscv64, ppc64le or mips64el}; kind=${2:-static}
-case "$mach" in riscv64|ppc64le|mips64el) ;; *) echo "proof: riscv64, ppc64le or mips64el" >&2; exit 2;; esac
+mach=${1:?riscv64, ppc64le, mips64el or mipsel}; kind=${2:-static}
+case "$mach" in riscv64|ppc64le|mips64el|mipsel) ;; *) echo "proof: riscv64, ppc64le, mips64el or mipsel" >&2; exit 2;; esac
 case "$kind" in static|dynamic) ;; *) echo "proof: static or dynamic" >&2; exit 2;; esac
 work=${3:-$top/build/glift-$mach-$kind-proof}; arch=${4:-$(uname -m)}; PY=${DAISY_PY:-python3}
 mkdir -p "$work"; work=$(cd "$work" && pwd)

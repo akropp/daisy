@@ -9,7 +9,9 @@
 #include "lx32.h"
 #include "lx32_sysnr.h"
 #include "lx_common.h"
-#ifdef LX32_ARM
+#if defined(LX32_MIPS)
+#define LX32_MACHINE "mips"
+#elif defined(LX32_ARM)
 #define LX32_MACHINE "armv7l"
 #else
 #define LX32_MACHINE "i686"
@@ -197,7 +199,10 @@ static int special(const char *p) {
     if (!strcmp(p, "/proc/cpuinfo")) {
         f = open_memstream(&s, &n);
         for (int k = 0; k < ncpu; k++)
-#ifdef LX32_ARM
+#if defined(LX32_MIPS)
+            fprintf(f, "processor\t\t: %d\ncpu model\t\t: MIPS 24Kf V8.0 FPU V0.0\nBogoMIPS\t\t: 48.00\n"
+                       "isa\t\t\t: mips1 mips2 mips32r1 mips32r2\nASEs implemented\t:\n\n", k);
+#elif defined(LX32_ARM)
             fprintf(f, "processor\t: %d\nmodel name\t: ARMv7 Processor rev 0 (v7l)\nBogoMIPS\t: 48.00\n"
                        "Features\t: half thumb fastmult vfp edsp vfpv3 tls idiva idivt vfpd32\nCPU architecture: 7\n\n", k);
 #else
@@ -857,7 +862,7 @@ int lx32_restartable(uint32_t nr) { return restartable(nr); }
 /* the calls an ARM program makes, after linux/lr32_rt.c turned its number into this layer's */
 int64_t lx32_sys_call(uint32_t nr, const uint32_t *a, cpu_t *c) { return sys(nr, a, c); }
 
-#ifndef LX32_ARM
+#if !defined(LX32_ARM) && !defined(LX32_MIPS)
 int lx32_int80(cpu_t *c, uint32_t next) {
     uint32_t nr = c->r[EAX];
     const uint32_t a[6] = {c->r[EBX], c->r[ECX], c->r[EDX], c->r[ESI], c->r[EDI], c->r[EBP]};

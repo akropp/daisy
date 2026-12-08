@@ -6,7 +6,12 @@
    stack). Every system call is int 0x80 with the i386 numbers (linux/lx32_sysnr.h) and the i386 structure layouts,
    answered with the macOS call of the same meaning (linux/lx32_sys.c). Threads and signals: linux/lx32_sig.c. */
 #pragma once
-#ifdef LX32_ARM
+#if defined(LX32_MIPS)
+/* the same layer for a 32-bit MIPS (o32) program: its register file (lm32_cpu.h); a unit's block map is the glift
+   entry table (linux/mp_cpu.h la_unit) */
+#include "lm32_cpu.h"
+typedef la_unit lx32_moddesc;
+#elif defined(LX32_ARM)
 /* the same layer for a 32-bit ARM program (docs/LINUX.md 8d): its register file and block maps (lr32_cpu.h) */
 #include "lr32_cpu.h"
 typedef lr32_moddesc lx32_moddesc;
@@ -23,7 +28,7 @@ typedef lr32_moddesc lx32_moddesc;
 
 /* the block map of a lifted unit, as pe2mac/lift_a64.py emits it for 32-bit code (the layout of pe2.h's
    pe2_entry/pe2_moddesc, named apart so pe2.h's Windows macros stay out of the Linux layer) */
-#ifndef LX32_ARM
+#if !defined(LX32_ARM) && !defined(LX32_MIPS)
 typedef struct { uint32_t orig, pad; uint64_t neu; } lx32_entry;
 typedef struct { uint32_t base, count; const lx32_entry *map, *fix; uint64_t nfix; const lx32_entry *ret; uint64_t nret; } lx32_moddesc;
 #endif

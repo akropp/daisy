@@ -62,7 +62,8 @@ clang + ld.lld:
 | riscv64 ELF (RV64GC + Zba, Zbb, Zbs, Zicond) | decoded and lifted to LLVM IR here (`tools/glift/rv64.py`), section 1b | the same lift compiled for x86_64 | runs: no-libc probes, fixed and static-pie, both slices; glibc static and dynamic written, proof not yet run |
 | ppc64le ELF (ELFv2, POWER8: VMX and VSX) | decoded and lifted to LLVM IR here (`tools/glift/ppc64.py`), section 1b | the same lift compiled for x86_64 | runs: no-libc probes, fixed and static-pie, both slices; glibc static and dynamic written, proof not yet run |
 | mips64el ELF (n64, MIPS64r2) | decoded and lifted to LLVM IR here (`tools/glift/mips64.py`), section 1c | the same lift compiled for x86_64 | runs: the no-libc probe, both slices; glibc static and dynamic written, proof not yet run |
-| mipsel (o32), big-endian mips and ppc64 (ELFv1), sparc ELF | - | - | identified and refused by name; what a route needs is in section 1c |
+| mipsel ELF (o32, MIPS32r2, FPXX) | the mips64el front end in window mode, on the 32-bit layer (`linux/lm32_rt.c`), section 1c | the same lift compiled for x86_64 | runs: the no-libc probe, both slices; glibc static and dynamic written, proof not yet run |
+| big-endian mips and ppc64 (ELFv1), sparc ELF; n32, FP32 and microMIPS objects | - | - | identified and refused by name; what a route needs is in section 1c |
 | Flatpak (installed app, `.flatpak` bundle, `.flatpakref`) | the app's ELF by its machine's route above, its runtime's libraries beside it (`tools/ostree.py`, signatures by `tools/openpgp.py`) | the same | read and checked in the selftests (GLib reads the test data as GVariant normal form); a real Flathub app not yet converted |
 
 **The lift (x86-64).** `ElfImage` lays an ELF out the way `Disc64` reads a PE (image by address, base, entry,
@@ -347,12 +348,7 @@ libc, libm and libstdc++ lifts and compiles. Not run here (no heavy lifts): `tes
 static|dynamic`, prebuilt against bookworm's glibc.
 
 **What remains, refused by name until done.**
-- *mipsel (o32, 32-bit).* The instruction set is the 32-bit subset of the one above (mips64.py's semantics, with
-  32-bit registers and addresses), so the front end is small; the rest is a 32-bit route: the 4 GB window and the
-  32-bit layer the i386 and ARM routes share (`linux/lx32_*.c`, as `LX32_ARM` does it, an `LX32_MIPS` beside it) with
-  o32's own system calls (numbers from 4000, the fifth and sixth arguments on the stack at sp + 16 and sp + 20, 64-bit
-  arguments in aligned register pairs, the error in a3), its struct stat64 and every structure o32 lays out (the same
-  MIPS numbering of errno, flags, signals and sockets as n64), the o32 signal frames, and Debian 12's mipsel kit.
+- *mipsel (o32, 32-bit)* - done (2026-12-08), see below.
 - *Big-endian ppc64 (ELFv1).* Three pieces, each across the whole route: (1) big-endian memory: every load and store
   in the lifted IR byte-swapped (the decoder and semantics of ppc64.py stay; `core.Ctx.ld/st` take a swap), and the
   image laid out from big-endian bytes; (2) function descriptors: a function pointer is the address of a descriptor in
@@ -362,6 +358,37 @@ static|dynamic`, prebuilt against bookworm's glibc.
   frame, the auxiliary vector and the initial stack, and the bridges' arguments) written big-endian - which is the
   shared `lx_sys.c`, `lx_common.c` and `la_rt.c` gaining a byte-order seam they do not have. The same seam would carry
   big-endian MIPS and s390x. Not done: it is a route of its own, not a variant of ppc64le.
+
+**mipsel (o32).** MIPS32 release 2 is the 32-bit subset of MIPS64 release 2, and a MIPS64 processor runs it with every
+32-bit value sign-extended in its 64-bit registers: so the mips64el front end lifts it unchanged, in window mode
+(`core.WINDOW`): every address is an offset into the 32-bit layer's 4 GB window (`pe2_mem`), and the signal flag is
+that layer's. The program runs on the shared 32-bit Linux layer (`linux/lx32_*.c`, the i386 and ARM routes'), built
+with `LX32_MIPS`: its register file is mips64el's plus what the layer keeps per thread (`linux/lm32_cpu.h`);
+`linux/lm32_rt.c` is the dispatcher over the glift entry tables, the system call and the conversions. o32's
+`syscall`: v0 the number (4000 + n, turned into the layer's i386 number by name: `MIPS_O32_SYSCALLS`,
+`linux/lm32_sysnr.h`), a0-a3 and the fifth to eighth arguments at sp + 16, the result in v0 with a3 the error flag;
+64-bit arguments start at an even register (pread64, pwrite64, truncate64, ftruncate64, fadvise64 carry a padding
+word), mmap's offset is in bytes, pipe answers both descriptors in v0 and v1, set_thread_area sets UserLocal (rdhwr
+$29) and cacheflush answers 0. What MIPS numbers differently is shared with the n64 route (`linux/mp_conv.h`: errno,
+open/mmap/socket flags, socket options and SOL_SOCKET, resource numbers, terminal ioctls and termios, fcntl commands);
+o32's own layouts are rebuilt in a scratch page of the window (stat64, statfs64, flock and flock64, sigaction,
+stack_t, siginfo, the signal sets of 128 bits). The layer numbers signals generically inside; signal numbers, sets and
+wait statuses are converted at the system call and in the frames. The frames are o32's (sigframe with the sigcontext
+at 24, rt_sigframe with siginfo at 24 and the ucontext at 152, the sigcontext's FPU registers 64-bit). The kernel's
+start state: sp, v0 = 0, t9 = pc = the entry. Placement is the i386 route's: a fixed-address program at its own
+address (nothing moved, so non-PIC code is fine here), a static-pie and the package's libraries placed, Debian 12's
+mipsel libraries in kit slots (`USERLAND_MIPSEL`, cached per slot), linked at run time by the lifted `ld.so.1`.
+Refused by name: n32 (EF_MIPS_ABI2), MIPS16 and microMIPS code, FP32 objects (FR=0: a double in an even/odd pair of
+32-bit registers; Debian builds FPXX, which runs with 64-bit FPU registers). Memory faults stop naming the
+instruction (the lift is precise) but are not delivered to the program's handler, as on the other 32-bit routes.
+
+Proof (`tools/elf2mac.py --selftest`, Apple silicon, 2026-12-08): `tests/linux-mipsel/mlprobe.c` (clang
+`--target=mipsel-linux-gnu -march=mips32r2 -mfpxx`, no C library, fixed-address) on the arm64 slice and on the x86_64
+slice: equal to `mlprobe.expect` (the MIPS32 checks above plus pipe's v0/v1, mmap2's stack arguments, fstat64's o32
+layout, rt_sigaction's o32 structure, SIG_BLOCK = 1 and SIGUSR1's mask bit 15), exit 7; a planted wrong NaN caught;
+one instance of each of the 657 instruction shapes in Debian 12's mipsel libc, libm, libstdc++ and ld.so lifts and
+compiles in window mode. Not run here (no heavy lifts): `tests/linux-glift/glibc/proof.sh mipsel static|dynamic`,
+prebuilt against bookworm's glibc (`-mfpxx`, PIE).
 
 ## 2a. glibc: ld.so is lifted, not replaced (decided 2026-12-07)
 
