@@ -74,7 +74,10 @@ install_app() {   # install_app <title> <work folder>: the .app in $1.app moves 
           printf '<key>com.apple.security.app-sandbox</key><true/>\n'
           printf '<key>com.apple.security.files.user-selected.read-write</key><true/>\n'
           printf '<key>com.apple.security.device.usb</key><true/>\n'
-          [ -n "$net" ] && printf '<key>com.apple.security.network.client</key><true/>\n'
+          # a program that uses the network also listens: Windows lets any program bind and listen on loopback, and
+          # libraries count on it (curl's resolver wakes its thread through a socket pair it binds and accepts on
+          # 127.0.0.1; the sandbox refused bind/listen with EPERM and every lookup failed to start)
+          [ -n "$net" ] && printf '<key>com.apple.security.network.client</key><true/>\n<key>com.apple.security.network.server</key><true/>\n'
           [ -n "$mic" ] && printf '<key>com.apple.security.device.audio-input</key><true/>\n'
           printf '<key>com.apple.security.temporary-exception.files.%s.read-write</key><array><string>%s/</string></array>\n' "$ek" "$ev"
           printf '</dict></plist>\n'; } > "$ent"
