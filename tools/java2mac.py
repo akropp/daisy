@@ -234,8 +234,32 @@ def main(argv):
             if 'Class.getDeclaredField' not in l: continue
             win = ' '.join(lines[max(0, i - 3):i])
             mc, mn = re.findall(r'// class ([\w/$]+)', win), re.findall(r'// String (\w+)', win)
-            if mc and mn and any('objectFieldOffset' in x for x in lines[i + 1:i + 8]): out.append((mc[-1].replace('/', '.'), mn[-1]))
+            after = lines[i + 1:i + 10]
+            if mc and mn and any('objectFieldOffset' in x for x in after):
+                ps = [re.search(r'putstatic.*// Field (\w+):J', x) for x in after]; ps = [x.group(1) for x in ps if x]
+                out.append((mc[-1].replace('/', '.'), mn[-1], cls, ps[0] if ps else None))
         return out
+    def substitutions(found):
+        """native-image substitutions: each static field that holds an Unsafe offset is recomputed in the image as the
+        offset of the field it was taken from (com.oracle.svm.core.annotate, GraalVM's svm.jar), compiled to a jar"""
+        by_cls = {}
+        for decl, fname, cls, target in found:
+            if target: by_cls.setdefault(cls, []).append((decl, fname, target))
+        if not by_cls: return None
+        sd = os.path.join(work, 'subs'); shutil.rmtree(sd, ignore_errors=True); os.makedirs(sd)
+        src = ['package daisy.subs;', 'import com.oracle.svm.core.annotate.*;']
+        for k, (cls, fs) in enumerate(sorted(by_cls.items())):
+            src.append(f'@TargetClass(className = "{cls}") final class Target_{k} {{')
+            for decl, fname, target in fs:
+                src.append(f'  @Alias @RecomputeFieldValue(kind = RecomputeFieldValue.Kind.FieldOffset, declClassName = "{decl}", name = "{fname}") static long {target};')
+            src.append('}')
+        open(os.path.join(sd, 'Subs.java'), 'w').write('\n'.join(src) + '\n')
+        svm = os.path.join(home, 'lib', 'svm', 'builder', 'svm.jar')
+        r3 = subprocess.run([os.path.join(home, 'bin/javac'), '-cp', svm, '-d', os.path.join(sd, 'cls'), os.path.join(sd, 'Subs.java')], capture_output=True, text=True)
+        if r3.returncode: print('java2mac: substitutions did not compile: ' + r3.stderr[-400:]); return None
+        jar = os.path.join(sd, 'daisy-subs.jar')
+        subprocess.run([os.path.join(home, 'bin/jar'), 'cf', jar, '-C', os.path.join(sd, 'cls'), '.'], check=True)
+        return jar
     for attempt in range(4):
         r = subprocess.run(cmd, cwd=work, capture_output=True, text=True); sys.stdout.write(r.stdout[-6000:]); sys.stdout.flush()
         if r.returncode == 0: break
@@ -244,10 +268,14 @@ def main(argv):
         new = [pr for c in named for pr in unsafe_pairs(c) if pr not in unsafe_fields]; done_cls |= set(named)
         if not new: break
         unsafe_fields += new
-        print('java2mac: fields registered for unsafe access: ' + ', '.join(f'{c}.{f}' for c, f in new))
+        print('java2mac: Unsafe offsets recomputed in the image: ' + ', '.join(f'{c}.{t} = offset of {d}.{f}' for d, f, c, t in new))
         rc = json.load(open(os.path.join(work, 'reflect-config.json')))
-        for c, f in new: rc.append({'name': c, 'fields': [{'name': f, 'allowUnsafeAccess': True}]})
+        for d, f, c, t in new: rc.append({'name': d, 'fields': [{'name': f, 'allowUnsafeAccess': True}]})
         json.dump(rc, open(os.path.join(work, 'reflect-config.json'), 'w'))
+        sj = substitutions(unsafe_fields)
+        if sj:
+            k = cmd.index('-cp') + 1
+            if sj not in cmd[k]: cmd[k] = cmd[k] + ':' + sj
     if r.returncode or not os.path.exists(os.path.join(a.out, name)):
         sys.stderr.write(r.stderr[-3000:]); sys.exit(f'java2mac: native-image failed ({r.returncode})')
     print(f'java2mac: -> {os.path.join(a.out, name)}'); return 0
