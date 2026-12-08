@@ -100,14 +100,18 @@ say "fork $BRANCH at $COMMIT"
 # to the clean clone; each is checked before it is applied, and a clone with half a patch is never built
 # tools/unity_patches holds the ones every build needs (newer macOS SDKs); UNITY_MONO_PATCHES names another folder
 PATCHES="${UNITY_MONO_PATCHES:-$H/tools/unity_patches}"
-PSUM=$(cat "$PATCHES"/*.patch 2>/dev/null | shasum -a 256 | cut -c1-16)
+# (|| true: an empty or missing folder is an empty set, not a silent stop under set -e and pipefail)
+PSUM=$( { cat "$PATCHES"/*.patch 2>/dev/null || true; } | shasum -a 256 | cut -c1-16)
 # every patch applied to the clone is kept beside it (.daisy-applied/); when the set changes (a patch edited or
 # removed), those copies come off again newest first, so an old version of a patch never stays in the build and a
 # changed one is not refused for clashing with its old self. Only DAISY's own patches are taken off.
 AP="$SRC/.daisy-applied"
 if [ "$DRY" != 1 ] && [ -d "$AP" ] && [ "$(cat "$AP/set" 2>/dev/null)" != "$PSUM" ]; then
     say "the patch set changed: the patches applied before come off first"
-    for p in $(ls -r "$AP"/*.patch 2>/dev/null); do
+    # newest first, from a glob (not ls): the cache folder may hold a space
+    old=("$AP"/*.patch)
+    for ((i = ${#old[@]} - 1; i >= 0; i--)); do
+        p=${old[$i]}; [ -e "$p" ] || continue
         run git -C "$SRC" apply -R "$p" || die "could not take $(basename "$p") off the clone: delete $SRC to start clean"
     done
     run rm -rf "$AP"
