@@ -41,7 +41,15 @@ NIK = {'aarch64': ('bellsoft-liberica-vm-full-openjdk21.0.13.1+6-23.1.13.1+1-mac
 
 
 def uses_awt(jars):
-    """the program's own classes name AWT or Swing (a desktop program, not a game library's window)"""
+    """the program's own classes name AWT or Swing (a desktop program, not a game library's window). A program that
+    carries its own window library (SDL, GLFW/LWJGL, libGDX) is a game: its window wants the process's first thread,
+    which Liberica's AWT takes for AppKit (Mindustry stopped: "setting the main menu on a non-main thread")"""
+    game = re.compile(r'(^|/)(lib)?(SDL2?|sdl[\w-]*|glfw|lwjgl\w*|gdx\w*)\w*\.(dylib|so|dll|jnilib)$|^org/lwjgl/|^com/badlogic/gdx/|^arc/backend/sdl/', re.I)
+    for j in jars:
+        try:
+            with zipfile.ZipFile(j) as z:
+                if any(game.search(n) for n in z.namelist()): return False
+        except (zipfile.BadZipFile, OSError): pass
     for j in jars:
         try:
             with zipfile.ZipFile(j) as z:
@@ -247,6 +255,9 @@ def selftest():
         sw = os.path.join(T, 'swing.jar'); jar(sw, 'Manifest-Version: 1.0\n', [])
         with zipfile.ZipFile(sw, 'a') as z: z.writestr('app/Main.class', b'\xca\xfe\xba\xbe javax/swing/JFrame ')
         arm('a program whose classes name Swing goes to Liberica NIK Full; a game library window does not', uses_awt([sw]) and not uses_awt([nl]), (uses_awt([sw]), uses_awt([nl])))
+        gm = os.path.join(T, 'game.jar'); jar(gm, 'Manifest-Version: 1.0\n', ['libSDL2.so'])
+        with zipfile.ZipFile(gm, 'a') as z: z.writestr('game/Main.class', b'\xca\xfe\xba\xbe java/awt/Toolkit ')
+        arm('a game that ships SDL stays on GraalVM even when a class names AWT (its window needs the first thread)', not uses_awt([gm]), uses_awt([gm]))
         jj = jni_jdk_classes([nl], os.path.join(T, 'empty-folder'))
         arm('the JDK classes a native library names are found for JNI; partial and non-JDK names are not', jj == ['java.lang.RuntimeException'], jj)
     finally: shutil.rmtree(T, ignore_errors=True)
