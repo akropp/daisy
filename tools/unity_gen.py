@@ -80,7 +80,7 @@ def names_from(path):
     if head == b'MZ':
         import unity
         return unity.mono_names(path)
-    return sorted({l.split('\t')[0].strip() for l in open(path) if l.strip().startswith('mono_')})
+    return sorted({l.split('\t')[0].strip() for l in open(path) if l.strip().startswith(('mono_', 'unity_mono_'))})
 
 def cstr(s):
     return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
@@ -223,7 +223,7 @@ static int g_fallback_handle;
 def bridge_c(names):
     out = [BRIDGE_HEAD]
     for nm in names:
-        if not re.fullmatch(r'mono_[a-z0-9_]+', nm): continue
+        if not re.fullmatch(r'(unity_)?mono_[a-z0-9_]+', nm): continue   # the fork's unity_mono_* are asked for too
         body = [f'REAL({nm});']
         if nm == 'mono_add_internal_call':
             body += ['const char *n = (const char *)(uintptr_t)a0;',
@@ -507,7 +507,10 @@ def from_boundary(b):
     import unity
     fw = lambda a: bool(unity.FRAMEWORK.match(a))
     icalls = [(x[1], x[2]) for x in b['_icalls'] if not fw(x[0])]
-    pinv = [(x[2], x[3], x[4]) for x in b['_pinvokes'] if not fw(x[0])]
+    # every P/Invoke, the framework's too: a Windows game ships the Windows class library (its mscorlib calls kernel32
+    # and BCrypt directly: SetThreadErrorMode, BCryptGenRandom), and those reach DAISY's natives through the same thunks.
+    # Internal calls of the framework stay out: the runtime registers its own.
+    pinv = [(x[2], x[3], x[4]) for x in b['_pinvokes']]
     return icalls, pinv
 
 # ---------------------------------------------------------------------------------------------------------------

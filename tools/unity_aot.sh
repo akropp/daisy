@@ -195,11 +195,12 @@ for a in $ARCHES; do
     run mkdir -p "$OUT/obj/$a"
     for x in $ASMS; do
         log="$OUT/logs/aot-$a-$x.log"
-        # full: every method, wrapper and trampoline the program can reach, nothing left for a JIT;
+        # full: every method, wrapper and trampoline the program can reach, nothing left for a JIT; interp: the images
+        # are for the runtime's full-AOT-with-interpreter mode (the bridge's MONO_AOT_MODE_INTERP refuses others at load);
         # gsharedvt: one shared body for generic code over value types the compiler cannot see (the usual hole of
         # full AOT); the trampoline counts are sized for a large game (the defaults run out in UnityEngine)
         if ! runlog "$log" env MONO_PATH="$MANAGED" "$MONO" -O=gsharedvt \
-              --aot=full,asmonly,print-skipped,outfile="$OUT/obj/$a/$x.s",nimt-trampolines=4096,ntrampolines=16384,nrgctx-trampolines=16384,ngsharedvt-trampolines=8192 \
+              --aot=full,interp,asmonly,print-skipped,outfile="$OUT/obj/$a/$x.s",nimt-trampolines=4096,ntrampolines=16384,nrgctx-trampolines=16384,ngsharedvt-trampolines=8192 \
               "$MANAGED/$x"; then
             say "AOT $a $x: FAILED (see $log)"; FAILED=$((FAILED + 1)); continue
         fi
