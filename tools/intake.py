@@ -861,8 +861,8 @@ if clr(g):
 elif clr(os.path.splitext(g)[0] + '.dll'):   # .NET Core 3-9: a native launcher (apphost) beside the program's IL
     managed, asm = 'net', os.path.basename(os.path.splitext(g)[0] + '.dll')
 elif netbundle(g): managed, asm = 'bundle', os.path.basename(g)   # .NET 5-9 single file: daisynet unpacks it
-if os.path.exists(f + '/UnityPlayer.dll') and not os.path.exists(f + '/GameAssembly.dll') and os.path.isdir(f + '/MonoBleedingEdge'):
-    sys.exit(f'{os.path.basename(g)} is a Unity Mono game; this version of DAISY does not compile Unity Mono games yet')
+# A Unity Mono game (MonoBleedingEdge) is a native program like any other here: convert.sh compiles its C# ahead of
+# time first (tools/unity_aot.sh) and hands the images to daisy64 (--unity-aot)
 # A 32-bit program its own launcher script starts from a sub-folder (AssaultCube's assaultcube.bat at the top runs
 # "bin_win32\\ac_client.exe"): the game runs from the script's folder and reads its data from there ("could not find
 # core textures ... run AssaultCube from the parent of the bin directory"). That folder becomes the game's, so its

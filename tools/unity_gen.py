@@ -63,6 +63,7 @@ UNSURE = {'mono_unity_gc_heap_foreach', 'mono_unity_gc_handles_foreach_get_targe
 SPECIAL = {
     'mono_add_internal_call': 'the engine function is bound into its thunk by name (mono_thunks.c); the thunk is registered',
     'mono_jit_init_version': 'mono_jit_set_aot_mode(MONO_AOT_MODE_INTERP) first, then init, then the bridge\'s own dl fallback',
+    'mono_dllmap_insert': 'a mapping to "__Internal" is dropped: on Windows that searched every module (kernel32 too), on the Mac only this binary',
     'mono_unity_lock_dynamic_function_access_tables64': 'answered here: Windows-only in the fork (oop.c, not built for the Mac), NULL there too',
     'mono_unity_unlock_dynamic_function_access_tables64': 'pairs with the above: nothing to unlock',
     'mono_dl_fallback_register': 'not forwarded: the bridge\'s fallback (w64_module + P/Invoke thunks) does what the engine\'s does',
@@ -247,6 +248,14 @@ def bridge_c(names):
             body = ['if (logging()) fprintf(stderr, "mono_bridge: the engine\'s plug-in finder is not used (the dl fallback finds plug-ins)\\n");', 'return 0;']
         elif nm == 'mono_unity_set_vprintf_func':
             body += ['g_vpf = (const void *)(uintptr_t)a0;', 'return f_(a0 ? (uint64_t)(uintptr_t)vpf : 0, 0, 0, 0, 0, 0, 0, 0);']
+        elif nm == 'mono_dllmap_insert':
+            # (image, dll, func, target dll, target func): the engine maps Windows DLLs (kernel32.dll) to "__Internal",
+            # which on Windows searches every module of the process and on the Mac only this binary's exports. The
+            # mapping is dropped so the P/Invoke keeps its own DLL name and reaches DAISY's function through the
+            # dl fallback, as Windows' search would have found the real one
+            body += ['const char *td = (const char *)(uintptr_t)a3;',
+                     'if (td && !strcmp(td, "__Internal")) { if (logging()) fprintf(stderr, "mono_bridge: dllmap %s -> __Internal dropped\\n", a1 ? (const char *)(uintptr_t)a1 : "?"); return 0; }',
+                     'return f_(P8_);']
         elif nm in ('mono_unity_lock_dynamic_function_access_tables64', 'mono_unity_unlock_dynamic_function_access_tables64'):
             body = ['return 0;   /* the fork answers NULL off Windows: no dynamic function tables to walk */']
         elif nm == 'mono_unity_install_unitytls_interface':

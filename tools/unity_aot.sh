@@ -85,6 +85,12 @@ if [ ! -d "$SRC/.git" ]; then
     run mkdir -p "$CACHE/src"
     run git clone --depth 1 --branch "$BRANCH" --recurse-submodules --shallow-submodules "$REPO" "$SRC"
 fi
+# A branch DAISY ships configure output for (tools/unity_autogen/<branch>.tgz) is built at the commit that output came
+# from: a newer branch head could need a different configure
+PIN="$H/tools/unity_autogen/$BRANCH.commit"; AUTOGEN="$H/tools/unity_autogen/$BRANCH.tgz"
+if [ "$DRY" != 1 ] && [ -f "$PIN" ] && [ "$(git -C "$SRC" rev-parse HEAD)" != "$(cat "$PIN")" ]; then
+    run git -C "$SRC" fetch --depth 1 origin "$(cat "$PIN")" && run git -C "$SRC" checkout -q "$(cat "$PIN")"
+fi
 [ "$DRY" = 1 ] || run git -C "$SRC" submodule update --init --recursive --depth 1
 COMMIT=$( [ "$DRY" = 1 ] && echo dry-run || git -C "$SRC" rev-parse HEAD )
 say "fork $BRANCH at $COMMIT"
@@ -122,8 +128,16 @@ COMMON="--disable-nls --disable-mcs-build --disable-btls --disable-dtrace --enab
  --enable-ignore-dynamic-loading=yes --enable-dont-register-main-static-data=yes --enable-thread-local-alloc=no \
  --enable-unity-define=yes --disable-parallel-mark --enable-verify-defines"
 
+# configure and the Makefile.in files are generated (autogen.sh needs autoconf, automake and libtool, which a Mac does
+# not have): the output DAISY ships for this branch's pinned commit is used when it exists, autogen.sh otherwise
 if [ ! -x "$SRC/configure" ]; then
-    ( cd "$SRC" 2>/dev/null || [ "$DRY" = 1 ]; run env NOCONFIGURE=1 ./autogen.sh ) || die "autogen failed"
+    if [ -f "$AUTOGEN" ] && [ -f "$PIN" ] && { [ "$DRY" = 1 ] || [ "$(git -C "$SRC" rev-parse HEAD)" = "$(cat "$PIN")" ]; }; then
+        run tar -xzf "$AUTOGEN" -C "$SRC" || die "the shipped configure output did not unpack"
+    elif command -v autoreconf >/dev/null && command -v libtoolize >/dev/null; then
+        ( cd "$SRC" 2>/dev/null || [ "$DRY" = 1 ]; run env NOCONFIGURE=1 ./autogen.sh ) || die "autogen failed"
+    else
+        die "no configure output is shipped for $BRANCH and autoconf/automake/libtool are not installed"
+    fi
 fi
 
 build() {   # build <kind compiler|runtime> <arch> <prefix>
