@@ -358,6 +358,7 @@ static int64_t do_mmap(uint32_t addr, uint32_t len, uint32_t prot, uint32_t fl, 
     int fixed = (fl & 0x10) != 0, noreplace = (fl & 0x100000) != 0;
     uint32_t r = lx32_map(addr, len, fixed || noreplace, noreplace);
     if (!r) return noreplace && addr ? -LX_EEXIST : -LX_ENOMEM;
+    if (prot & 4) lxc_code_note(r, len, "mmap PROT_EXEC");   /* run-time code: named if the program jumps into it */
     if (!(fl & 0x20)) {
         /* a file mapping is the file's bytes copied in: what a private mapping sees. A shared writable one would need
            its writes to reach the file, which a copy does not do: named once */
@@ -557,7 +558,11 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
         return do_mmap(r32(m), r32(m + 4), r32(m + 8), r32(m + 12), (int)r32(m + 16), r32(m + 20));
     }
     case LX32_munmap: lx32_unmap(a[0], a[1]); return 0;
-    case LX32_mprotect: return 0;   /* the window stays read-write (lx32_rt.c): protection is not modelled */
+    case LX32_mprotect:   /* the window stays read-write (lx32_rt.c): protection is not modelled; an executable range
+                             outside every module is run-time code, noted so a jump into it is named */
+        if ((a[2] & 4) && !mod_at(a[0], 1)) { int img = 0; for (uint32_t k = 0; k < lx32_img.nchunk; k++) if (a[0] - lx32_img.chunks[k].at < lx32_img.chunks[k].size) img = 1;
+                                               if (!img) lxc_code_note(a[0], a[1], "mprotect PROT_EXEC"); }
+        return 0;
     case LX32_madvise: if (a[2] == 4) lx32_zero(a[0], a[1]); return 0;   /* MADV_DONTNEED reads back zero on Linux */
     case LX32_msync: case LX32_mlock: case LX32_munlock: return 0;
     case LX32_mremap: {

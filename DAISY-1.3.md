@@ -198,7 +198,7 @@ Each stop that was left in the code is a route to build, in this order:
 | SteamStub (.bind) | strip the stub statically (the unpacked .text is in the file, the stub's decrypt is known) and lift the result |
 | Unity Mono, legacy runtime | the game's IL through Unity's newest Mono fork that loads the 3.5 profile, full ahead-of-time |
 | Unity Mono, 32-bit | 32-bit player lifted with a 32-bit-pointer Mono build (ILP32 on arm64) |
-| programs that write machine code at run time (--jit) | their generators re-targeted: the emitter's output lifted at build time where it is fixed, the engine's own JIT swapped for its interpreter/AOT mode |
+| programs that write machine code at run time (--jit) | their generators re-targeted: the emitter's output lifted at build time where it is fixed, the engine's own JIT swapped for its interpreter/AOT mode; decision table: "Run-time code generators" below (written 12-08) |
 | ELF of other machines (arm 32, ppc, mips) | the lifter's front ends for those machines |
 | installers no reader unpacks | converted themselves (done 12-07); then the installed folder converted in the same run (installer stage) |
 | MonoGame before 3.7, WindowsGL, WindowsDX + SharpDX, XNA 3.x | done 12-07: nearest DesktopGL swap; SharpDX kept onto DAISY's Direct3D 11; XNA 3 onto FNA with netfix listing removed members (XNA 3 shims next) |
@@ -209,6 +209,26 @@ Each stop that was left in the code is a route to build, in this order:
 | Flatpak bundles (elf2mac stops: OSTree) | read the OSTree static delta format directly (documented), no ostree tool |
 | anti-cheat kernels | the anti-cheat's user-mode half answered by DAISY's layer; kernel half has no Mac part to talk to |
 Done = the converted app runs fully on a real Mac (window, input, sound, saves), proved on a real run.
+
+## Run-time code generators (written 12-08, tools/codegen.py; not yet run on a game)
+DAISY runs only code it rewrote ahead of time. A program whose libraries write machine code while it runs is decided
+by the library (`codegen.py scan <folder>` prints it; tools/daisy64.py applies it at build):
+| generator | found by | route | what the program gets |
+|---|---|---|---|
+| LuaJIT 2.1 (lua51.dll and its other names) | exports luaJIT_setmode/luaopen_jit, "LuaJIT 2.1..." | **swap**: the DLL is not built; the Mac build of LuaJIT 2.1 (pinned commit, tools/luajit.pin) with LUAJIT_DISABLE_JIT and internal unwinding goes into Frameworks; tools/luajit_bridge.c answers every export | Lua in LuaJIT's own interpreter, compiled native. C functions cross both ways through a 4096-entry stand-in pool; a Lua error raised in the game's C code lands in the stand-in's protected call, the lifted call levels are dropped (a64_level_restore), and it goes on from a Mac frame; lua_yield from C, readers/writers/allocators/hooks, Lua's own %-formats from Windows variadic lists; io/os/require file names through DAISY's Windows path layer; require of a C module loads the game's own rewritten DLL; luaL_Buffer is the Windows size (512). os.execute/io.popen stop by name |
+| LuaJIT 2.0, or 2.1 with bytecode the Mac 2.1 cannot load (2.0 bytecode, no FR2, big-endian), or FFI calls to Windows functions (ffi.C, ffi.load) | the same, plus the game's `ESC L J` files and its Lua sources | **lift** (as before): lua51.dll rewritten with the game; its JIT gets no code memory (VirtualAlloc refused) | the game's own LuaJIT interpreter, lifted |
+| LuaJIT in a Linux package (libluajit, or linked into the program) | its soname or "LuaJIT 2." in the module | **lift**: its code-memory hint (within its jump range) is never honoured (linux/lx_sys.c luajit_near), so its JIT cannot allocate and it stays in its interpreter | LuaJIT's interpreter, lifted. i386 LuaJIT has no range to deny: a trace it compiles is named at the jump (below) |
+| CEF / Chromium (libcef.dll, chrome_elf.dll) | file name; version "N.M.P+gHASH+chromium-A.B.C.D" from its strings or UTF-16 version resource | **left out by name** with its version: the route is the Mac's Chromium Embedded Framework of the same version (V8 there runs its own JIT, as Safari's does) once the CEF C API bridge exists for that version (its callback structures carry Windows-convention function tables) | the program without its browser views (OBS without browser sources), the version named at build |
+| PCRE2 JIT, SLJIT | their strings in a module that asks for code memory | **lift**: refused code memory | the library's interpreter (as on a CPU without JIT support) |
+| V8, SpiderMonkey, JavaScriptCore, asmjit, Xbyak, LLVM, Mono/CoreCLR JIT, Java HotSpot, emulator dynarecs, MinHook/Detours | their strings | **stop by name** (w64/codegen.c, exit 77; on screen too) when they ask for writable code (VirtualAlloc PAGE_EXECUTE_READWRITE/WRITECOPY) or make memory outside every library executable (VirtualProtect PAGE_EXECUTE_*) | a message naming the library and the generator, not a crash later |
+| any other library doing the same | no string known | stop by name, the library named, "a generator DAISY does not name" | the same |
+| Linux: mmap/mprotect PROT_EXEC outside every module | the layers (x86-64, arm64, i386) | the memory is never executable; noted (linux/lx_common.c lxc_code_note) and, when the program jumps into it, the stop names the library that jumped there and its generator (exit 77) | a named stop at the jump |
+Memory inside a library's own image made executable (an import table or a hook in its own pages) is not run-time
+code and passes as before. DAISY_LUAJIT=lift keeps a 2.1 game on its own lifted LuaJIT; DAISY_LUAJIT=off skips the scan.
+Selftests: `python3 tools/codegen.py --selftest` (20 arms: detection both ways, the decision, the bridge compiled for
+x86-64 and arm64, the pinned source refused when it differs, the three generator tables equal) and lx_common.c's.
+Not yet run: a game through the swap (needs a build Mac: `tools/codegen.py build-luajit arm64 <dir>` builds the Mac
+LuaJIT; then the game through tools/daisy64.py), the CEF bridge, Linux LuaJIT's interpreter fallback.
 
 ## Closed 12-07 evening (each with its proof)
 - Linux on Intel Macs: lifted C compiled for x86-64, fault handler on x86-64 state; static suite PASS on the Mac Pro.

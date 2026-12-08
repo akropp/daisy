@@ -7,6 +7,7 @@
    ends with the program's own exit_group. No vDSO is offered (no AT_SYSINFO), so glibc makes every system call with
    int 0x80 (its _dl_sysinfo_int80), which the lifted code hands to lx32_int80. */
 #include "lx32.h"
+#include "lx_common.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -129,6 +130,12 @@ static void window_init(void) {
 /* ---------------------------------------------------------------- the dispatcher */
 static __attribute__((noreturn)) void no_code(cpu_t *c, uint32_t a) {
     uint32_t sp = c->r[ESP];
+    {   /* memory the program asked to be executable: run-time code, named with the library that jumped there */
+        uint32_t ra = sp >= 0x10000 ? *(uint32_t *)G2H(sp) : 0; const lx32_mod *m = 0; char why[600];
+        for (uint32_t k = 0; k < lx32_img.nmod; k++) if (ra >= lx32_img.mods[k].lo && ra < lx32_img.mods[k].hi) m = &lx32_img.mods[k];
+        if (lxc_code_explain(a, m ? G2H(m->lo) : G2H(lx32_img.chunks[0].at), m ? m->hi - m->lo : lx32_img.chunks[0].size,
+                             m ? m->soname : lx32_img.name, why, sizeof why)) { fprintf(stderr, "linux: %s\n", why); fflush(0); _exit(77); }
+    }
     fprintf(stderr, "linux: no lifted code at %#x (esp %#x, return address %#x)\n", a, sp, sp >= 0x10000 ? *(uint32_t *)G2H(sp) : 0);
     fflush(0); _exit(73);
 }

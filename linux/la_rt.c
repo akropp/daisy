@@ -127,6 +127,11 @@ void la_go(la_cpu *c) {
 
 static __attribute__((noreturn)) void die(int code) { fflush(0); _exit(code); }
 void la_nocode(la_cpu *c, uint64_t pc) {
+    if (c) {   /* memory the program asked to be executable: run-time code, named with the library that jumped there (x30) */
+        const lx_mod *m = lx_mod_at(c->x[30], 1); char why[600];
+        if (lxc_code_explain(pc, m ? (const void *)(uintptr_t)m->lo : (const void *)(uintptr_t)lx_img_desc.base, m ? m->hi - m->lo : lx_img_desc.size,
+                             m ? m->soname : lx_img_desc.name, why, sizeof why)) { fprintf(stderr, "linux: %s\n", why); die(77); }
+    }
     fprintf(stderr, "linux: no lifted code at %#llx (a computed jump or call the lift did not find: x30 %#llx)\n",
             (unsigned long long)pc, c ? (unsigned long long)c->x[30] : 0ull);
     die(70);

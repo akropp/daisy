@@ -599,6 +599,53 @@ void lxc_timerfd_close(int fd) {
     pthread_mutex_lock(&tm_mu); int k = fdmap[fd] - 1; fdmap[fd] = 0; drop(&tm[k]); pthread_mutex_unlock(&tm_mu);   /* the write end; the program closes its own */
 }
 
+/* ---------------------------------------------------------------- run-time code */
+static const struct { const char *name; const char *pat[3]; int fallback; } GEN[] = {
+    {"LuaJIT", {"LuaJIT 2."}, 1},
+    {"PCRE2 JIT", {"pcre2_jit_compile", "PCRE2 JIT"}, 1},
+    {"SLJIT", {"SLJIT", "sljit_generate_code"}, 1},
+    {"V8 (Chromium, Node.js)", {"v8::internal", "V8 is running", "--jitless"}, 0},
+    {"Chromium Embedded Framework", {"cef_initialize", "libcef"}, 0},
+    {"SpiderMonkey", {"js::jit::", "SpiderMonkey"}, 0},
+    {"JavaScriptCore", {"JavaScriptCore"}, 0},
+    {"asmjit", {"asmjit::", "AsmJit"}, 0},
+    {"Xbyak", {"xbyak", "Xbyak"}, 0},
+    {"LLVM", {"LLVM ERROR", "llvm::"}, 0},
+    {"Mono JIT", {"mono_jit_init", "Mono JIT compiler"}, 0},
+    {"CoreCLR JIT", {"clrjit.dll", "coreclr_initialize"}, 0},
+    {"Java HotSpot", {"Java HotSpot", "JVM_CreateJavaVM"}, 0},
+    {"emulator dynarec", {"dynarec", "Dynarec", "recompiler"}, 0},
+    {"function hooking (MinHook, Detours)", {"MH_CreateHook", "DetourAttach", "DetourTransactionBegin"}, 0},
+};
+const char *lxc_generator(const void *p, size_t n, int *fallback) {
+    for (size_t k = 0; p && k < N(GEN); k++)
+        for (int j = 0; j < 3 && GEN[k].pat[j]; j++)
+            if (memmem(p, n, GEN[k].pat[j], strlen(GEN[k].pat[j]))) { if (fallback) *fallback = GEN[k].fallback; return GEN[k].name; }
+    return 0;
+}
+static struct { uint64_t a, n; const char *how; } code_seen[256];
+static int ncode;
+static pthread_mutex_t code_mu = PTHREAD_MUTEX_INITIALIZER;
+void lxc_code_note(uint64_t a, uint64_t n, const char *how) {
+    pthread_mutex_lock(&code_mu);
+    int k = 0; for (; k < ncode && !(code_seen[k].a == a && code_seen[k].n == n); k++) ;
+    if (k == ncode && ncode < 256) ncode++;
+    if (k < 256) { code_seen[k].a = a; code_seen[k].n = n; code_seen[k].how = how; }
+    pthread_mutex_unlock(&code_mu);
+}
+int lxc_code_explain(uint64_t a, const void *lib, size_t lib_len, const char *lib_name, char *out, size_t cap) {
+    const char *how = 0;
+    pthread_mutex_lock(&code_mu);
+    for (int k = 0; k < ncode; k++) if (a - code_seen[k].a < code_seen[k].n) how = code_seen[k].how;
+    pthread_mutex_unlock(&code_mu);
+    if (!how) return 0;
+    const char *g = lxc_generator(lib, lib_len, 0);
+    snprintf(out, cap, "%s made machine code while it runs and jumped into it (%s, memory it asked to be executable with %s). "
+             "DAISY runs only code it rewrote ahead of time, and this generator has no route yet (DAISY-1.3.md, run-time code generators)",
+             lib_name && *lib_name ? lib_name : "the program", g ? g : "a generator DAISY does not name", how);
+    return 1;
+}
+
 /* ================================================================ selftest (cc -DLXC_SELFTEST lx_common.c) */
 #ifdef LXC_SELFTEST
 static int fails;
@@ -726,6 +773,16 @@ int main(int argc, char **argv) {
     arm_("timerfd_gettime gives the interval back", gi.tv_nsec == 5000000);
     lxc_timerfd_close(tf); close(tf);
     arm_("a closed timerfd is no longer one", !lxc_is_timerfd(tf));
+    /* run-time code */
+    int fb = -1; const char *jit = "....LuaJIT 2.1.1700000000....", *v8 = "xx v8::internal::Isolate xx";
+    arm_("the generator table names LuaJIT (it falls back to its interpreter) and V8 (it does not)",
+         !strcmp(lxc_generator(jit, strlen(jit), &fb), "LuaJIT") && fb == 1 && !strcmp(lxc_generator(v8, strlen(v8), &fb), "V8 (Chromium, Node.js)") && fb == 0);
+    arm_("bytes that name no generator name none (negative control)", lxc_generator("plain library", 13, &fb) == 0);
+    lxc_code_note(0x7000000000ull, 0x10000, "mprotect PROT_EXEC");
+    char why[400];
+    arm_("a jump into memory the program made executable is explained: the library, its generator, how it asked",
+         lxc_code_explain(0x7000000100ull, v8, strlen(v8), "libnode.so.72", why, sizeof why) && strstr(why, "libnode.so.72") && strstr(why, "V8") && strstr(why, "mprotect PROT_EXEC"));
+    arm_("a jump anywhere else is not taken for run-time code (negative control)", !lxc_code_explain(0x7000010000ull, v8, strlen(v8), "x", why, sizeof why));
     (void)argv;
     printf("%s: %d failed\n", fails ? "FAIL" : "PASS", fails);
     return fails != 0;

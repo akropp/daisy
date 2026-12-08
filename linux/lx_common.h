@@ -86,3 +86,13 @@ int64_t lxc_timerfd_settime(int fd, int flags, const struct timespec *val, const
 int64_t lxc_timerfd_gettime(int fd, struct timespec *val, struct timespec *ival);
 int64_t lxc_timerfd_read(int fd, void *buf, size_t n);
 void lxc_timerfd_close(int fd);
+
+/* ---------------------------------------------------------------- run-time code (DAISY-1.3.md, tools/codegen.py) */
+/* memory the program asked to be executable outside its libraries (mmap/mprotect with PROT_EXEC): noted here (the
+   layers never make it executable), and named when the program jumps into it: the generator, read from the bytes of
+   the library that jumped there */
+void lxc_code_note(uint64_t a, uint64_t n, const char *how);
+/* 1 when a is in noted memory: out says what made it and which generator (lib: the jumping library's bytes) */
+int lxc_code_explain(uint64_t a, const void *lib, size_t lib_len, const char *lib_name, char *out, size_t cap);
+/* the generator a library's bytes name (tools/codegen.py GENERATORS), or 0; *fallback: it has an interpreter */
+const char *lxc_generator(const void *p, size_t n, int *fallback);

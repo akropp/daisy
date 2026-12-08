@@ -57,6 +57,16 @@ if UNITY:
 DATA = os.environ.get('DAISY_DATA') or os.path.join(os.path.dirname(H), 'pe2mac-data')
 SYS = os.environ.get('DAISY_SYS') or os.path.join(DATA, 'z64/sys'); NATIVE = ('api-ms-', 'ext-ms-', 'ucrtbase', 'msvcrt.', 'dbghelp', 'd3dcompiler', 'xinput', 'libgcc_s_seh-1.dll_')
 files = {f.lower(): os.path.join(SYS, f) for f in os.listdir(SYS)}; files.update({f.lower(): os.path.join(folder, f) for f in os.listdir(folder)}); order, seen = [], set()
+# run-time code generators (tools/codegen.py, DAISY-1.3.md): LuaJIT 2.1 swapped for the Mac build with its JIT compiled
+# out (its DLL is not built; tools/luajit_bridge.c answers it), CEF named with its version, any other generator named
+# here and stopped by name if it asks for executable memory while running (w64/codegen.c)
+sys.path.insert(0, H + '/tools'); import codegen as _codegen
+_cg = _codegen.decide(folder) if os.environ.get('DAISY_LUAJIT', 'swap') != 'off' else dict(luajit=None, cef=None, generic=[])
+_lj = _cg.get('luajit') if (_cg.get('luajit') or {}).get('route') == 'swap' and os.environ.get('DAISY_LUAJIT', 'swap') == 'swap' else None
+if _cg.get('luajit'): print(f'LuaJIT {_cg["luajit"].get("version") or "?"} ({_cg["luajit"]["dll"]}): {_cg["luajit"]["route"]} - {_cg["luajit"]["why"]}', flush=True)
+for _g in _cg.get('generic', []): print(f'run-time code: {_g["module"]}: {_g["generator"]} - {_g["why"]}', flush=True)
+if _cg.get('cef'): print(f'Chromium: {_cg["cef"]["module"]}: {_cg["cef"]["why"]}', flush=True)
+if _lj: skip.add(_lj['dll'].lower())
 # Chromium (CEF: libcef.dll with its chrome_elf.dll) makes its JavaScript code while it runs, which DAISY cannot do, and
 # chrome_elf's DllMain reads Windows internals (the registry through ntdll) as soon as it is loaded: OBS stopped there,
 # before its own window. It is left out together with every library that links to it (OBS's browser source plug-in);
@@ -102,6 +112,12 @@ for f in sorted(plug):
     try:
         if pe64.PE64(files[f]).is64 and f not in skip: visit(f)
     except Exception as e: print('not built', f, e)
+if _lj:   # the game's Lua C modules (DLLs that link its LuaJIT): built too, require() loads them through the bridge
+    for f in sorted(files):
+        if f.endswith('.dll') and f not in skip and f not in seen and os.path.dirname(files[f]) != SYS.rstrip('/'):
+            try:
+                if pe64.PE64(files[f]).is64 and any(d == _lj['dll'].lower() for d, _ in pe64.PE64(files[f]).imports()): visit(f)
+            except Exception as e: print('not built', f, e)
 order = [f for f in order if f != exe.lower()]; seen.discard(exe.lower()); visit(exe.lower()); order.remove(exe.lower()); order.append(exe.lower()); regs = []
 # where the libraries go, one after another. On Apple silicon the system's shared library cache sits around
 # 0x180000000-0xac0000000 and the range 64 GB-448 GB is reserved by the system (an mmap hint there is moved), so an
@@ -173,6 +189,10 @@ else:
     open(B + '/src/exe_main.c', 'w').write(('#define EXE_FRESH "%s"\n#define EXE_SUB "%s"\n#define EXE_ARGS "%s"\nint w64_offline = %d;\n' % (_c(opt('--fresh')), _c(_s), _c(opt('--args')), offline)) + open(H + '/tests/w64/exe_main.c').read().replace('../../w64/w64.h', 'w64/w64.h'))
 flags = ' '.join(open(f'{B}/src/{r}.flags').read().replace('\n', ' ') for r in regs); open(B + '/src/flags', 'w').write(flags)
 shutil.copytree(H + '/w64', B + '/src/w64')
+if _lj:   # the LuaJIT bridge, made from this DLL's own exports
+    _src, _unk = _codegen.bridge_c(_lj['dll'], _codegen.pe_exports_imports(os.path.join(folder, _lj['module']))[1])
+    open(B + '/src/w64/luajit_bridge.c', 'w').write(_src)
+    print(f'LuaJIT bridge: {_lj["exports"]} exports' + (f', {len(_unk)} not carried (stop by name if called): ' + ', '.join(_unk[:8]) if _unk else ''), flush=True)
 if UNITY:   # the bridge to the Mac runtime and the scripts' thunks, made from this game's own engine and assemblies
     _r = subprocess.run([sys.executable, '-I', '-B', H + '/tools/unity_gen.py', 'all', folder, B + '/src/w64'], capture_output=True, text=True)
     if _r.returncode: sys.exit('daisy64: unity_gen: ' + (_r.stderr or _r.stdout).strip()[-800:])
@@ -262,6 +282,13 @@ if host == 'local':   # build on this Mac: the app and the program's files go to
     if r.returncode: print('\n'.join([l for l in (r.stdout + r.stderr).splitlines() if 'error' in l or 'Undefined' in l or '"_' in l or 'referenced from' in l][:20])); sys.exit('link failed')
     progress('compile', 1, 1); shutil.rmtree('obj', ignore_errors=True)
     subprocess.run(['bash', '-s'], input=f'cd "{L}" && ' + script.split('\n', 1)[1], text=True, check=True)
+    if _lj:   # the Mac LuaJIT (JIT compiled out) into the app's Frameworks, where the bridge opens it
+        _fw = f'{L}/{name}.app/Contents/Frameworks'; os.makedirs(_fw, exist_ok=True)
+        _d = _codegen.build_luajit(ARCH, _fw)
+        for _f in (_d, f'{L}/{name}.app'):
+            _c = subprocess.run(['codesign', '-s', '-', '-f', _f], capture_output=True, text=True)
+            if _c.returncode: sys.exit(f'daisy64: codesign {_f}: {_c.stderr.strip()}')
+        print(f'LuaJIT: the Mac build (JIT compiled out) in the app', flush=True)
     if UNITY:
         # the runtime into the app's Frameworks (the bridge opens it there), each image beside its assembly in the
         # game's copy (the runtime opens <assembly>.dylib). An assembly with no image would stop the game at load,

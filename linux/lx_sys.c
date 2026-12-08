@@ -175,6 +175,22 @@ static int64_t futex(const uint64_t *a) {
                      (cmd == 3 || cmd == 4 || cmd == 5) ? (uint32_t)a[3] : 0, (uint32_t)a[5]);
 }
 
+/* ---------------------------------------------------------------- LuaJIT's code memory (DAISY-1.3.md) */
+/* a hint within 2 GB of a module holding LuaJIT (x86-64 and arm64 LuaJIT place their code within jump range of their
+   own: ±2 GB, ±128 MB), whether the program links it or carries it in its own image */
+static int luajit_near(uint64_t hint) {
+    static int n = -1; static uint64_t lo[8], hi[8];
+    if (n < 0) {
+        n = 0;
+        const lx_link *L = lx_img_desc.link;
+        for (uint32_t k = 0; L && k < L->nmod && n < 8; k++)
+            if (!strncmp(L->mods[k].soname, "libluajit", 9) || memmem((const void *)(uintptr_t)L->mods[k].lo, L->mods[k].hi - L->mods[k].lo, "LuaJIT 2.", 9)) { lo[n] = L->mods[k].lo; hi[n] = L->mods[k].hi; n++; }
+        if (!L && memmem((const void *)(uintptr_t)lx_img_desc.base, lx_img_desc.size, "LuaJIT 2.", 9)) { lo[0] = lx_img_desc.base; hi[0] = lx_img_desc.base + lx_img_desc.size; n = 1; }
+    }
+    for (int k = 0; k < n; k++) if (hint + (2ull << 30) >= lo[k] && hint <= hi[k] + (2ull << 30)) return 1;
+    return 0;
+}
+
 /* ---------------------------------------------------------------- sockets, another program, timers (lx_common.c) */
 /* struct msghdr, 64-bit (x86-64 and arm64): name, namelen, iov, iovlen, control, controllen, flags at 0/8/16/24/32/40/48;
    its iovecs are the Mac's own layout */
@@ -453,9 +469,15 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
         if (lf & 1) f |= MAP_SHARED; if (lf & 2) f |= MAP_PRIVATE; if (lf & 0x10) f |= MAP_FIXED;
         if (lf & 0x20) f |= MAP_ANON; if (lf & 0x4000) f |= MAP_NORESERVE;
         int fd = (lf & 0x20) ? -1 : I(4);
-        void *p = mmap(P(0), a[1], prot(a[2]), f, fd, (off_t)a[5]);
+        void *hint = P(0);
+        /* LuaJIT asks for its code memory near its own code (a hint within its jump range, never MAP_FIXED) and stays in
+           its interpreter when it gets none there: the hint is not honoured, so its JIT never starts (DAISY-1.3.md,
+           run-time code generators). Other mappings keep their hint. */
+        if (hint && !(lf & 0x10) && (lf & 0x20) && luajit_near(a[0])) hint = 0;
+        void *p = mmap(hint, a[1], prot(a[2]), f, fd, (off_t)a[5]);
         if (p == MAP_FAILED) return -lx_errno(errno);
         if ((lf & 0x100000) && p != P(0)) { munmap(p, a[1]); return -LX_EEXIST; }   /* MAP_FIXED_NOREPLACE */
+        if ((a[2] & 4) && !lx_mod_at((uint64_t)(uintptr_t)p, 1)) lxc_code_note((uint64_t)(uintptr_t)p, a[1], "mmap PROT_EXEC");
         return (int64_t)(uintptr_t)p;
     }
     case LX_munmap: {
@@ -465,6 +487,9 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
         return 0;
     }
     case LX_mprotect: {
+        /* executable memory outside every library is run-time code: never executable here, noted so a jump into it is
+           named (lx_rt.c no_code) */
+        if ((a[2] & 4) && !lx_mod_at(a[0], 1)) lxc_code_note(a[0], a[1], "mprotect PROT_EXEC");
         /* granting access widens to whole host pages (a neighbour gains access, never loses it); taking access away
            narrows to them (a guard page shrinks rather than cutting into live data) */
         uint64_t pg = (uint64_t)getpagesize(), lo, hi; int p = prot(a[2]);

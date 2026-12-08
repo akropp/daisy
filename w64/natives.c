@@ -22,7 +22,10 @@ W64(KERNEL32, Sleep, void, uint32_t ms) { w64_sleep_ms(ms); }
    pages, and a host page the range only partly covers keeps read and write (it holds other Windows pages: the C runtime
    makes 0x100 bytes of its own data read-only at start-up, and a refusal here made it stop with fast fail 7). On arm64
    the program's pages are never executable: its code runs as lifted blocks, and a jump into its pages must fault. */
-W64(KERNEL32, VirtualProtect, int, void *p, uint64_t n, uint32_t prot, uint32_t *old) { uint64_t ps = (uint64_t)getpagesize(), a = (uint64_t)p & ~(ps - 1), e = ((uint64_t)p + n + ps - 1) & ~(ps - 1); int pr = prot == 1 ? 0 : prot == 2 ? PROT_READ : prot == 4 || prot == 8 ? PROT_READ | PROT_WRITE : prot == 0x40 || prot == 0x80 ? PROT_READ | PROT_WRITE | PROT_EXEC : PROT_READ | PROT_EXEC;
+int w64_codegen(uint64_t addr, uint64_t n, uint32_t prot, const char *call, uint64_t ret); uint64_t w64_guest_ret(uint64_t host_ret);   /* w64/codegen.c */
+/* making memory outside every library executable is run-time code: w64/codegen.c answers it (refused for a generator
+   with an interpreter to fall back to, a stop by name for any other) */
+W64(KERNEL32, VirtualProtect, int, void *p, uint64_t n, uint32_t prot, uint32_t *old) { if (w64_codegen((uint64_t)p, n, prot, "VirtualProtect", w64_guest_ret((uint64_t)__builtin_return_address(0)))) return 0; uint64_t ps = (uint64_t)getpagesize(), a = (uint64_t)p & ~(ps - 1), e = ((uint64_t)p + n + ps - 1) & ~(ps - 1); int pr = prot == 1 ? 0 : prot == 2 ? PROT_READ : prot == 4 || prot == 8 ? PROT_READ | PROT_WRITE : prot == 0x40 || prot == 0x80 ? PROT_READ | PROT_WRITE | PROT_EXEC : PROT_READ | PROT_EXEC;
 #if defined(__aarch64__)
     pr &= ~PROT_EXEC; if (pr == 0 && prot != 1) pr = PROT_READ;
 #endif

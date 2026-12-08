@@ -137,6 +137,10 @@ static uint64_t run(uint64_t fn, int n, const uint64_t *args, const uint8_t *mar
     return rax;
 }
 uint64_t a64_call64(uint64_t fn, int n, const uint64_t *args) { return run(fn, n, args, a64_end); }
+/* a Lua error (tools/luajit_bridge.c) or any other jump that skips calls into the program: the levels it jumped over are
+   dropped, and the register file is put back as it was before them */
+void *a64_level_mark(void) { return t_lv; }
+void a64_level_restore(void *mark, const cpu_t *save) { t_lv = mark; if (t_cpu && save) *t_cpu = *save; }
 /* continue the program at the state in the register file, on whichever level holds that stack frame */
 static __attribute__((noreturn)) void resume(cpu_t *c) {
     level *l = t_lv;

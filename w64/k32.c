@@ -205,11 +205,15 @@ static int prot(uint32_t p) { switch (p & 0xff) { case 1: return PROT_NONE; case
 static uint64_t hp_lo(uint64_t a) { uint64_t ps = (uint64_t)getpagesize(); return a & ~(ps - 1); }
 static uint64_t hp_hi(uint64_t a) { uint64_t ps = (uint64_t)getpagesize(); return (a + ps - 1) & ~(ps - 1); }
 int w64_has_luajit(void);
+int w64_codegen(uint64_t addr, uint64_t n, uint32_t prot, const char *call, uint64_t ret); uint64_t w64_guest_ret(uint64_t host_ret);   /* w64/codegen.c */
 K(VirtualAlloc, void *, uint64_t a, uint64_t n, uint32_t t, uint32_t p) {
     if ((t & 0x100000) && w64_has_luajit()) {   /* LuaJIT's code memory: refused, so it keeps running Lua in its interpreter */
         static int once; if (!once++) fprintf(stderr, "w64: LuaJIT found: its compiler stays off and Lua runs in its interpreter\n");
         err(8); return 0;
     }
+    /* writable code (a run-time code generator): w64/codegen.c names the library and its generator, and either refuses
+       it (one with an interpreter to fall back to) or stops the program by name */
+    if ((p & 0xff) == 0x40 || (p & 0xff) == 0x80) { if (w64_codegen(a, n, p, "VirtualAlloc", w64_guest_ret((uint64_t)__builtin_return_address(0)))) { err(8); return 0; } }
     int pr = prot(p); if (pr < 0) { static int once; if (!once++) fprintf(stderr, "w64: refused: this program asked for memory to write machine code into while it runs (a run-time code generator), which DAISY does not ship; it must use its built-in path\n"); err(5); return 0; }
     if (!n || n > 1ull << 46 || a > 1ull << 47) { err(87); return 0; }
     if (a && (t & 0x2000)) { n += a & 0xffff; a &= ~0xffffull; }   /* a reservation starts on the 64 KB allocation granularity, as on Windows */

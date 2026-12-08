@@ -5,6 +5,7 @@
    lifted code: blocks chain with guaranteed tail calls, indirect branches come back through a64_go, and the process
    ends with the program's own exit_group system call. */
 #include "lx.h"
+#include "lx_common.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,10 @@ enum { AT_NULL = 0, AT_PHDR = 3, AT_PHENT = 4, AT_PHNUM = 5, AT_PAGESZ = 6, AT_B
 
 /* ---------------------------------------------------------------- the dispatcher */
 static __attribute__((noreturn)) void no_code(cpu_t *c, uint64_t a) {
+    /* memory the program asked to be executable: run-time code, named with the library that jumped there */
+    uint64_t ra = LD64(0, c->r[4]); const lx_mod *m = lx_mod_at(ra, 1); char why[600];
+    if (lxc_code_explain(a, m ? (const void *)(uintptr_t)m->lo : (const void *)(uintptr_t)lx_img_desc.base, m ? m->hi - m->lo : lx_img_desc.size,
+                         m ? m->soname : lx_img_desc.name, why, sizeof why)) { fprintf(stderr, "linux: %s\n", why); fflush(0); _exit(77); }
     fprintf(stderr, "linux: no lifted code at %#llx (rsp %#llx, return address %#llx)\n", (unsigned long long)a,
             (unsigned long long)c->r[4], (unsigned long long)LD64(0, c->r[4]));
     fflush(0); _exit(73);

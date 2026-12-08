@@ -46,7 +46,7 @@ NEEDS = [('libSDL2', 'sdl2'), ('libSDL3', 'sdl3'), ('libSDL-1.2', 'sdl1'), ('lib
          ('libopenal', 'openal'), ('libgtk-3', 'gtk3'), ('libgtk-4', 'gtk4'), ('libQt5', 'qt5'), ('libQt6', 'qt6'),
          ('libfontconfig', 'fontconfig'), ('libfreetype', 'freetype'), ('libstdc++', 'libstdc++'),
          ('libgcc_s', 'libgcc'), ('libpthread', 'threads'), ('libdl', 'dl'), ('libudev', 'udev'), ('libdbus', 'dbus'),
-         ('libsteam_api', 'steam'), ('libmono', 'mono'), ('libcoreclr', 'dotnet')]
+         ('libsteam_api', 'steam'), ('libluajit', 'luajit'), ('libmono', 'mono'), ('libcoreclr', 'dotnet')]
 
 
 class Elf:
