@@ -192,6 +192,18 @@ W64(advapi32, GetTokenInformation, int, void *tok, uint32_t cls, void *buf, uint
     case 25: need = 16 + sidlen(&S_MEDIUM); memcpy(b + 16, &S_MEDIUM, sidlen(&S_MEDIUM)); *(void **)b = buf ? (uint8_t *)buf + 16 : 0; *(uint32_t *)(b + 8) = 0x20; break;   /* TokenIntegrityLevel: medium */
     default: seterr(87); return 0; }
     if (ret) *ret = need; if (!buf || len < need) { seterr(122); return 0; } memcpy(buf, b, need); return 1; }
+/* SIDs are revision 1, a sub-authority count, a 6-byte authority, then the count of 32-bit sub-authorities. Unity reads
+   its integrity level through GetSidSubAuthority(label, count - 1) and dereferences the answer: a stub that said 0
+   crashed the engine at start. */
+static int sid_ok(const uint8_t *s) { return s && s[0] == 1 && s[1] <= 15; }
+W64(advapi32, IsValidSid, int, const uint8_t *s) { return sid_ok(s); }
+W64(advapi32, GetLengthSid, uint32_t, const uint8_t *s) { return sid_ok(s) ? 8u + 4u * s[1] : 0; }
+W64(advapi32, GetSidSubAuthorityCount, uint8_t *, uint8_t *s) { return sid_ok(s) ? s + 1 : 0; }
+W64(advapi32, GetSidSubAuthority, uint32_t *, uint8_t *s, uint32_t i) { return sid_ok(s) ? (uint32_t *)(s + 8) + i : 0; }
+W64(advapi32, GetSidIdentifierAuthority, uint8_t *, uint8_t *s) { return sid_ok(s) ? s + 2 : 0; }
+W64(advapi32, EqualSid, int, const uint8_t *a, const uint8_t *b) { if (!sid_ok(a) || !sid_ok(b)) return 0; seterr(0); return a[1] == b[1] && !memcmp(a, b, 8 + 4 * a[1]); }
+W64(advapi32, CopySid, int, uint32_t n, uint8_t *d, const uint8_t *s) {
+    if (!sid_ok(s)) { seterr(87); return 0; } uint32_t need = 8 + 4 * s[1]; if (!d || n < need) { seterr(122); return 0; } memcpy(d, s, need); return 1; }
 W64(advapi32, OpenThreadToken, int, void *th, uint32_t a, int self, void **t) { if (t) *t = 0; seterr(1008); return 0; }   /* not impersonating: the process token answers */
 W64(advapi32, AllocateAndInitializeSid, int, const uint8_t *auth, uint8_t n, uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3, uint32_t s4, uint32_t s5, uint32_t s6, uint32_t s7, void **o) {
     if (!o || n > 8) { seterr(87); return 0; } uint8_t *s = calloc(1, 8 + 4 * 8); s[0] = 1; s[1] = n; memcpy(s + 2, auth, 6); uint32_t v[8] = {s0, s1, s2, s3, s4, s5, s6, s7}; memcpy(s + 8, v, 4 * n); *o = s; return 1; }

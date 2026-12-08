@@ -73,7 +73,9 @@ def pe_imports(d):
                 if q is not None: out.append((dll, d[q + 2:d.index(b'\0', q + 2)].decode('latin-1')))
     return out
 
-MONO_NAME = re.compile(rb'(?<![A-Za-z0-9_])(mono_[a-z0-9_]{2,80})\0')
+# mono_* and the fork's own unity_mono_* (UnityPlayer asks for both; a unity_mono_ name it cannot find stops the engine
+# with "Failed to load mono")
+MONO_NAME = re.compile(rb'(?<![A-Za-z0-9_])((?:unity_)?mono_[a-z0-9_]{2,80})\0')
 
 def mono_names(path):
     """the Mono embedding functions an engine binary uses. UnityPlayer.dll (2017.2 and later) loads its runtime with
