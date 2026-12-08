@@ -222,3 +222,7 @@ Done = the converted app runs fully on a real Mac (window, input, sound, saves),
 Still open: legacy and 32-bit Unity Mono; Linux i386 and arm64 ELF; Flatpak; SteamStub; programs that generate
 code at run time; float or >16-byte structures by value in the Linux bridge; Java AWT on macOS; real-game proof of
 each route (Greenshot, WPF hello, Mindustry running now).
+
+## Malware guard (Owner 12-07): built
+Scan before converting (tools/malscan.py), quarantine carried, App Sandbox by default with a Full access checkbox,
+forbidden cross-process/driver calls checked (tools/security_check.py). docs/SECURITY.md. Proof in a rebuilt DAISY.app pending.
