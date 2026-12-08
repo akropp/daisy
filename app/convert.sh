@@ -148,7 +148,10 @@ plugins_run() {   # converts and installs everything in PLUGS, then ends the run
             if ! MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" --arch "$HOSTARCH" --plugin "$B/thin" "$B/o" > "$B/build.log" 2>&1 || [ ! -x "$B/o/program" ]; then
                 echo "SKIP $t: could not be rewritten ($(grep -m1 -E 'error|not supported' "$B/build.log"))"; rm -rf "$B"; continue
             fi
-            HELPER="$B/o/program"; RES="$V/Contents/Resources";;
+            HELPER="$B/o/program"; RES="$V/Contents/Resources"
+            # the bundle's resources beside the helper's folder, as they will be in each front (an Audio Unit's
+            # identity is read from its .rsrc by the helper: m32/au.m)
+            [ -d "$RES" ] && ln -s "$RES" "$B/Resources";;
         win32)
             echo "STAGE Rewriting $t"; echo "PROGRESS $((5 + 85 * (k - 1) / total))"
             "$PY" -I -B "$K/kit/tools/winplug.py" stage "$V" "$B/data" || { echo "SKIP $t: could not copy its files"; rm -rf "$B"; continue; }

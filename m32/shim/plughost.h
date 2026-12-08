@@ -231,7 +231,13 @@ static void ph_answer(pipc_msg *m, int audio) {
         for (int c = 0; c < nin && c < PIPC_MAXCH; c++) memcpy(ph_bin[c], sh->in[c], 4 * n);
         for (int c = 0; c < nout && c < PIPC_MAXCH; c++) memset(ph_bout[c], 0, 4 * n);
         ph_process(n);
-        for (int c = 0; c < nout && c < PIPC_MAXCH; c++) memcpy(sh->out[c], ph_bout[c], 4 * n);
+        /* subnormal samples become 0, as on a host's audio thread with flush-to-zero: a plug-in's decaying tail at
+           near-zero gain left them (mda Delay, Airwindows ADClip7: clap-validator param-fuzz-bounds), and they cost a
+           host's mixing time. NaN and infinity pass: they are the plug-in's own fault and must stay visible. */
+        for (int c = 0; c < nout && c < PIPC_MAXCH; c++) {
+            const uint32_t *src = (const uint32_t *)ph_bout[c]; uint32_t *dst = (uint32_t *)sh->out[c];
+            for (uint32_t i = 0; i < n; i++) { uint32_t v = src[i]; dst[i] = (v & 0x7f800000u) || !(v & 0x007fffffu) ? v : (v & 0x80000000u); }
+        }
         break; }
     case PIPC_QUIT: break;
     }
