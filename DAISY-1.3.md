@@ -156,3 +156,36 @@ Status key: DONE seen on screen · WIP · OPEN.
   libSystem, X11/Wayland onto AppKit, ALSA/Pulse onto CoreAudio, GL/Vulkan onto Metal, /proc and /sys facts.
   D3 OPEN x86-64 ELF code lifted to arm64 with the same lifter as B1; arm64 ELF re-linked. D4 OPEN corpus + one round.
 **E. Release**: corpus round on the PC (x86_64) and the M4 (arm64), DAISY.app rebuilt, notes, identity scan — Owner's go.
+
+## Review and research, 12-07 (code review of the whole app, prior-art research)
+Fixed the same day: picker helper-word overrides, import signal, 64-bit pairs, helper-only folders, nested installers,
+unpackable installers refused, Inno marker read bounded, Linux choice in a mixed folder, the app's chooser order and
+Linux programs in Choose (da38d09); a missing Windows function in a .NET program answers an error code (4e18e9f);
+threads report COM apartments so WPF makes its window (2f3f97c). C1 and C2 are done (picker, chooser).
+
+Open, from the review (file:line in the review notes):
+- R1 convert.sh copies only the program's own folder for 32-bit and .NET (Unreal 1/2 System/*.exe, bin/ layouts).
+- R2 MSI through 7-Zip gives internal key names: read the File/Directory/Component tables (pymsi, MIT) and the
+  Shortcut table as a launch signal.
+- R3 GOG Linux .sh: the appended game zip is skipped (mojosetup is picked).
+- R4 GOG playTasks arguments and working folder are dropped (DOSBox -conf).
+- R5 Unity Mono: intake ignores unity.detect() and convert.sh never passes --unity-aot.
+- R6 daisynet/netfix: same-named assemblies collide; an unreadable assembly is skipped silently.
+- R7 w64/gap.c timer queue use-after-free race.
+- R8 elf2mac: Exec=java -jar picks the bundled java (refuse or route to Java); test/update/debug words penalise real
+  programs; no 64-bit preference; a 7-Zip warning (rc 1) wipes the extraction.
+- R9 packer checks only on the 64-bit route; plug-in DLLs silently not built at 400+.
+Open, from the research (licences checked; links in the research notes):
+- P1 engine runtime swap: Godot .pck into the official macOS template of the same version (MIT); NW.js/RPG Maker;
+  LOVE; Java with Temurin + LWJGL natives. Closes Godot, RPG Maker, LOVE and Java with no lifting.
+- P2 WPF PresentationNative: wine-mono's open rewrite (Line Services, PTS, classification; MIT except wine/debug.*,
+  LGPL, replaced) compiled for the Mac in place of DAISY's own wpfpara layout gaps.
+- P3 Steam appinfo.vdf launch configs (executable, oslist, type) read locally as a picker signal.
+- P4 Detect It Easy (MIT, macOS builds) for DRM, packers, installers and engines in one pass.
+- P5 Linux GTK3/GTK4 swapped for the Mac's quartz builds (LGPL, separate dylibs); box64's signature tables (MIT)
+  for the wrapped libraries; Qt stays lifted.
+- P6 innoextract master (Inno 6.4+), pymsi, WiX burn section reader (own code from the format, not MS-RL source).
+- P7 Electron: the app.asar into the macOS Electron of the same version, with macOS prebuilt .node modules.
+- P8 IL2CPP: Il2CppDumper/Cpp2IL metadata (MIT) as exact function starts for the lifter.
+- P9 offline shaders: dxil-spirv (MIT) + SPIRV-Cross (Apache-2.0); metal-shaderconverter only if the user has it.
+- P10 PyInstaller: unpack (pyinstxtractor as a separate program, GPL-3), python-build-standalone runtime, macOS wheels.
