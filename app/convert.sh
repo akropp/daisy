@@ -103,12 +103,12 @@ SRC_Q=$(xattr -p com.apple.quarantine "$1" 2>/dev/null)
 # host's plug-in window (shim/editview.m).
 PLUGS=(); PD=""
 winscan() { while IFS= read -r l; do PLUGS+=("win${l%% *}|${l#* }"); done < <("$PY" -I -B "$K/kit/tools/winplug.py" scan "$@" 2>/dev/null); }
-macscan() { while IFS= read -r p; do PLUGS+=("mac|$p"); done < <(find "$1" -maxdepth 3 -name '*.vst' -type d 2>/dev/null); }
+macscan() { while IFS= read -r p; do PLUGS+=("mac|$p"); done < <(find "$1" -maxdepth 3 \( -name '*.vst' -o -name '*.component' \) -type d 2>/dev/null); }
 # Linux VST 2 plug-ins (x86-64 .so files exporting VSTPluginMain): lifted with DAISY's Linux helper (linux/plug/lxplug.c)
 lxscan() { while IFS= read -r p; do PLUGS+=("lx|$p"); done < <("$PY" -I -B "$K/kit/tools/elf2mac.py" plugscan "$1" 2>/dev/null); }
 noapps() { [ -z "$(find "$1" -maxdepth 3 \( -name '*.app' -o \( -iname '*.exe' ! -iname 'unins*' \) \) 2>/dev/null | head -1)" ]; }
 case "$1" in
-*.vst|*.vst/) PLUGS=("mac|${1%/}");;
+*.vst|*.vst/|*.component|*.component/) PLUGS=("mac|${1%/}");;   # an old Mac VST or Audio Unit
 *.[dD][lL][lL]) winscan "$1";;
 *.[vV][sS][tT]3|*.[vV][sS][tT]3/) winscan "${1%/}";;   # a Windows VST 3 plug-in (a module, or its bundle)
 *.so) lxscan "$1";;
@@ -117,7 +117,7 @@ case "$1" in
 *.[dD][mM][gG])
     PD=$(hdiutil attach -nobrowse -readonly -noautoopen "$1" 2>/dev/null | grep -o '/Volumes/.*' | head -1)
     if [ -n "$PD" ] && [ -z "$(find "$PD" -maxdepth 2 -name '*.app' -type d 2>/dev/null | head -1)" ]; then
-        mkdir -p "$W/dmg"; while IFS= read -r p; do cp -R "$p" "$W/dmg/" && PLUGS+=("mac|$W/dmg/$(basename "$p")"); done < <(find "$PD" -maxdepth 3 -name '*.vst' -type d 2>/dev/null)
+        mkdir -p "$W/dmg"; while IFS= read -r p; do cp -R "$p" "$W/dmg/" && PLUGS+=("mac|$W/dmg/$(basename "$p")"); done < <(find "$PD" -maxdepth 3 \( -name '*.vst' -o -name '*.component' \) -type d 2>/dev/null)
         [ ${#PLUGS[@]} -gt 0 ] || { cp -R "$PD/." "$W/dmg/" 2>/dev/null; winscan "$W/dmg"; }
     fi
     [ -n "$PD" ] && hdiutil detach "$PD" -quiet;;
@@ -127,7 +127,7 @@ plugins_run() {   # converts and installs everything in PLUGS, then ends the run
     PLUG="${DAISY_PLUGINS:-$HOME/Library/Audio/Plug-Ins}"; done_n=0; total=${#PLUGS[@]}; k=0; made=""
     for E in "${PLUGS[@]}"; do
         kind="${E%%|*}"; V="${E#*|}"; k=$((k + 1))
-        case "$kind" in mac) t=$(basename "$V" .vst);; *) t=$(basename "$V"); t="${t%.*}";; esac
+        t=$(basename "$V"); t="${t%.*}"
         n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9._ -' | cut -c1-48); [ -n "$n" ] || continue
         B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1
         RES=""; DATA=""
@@ -135,7 +135,13 @@ plugins_run() {   # converts and installs everything in PLUGS, then ends the run
         mac)
             exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$V/Contents/Info.plist" 2>/dev/null); [ -f "$V/Contents/MacOS/$exe" ] || exe=$(ls "$V/Contents/MacOS" | head -1)
             x="$V/Contents/MacOS/$exe"; ar=$(lipo -archs "$x" 2>/dev/null) || { rm -rf "$B"; continue; }
-            case " $ar " in *" x86_64 "*|*" arm64 "*) echo "SKIP $t: it already has a 64-bit version"; rm -rf "$B"; continue;; esac
+            # skipped only when it already runs on this Mac: code for its processor, and (an Audio Unit) registered the way
+            # macOS still reads (Info.plist AudioComponents); one registered only by its resource file loads on no Mac now
+            case " $ar " in *" $HOSTARCH "*)
+                if [ "${V##*.}" != component ] || /usr/libexec/PlistBuddy -c 'Print :AudioComponents' "$V/Contents/Info.plist" >/dev/null 2>&1; then
+                    echo "SKIP $t: it already runs natively on this Mac"; rm -rf "$B"; continue
+                fi;;
+            esac
             case " $ar " in *" i386 "*) ;; *) echo "SKIP $t: no 32-bit Intel code"; rm -rf "$B"; continue;; esac
             echo "STAGE Rewriting $t"; echo "PROGRESS $((5 + 85 * (k - 1) / total))"
             case "$ar" in i386) cp "$x" "$B/thin";; *) lipo -thin i386 "$x" -o "$B/thin" || { rm -rf "$B"; continue; };; esac

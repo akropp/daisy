@@ -955,6 +955,9 @@ uint32_t m32_objc_data(const char *name) {
     if (!strcmp(n, "NSApp")) { if (!g_nsapp) g_nsapp = lo_alloc(16, 1); return A32(g_nsapp); }
     void *p = dlsym(RTLD_DEFAULT, n);
     if (!p || !is_data_addr(p)) return 0;
+    /* the class of the image's constant CFStrings: class data, not an object (reading it as one trapped in
+       class_getSuperclass); the strings themselves are mapped by address (m32_objc_init) */
+    if (strstr(n, "ClassReference")) return A32(lo_alloc(64, 1));
     if (strstr(n, "CallBacks")) {           /* a table of CF callbacks: the CF natives recognise its address */
         uint32_t *v = lo_alloc(32, 1); v[7] = 0x6d333262; memcpy(v, &p, 8); return A32(v);
     }

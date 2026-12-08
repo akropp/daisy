@@ -190,7 +190,15 @@ void a64_go(cpu_t *c) {
         fixres r = pe2_fix_target(t, 0);
         if (r.ecx >> 32) c->r[ECX] = (uint32_t)r.ecx;
         if ((uint32_t)r.target == t && !lookup(t)) {
-            fprintf(stderr, "pe2: indirect branch to %#x, which has no lifted code\n", t); fflush(stderr); _exit(73);
+            { uint8_t *M = pe2_mem; uint32_t sp = (uint32_t)c->r[ESP];   /* where it came from: the return addresses on top */
+              fprintf(stderr, "pe2: indirect branch to %#x, which has no lifted code (stack %08x %08x %08x %08x, eax %08x ecx %08x)\n", t,
+                      LD32(M, sp), LD32(M, sp + 4), LD32(M, sp + 8), LD32(M, sp + 12), (uint32_t)c->r[EAX], (uint32_t)c->r[ECX]);
+              uint32_t o = (uint32_t)c->r[EAX];   /* a virtual call through eax: its object's first words and vtable */
+              if (o >= 0x10000u && o < 0xfff00000u) { uint32_t vp = LD32(M, o);
+                  fprintf(stderr, "pe2: [eax] %08x %08x %08x %08x", vp, LD32(M, o + 4), LD32(M, o + 8), LD32(M, o + 12));
+                  if (vp >= 0x10000u && vp < 0xfff00000u) fprintf(stderr, "; its vtable %08x %08x %08x %08x", LD32(M, vp), LD32(M, vp + 4), LD32(M, vp + 8), LD32(M, vp + 12));
+                  fprintf(stderr, "\n"); } }
+            fflush(stderr); _exit(73);
         }
         t = (uint32_t)r.target;
     }

@@ -236,6 +236,9 @@ int main(int argc, char **argv) {
             }
             if (!strcmp(n, "_NSApp")) v = m32_objc_data(n);
             else if (is_data(n)) v = m32_data(n, 16);
+            /* the C++ runtime's type objects and personality routine: blocks of their own, as for the '+' form above
+               (read through dlsym they were the 64-bit runtime's data, taken for Objective-C objects: a trap) */
+            else if (!strncmp(n, "__ZTI", 5) || !strncmp(n, "__ZTV", 5) || !strncmp(n, "__ZTS", 5) || strstr(n, "_personality_")) v = m32_data(n, 256);
             else if (!have_native(n) && (v = m32_objc_data(n))) ;     /* a framework constant: a variable holding its value */
             else v = native_addr(n);
             *(uint32_t *)P(m->slots[i].addr) = v;
