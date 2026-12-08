@@ -29,6 +29,7 @@ APPS="${DAISY_APPS:-/Applications}"; [ -w "$APPS" ] || APPS="$HOME/Applications"
 #  - The quarantine of what was dropped (SRC_Q) goes onto the app: Gatekeeper and XProtect check it at first launch,
 #    as they check any app from the internet (a locally built app carried none).
 uses_net() {   # uses_net <folder>...: a program or library there names a network library or call
+    [ $# -gt 0 ] || return 1
     find "$@" -type f \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.so' -o -iname '*.so.*' -o -perm -u+x \) -size -400M 2>/dev/null \
       | head -4000 | tr '\n' '\0' | xargs -0 grep -laiE 'ws2_32\.dll|wsock32\.dll|wininet\.dll|winhttp\.dll|urlmon\.dll|System\.Net\.(Http|Sockets)|getaddrinfo|libcurl|SDL2_net|steam_api' 2>/dev/null | head -1 | grep -q .
 }
@@ -38,16 +39,22 @@ install_app() {   # install_app <title> <work folder>: the .app in $1.app moves 
     case "$DAISY_FULL_ACCESS" in 1) : > "$2/full-access";; 0) rm -f "$2/full-access";; esac   # the app's checkbox; unset keeps it
     [ -e "$2/full-access" ] && full=1
     case "$SRC_PATH" in */steamapps/common/*) full=1;; esac
-    [ -z "$net" ] && uses_net "$1.app" "$2" && net=1
+    # the program's own files only: the app also holds DAISY's layers, which name every network library
+    # (its data folder on the Windows routes, the package in the app on the Linux route; build leftovers beside them
+    # hold DAISY's own layers too)
+    [ -z "$net" ] && uses_net $( [ -d "$2/data" ] && echo "$2/data" ) $( [ -d "$1.app/Contents/Resources/root" ] && echo "$1.app/Contents/Resources/root" ) && net=1
     mkdir -p "$APPS"; rm -rf "$APPS/$1.app"; mv "$1.app" "$APPS/$1.app" || { echo "FAILED: could not install $1 in $APPS"; exit 1; }
     if [ -z "$full" ]; then
-        rel="${2#"$HOME"}"   # the game's DAISY folder, home-relative (Application Support/DAISY/Games/<title>)
+        # the game's DAISY folder: home-relative under the user's real home (the sandbox resolves it against the account's
+        # home, not $HOME), else by its absolute path (DAISY_GAMES on another disk)
+        rh=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk '{print $2}'); gd=$(cd "$2" && pwd -P)
+        case "$gd/" in "$rh"/*) ek=home-relative-path; ev="${gd#"$rh"}";; *) ek=absolute-path; ev="$gd";; esac
         { printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n'
           printf '<key>com.apple.security.app-sandbox</key><true/>\n'
           printf '<key>com.apple.security.files.user-selected.read-write</key><true/>\n'
           printf '<key>com.apple.security.device.usb</key><true/>\n'
           [ -n "$net" ] && printf '<key>com.apple.security.network.client</key><true/>\n'
-          printf '<key>com.apple.security.temporary-exception.files.home-relative-path.read-write</key><array><string>%s/</string></array>\n' "$rel"
+          printf '<key>com.apple.security.temporary-exception.files.%s.read-write</key><array><string>%s/</string></array>\n' "$ek" "$ev"
           printf '</dict></plist>\n'; } > "$ent"
         codesign -s - -f --deep --entitlements "$ent" "$APPS/$1.app" >/dev/null 2>&1 || codesign -s - -f --entitlements "$ent" "$APPS/$1.app" >/dev/null 2>&1
         echo "NOTE It runs in a sandbox: its own files${net:+ and the network}, and files you choose. If it needs more, mark it for full access in DAISY."
