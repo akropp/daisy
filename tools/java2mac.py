@@ -211,6 +211,11 @@ def main(argv):
            # from its own jar): Native Image includes none unless asked
            '-H:IncludeResources=^(?!.*\\.class$).*$', '--initialize-at-run-time=org.lwjgl',
            '-Djava.awt.headless=false', '--enable-url-protocols=http,https']
+    # native-image runs cc itself; a Mac whose developer tools are not the selected ones (SDKROOT names the SDK) needs
+    # the SDK said, for its C probes and for the link
+    if os.environ.get('SDKROOT'):
+        cmd += [f"-H:CCompilerOption=-isysroot", f"-H:CCompilerOption={os.environ['SDKROOT']}",
+                f"-H:NativeLinkerOption=-isysroot", f"-H:NativeLinkerOption={os.environ['SDKROOT']}"]
     print(f'java2mac: {n} classes reachable by name; compiling (native-image)'); sys.stdout.flush()
     r = subprocess.run(cmd, cwd=work)
     if r.returncode or not os.path.exists(os.path.join(a.out, name)): sys.exit(f'java2mac: native-image failed ({r.returncode})')
