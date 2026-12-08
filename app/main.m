@@ -6,6 +6,7 @@
 @interface App : NSObject <NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSOpenSavePanelDelegate>
 @property NSWindow *win; @property WKWebView *web; @property NSURL *src; @property NSTask *task; @property NSString *done; @property int checkRc;
 @property BOOL loaded, checked, converting; @property NSTimer *poll;
+@property BOOL fullAccess;   // the game runs without the sandbox (the user's choice, docs/SECURITY.md)
 @property NSURL *gameDir; @property NSString *exeChoice;   // a dropped folder, and the program chosen in it (relative), if not DAISY's pick
 - (void)chosen:(NSURL *)u;
 @end
@@ -58,7 +59,7 @@ static NSString *js(NSString *s) {   // a JSON string literal
     NSString *cmd = [m.body isKindOfClass:NSDictionary.class] ? m.body[@"cmd"] : nil;
     if ([cmd isEqual:@"loaded"]) { self.loaded = YES; [self sendReady]; if (self.src) [self chosen:self.src]; }
     else if ([cmd isEqual:@"choose"]) [self choose];
-    else if ([cmd isEqual:@"convert"]) [self convert];
+    else if ([cmd isEqual:@"convert"]) { self.fullAccess = [m.body[@"full"] isKindOfClass:NSNumber.class] && [m.body[@"full"] boolValue]; [self convert]; }
     else if ([cmd isEqual:@"exe"] && !self.converting) { id p = m.body[@"path"]; self.exeChoice = [p isKindOfClass:NSString.class] && [p length] ? p : nil; }
     else if ([cmd isEqual:@"chooseExe"]) [self chooseExe];
     else if ([cmd isEqual:@"tools"]) {   // Apple's installer runs on its own; look again every 5 s until the compiler is there
@@ -125,6 +126,7 @@ static NSString *js(NSString *s) {   // a JSON string literal
     /* Option-click: convert even what the malware check flagged (the user's explicit choice, this conversion only) */
     NSMutableDictionary *env = [NSMutableDictionary new]; if (self.exeChoice) env[@"DAISY_EXE"] = self.exeChoice;
     if (NSEvent.modifierFlags & NSEventModifierFlagOption) env[@"DAISY_ALLOW_FLAGGED"] = @"1";
+    env[@"DAISY_FULL_ACCESS"] = self.fullAccess ? @"1" : @"0";   /* the checkbox decides, each conversion */
     [self run:@[self.src.path] env:env.count ? env : nil line:^(NSString *l) { if (![l hasPrefix:@"PROGRESS "]) [all appendFormat:@"%@\n", l];
         if ([l hasPrefix:@"DONE "]) me.done = [l substringFromIndex:5];
         else if ([l hasPrefix:@"FAILED: "]) fail = [l substringFromIndex:8];

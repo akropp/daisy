@@ -39,6 +39,7 @@ button{font:inherit;cursor:pointer}.choose{margin-top:18px;border:0;border-radiu
 </section>
 <div class="file" id="fileRow"><div class="exe" id="kind">EXE</div><div style="min-width:0"><div class="filename" id="fileName"></div><div class="filesize" id="fileSize"></div></div><button class="remove" id="remove" aria-label="Remove">×</button></div>
 <div class="progs" id="progs"><div class="head">PROGRAM TO CONVERT</div><div id="progList"></div><button class="choose" id="exeChoose" type="button">Choose the program…</button></div>
+<label class="prow" id="fullRow"><input type="checkbox" id="fullAccess"><div><div class="pn">Full access</div><div class="pw">Off: the game runs in a sandbox with its own files and the files you choose. Turn on only for a program you trust that needs your other files.</div></div></label>
 <button class="convert" id="convert" disabled>Convert to Mac <span aria-hidden="true">→</span></button>
 <div class="prog" id="prog"><div class="row"><span id="stage">Preparing</span><span class="pct" id="pct">0%</span></div><div class="bar"><div class="fill" id="fill"></div></div></div>
 <div class="msg" id="msg"></div>
@@ -72,7 +73,7 @@ $('choose').addEventListener('click',e=>{e.stopPropagation();pick()});drop.addEv
 document.addEventListener('dragleave',()=>drop.classList.remove('over'));
 convert.addEventListener('click',()=>{if(convert.disabled)return;
  if(state==='needtools'){state='installing';paint();say('Follow Apple’s installer window. DAISY continues when it finishes.');post({cmd:'tools'});return}
- state='busy';doneShown=false;paint();say('');prog.classList.remove('ok');prog.style.display='block';daisy.stage('Preparing');daisy.progress(0);show(prog);post({cmd:'convert'})});
+ state='busy';doneShown=false;paint();say('');prog.classList.remove('ok');prog.style.display='block';daisy.stage('Preparing');daisy.progress(0);show(prog);post({cmd:'convert',full:$('fullAccess').checked})});
 $('logsBtn').addEventListener('click',()=>{const p=$('logPanel');p.style.display=p.style.display==='block'?'none':'block';if(p.style.display==='block')show(p)});
 $('logSend').addEventListener('click',()=>{if(state==='busy'){$('logRes').className='logres err';$('logRes').textContent='Wait for the conversion to finish first.';return}$('logSend').disabled=true;$('logSend').textContent='Sending…';$('logRes').textContent='';post({cmd:'sendlogs',notes:$('logNotes').value,contact:$('logContact').value})});
 paint();post({cmd:'loaded'});

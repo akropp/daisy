@@ -35,7 +35,8 @@ uses_net() {   # uses_net <folder>...: a program or library there names a networ
 install_app() {   # install_app <title> <work folder>: the .app in $1.app moves to $APPS, signed in place
     printf '%s\n' "$2" > "$1.app/Contents/Resources/daisy-root"
     local full="" net="${NET:-}" ent="$2/.entitlements.plist"
-    { [ -n "$DAISY_FULL_ACCESS" ] || [ -e "$2/full-access" ]; } && full=1
+    case "$DAISY_FULL_ACCESS" in 1) : > "$2/full-access";; 0) rm -f "$2/full-access";; esac   # the app's checkbox; unset keeps it
+    [ -e "$2/full-access" ] && full=1
     case "$SRC_PATH" in */steamapps/common/*) full=1;; esac
     [ -z "$net" ] && uses_net "$1.app" "$2" && net=1
     mkdir -p "$APPS"; rm -rf "$APPS/$1.app"; mv "$1.app" "$APPS/$1.app" || { echo "FAILED: could not install $1 in $APPS"; exit 1; }
