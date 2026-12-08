@@ -1161,6 +1161,7 @@ def disassemble(path, bias):
     for v, other in syms:
         lo = (other >> 5) & 7
         if lo >= 2: starts.add(v + (1 << lo) // 4 * 4)
+    starts |= core.stub_starts(data)
     STARTS.update(x + bias for x in starts)
     return core.sweep(sys_mod, data, bias, restarts=starts)
 

@@ -711,6 +711,7 @@ def disassemble(path, bias):
     data = open(path, 'rb').read()
     segs, etype, entry, loads = core.exec_ranges(data)
     starts = core.fde_starts(data) | {v for v, _ in core.symbol_starts(data)} | {entry}
+    starts |= core.stub_starts(data)
     STARTS.update(x + bias for x in starts)
     # Absolute addresses in code are not moved: Debian's mips64el code is position-independent (abicalls: addresses
     # come from the GOT, which is data and moves with the image, and $gp from t9); non-PIC code builds an address

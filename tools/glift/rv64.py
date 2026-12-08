@@ -711,6 +711,7 @@ def disassemble(path, bias):
     data = open(path, 'rb').read()
     segs, etype, entry, loads = core.exec_ranges(data)
     starts = core.fde_starts(data) | {v for v, _ in core.symbol_starts(data)} | {entry}
+    starts |= core.stub_starts(data)
     STARTS.update(x + bias for x in starts)
     out = core.sweep(sys_mod, data, bias, restarts=starts)
     if etype == 2 and bias:
@@ -723,7 +724,8 @@ def disassemble(path, bias):
 
 
 def code_pointers(insns, at):
-    """code addresses the instructions compute: auipc + addi on the same register (lla), and auipc alone"""
+    """code addresses the instructions compute: auipc + addi on the same register (lla), auipc alone, and auipc +
+    jalr (a call or tail call out of a +-2 KB reach of jal: the far form `call` and every call into a PLT stub)"""
     out, hi = set(), {}
     for a, n, i in insns:
         if n in DATA: continue
@@ -732,7 +734,7 @@ def code_pointers(insns, at):
             hi[f['rd']] = (a + f['imm']) & core.M64
             if hi[f['rd']] in at: out.add(hi[f['rd']])
             continue
-        if n == 'addi' and f.get('rs1') in hi:
+        if n in ('addi', 'jalr') and f.get('rs1') in hi:
             v = (hi[f['rs1']] + f['imm']) & core.M64
             if v in at: out.add(v)
         rd = f.get('rd')

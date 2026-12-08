@@ -135,6 +135,12 @@ void _start(void) {
     sys3(129, sys3(172, 0, 0, 0), 10, 0);                                 /* kill(getpid(), SIGUSR1) */
     check("signal", usr1, 10);
     check("errno", (uint64_t)sys4(56, -100, (long)"/no/such/file/here", 0, 0), (uint64_t)-2);   /* openat: -ENOENT */
+    /* a read-only 4 KB page (glibc's RELRO) beside data written in the same 16 KB host page: the data stays writable */
+    static volatile char pg[32768] __attribute__((aligned(16384)));
+    long pr = sys3(226, (long)pg, 4096, 1);                               /* mprotect(PROT_READ) */
+    pg[8192] = 5;
+    sys3(226, (long)pg, 4096, 3);
+    check("relro-neighbour", (uint64_t)(pr * 10 + pg[8192]), 5);
     out(bad ? "probe: FAILED\n" : "probe: done\n");
     sys3(94, bad ? 1 : 7, 0, 0);                                          /* exit_group */
     for (;;) {}

@@ -593,10 +593,12 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
         /* executable memory outside every library is run-time code: never executable here, noted so a jump into it is
            named (lx_rt.c no_code) */
         if ((a[2] & 4) && !lx_mod_at(a[0], 1)) lxc_code_note(a[0], a[1], "mprotect PROT_EXEC");
-        /* granting access widens to whole host pages (a neighbour gains access, never loses it); taking access away
-           narrows to them (a guard page shrinks rather than cutting into live data) */
+        /* the program's pages are 4 KB and the host's may be 16 KB. Granting write widens to whole host pages (a
+           neighbour gains access, never loses it); anything without write takes access away and narrows to them (a
+           guard page shrinks; glibc's read-only RELRO, which ends on a 4 KB boundary, stops short of the .data that
+           shares its last host page instead of making it read-only) */
         uint64_t pg = (uint64_t)getpagesize(), lo, hi; int p = prot(a[2]);
-        if (p) { lo = a[0] & ~(pg - 1); hi = (a[0] + a[1] + pg - 1) & ~(pg - 1); }
+        if (a[2] & 2) { lo = a[0] & ~(pg - 1); hi = (a[0] + a[1] + pg - 1) & ~(pg - 1); }
         else { lo = (a[0] + pg - 1) & ~(pg - 1); hi = (a[0] + a[1]) & ~(pg - 1); }
         if (hi > lo && mprotect((void *)(uintptr_t)lo, hi - lo, p) < 0) return -lx_errno(errno);
         return 0;

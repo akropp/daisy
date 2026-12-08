@@ -4514,6 +4514,29 @@ def glift_bridge_arms(arm, d, host):
         and 'ELFv1' in berr, (f, berr))
 
 
+def glift_reach_arms(arm, d):
+    """code a loaded pointer reaches, not a decoded call: a far call (auipc + jalr) names its target an entry; the stub
+    sections (riscv64 .plt, ppc64 .glink lazy stubs) are entries; and the negative control: without them, the same
+    addresses are not (what the m6 glibc proofs stopped on: no lifted code at a PLT stub and at a .glink stub)"""
+    sys.path.insert(0, os.path.join(H, 'tools', 'glift'))
+    import core as gc, rv64, ppc64
+    b = bytes.fromhex('97f0fdff' + 'e780c01f')                            # auipc ra, -0x21; jalr ra, 0x1fc(ra) (libc 0x482f4)
+    ins = [(0x482f4, 'auipc', rv64.decode(b, 0, 0x482f4)), (0x482f8, 'jalr', rv64.decode(b, 4, 0x482f8))]
+    arm('riscv64: a far call (auipc + jalr) names its target, the PLT stub at 0x274f0, as code',
+        rv64.code_pointers(ins, {0x274f0}) == {0x274f0}, rv64.code_pointers(ins, {0x274f0}))
+    g = os.path.join(H, 'tests', 'linux-glift', 'glibc', 'prebuilt', 'ppc64le', 'gprog')
+    data = open(g, 'rb').read()
+    st = gc.stub_starts(data)
+    ppc64.STARTS.clear(); dis = ppc64.disassemble(g, 0)
+    at = {a for a, n, _ in dis if n not in ppc64.DATA}
+    _, ent = gc.plan(dis, ppc64.code_pointers(dis, at), dis[0][0], ppc64.STARTS)
+    _, ent0 = gc.plan(dis, ppc64.code_pointers(dis, at), dis[0][0], ppc64.STARTS - st)
+    arm('ppc64le: every lazy-binding stub in .glink (0x11158 to 0x111d4) is an entry the .plt slots can reach; without '
+        'the stub sections 0x111a0 is not (negative control)', 0x111a0 in st and 0x111a0 in ent and 0x11158 in ent and 0x111a0 not in ent0,
+        (0x111a0 in st, 0x111a0 in ent, 0x111a0 in ent0))
+    ppc64.STARTS.clear()
+
+
 def glift_mips_arms(arm, d, host):
     """the mips64el route (tools/glift/mips64.py): words llvm-mc encoded decode to their instructions, a branch and its
     delay slot as one, a branch in a delay slot refused; the n64 numbers; the routes (32-bit and big-endian MIPS named
@@ -5834,6 +5857,7 @@ def selftest():
         glift_arms(arm, d)
         glift_bridge_arms(arm, d, 'arm64' if os.uname().machine == 'arm64' else 'x86_64')
         glift_mips_arms(arm, d, 'arm64' if os.uname().machine == 'arm64' else 'x86_64')
+        glift_reach_arms(arm, d)
         mmx_layout_arm(arm, d)
         mmx_lifted_arm(arm, d)
         x86_bridge_arms(arm, d)

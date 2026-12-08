@@ -450,6 +450,26 @@ def exec_ranges(data):
     return segs, etype, entry, loads
 
 
+# sections of linker-made stubs that a loaded pointer, not a decoded call, reaches: riscv64's .plt (PLT0 and one
+# 16-byte stub per import, entered through a GOT slot), ppc64's .glink (lazy-binding stubs the .plt slots point at
+# until ld.so resolves them), MIPS's .MIPS.stubs and the x86-style .iplt/.plt.sec
+STUB_SECTIONS = ('.plt', '.glink', '.iplt', '.plt.sec', '.MIPS.stubs')
+
+
+def stub_starts(data, step=4):
+    """every step-aligned address in the executable stub sections (file addresses): each is a place a slot in the GOT
+    or the PLT may hold, so each is a region start"""
+    try:
+        shoff, = struct.unpack_from('<Q', data, 40)
+        shentsize, shnum, shstrndx = struct.unpack_from('<HHH', data, 58)
+        sh = [struct.unpack_from('<IIQQQQIIQQ', data, shoff + kk * shentsize) for kk in range(shnum)]
+        so = sh[shstrndx][4]
+        name = lambda x: data[so + x:data.index(b'\0', so + x)].decode()
+        return {s[3] + o for s in sh if s[1] == 1 and s[2] & 4 and name(s[0]) in STUB_SECTIONS for o in range(0, s[5], step)}
+    except (struct.error, IndexError, ValueError):
+        return set()
+
+
 def fde_starts(data):
     """the start of every function the .eh_frame section describes (file addresses), for region starts and for a
     decoder that must not run on from one function into the next across padding"""

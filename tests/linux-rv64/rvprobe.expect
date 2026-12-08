@@ -53,4 +53,5 @@ ok frm-dyn
 ok double
 ok signal
 ok errno
+ok relro-neighbour
 probe: done
