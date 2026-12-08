@@ -336,7 +336,7 @@ f=$(get folder); exe=$(get exe); bits=$(get bits); top=$(get top); [ -n "$top" ]
 # A dropped folder is the game's whole folder even when its program sits in a sub-folder (files beside that
 # sub-folder belong to the game too); an unpacked archive or installer likewise.
 whole="$1"; [ -d "$1" ] || whole="$W/game"; whole=$(cd "$whole" 2>/dev/null && pwd -P); ff=$(cd "$f" 2>/dev/null && pwd -P)
-case "$ff/" in "$whole"/*) [ "$bits" = 64 ] && top="$whole";; esac
+case "$ff/" in "$whole"/*) { [ "$bits" = 64 ] || [ -n "$(get managed)" ]; } && top="$whole";; esac
 [ -n "$exe" ] || { echo "FAILED: no Windows program found"; exit 1; }
 # a Steam download: the game's app id beside its program (steam_appid.txt), so the Steam bridge can tell Steam for Mac
 # which game this is, as Steam's own SDK has a developer do on Windows
@@ -393,11 +393,15 @@ if [ -n "$managed" ]; then
     # plug-ins) go in the data folder beside the app's other files, as for every DAISY program: that folder is its
     # C:\daisy, where it reads and writes beside its exe, and the signed app is never written to.
     NK="${DAISY_NETKIT:-$K/net}"; M="$B/$n.app/Contents/MacOS"; mkdir -p "$M" "$B/$n.app/Contents/Resources" "$B/data"
-    echo "STAGE Copying program files"; rsync -a "${f%/}/" "$B/data/" || { echo "FAILED: could not copy the program files"; exit 1; }
+    # the whole game folder when the program sits in a sub-folder of it (bin\Game.exe reading ..\Content): the program
+    # starts in its own folder below C:\daisy (DAISY_NET_SUB, baked in by daisynet)
+    tt=$(cd "$top" 2>/dev/null && pwd -P); sub=""; case "$ff" in "$tt"/*) sub="${ff#"$tt"/}";; esac
+    echo "STAGE Copying program files"; rsync -a "${tt:-${f%/}}/" "$B/data/" || { echo "FAILED: could not copy the program files"; exit 1; }
+    [ -n "$tt" ] || sub=""
     echo "PROGRESS 20"; echo "STAGE Compiling $asm for the Mac"
     ulimit -n 4096 2>/dev/null   # the compiler reads every assembly of the program and of the framework
     # IL has no processor of its own: the app is built for both (Intel and Apple silicon) unless DAISY_ARCH says one
-    "$PY" -I -B "$K/kit/tools/daisynet.py" --fetch --kit "$NK" --exe "$B/data/$asm" --out "$M/$n" --arch "${DAISY_ARCH:-universal}" --work "$B/net" > "$B/build.log" 2>&1
+    DAISY_NET_SUB="$sub" "$PY" -I -B "$K/kit/tools/daisynet.py" --fetch --kit "$NK" --exe "$B/data/${sub:+$sub/}$asm" --out "$M/$n" --arch "${DAISY_ARCH:-universal}" --work "$B/net" > "$B/build.log" 2>&1
     rc=$?; [ "$rc" -gt 128 ] && echo "the compiler was stopped by signal $((rc - 128)) (out of memory, or a crash)" >> "$B/build.log"
     rm -rf "$B/net"
     [ -x "$M/$n" ] && printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>daisy.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/></dict></plist>' "$n" "$n" "$n" > "$B/$n.app/Contents/Info.plist"

@@ -7,6 +7,8 @@
 static uint8_t g_image[4096] __attribute__((aligned(4096)));
 static struct { w64_mod m; char name[260]; } g_mod;
 extern const char *daisy_net_exe;          /* the program's Windows file name, written by daisynet.py */
+/* the program's own folder below C:\daisy when the game keeps files above it (bin\Game.exe beside ..\Content), "" else */
+extern const char *daisy_net_sub;
 int __managed__Main(int argc, char **argv);
 #if defined(__aarch64__)
 /* Structured exception handling and the missing-import table serve a Windows program's own machine code (seh.s on
@@ -40,7 +42,13 @@ static void root(void) {
     char *s = strrchr(r, '/'); if (s) { *s = 0; setenv("W64_ROOT", r, 1); }
 }
 int main(int argc, char **argv) {
-    root(); if (getenv("W64_ROOT")) chdir(getenv("W64_ROOT"));
+    root();
+    if (daisy_net_sub[0] && !getenv("W64_SUB")) setenv("W64_SUB", daisy_net_sub, 1);
+    if (getenv("W64_ROOT")) {   /* it starts in its own folder, as from Explorer: C:\daisy\<sub> */
+        char d[2300]; const char *sub = getenv("W64_SUB");
+        snprintf(d, sizeof d, "%s%s%s", getenv("W64_ROOT"), sub && *sub ? "/" : "", sub ? sub : "");
+        if (chdir(d)) chdir(getenv("W64_ROOT"));
+    }
     /* a file the Mac hands the program (a document dropped on it) arrives as a Windows path */
     for (int i = 1; i < argc; i++) { struct stat st; char b[2100]; if (argv[i][0] == '/' && !stat(argv[i], &st)) { const char *w = w64_winpath(argv[i], b, sizeof b); if (w != argv[i]) argv[i] = strdup(w); } }
     g_image[0] = 'M'; g_image[1] = 'Z'; *(uint32_t *)(g_image + 0x3c) = 0x80; memcpy(g_image + 0x80, "PE\0\0", 4);

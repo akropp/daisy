@@ -79,7 +79,8 @@ def winlayer(arch, work, exe, imports):
     srcs = sorted(glob.glob(f'{H}/w64/*.c') + glob.glob(f'{H}/w64/*.m'))
     srcs = [x for x in srcs if not x.endswith('a64glue.c')]
     if arch == 'x86_64': srcs += sorted(glob.glob(f'{H}/w64/*.s'))   # SEH entry points and tables; unused by managed code
-    open(f'{od}/netexe.c', 'w').write('const char *daisy_net_exe = "%s";\n' % os.path.basename(exe).replace('"', ''))
+    sub = (os.environ.get('DAISY_NET_SUB') or '').replace('"', '').replace('\\', '/')   # convert.sh: the exe's folder below the game's
+    open(f'{od}/netexe.c', 'w').write('const char *daisy_net_exe = "%s";\nconst char *daisy_net_sub = "%s";\n' % (os.path.basename(exe).replace('"', ''), sub))
     srcs.append(f'{od}/netexe.c')
     cc = ['/usr/bin/clang', '-arch', arch, '-O1', '-g', '-DDAISY_MANAGED', '-Wno-everything', '-fno-strict-aliasing',
           '-I', f'{H}/w64', '-I', H, '-I', f'{H}/runtime/arm64', f'-Wa,-I{H}/w64', '-c']   # runtime/arm64: x86cpu.h, which a64.h includes

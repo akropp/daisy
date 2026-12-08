@@ -65,12 +65,18 @@ namespace DAISY.Compat
         // in the program's Windows form, C:\daisy\<name>.exe or .dll
         public static string get_Location(Assembly a)
         {
-            string n = a.GetName().Name, d = Environment.GetEnvironmentVariable("W64_ROOT") ?? AppContext.BaseDirectory;
+            string n = a.GetName().Name, d = Dir();
             foreach (var e in new[] { ".exe", ".dll" })
                 if (File.Exists(Path.Combine(d, n + e))) return Win.FromMac(Path.Combine(d, n + e));
             return Win.FromMac(Path.Combine(d, n + (a == Assembly.GetEntryAssembly() ? ".exe" : ".dll")));
         }
-        public static string EntryName() { var a = Assembly.GetEntryAssembly(); string n = a?.GetName().Name ?? "app"; string d = Environment.GetEnvironmentVariable("W64_ROOT") ?? AppContext.BaseDirectory; return File.Exists(Path.Combine(d, n + ".exe")) ? n + ".exe" : n + ".dll"; }
+        // the program's own folder: C:\daisy, or the sub-folder its exe sits in when the game keeps files above it
+        static string Dir()
+        {
+            string r = Environment.GetEnvironmentVariable("W64_ROOT") ?? AppContext.BaseDirectory, s = Environment.GetEnvironmentVariable("W64_SUB");
+            return string.IsNullOrEmpty(s) ? r : Path.Combine(r, s.Replace('\\', '/'));
+        }
+        public static string EntryName() { var a = Assembly.GetEntryAssembly(); string n = a?.GetName().Name ?? "app"; string d = Dir() ?? AppContext.BaseDirectory; return File.Exists(Path.Combine(d, n + ".exe")) ? n + ".exe" : n + ".dll"; }
         public static string get_CodeBase(Assembly a) => "file:///" + get_Location(a).Replace('\\', '/');
         public static string get_EscapedCodeBase(Assembly a) => Uri.EscapeUriString(get_CodeBase(a));
     }
