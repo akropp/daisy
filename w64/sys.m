@@ -14,18 +14,26 @@ const char *w64_cmdline(void); int w64_hpath(const char *, char *, int); int w64
 static void n2w(const char *s, uint16_t *o, int n) { int i = 0; for (; s[i] && i < n - 1; i++) o[i] = (uint8_t)s[i]; o[i] = 0; }
 /* ---- waveOut on Core Audio */
 typedef struct { AudioQueueRef q; uint64_t cb, inst; uint32_t mode, rate, al; } wout;
+/* WOM_OPEN 0x3bb, WOM_CLOSE 0x3bc, WOM_DONE 0x3bd, reported the way the program opened the device: its callback
+   function, its event, or the same numbers (MM_WOM_*) posted to its window or thread with the handle and the header */
+static void wout_note(wout *o, uint32_t msg, uint8_t *h) {
+    void *w64_proc_or_missing(const char *, const char *);
+    if (o->mode == 0x30000) ((WINAPI64 void (*)(void *, uint32_t, uint64_t, uint64_t, uint64_t))A64_FN(o->cb))(o, msg, o->inst, (uint64_t)h, 0);
+    else if (o->mode == 0x50000) ((WINAPI64 int (*)(uint64_t))w64_proc_or_missing("KERNEL32.dll", "SetEvent"))(o->cb);
+    else if (o->mode == 0x10000 || o->mode == 0x20000)
+        ((WINAPI64 int (*)(uint64_t, uint32_t, uint64_t, int64_t))w64_proc_or_missing("user32.dll", o->mode == 0x10000 ? "PostMessageW" : "PostThreadMessageW"))(o->cb, msg, (uint64_t)o, (int64_t)h); }
 static void wdone(void *u, AudioQueueRef q, AudioQueueBufferRef b) { wout *o = u; w64_thread_attach(); uint8_t *h = b->mUserData; AudioQueueFreeBuffer(q, b); uint32_t f; memcpy(&f, h + 24, 4); f = (f & ~0x10u) | 1; memcpy(h + 24, &f, 4);
-    if (o->mode == 0x30000) ((WINAPI64 void (*)(void *, uint32_t, uint64_t, uint64_t, uint64_t))A64_FN(o->cb))(o, 0x3bd, o->inst, (uint64_t)h, 0); else if (o->mode == 0x50000) { void *w64_proc_or_missing(const char *, const char *); ((WINAPI64 int (*)(uint64_t))w64_proc_or_missing("KERNEL32.dll", "SetEvent"))(o->cb); } }
+    wout_note(o, 0x3bd, h); }
 #define WM(n, r, ...) W64(winmm, n, r, __VA_ARGS__)
 WM(waveOutOpen, uint32_t, wout **o, uint32_t dev, const uint16_t *f, uint64_t cb, uint64_t inst, uint32_t fl) {
     uint32_t tag = f[0], ch = f[1], rate = *(uint32_t *)(f + 2), al = f[6], bits = f[7]; if (tag == 0xfffe) tag = f[12]; if (tag != 1 && tag != 3) return 32; AudioStreamBasicDescription d = {rate, kAudioFormatLinearPCM, (tag == 3 ? kAudioFormatFlagIsFloat : bits > 8 ? kAudioFormatFlagIsSignedInteger : 0) | kAudioFormatFlagIsPacked, al, 1, al, ch, bits, 0}; if (fl & 1) return 0;
-    wout *w = calloc(1, sizeof *w); w->cb = cb; w->inst = inst; w->mode = fl & 0x70000; w->rate = rate; w->al = al; if (AudioQueueNewOutput(&d, wdone, w, NULL, NULL, 0, &w->q)) { free(w); return 32; } AudioQueueStart(w->q, NULL); *o = w; fprintf(stderr, "winmm: sound out %u Hz, %u channels, %u bits\n", rate, ch, bits); if (w->mode == 0x30000) ((WINAPI64 void (*)(void *, uint32_t, uint64_t, uint64_t, uint64_t))A64_FN(cb))(w, 0x3bb, inst, 0, 0); return 0; }
+    wout *w = calloc(1, sizeof *w); w->cb = cb; w->inst = inst; w->mode = fl & 0x70000; w->rate = rate; w->al = al; if (AudioQueueNewOutput(&d, wdone, w, NULL, NULL, 0, &w->q)) { free(w); return 32; } AudioQueueStart(w->q, NULL); *o = w; fprintf(stderr, "winmm: sound out %u Hz, %u channels, %u bits\n", rate, ch, bits); wout_note(w, 0x3bb, NULL); return 0; }
 WM(waveOutPrepareHeader, uint32_t, void *o, uint8_t *h, uint32_t n) { h[24] |= 2; return 0; }
 WM(waveOutUnprepareHeader, uint32_t, void *o, uint8_t *h, uint32_t n) { if (h[24] & 0x10) return 33; h[24] &= ~2; return 0; }
 static uint64_t g_sound; static int g_loud;
 WM(waveOutWrite, uint32_t, wout *o, uint8_t *h, uint32_t n) { void *p = *(void **)h; uint32_t len; memcpy(&len, h + 8, 4); AudioQueueBufferRef b; if (AudioQueueAllocateBuffer(o->q, len, &b)) return 7; memcpy(b->mAudioData, p, len); b->mAudioDataByteSize = len; b->mUserData = h; h[24] = (h[24] | 0x10) & ~1; g_sound += len; if (!g_loud) for (uint32_t i = 0; i < len; i++) if (((uint8_t *)p)[i]) { g_loud = 1; fprintf(stderr, "winmm: first audible sample after %llu bytes\n", g_sound); break; } return AudioQueueEnqueueBuffer(o->q, b, 0, NULL) ? 1 : 0; }
 WM(waveOutReset, uint32_t, wout *o) { AudioQueueReset(o->q); return 0; }
-WM(waveOutClose, uint32_t, wout *o) { AudioQueueDispose(o->q, true); free(o); return 0; }
+WM(waveOutClose, uint32_t, wout *o) { AudioQueueDispose(o->q, true); wout_note(o, 0x3bc, NULL); free(o); return 0; }
 WM(waveOutGetNumDevs, uint32_t, void) { return 1; }
 WM(waveOutGetDevCapsW, uint32_t, uint64_t d, uint8_t *o, uint32_t n) { uint8_t c[132] = {0}; n2w("Mac sound", (uint16_t *)(c + 8), 32); uint32_t f = 0xfffff; memcpy(c + 72, &f, 4); c[76] = 2; memcpy(o, c, n < 132 ? n : 132); return 0; }
 WM(waveOutGetErrorTextW, uint32_t, uint32_t e, uint16_t *o, uint32_t n) { n2w("sound error", o, n); return 0; }
