@@ -491,7 +491,8 @@ if [ $rc = 0 ] && [ -n "$j" ] && [ "$(get kind)" = linux ]; then
     # the Mac libraries the bridged calls go to (SDL2, MoltenVK for Vulkan), from DAISY's own Frameworks: the Linux
     # layer looks in the app's Frameworks folder (a Mac without Homebrew has neither)
     mkdir -p "$A/Frameworks"; for l in libSDL2-2.0.0.dylib libMoltenVK.dylib; do [ -f "$R/../Frameworks/$l" ] && cp "$R/../Frameworks/$l" "$A/Frameworks/"; done
-    # the package's files: what the layer's path map (docs/LINUX.md 5, not built yet) will serve as /usr/share/<pkg>, /opt/<pkg>
+    # the package's files (a .deb's with the Debian packages it depends on): the layer's path map (docs/LINUX.md 5,
+    # lxc_pkg_path) serves an absolute path the Mac lacks from here (/usr/share/games/<pkg>, /usr/share/fonts, /opt/<pkg>)
     rsync -a "${lf%/}/" "$A/Resources/root/" || { echo "FAILED: could not copy the package's files"; exit 1; }
     # the package's other programs that the main one runs (its own bytes name them: a launcher and its game, a tool and
     # its helper) are converted too, each into Contents/MacOS, and Contents/Resources/lxexec.map names them: execve,

@@ -603,8 +603,25 @@ nested `a64_go` (as `a64_call64`).
 - **XDG (works):** XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME -> `~/Library/Application Support/<program>/...`,
   XDG_CACHE_HOME -> `~/Library/Caches/<program>`, XDG_RUNTIME_DIR -> $TMPDIR; set only when the user has not.
   Programs that ignore XDG and write `~/.game` keep doing so (same home).
-- **Package prefixes (D2):** a package's files go into the app (`Contents/Resources/root`), and the layer's path map
-  sends `/usr/share/<pkg>`, `/usr/lib/<triplet>/<pkg>`, `/opt/<pkg>` there; everything else is the Mac's own path.
+- **Package prefixes (works, 2026-12-08):** a package's files go into the app (`Contents/Resources/root`, its "/"),
+  and an absolute path the program reads by (open, openat, stat, lstat, newfstatat, access, faccessat, readlink,
+  chdir; stat64/statx on the 32-bit layer) that the Mac does not have but the package does is the package's copy
+  (`lxc_pkg_path`): `/usr/share/games/<pkg>`, `/usr/share/fonts/...`, `/usr/share/locale/.../<pkg>.mo`, `/opt/<pkg>`,
+  `/etc/<pkg>.conf`. Every path the Mac has stays the Mac's (`/etc/hosts`, `/tmp`, the home folder); writes go where the
+  program names them.
+- **A .deb's dependencies (works, 2026-12-08):** a .deb carries none of the packages its `Depends` names (its data
+  package, the libraries it links). intake unpacks it with them (`deb_deps`): the closure of `Pre-Depends`/`Depends`
+  (alternatives: the first Debian has; virtual names: their provider) from Debian 13's Packages index of one pinned
+  snapshot (`DEBIAN_SNAPSHOT`, its SHA-256 in `DEBIAN_INDEX`, the file InRelease of 2026-11-21 lists), each package
+  fetched from snapshot.debian.org and checked against the size and SHA-256 that index gives it, unpacked into the same
+  folder. Not fetched: glibc's set (the userland kit) and what the bridges and absent stand-ins answer (SDL2, GL, X11,
+  xcb, ALSA, PulseAudio, Vulkan, Wayland, GBM, DRM, `DEB_SKIP`). At most 400 packages and 2 GB.
+- **Bridge headers in the kit (works, 2026-12-08):** the x86-64 and arm64 userland kits carry the C headers every
+  bridge reads its API from (libsdl2-dev, libgl-dev, libegl-dev, libglx-dev, mesa-common-dev, the X11/xcb/ALSA/
+  PulseAudio/Vulkan -dev packages, libc6-dev, linux-libc-dev: `BRIDGE_DEV_AMD64`/`_ARM64`), so a .deb that needs SDL2
+  builds on a Mac with none of them. SDL's va_list and scanf functions (SDL_vsnprintf, SDL_vsscanf, SDL_sscanf,
+  SDL_vasprintf), which the bridge cannot hand to the Mac's SDL, are answered by the program's own glibc (`GUEST_LIBC`:
+  the stub jumps to it through its PLT).
 
 ## 6. Display, graphics, sound, input, fonts
 

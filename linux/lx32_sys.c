@@ -66,6 +66,9 @@ int lx32_errno(int e) {
 #define PN(k) (a[k] ? (void *)G2H(a[k]) : (void *)0)   /* an optional pointer: guest 0 stays NULL */
 #define S(k) ((const char *)G2H(a[k]))
 #define I(k) ((int)a[k])
+/* a path the program reads by: the package's copy when the Mac lacks it (lxc_pkg_path), two at once per thread */
+static __thread char pkbuf[2][PATH_MAX + 64];
+#define PK(k) lxc_pkg_path(S(k), lx32_exe, pkbuf[(k) & 1], sizeof pkbuf[0])
 #define OFF64(lo, hi) ((int64_t)((uint64_t)(lo) | (uint64_t)(hi) << 32))
 static inline void w16(uint8_t *o, uint16_t v) { memcpy(o, &v, 2); }
 static inline void w32(uint8_t *o, uint32_t v) { memcpy(o, &v, 4); }
@@ -462,8 +465,8 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
         struct iovec v[1024]; int n = iov(a[1], I(2), v); if (n < 0) return n;
         RET(nr == LX32_readv ? readv(I(0), v, n) : writev(I(0), v, n));
     }
-    case LX32_open: { int s = special(S(0)); if (s != -2) RET(s); RET(open(S(0), open_flags(a[1]), (int)a[2])); }
-    case LX32_openat: { int s = special(S(1)); if (s != -2) RET(s); RET(openat(dfd(a[0]), S(1), open_flags(a[2]), (int)a[3])); }
+    case LX32_open: { int s = special(S(0)); if (s != -2) RET(s); RET(open(PK(0), open_flags(a[1]), (int)a[2])); }
+    case LX32_openat: { int s = special(S(1)); if (s != -2) RET(s); RET(openat(dfd(a[0]), PK(1), open_flags(a[2]), (int)a[3])); }
     case LX32_creat: RET(open(S(0), O_CREAT | O_WRONLY | O_TRUNC, (int)a[1]));
     case LX32_close: if (I(0) >= 0 && I(0) < 1024 && dirs[I(0)]) { closedir(dirs[I(0)]); dirs[I(0)] = 0; } lxc_timerfd_close(I(0)); RET(close(I(0)));
     case LX32_close_range: {
@@ -480,11 +483,11 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
         if (r < 0) return -lx32_errno(errno);
         w64(P(3), (uint64_t)r); return 0;
     }
-    case LX32_stat64: return do_stat(AT_FDCWD, S(0), 0, P(1), 0);
-    case LX32_lstat64: return do_stat(AT_FDCWD, S(0), 0x100, P(1), 0);
+    case LX32_stat64: return do_stat(AT_FDCWD, PK(0), 0, P(1), 0);
+    case LX32_lstat64: return do_stat(AT_FDCWD, PK(0), 0x100, P(1), 0);
     case LX32_fstat64: return do_stat(I(0), "", 0x1000, P(1), 0);
-    case LX32_fstatat64: return do_stat(dfd(a[0]), S(1), a[3], P(2), 0);
-    case LX32_statx: return do_stat(dfd(a[0]), S(1), a[2], P(4), 1);
+    case LX32_fstatat64: return do_stat(dfd(a[0]), PK(1), a[3], P(2), 0);
+    case LX32_statx: return do_stat(dfd(a[0]), PK(1), a[2], P(4), 1);
     case LX32_statfs64: case LX32_fstatfs64: {   /* struct statfs64, i386: 84 bytes */
         struct statfs s; int r = nr == LX32_statfs64 ? statfs(S(0), &s) : fstatfs(I(0), &s);
         if (r < 0) return -lx32_errno(errno);
@@ -493,17 +496,17 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
         w64(o + 32, s.f_files); w64(o + 40, s.f_ffree); w32(o + 56, 255); w32(o + 60, s.f_bsize);
         return 0;
     }
-    case LX32_access: RET(access(S(0), I(1)));
+    case LX32_access: RET(access(PK(0), I(1)));
     case LX32_faccessat: case LX32_faccessat2:
-        RET(faccessat(dfd(a[0]), S(1), I(2), nr == LX32_faccessat2 && (a[3] & 0x200) ? AT_EACCESS : 0));
+        RET(faccessat(dfd(a[0]), PK(1), I(2), nr == LX32_faccessat2 && (a[3] & 0x200) ? AT_EACCESS : 0));
     case LX32_readlink: case LX32_readlinkat: {
-        const char *p = nr == LX32_readlink ? S(0) : S(1); char *buf = nr == LX32_readlink ? P(1) : P(2);
+        const char *p = nr == LX32_readlink ? PK(0) : PK(1); char *buf = nr == LX32_readlink ? P(1) : P(2);
         size_t n = nr == LX32_readlink ? a[2] : a[3];
         if (!strcmp(p, "/proc/self/exe")) { size_t l = strlen(lx32_exe); if (l > n) l = n; memcpy(buf, lx32_exe, l); return (int64_t)l; }
         RET(nr == LX32_readlink ? readlink(p, buf, n) : readlinkat(dfd(a[0]), p, buf, n));
     }
     case LX32_getcwd: { if (!getcwd(P(0), a[1])) return -lx32_errno(errno); return (int64_t)strlen(S(0)) + 1; }
-    case LX32_chdir: RET(chdir(S(0)));
+    case LX32_chdir: RET(chdir(PK(0)));
     case LX32_fchdir: RET(fchdir(I(0)));
     case LX32_mkdir: RET(mkdir(S(0), (mode_t)a[1]));
     case LX32_mkdirat: RET(mkdirat(dfd(a[0]), S(1), (mode_t)a[2]));

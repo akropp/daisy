@@ -59,6 +59,9 @@ int lx_errno(int e) {
 #define P(k) ((void *)(uintptr_t)a[k])
 #define S(k) ((const char *)(uintptr_t)a[k])
 #define I(k) ((int)a[k])
+/* a path the program reads by: the package's copy when the Mac lacks it (lxc_pkg_path), two at once per thread */
+static __thread char pkbuf[2][PATH_MAX + 64];
+#define PK(k) lxc_pkg_path(S(k), lx_exe, pkbuf[(k) & 1], sizeof pkbuf[0])
 static inline void w64(uint8_t *o, uint64_t v) { memcpy(o, &v, 8); }
 static inline void w32(uint8_t *o, uint32_t v) { memcpy(o, &v, 4); }
 
@@ -454,26 +457,26 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
     case LX_pwrite64: RET(pwrite(I(0), P(1), a[2], (off_t)a[3]));
     case LX_readv: RET(readv(I(0), P(1), I(2)));      /* struct iovec is the same: pointer, length */
     case LX_writev: RET(writev(I(0), P(1), I(2)));
-    case LX_open: { int s = special(S(0)); if (s != -2) RET(s); RET(open(S(0), open_flags(a[1]), (int)a[2])); }
-    case LX_openat: { int s = special(S(1)); if (s != -2) RET(s); RET(openat(dfd(a[0]), S(1), open_flags(a[2]), (int)a[3])); }
+    case LX_open: { int s = special(S(0)); if (s != -2) RET(s); RET(open(PK(0), open_flags(a[1]), (int)a[2])); }
+    case LX_openat: { int s = special(S(1)); if (s != -2) RET(s); RET(openat(dfd(a[0]), PK(1), open_flags(a[2]), (int)a[3])); }
     case LX_close: if (I(0) >= 0 && I(0) < 1024 && dirs[I(0)]) { closedir(dirs[I(0)]); dirs[I(0)] = 0; } lxc_timerfd_close(I(0)); RET(close(I(0)));
     case LX_lseek:   /* a directory rewound to its start reads again from the first entry */
         if (I(0) >= 0 && I(0) < 1024 && dirs[I(0)] && a[1] == 0 && a[2] == 0) { rewinddir(dirs[I(0)]); return 0; }
         RET(lseek(I(0), (off_t)a[1], I(2)));
-    case LX_stat: return do_stat(AT_FDCWD, S(0), 0, P(1));
-    case LX_lstat: return do_stat(AT_FDCWD, S(0), 0x100, P(1));
+    case LX_stat: return do_stat(AT_FDCWD, PK(0), 0, P(1));
+    case LX_lstat: return do_stat(AT_FDCWD, PK(0), 0x100, P(1));
     case LX_fstat: return do_stat(I(0), "", 0x1000, P(1));
-    case LX_newfstatat: return do_stat(dfd(a[0]), S(1), a[3], P(2));
-    case LX_access: RET(access(S(0), I(1)));
-    case LX_faccessat: case LX_faccessat2: RET(faccessat(dfd(a[0]), S(1), I(2), id == LX_faccessat2 && (a[3] & 0x200) ? AT_EACCESS : 0));
+    case LX_newfstatat: return do_stat(dfd(a[0]), PK(1), a[3], P(2));
+    case LX_access: RET(access(PK(0), I(1)));
+    case LX_faccessat: case LX_faccessat2: RET(faccessat(dfd(a[0]), PK(1), I(2), id == LX_faccessat2 && (a[3] & 0x200) ? AT_EACCESS : 0));
     case LX_readlink: case LX_readlinkat: {
-        const char *p = id == LX_readlink ? S(0) : S(1); char *buf = id == LX_readlink ? P(1) : P(2);
+        const char *p = id == LX_readlink ? PK(0) : PK(1); char *buf = id == LX_readlink ? P(1) : P(2);
         size_t n = id == LX_readlink ? a[2] : a[3];
         if (!strcmp(p, "/proc/self/exe")) { size_t l = strlen(lx_exe); if (l > n) l = n; memcpy(buf, lx_exe, l); return (int64_t)l; }
         RET(id == LX_readlink ? readlink(p, buf, n) : readlinkat(dfd(a[0]), p, buf, n));
     }
     case LX_getcwd: { if (!getcwd(P(0), a[1])) return -lx_errno(errno); return (int64_t)strlen(S(0)) + 1; }
-    case LX_chdir: RET(chdir(S(0)));
+    case LX_chdir: RET(chdir(PK(0)));
     case LX_mkdir: RET(mkdir(S(0), (mode_t)a[1]));
     case LX_mkdirat: RET(mkdirat(dfd(a[0]), S(1), (mode_t)a[2]));
     case LX_rmdir: RET(rmdir(S(0)));

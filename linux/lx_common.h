@@ -67,6 +67,7 @@ int64_t lxc_getsockopt(int fd, int level, int opt, void *val, uint32_t *lenp, in
 int64_t lxc_execve(const char *path, char *const argv[], char *const envp[], const char *self);
 /* the decision alone: the Mac file to run in out, or a negative Linux errno */
 int lxc_exec_target(const char *path, const char *self, char *out, size_t n);
+const char *lxc_pkg_path(const char *p, const char *self, char *buf, size_t n);   /* a package path the Mac lacks -> the app's copy */
 
 /* ---------------------------------------------------------------- timers */
 /* how a layer marks a signal for the program: tid 0 = the process; code SI_TIMER (-2) with the timer's id, overrun

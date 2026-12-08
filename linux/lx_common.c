@@ -426,6 +426,26 @@ static int contents_of(const char *self, char *out, size_t n) {
     s = strrchr(tmp, '/'); if (!s || strcmp(s, "/MacOS")) return 0; *s = 0;         /* .../Contents */
     snprintf(out, n, "%s", tmp); return 1;
 }
+/* the package's own files (Contents/Resources/root, its "/"): an absolute Linux path that does not exist on the Mac but
+   does in the package is the package's (/usr/share/games/<x>, /usr/share/locale/.../<x>.mo, /usr/share/fonts, /opt/<x>,
+   /etc/<x>.conf); every path the Mac has is the Mac's own (its /etc/hosts, /tmp, the user's home). Read side: the
+   program's writes go where it names them (its home folders). LX_PKG_ROOT names the folder instead (the selftest). */
+const char *lxc_pkg_path(const char *p, const char *self, char *buf, size_t n) {
+    static char root[PATH_MAX + 32]; static int state;          /* 0 not looked yet, 1 a package root, -1 none */
+    if (!p || p[0] != '/' || !buf || n < 2) return p;
+    if (!state) {
+        char ct[PATH_MAX]; struct stat st; const char *e = getenv("LX_PKG_ROOT");
+        if (e && *e) snprintf(root, sizeof root, "%s", e);
+        else if (contents_of(self, ct, sizeof ct)) snprintf(root, sizeof root, "%s/Resources/root", ct);
+        else root[0] = 0;
+        state = root[0] && stat(root, &st) == 0 && S_ISDIR(st.st_mode) ? 1 : -1;
+    }
+    if (state < 0) return p;
+    struct stat st;
+    if (lstat(p, &st) == 0) return p;                           /* the Mac has it: the Mac's */
+    if ((size_t)snprintf(buf, n, "%s%s", root, p) >= n) return p;
+    return lstat(buf, &st) == 0 ? buf : p;
+}
 int lxc_exec_target(const char *path, const char *self, char *out, size_t n) {
     if (!path || !*path) return -L_ENOENT;
     char ct[PATH_MAX], key[PATH_MAX], root[PATH_MAX + 32];
@@ -752,6 +772,24 @@ int main(int argc, char **argv) {
     arm_("exec: xdg-open is the Mac's open", lxc_exec_target("/usr/bin/xdg-open", self, out, sizeof out) == 0 && !strcmp(out, "/usr/bin/open"));
     arm_("exec: a path that does not exist answers ENOENT", lxc_exec_target("/no/such/program", self, out, sizeof out) == -L_ENOENT);
     snprintf(p, sizeof p, "rm -rf '%s'", d); (void)!system(p);
+
+    /* the package path map: a path the Mac lacks but the package has is the package's copy */
+    {
+        char pr[PATH_MAX], pf[PATH_MAX + 64], pb[PATH_MAX + 64];
+        snprintf(pr, sizeof pr, "%s/pkgroot", getenv("TMPDIR") ? getenv("TMPDIR") : ".");
+        snprintf(pf, sizeof pf, "mkdir -p '%s/usr/share/games/daisytest' '%s/etc' && printf x > '%s/usr/share/games/daisytest/data.pak' && printf y > '%s/etc/hosts'",
+                 pr, pr, pr, pr); (void)!system(pf);
+        setenv("LX_PKG_ROOT", pr, 1);
+        snprintf(pf, sizeof pf, "%s/usr/share/games/daisytest/data.pak", pr);
+        const char *m = lxc_pkg_path("/usr/share/games/daisytest/data.pak", "", pb, sizeof pb);
+        arm_("paths: a file the Mac lacks and the package has is the package's copy", !strcmp(m, pf));
+        arm_("paths: a path the Mac has stays the Mac's (/etc/hosts, though the package has one too)", !strcmp(lxc_pkg_path("/etc/hosts", "", pb, sizeof pb), "/etc/hosts"));
+        arm_("paths: a path neither has, and a relative path, are passed as they are",
+             !strcmp(lxc_pkg_path("/usr/share/games/daisytest/none", "", pb, sizeof pb), "/usr/share/games/daisytest/none")
+             && !strcmp(lxc_pkg_path("usr/share/games/daisytest/data.pak", "", pb, sizeof pb), "usr/share/games/daisytest/data.pak"));
+        unsetenv("LX_PKG_ROOT");
+        snprintf(pf, sizeof pf, "rm -rf '%s'", pr); (void)!system(pf);
+    }
 
     /* timers */
     lxc_set_post(on_post);

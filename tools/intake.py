@@ -429,7 +429,7 @@ def linux(src, out, sniff, need=True, res=None):
         f0 = os.path.dirname(os.path.abspath(src)); res = dict(kind='elf', root=f0, name=elf2mac._pkg_name(src, {}))
         res.update(elf2mac.rank(f0, res['name'])); res['candidates'].sort(key=lambda c: c['path'] != os.path.relpath(os.path.abspath(src), f0))
     elif sniff == 'package':
-        res = elf2mac.unpack(src, out)
+        res = elf2mac.unpack(src, out, deps=True)     # a .deb brings its Debian dependencies (elf2mac.deb_deps)
     elif os.path.isdir(src) and getattr(elf2mac, 'flatpak_app', None) and elf2mac.flatpak_app(src):
         res = elf2mac.unpack(src, out)    # an installed Flatpak app: files/ is the root, its runtime the library kit
     else:   # a dropped folder, or what the general tools made of an archive elf2mac did not read (zip, 7z, a zstd tarball)

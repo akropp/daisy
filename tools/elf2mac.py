@@ -552,7 +552,7 @@ def identify(path):
                             if m.name.lstrip('./') == 'control':
                                 for ln in t.extractfile(m).read().decode('utf-8', 'replace').splitlines():
                                     k, _, v = ln.partition(':')
-                                    if k in ('Package', 'Version', 'Architecture', 'Depends'): out[k.lower()] = v.strip()
+                                    if k in ('Package', 'Version', 'Architecture', 'Depends', 'Pre-Depends'): out[k.lower()] = v.strip()
             return out
         finally:
             fh.close()
@@ -826,8 +826,122 @@ def _pkg_name(path, info):
     return '-'.join(keep) or toks[0]
 
 
-def unpack(path, out):
-    """a package -> a folder (its Linux root) and the programs in it, best first (JSON like intake.py's)"""
+def _deb_data(fh, R):
+    """a .deb's data member (data.tar.*) unpacked into R"""
+    fh.seek(0, 2); end = fh.tell(); o = 8
+    while o + 60 <= end:
+        fh.seek(o); h = fh.read(60)
+        nm, sz = h[:16].decode('ascii', 'replace').strip().rstrip('/'), int(h[48:58].strip() or 0)
+        if nm.startswith('data.tar'):
+            s = _stream(_Slice(fh, o + 60, sz), nm)
+            if s is None: raise SystemExit('elf2mac: zstd data member: needs Python 3.14 (compression.zstd)')
+            _untar(s, R)
+        o += 60 + sz + (sz & 1)
+
+
+# ---------------------------------------------------------------- a .deb's dependencies
+# A .deb names the packages it needs (Depends) and carries none of them: its data package (blobwars-data), the
+# libraries it links (SDL2_image, freetype, ...) and theirs. They come from Debian 13 as one pinned snapshot: the
+# Packages index of snapshot.debian.org at DEBIAN_SNAPSHOT (SHA-256 below, the same file InRelease of 2026-11-21 lists),
+# each package then checked against the SHA-256 that index gives it, fetched from the snapshot (which never drops a
+# version). What the Mac or the userland kit answers is not fetched: glibc's set (the kit) and every library a bridge
+# or an absent stand-in answers (SDL2, GL, X11, ALSA, PulseAudio, Vulkan, Wayland, GBM, DRM), with what only they need.
+DEBIAN_SNAPSHOT = '20261121T120000Z'
+DEBIAN_INDEX = {'amd64': 'be3d7d96a040eda0505c1808cccc67f183bbc05dff0842c50f88e6c396557412',
+                'arm64': '5b9a010e6730e4019e90fcb81c92ad59f061955890d691b7d111637d3f8d3dab'}
+DEB_SKIP = {
+    # the userland kit's glibc set, and what only system tools use
+    'libc6', 'libgcc-s1', 'libstdc++6', 'libc-bin', 'libc-l10n', 'locales', 'gcc-14-base', 'debconf', 'dpkg', 'adduser',
+    'init-system-helpers', 'sensible-utils', 'debianutils', 'lsb-base', 'sysvinit-utils', 'dbus', 'dbus-bin', 'dbus-daemon',
+    'dbus-session-bus-common', 'dbus-system-bus-common', 'systemd', 'libsystemd0', 'libudev1', 'udev', 'perl-base',
+    # the bridges (BRIDGES) and absent stand-ins (ABSENT_LIBS): the Mac's libraries answer them
+    'libsdl2-2.0-0', 'libgl1', 'libglx0', 'libopengl0', 'libegl1', 'libglx-mesa0', 'libegl-mesa0', 'libgl1-mesa-dri',
+    'libvulkan1', 'mesa-vulkan-drivers', 'libgles2', 'libx11-6', 'libxext6', 'libxi6', 'libxrandr2', 'libxrender1', 'libxcb1',
+    'libasound2t64', 'libasound2-data', 'libpulse0', 'libdrm2', 'libgbm1', 'libwayland-client0', 'libwayland-cursor0',
+    'libwayland-egl1', 'libwayland-server0', 'libdecor-0-0', 'libxkbcommon0'}
+DEB_MAX_PACKAGES, DEB_MAX_BYTES = 400, 2 << 30
+
+
+def deb_index(arch, fetch=None, where=None):
+    """{package: control fields} of Debian 13 main for arch at DEBIAN_SNAPSHOT, and {virtual: package} from Provides;
+    fetched once into the cache and checked against DEBIAN_INDEX"""
+    import lzma, urllib.request
+    if arch not in DEBIAN_INDEX: raise SystemExit(f'elf2mac: no pinned Debian index for {arch}')
+    where = where or os.path.expanduser('~/Library/Caches/DAISY/debian-index')
+    f = os.path.join(where, f'{arch}-{DEBIAN_INDEX[arch][:16]}.xz')
+    if not os.path.isfile(f) or hashlib.sha256(open(f, 'rb').read()).hexdigest() != DEBIAN_INDEX[arch]:
+        url = f'https://snapshot.debian.org/archive/debian/{DEBIAN_SNAPSHOT}/dists/trixie/main/binary-{arch}/Packages.xz'
+        def get(u):
+            with urllib.request.urlopen(urllib.request.Request(u, headers={'User-Agent': 'DAISY'}), timeout=300) as r: return r.read(64 << 20)
+        b = (fetch or get)(url)
+        if hashlib.sha256(b).hexdigest() != DEBIAN_INDEX[arch]:
+            raise SystemExit(f'elf2mac: the Debian {arch} index from the snapshot is not the pinned one (SHA-256 differs)')
+        os.makedirs(where, exist_ok=True); open(f + '.tmp', 'wb').write(b); os.replace(f + '.tmp', f)
+    idx, prov = {}, {}
+    for st in lzma.decompress(open(f, 'rb').read(), memlimit=512 << 20).decode('utf-8', 'replace').split('\n\n'):
+        d = {}
+        for ln in st.split('\n'):
+            if ln and not ln[0].isspace() and ': ' in ln:
+                k, v = ln.split(': ', 1); d[k] = v
+        if 'Package' not in d: continue
+        idx.setdefault(d['Package'], d)
+        for pv in (d.get('Provides') or '').split(','):
+            pv = pv.strip().split(' ')[0]
+            if pv: prov.setdefault(pv, d['Package'])
+    return idx, prov
+
+
+def deb_closure(depends, idx, prov, skip=DEB_SKIP):
+    """the packages a Depends line needs, transitively, less skip: for each alternative group the first one the index
+    has (or provides). ([package fields], [names nothing in the index gives])"""
+    out, missing, seen, want = [], [], set(), []
+    def groups(line):
+        for g in (line or '').split(','):
+            alts = [a.strip().split(' ')[0].split(':')[0] for a in g.split('|') if a.strip()]
+            if alts: want.append(alts)
+    groups(depends)
+    while want:
+        alts = want.pop(0)
+        name = next((a for a in alts if a in idx), None) or next((prov[a] for a in alts if a in prov), None)
+        if name is None: missing.append(alts[0]); continue
+        if name in seen or name in skip: continue
+        seen.add(name); d = idx[name]; out.append(d)
+        if len(out) > DEB_MAX_PACKAGES: raise SystemExit(f'elf2mac: the package needs more than {DEB_MAX_PACKAGES} Debian packages')
+        groups(d.get('Pre-Depends')); groups(d.get('Depends'))
+    return out, missing
+
+
+def deb_deps(info, R, fetch=None, where=None):
+    """the packages a .deb needs (deb_closure of its Depends) fetched from the pinned Debian 13 snapshot, each checked
+    against the index's SHA-256, and unpacked into the same folder: a Linux "/" holding the program, its data and its
+    libraries. Returns ['name version', ...]."""
+    import urllib.request
+    arch = info.get('architecture') or ''
+    if arch == 'all' or arch not in DEBIAN_INDEX: return []
+    idx, prov = deb_index(arch, fetch, where)
+    pk = (info.get('pre-depends') + ', ' if info.get('pre-depends') else '') + (info.get('depends') or '')
+    pkgs, missing = deb_closure(pk, idx, prov)
+    if missing: print(f'elf2mac: Debian 13 has no package for {", ".join(missing)} (needed by {info.get("package")})')
+    total = sum(int(d.get('Size') or 0) for d in pkgs)
+    if total > DEB_MAX_BYTES: raise SystemExit(f'elf2mac: its Debian dependencies are {total >> 20} MB, over {DEB_MAX_BYTES >> 20} MB')
+    def get(u, n):
+        with urllib.request.urlopen(urllib.request.Request(u, headers={'User-Agent': 'DAISY'}), timeout=600) as r: return r.read(n + 1)
+    done = []
+    for d in pkgs:
+        n = int(d.get('Size') or 0)
+        url = f'https://snapshot.debian.org/archive/debian/{DEBIAN_SNAPSHOT}/{d["Filename"]}'
+        b = fetch(url) if fetch else get(url, n)
+        if len(b) != n or hashlib.sha256(b).hexdigest() != d.get('SHA256'):
+            raise SystemExit(f'elf2mac: {d["Package"]} from the Debian snapshot is not the file its index names (size or SHA-256 differs)')
+        _deb_data(io.BytesIO(b), R)
+        done.append(f'{d["Package"]} {d["Version"]}')
+    if done: print(f'elf2mac: {len(done)} Debian 13 packages it needs, fetched and checked: {", ".join(done)}')
+    return done
+
+
+def unpack(path, out, deps=False):
+    """a package -> a folder (its Linux root) and the programs in it, best first (JSON like intake.py's). deps: a
+    .deb's Depends are fetched from Debian and unpacked with it (deb_deps)"""
     info = identify(path); kind = info['kind']
     if kind == 'flatpak-app':
         # an installed Flatpak app: its files/ is the package's root (the app's /app), its runtime the second library
@@ -862,16 +976,10 @@ def unpack(path, out):
             elif kind in ('snap', 'squashfs'):
                 _7z(path, R.root, 'SquashFS')
             elif kind == 'deb':
-                fh.seek(0); b = fh.read(8); o = 8
-                fh.seek(0, 2); end = fh.tell()
-                while o + 60 <= end:
-                    fh.seek(o); h = fh.read(60)
-                    nm, sz = h[:16].decode('ascii', 'replace').strip().rstrip('/'), int(h[48:58].strip() or 0)
-                    if nm.startswith('data.tar'):
-                        s = _stream(_Slice(fh, o + 60, sz), nm)
-                        if s is None: raise SystemExit('elf2mac: zstd data member: needs Python 3.14 (compression.zstd)')
-                        _untar(s, R)
-                    o += 60 + sz + (sz & 1)
+                _deb_data(fh, R)
+                if deps and (info.get('depends') or info.get('pre-depends')):
+                    try: res['deps'] = deb_deps(info, R)
+                    except SystemExit as ex: res['deps_error'] = str(ex)
             elif kind == 'rpm':
                 tags, po = _rpm_payload(fh)
                 s = _stream(_Slice(fh, po))
@@ -2113,6 +2221,11 @@ def make_absent(soname, want, work, mach='x86_64'):
     return so
 
 
+# bridged names the Mac's library cannot be handed (a va_list, a scanf) but that mean exactly the C library's function:
+# SDL's own formatting and scanning follow C's. The program's glibc answers them (x86-64 and arm64 stubs)
+GUEST_LIBC = {'SDL_vsnprintf': 'vsnprintf', 'SDL_vsscanf': 'vsscanf', 'SDL_sscanf': 'sscanf', 'SDL_vasprintf': 'vasprintf'}
+
+
 def make_bridge(soname, spec, kit, ids, work, versions=None, mach='x86_64'):
     """the stub library for a bridged soname: one exported function per name in the headers, each a system call the
     layer answers (LX_BRIDGE_NR + id). ids: the running list of (name, signature, why, library) it appends to."""
@@ -2134,6 +2247,12 @@ def make_bridge(soname, spec, kit, ids, work, versions=None, mach='x86_64'):
         return so, len(api), sum(1 for v in api.values() if v[1])
     s = ['.text']
     for nm in sorted(api):
+        if api[nm][1] and nm in GUEST_LIBC:
+            # a function the bridge cannot carry (va_list, scanf) whose meaning is the C library's: the program's own
+            # glibc answers it (the stub jumps there through its PLT; ld.so binds the name from the global scope)
+            s += [f'.globl {nm}', f'.type {nm},@function', f'{nm}:',
+                  f'  b {GUEST_LIBC[nm]}' if mach == 'arm64' else f'  jmp {GUEST_LIBC[nm]}@PLT']
+            continue
         k = len(ids); ids.append((nm, api[nm][0], api[nm][1], spec['name']))
         s += [f'.globl {nm}', f'.type {nm},@function', f'{nm}:']
         if mach == 'arm64':
@@ -2925,7 +3044,48 @@ USERLAND_MIPS64 = (
     ('libgcc-s1_12.2.0-14+deb12u1_mips64el.deb', 'pool/main/g/gcc-12/', 'b7eae32a2617f29a602052f143fce4e0769011acf3dbe2f0945d500e8fd12923', 'b868f4ea0ed217953d57c055143280e8aea68c0a'),
     ('libstdc++6_12.2.0-14+deb12u1_mips64el.deb', 'pool/main/g/gcc-12/', '4150ac3ed907e39e57970ac1e96af062e09b66cf71f5ad79e8fd31b98c051f01', 'bbf1f3bc108f95b1d14af36cf4ea0ccec0449131'),
 )
-USERLAND = {'x86_64': USERLAND_X64, 'arm64': USERLAND_A64, 'riscv64': USERLAND_RV64, 'ppc64le': USERLAND_PPC64, 'mips64el': USERLAND_MIPS64}
+# the headers the Mac-library bridges read their C API from (BRIDGES 'headers': SDL2, GL/GLX/EGL/KHR, X11 and its
+# extensions, xcb, ALSA, PulseAudio, Vulkan) with libc6-dev and linux-libc-dev beneath them, Debian 13's, pinned the same
+# way: a converted .deb that needs SDL2 builds on a Mac that has none of them
+BRIDGE_DEV_AMD64 = (
+    ('libsdl2-dev_2.32.4+dfsg-1_amd64.deb', 'pool/main/libs/libsdl2/', '277dc6373473df2079ed44ac8661575b97b39fa263bfa424b0324c1501d21413', '805c6679b3c50bb6eb424737e8b86fd20a93cc13'),
+    ('libgl-dev_1.7.0-1+b2_amd64.deb', 'pool/main/libg/libglvnd/', '2c5044a44bc7cd7a196d554ca6ff78ae0358fbb98b7d2cce49176bdc6a816fe4', 'f4c9e3789ae9d45358c8fdf972aaa1130ae88971'),
+    ('libegl-dev_1.7.0-1+b2_amd64.deb', 'pool/main/libg/libglvnd/', '97fcfff08a5de0a510066d55260a30fbd3ccbd87da6c2f317e6efe17566b9f5a', '0c6e1fa6156fe6514654042d8511022c31f16367'),
+    ('libglx-dev_1.7.0-1+b2_amd64.deb', 'pool/main/libg/libglvnd/', '93d456321c07009491b942783db8c57065b616db713ef5f6a0c629ca078c4ea0', 'c3851975e95136e5d10ec9626d96a9dd283cf901'),
+    ('mesa-common-dev_25.0.7-2+deb13u1_amd64.deb', 'pool/main/m/mesa/', 'c4093979dd1538882de4e6a5d4a042f26e72bcc06b6a0b364a1af3aa195aca88', '984a6674fc45edeeebcbe2566ce8765c76e8a55d'),
+    ('x11proto-dev_2024.1-1_all.deb', 'pool/main/x/xorgproto/', '6a6764500eb8171d3cd6d793c09902974f8ea87bd20c68d9eac5f1eeaf3fc407', '88cfc604a8675a9b06a8f6aa6dcea9e0ea7e3c8b'),
+    ('libx11-dev_1.8.12-1_amd64.deb', 'pool/main/libx/libx11/', '530de60c9c6dadd997ae7d74eca2a41b25e849373a5ad5dcdb619aa05713d6e0', '30684de0b6369426e4e30bc9ec2c7e29078c9ab3'),
+    ('libxext-dev_1.3.4-1+b3_amd64.deb', 'pool/main/libx/libxext/', 'e6bd898976d762a6955ec465870e7f12a3b149f4c5b231b0687e293ed5726532', 'ac2fa3941988d9224f232bcf920d47eedc565061'),
+    ('libxi-dev_1.8.2-1_amd64.deb', 'pool/main/libx/libxi/', 'be3ca6202327858845aa0a8d70374b08dae5c89250ad8997256e02b2833501d3', '915b804b160702a62bf37247f444451eb5f75123'),
+    ('libxrandr-dev_1.5.4-1+b3_amd64.deb', 'pool/main/libx/libxrandr/', 'e408e4f8c77135725e9055d445635587225839a929d348c04b85adfa84bdefb1', '72a4df11bf416e9a6e02ef30b52c1a15bac1db63'),
+    ('libxrender-dev_0.9.12-1_amd64.deb', 'pool/main/libx/libxrender/', '55121741c44e03cbeb03dabb5721ded1341c987f055d7cae991de7431c9edfa6', '2adfb70ff30434aa822b177572b90a75f3e4ee3b'),
+    ('libxcb1-dev_1.17.0-2+b1_amd64.deb', 'pool/main/libx/libxcb/', '669949f8d5dff76616630d839b9047b76af553c62c376458094bd759f8fdb903', 'e4df51bbd5a1641844c9f553d4b13cd0a61f9816'),
+    ('libasound2-dev_1.2.14-1+deb13u1_amd64.deb', 'pool/main/a/alsa-lib/', 'dfa8e8a133ef8704093d03464d86a3e86d26232baf1e3827aa030cb68c437e1c', '653de832457beb74a9f861619a26da5aca50e631'),
+    ('libpulse-dev_17.0+dfsg1-2+b1_amd64.deb', 'pool/main/p/pulseaudio/', 'bcbd91aae55d1794f8fe8b1e766ec810173a6415b2165642bf756858e20ab7c4', '7163f6d2d0645b354ae88c209183cc70525eee99'),
+    ('libvulkan-dev_1.4.309.0-1_amd64.deb', 'pool/main/v/vulkan-loader/', '8d329d465e16168afff58b1bd0dd6db46aac2cc3f56054a481b25a04e90b345a', '09c04436334bfe0e0223fecfc9b9d45c3899fa92'),
+    ('libc6-dev_2.41-12+deb13u5_amd64.deb', 'pool/main/g/glibc/', '858f4d477cc39324f3c6582cdebcf38928fb385bb17b40518c77a7dccd296428', '7297d6a985e527f1a5d1283f74a99f5c3e59ed5a'),
+    ('linux-libc-dev_6.12.107-1_all.deb', 'pool/main/l/linux/', 'dc68dd53c7356598d005866da0d19d7bd33af2a62971aced624cdf04492902b4', 'b10cb849084121247812039a0d80ff406c0f2235'),
+)
+BRIDGE_DEV_ARM64 = (
+    ('libsdl2-dev_2.32.4+dfsg-1_arm64.deb', 'pool/main/libs/libsdl2/', '7def114ccf8fcbb67a2a326e7090ec0aa50074269e4e2108a23cf3328a3abc47', 'ad3f4cdf7eec548b2012929e3b6bde17be8c86e5'),
+    ('libgl-dev_1.7.0-1+b2_arm64.deb', 'pool/main/libg/libglvnd/', '0597b9a8eb74e0f7b63772f659e3b539cb95d1483f00d9c97682ef81db42345a', '379efa87ba24961e8e36e3eb67d8c915b8ca0d3d'),
+    ('libegl-dev_1.7.0-1+b2_arm64.deb', 'pool/main/libg/libglvnd/', '888639a18354093c289ed1de95e75f927fb6979a3433b733eb2e9d9a8347b02e', 'a584b45fe09f753f1225af33029c6afbd66ab891'),
+    ('libglx-dev_1.7.0-1+b2_arm64.deb', 'pool/main/libg/libglvnd/', '2dd366ac2da670dba3dfc7ed9569ff8821c06c1eb71ab2456159dae2e7868466', '5b5bfe77a1dc7f9ac051a0c30a55dcadece58be1'),
+    ('mesa-common-dev_25.0.7-2+deb13u1_arm64.deb', 'pool/main/m/mesa/', '50a82b32f71ac2d4b5b1fad95b613b94673e1e871d7facb669eea39c726dd832', '0d927aa5fd7fec3083235e39b87b9ec240ab58f1'),
+    ('x11proto-dev_2024.1-1_all.deb', 'pool/main/x/xorgproto/', '6a6764500eb8171d3cd6d793c09902974f8ea87bd20c68d9eac5f1eeaf3fc407', '88cfc604a8675a9b06a8f6aa6dcea9e0ea7e3c8b'),
+    ('libx11-dev_1.8.12-1_arm64.deb', 'pool/main/libx/libx11/', '147ce590c806ed92d26fa8eaf74f2021043afcb2a828bfc72c4bca2d15df4131', 'c195120609dcf725e18d19b3e32679257e4e8a99'),
+    ('libxext-dev_1.3.4-1+b3_arm64.deb', 'pool/main/libx/libxext/', '8e4334abc63d18cb9074aa4571c8fa4aa43fced729fa9c2137179864bb4dd0f9', '32a50cce8e24a1db3104806358c26bbb7c72141d'),
+    ('libxi-dev_1.8.2-1_arm64.deb', 'pool/main/libx/libxi/', '1dc1fa7078d6bf8874c64d33a4f568e2acd413e0eb2a15d54b3d134675f6619e', '70044bb581ee0ff41965cb81cc2fbb51cdc641a8'),
+    ('libxrandr-dev_1.5.4-1+b3_arm64.deb', 'pool/main/libx/libxrandr/', 'd664c2210c38fd821cd4115e66411db6e02e0e42e684c04b274025f3a7150c54', '6dc789a20a8aa74456b6414606ad42835159219c'),
+    ('libxrender-dev_0.9.12-1_arm64.deb', 'pool/main/libx/libxrender/', 'dc1434f847bb727248d6ef219acd814c0b3fe0f846bf7db08320c18e34d09adb', '47038a49d227c75840b10325bcaa3a9ca4b6560d'),
+    ('libxcb1-dev_1.17.0-2+b1_arm64.deb', 'pool/main/libx/libxcb/', '0a9a765046310884153ccf124c9dde25766274d6ce3edb1cb908a156d9613488', '014dd84e23eadd6b02a80b3b2572a3f0c60996f8'),
+    ('libasound2-dev_1.2.14-1+deb13u1_arm64.deb', 'pool/main/a/alsa-lib/', 'fd28b8f24feac0a6f1d3e3181ea097741d3f291f95c193bffa179a28dca3b612', 'c46712b3db3fa5a8214eb841ac1b2eafe829210c'),
+    ('libpulse-dev_17.0+dfsg1-2+b1_arm64.deb', 'pool/main/p/pulseaudio/', '6c6f69b2e021e82fb51bf8000d1ac8799a2511e81f39a93d8f6b43fb90ec4d0f', 'f5ddfd7b3aed6faf0d8eba2b18534e5a4a084d46'),
+    ('libvulkan-dev_1.4.309.0-1_arm64.deb', 'pool/main/v/vulkan-loader/', '3244f0422d3c5cf14f5d13bc48a0cae7786d94ea0ceff22414c094388666e70d', '7591d27cc48711fc9a6f6f62b994dfb2821c9293'),
+    ('libc6-dev_2.41-12+deb13u5_arm64.deb', 'pool/main/g/glibc/', 'ff13ef61799ef4a9526a9e9568a8b91311f25f4211ea2ab1dd63028c000b0451', 'dbb2e6e6523840424b304bd23d65c2560d73ad64'),
+    ('linux-libc-dev_6.12.107-1_all.deb', 'pool/main/l/linux/', 'dc68dd53c7356598d005866da0d19d7bd33af2a62971aced624cdf04492902b4', 'b10cb849084121247812039a0d80ff406c0f2235'),
+)
+USERLAND = {'x86_64': USERLAND_X64 + BRIDGE_DEV_AMD64, 'arm64': USERLAND_A64 + BRIDGE_DEV_ARM64, 'riscv64': USERLAND_RV64, 'ppc64le': USERLAND_PPC64, 'mips64el': USERLAND_MIPS64}
 # the headers, start files and libgcc a test program for arm64 Linux is compiled against (tests/linux-a64/glibc, the
 # proof): pinned the same way, never part of a converted program
 A64_DEV = (
@@ -3055,8 +3215,9 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
     dyn = any(p['type'] == PT_INTERP for p in Elf(hd, elf, end_only=True).phdrs)
     try: link = Link(elf, root, kit, dlopen, work=os.path.join(src, 'work')) if dyn else None
     except SystemExit as ex:
-        # glibc and the GCC runtime the package does not carry: the pinned userland kit, then the same link again
-        if kit or 'come from the Linux userland kit' not in str(ex): raise
+        # glibc and the GCC runtime the package does not carry, or the headers a bridge reads (SDL2's): the pinned
+        # userland kit, then the same link again
+        if kit or not ('come from the Linux userland kit' in str(ex) or 'headers' in str(ex) and 'in the kit' in str(ex)): raise
         kit = userland_kit(); print(f'elf2mac: glibc from the userland kit ({kit})')
         link = Link(elf, root, kit, dlopen, work=os.path.join(src, 'work'))
     if link:
@@ -4386,7 +4547,7 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
     if e.interp:
         try: link = Link(elf, root, kit, dlopen, work=os.path.join(src, 'work'))
         except SystemExit as ex:
-            if kit or 'come from the Linux userland kit' not in str(ex): raise
+            if kit or not ('come from the Linux userland kit' in str(ex) or 'headers' in str(ex) and 'in the kit' in str(ex)): raise
             kit = userland_kit(mach=I['mach']); print(f'elf2mac: glibc from the {I["mach"]} userland kit ({kit})')
             link = Link(elf, root, kit, dlopen, work=os.path.join(src, 'work'))
         if e.machine == 8 and not link.ldso:
@@ -6039,6 +6200,49 @@ def selftest():
         arm('a .deb: control fields, data.tar.xz listed, the program ranked before the library, the .desktop found',
             f['kind'] == 'deb' and f.get('package') == 'game' and f.get('architecture') == 'amd64' and f['candidates'][0]['path'] == 'usr/games/game'
             and f['desktop'] == ['usr/share/applications/game.desktop'], json.dumps(f.get('candidates')))
+        # a .deb's dependencies from a (planted) pinned index: the data package and a library come along, glibc's set and
+        # a bridged library do not, an alternative takes the first the index has, a virtual name its provider; a file
+        # that is not the one the index names is refused
+        import lzma as _lz
+        mk = lambda nm, fs: _ar_pack([('debian-binary', b'2.0\n'), ('control.tar.gz', _tar_pack([('./control', f'Package: {nm}\n'.encode(), 0o644)], 'gz')),
+                                     ('data.tar.xz', _tar_pack(fs, 'xz'))])
+        dd = {'game-data': mk('game-data', [('./usr/share/games/game/level1', b'L1', 0o644)]),
+              'libpng16-16t64': mk('libpng16-16t64', [('./usr/lib/x86_64-linux-gnu/libpng16.so.16', so, 0o644)]),
+              'libz-new': mk('libz-new', [('./usr/lib/x86_64-linux-gnu/libz.so.1', so, 0o644)])}
+        stanza = lambda nm, dep, prov='': (f'Package: {nm}\nVersion: 1\nFilename: pool/main/x/{nm}_1_amd64.deb\nSize: {len(dd[nm])}\n'
+                                           f'SHA256: {hashlib.sha256(dd[nm]).hexdigest()}\n' + (f'Depends: {dep}\n' if dep else '') + (f'Provides: {prov}\n' if prov else ''))
+        ix = _lz.compress(('\n'.join([stanza('game-data', ''), stanza('libpng16-16t64', 'libc6 (>= 2.2), zlib-virtual'),
+                                        stanza('libz-new', 'libc6', 'zlib-virtual'), 'Package: libc6\nVersion: 2\nFilename: x\n',
+                                        'Package: libsdl2-2.0-0\nVersion: 2\nFilename: y\n'])).encode())
+        saved = dict(DEBIAN_INDEX); DEBIAN_INDEX['amd64'] = hashlib.sha256(ix).hexdigest()
+        got_urls = []
+        def dfetch(u, bad=False):
+            got_urls.append(u)
+            if u.endswith('Packages.xz'): return ix
+            nm = u.rsplit('/', 1)[1].split('_')[0]
+            return dd[nm] + (b'x' if bad and nm == 'libz-new' else b'')
+        try:
+            R_ = _Root(os.path.join(d, 'debdeps')); ri = dict(architecture='amd64', package='game',
+                                                              depends='game-data (= 1), libc6 (>= 2.38), libsdl2-2.0-0, libpng-none | libpng16-16t64')
+            got = deb_deps(ri, R_, fetch=dfetch, where=os.path.join(d, 'debidx'))
+            okf = all(os.path.exists(os.path.join(R_.root, f_)) for f_ in ('usr/share/games/game/level1', 'usr/lib/x86_64-linux-gnu/libpng16.so.16',
+                                                                         'usr/lib/x86_64-linux-gnu/libz.so.1'))
+            arm('a .deb\'s Depends: its data package, a library (by the alternative the index has) and that library\'s virtual '
+                'dependency (by its provider) are fetched from the pinned snapshot and unpacked; glibc\'s and the bridged SDL2 are not',
+                sorted(got) == ['game-data 1', 'libpng16-16t64 1', 'libz-new 1'] and okf
+                and all('snapshot.debian.org/archive/debian/' + DEBIAN_SNAPSHOT in u_ for u_ in got_urls), (got, got_urls[:2]))
+            try: deb_deps(ri, _Root(os.path.join(d, 'debdeps2')), fetch=lambda u: dfetch(u, True), where=os.path.join(d, 'debidx')); bad_ = ''
+            except SystemExit as ex: bad_ = str(ex)
+            arm('negative control: a package whose bytes are not the ones the pinned index names is refused by name', 'libz-new' in bad_ and 'SHA-256' in bad_, bad_)
+            try: deb_index('amd64', fetch=lambda u: ix + b'!', where=os.path.join(d, 'debidx3')); bi = ''
+            except SystemExit as ex: bi = str(ex)
+            arm('negative control: an index that is not the pinned one is refused', 'not the pinned one' in bi, bi)
+        finally:
+            DEBIAN_INDEX.clear(); DEBIAN_INDEX.update(saved)
+        arm('the x86-64 and arm64 userland kits carry the headers every bridge reads (each BRIDGES header under a pinned package)',
+            all(any(f_.startswith(n_ + '_') for f_, *_ in USERLAND['x86_64']) and any(f_.startswith(n_ + '_') for f_, *_ in USERLAND['arm64'])
+                for n_ in ('libsdl2-dev', 'libgl-dev', 'libegl-dev', 'mesa-common-dev', 'x11proto-dev', 'libx11-dev', 'libxcb1-dev',
+                           'libasound2-dev', 'libpulse-dev', 'libvulkan-dev')), '')
         f = identify(put('tool-1.0.x86_64.rpm', _rpm_pack([('./usr/bin/tool', static, 0o100755), ('./usr/share/doc/tool/README', b'x', 0o100644)])))
         arm('an .rpm: header tags read, gzip cpio payload listed, the program found',
             f['kind'] == 'rpm' and f.get('name') == 'tool' and f.get('arch') == 'x86_64' and f.get('payload_format') == 'cpio'
@@ -6371,7 +6575,7 @@ def main():
     if a[0] == 'gen-header-mips':
         open(os.path.join(H, 'linux', 'lm32_sysnr.h'), 'w').write(gen_header_mips()); print('wrote linux/lm32_sysnr.h'); return 0
     if a[0] == 'unpack' and len(a) == 3:
-        print(json.dumps(unpack(a[1], a[2]))); return 0
+        print(json.dumps(unpack(a[1], a[2], deps=True))); return 0
     if a[0] == 'rank' and len(a) >= 2:
         print(json.dumps(rank(a[1], a[2] if len(a) > 2 else ''))); return 0
     if a[0] == 'identify' and len(a) == 2:
