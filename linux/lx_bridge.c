@@ -217,6 +217,37 @@ static char *guest_format(cpu_t *c, uint64_t fmt, int ngp, int nfp) {
 static __attribute__((noreturn)) void stop(const char *what, const lx_bridge_fn *f) {
     fprintf(stderr, "linux: %s %s\n", f->name, what); fflush(0); _exit(79);
 }
+/* one argument or result of a bridged call (tools/elf2mac.py c_api classes): k the class letter; E/M: its size, SysV
+   classes per eightbyte (i, s), alignment, and the Mac arm64 aggregate (hk f/d, hn members); b: its bytes */
+typedef struct { char k, hk; int size, align, hn; char cls[3]; uint8_t b[256]; } xarg;
+static const char *xparse(const char *s, xarg *a) {
+    a->k = *s++; a->size = 8; a->align = 8; a->hn = 0; a->hk = 0; a->cls[0] = a->cls[1] = 'i'; a->cls[2] = 0;
+    if (a->k == 'E') {                                  /* E<size>:<classes>:<aggregate>; */
+        a->size = (int)strtol(s, (char **)&s, 10); if (*s == ':') s++;
+        int k = 0; while (*s && *s != ':' && *s != ';') { if (k < 2) a->cls[k] = *s; k++; s++; }
+        if (*s == ':') s++;
+        if (*s == 'f' || *s == 'd') { a->hk = *s++; a->hn = (int)strtol(s, (char **)&s, 10); }
+        if (*s == ';') s++;
+    } else if (a->k == 'M') {                           /* M<size>,<align>; */
+        a->size = (int)strtol(s, (char **)&s, 10); if (*s == ',') s++;
+        a->align = (int)strtol(s, (char **)&s, 10); if (*s == ';') s++;
+    }
+    return s;
+}
+typedef struct { uint64_t w[32]; } xbig;
+typedef struct { uint64_t a, b; } xtwo;
+typedef struct { double d[4]; } xhd4;
+typedef struct { float f[4]; } xhf4;
+typedef struct { uint64_t a, b; } xii;
+typedef struct { uint64_t a; double b; } xid;
+typedef struct { double a; uint64_t b; } xdi;
+typedef struct { double a, b; } xdd;
+#define XGARGS uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, \
+               double, double, double, double, double, double, double, double, \
+               uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t
+#define XCARGS x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], \
+               sw[0], sw[1], sw[2], sw[3], sw[4], sw[5], sw[6], sw[7]
+
 int64_t lx_bridge(cpu_t *c, uint32_t id) {
     const lx_link *L = lx_img_desc.link;
     if (!L || id >= L->nbridge) { fprintf(stderr, "linux: bridged call %u is not in this program\n", id); fflush(0); _exit(79); }
@@ -234,46 +265,71 @@ int64_t lx_bridge(cpu_t *c, uint32_t id) {
             fprintf(stderr, "linux: the Mac's %s has no %s\n", f->lib, f->name); fflush(0); _exit(79);
         }
     }
+    void *p = fns[id];
+    /* the result's class: one letter, or E<size>:<classes>:<host aggregate>; / M<size>,<align>; (tools/elf2mac.py c_api) */
+    const char *s = f->sig; xarg ret = {0}; s = xparse(s, &ret);
+    /* 1. the arguments as the Linux program passed them (SysV): rdi rsi rdx rcx r8 r9, xmm0-7, then the stack above
+       the return address in argument order; a result in memory takes rdi first (its buffer) */
     static const int gpr[6] = {7, 6, 2, 1, 8, 9};               /* rdi rsi rdx rcx r8 r9 */
-    uint64_t x[8] = {0}; double d[8] = {0}; int ng = 0, nx = 0, nd = 0;
-    uint8_t stk[64] = {0}; unsigned so = 0;                     /* integers past x7, packed as Apple's ABI puts them */
-    char *text = 0;
-    for (const char *s = f->sig + 1; *s; s++) {
-        if (*s == '.') break;
-        if (*s == 'f' || *s == 'd') { if (nd >= 8) stop("has more than 8 floating-point arguments", f); memcpy(&d[nd], &c->x[nd].q[0], 8); nd++; continue; }
-        /* the seventh integer argument on is on the stack, above the return address the stub's caller pushed */
-        uint64_t v = ng < 6 ? c->r[gpr[ng]] : *(const uint64_t *)(uintptr_t)(c->r[4] + 8 + 8 * (uint64_t)(ng - 6));
-        ng++;
-        unsigned sz = 8;
-        switch (*s) {
-        case 'b': v = (uint8_t)v; sz = 1; break;
-        case 'B': v = (uint64_t)(int64_t)(int8_t)v; sz = 1; break;
-        case 'h': v = (uint16_t)v; sz = 2; break;
-        case 'H': v = (uint64_t)(int64_t)(int16_t)v; sz = 2; break;
-        case 'u': v = (uint32_t)v; sz = 4; break;
-        case 'i': v = (uint64_t)(int64_t)(int32_t)v; sz = 4; break;
-        case 'c': case 'C': v = host_callback(v, *s == 'C', f->name); break;
-        case 'F':
-            /* the format: everything after it is formatted now, guest-side, and the Mac function gets "%s", text */
-            text = guest_format(c, v, ng, nd);
-            if (!text) stop("needs the program's vsnprintf (a glibc program) to be formatted", f);
-            v = (uint64_t)(uintptr_t)"%s";
+    int gi = 0, si = 0; uint64_t gsp = c->r[4] + 8, gret = 0;
+#define GNEXT() (gi < 6 ? c->r[gpr[gi++]] : (gsp += 8, *(const uint64_t *)(uintptr_t)(gsp - 8)))
+    if (ret.k == 'M') gret = GNEXT();
+    xarg av[24]; int na = 0; const char *fmt = 0; int fgi = 0, fsi = 0;
+    while (*s && *s != '.') {
+        if (na >= 24) stop("has more arguments than the bridge carries", f);
+        xarg *a = &av[na++]; s = xparse(s, a);
+        switch (a->k) {
+        case 'f': case 'd':
+            if (si < 8) memcpy(a->b, &c->x[si++].q[0], 8); else { memcpy(a->b, (const void *)(uintptr_t)gsp, 8); gsp += 8; }
+            break;
+        case 'L': {   /* x87 extended, in memory: 16-byte aligned 16-byte slot; the program's x87 values are doubles */
+            gsp = (gsp + 15) & ~15ull; double v = f80_load((const uint8_t *)(uintptr_t)gsp); gsp += 16; memcpy(a->b, &v, 8);
             break;
         }
-        if (!strcmp(f->name, "SDL_OpenAudioDevice") && ng == 3) v = audio_spec(v, f->name);
-        if (!strcmp(f->name, "SDL_OpenAudio") && ng == 1) v = audio_spec(v, f->name);
-        if (nx < 8) { x[nx++] = v; continue; }
-        so = (so + sz - 1) & ~(sz - 1);
-        if (so + sz > sizeof stk) stop("has more integer arguments than the bridge carries", f);
-        memcpy(stk + so, &v, sz); so += sz;
+        case 'E': {
+            int n8 = (a->size + 7) / 8, ci = 0, cs = 0;
+            for (int k = 0; k < n8; k++) { if (a->cls[k] == 'i') ci++; else cs++; }
+            if (gi + ci <= 6 && si + cs <= 8)
+                for (int k = 0; k < n8; k++) { uint64_t w = a->cls[k] == 'i' ? GNEXT() : c->x[si++].q[0]; memcpy(a->b + 8 * k, &w, 8); }
+            else { memcpy(a->b, (const void *)(uintptr_t)gsp, (size_t)a->size); gsp += (uint64_t)n8 * 8; }   /* the whole of it on the stack */
+            break;
+        }
+        case 'M':
+            if (a->align > 8) gsp = (gsp + 15) & ~15ull;
+            if (a->size > (int)sizeof a->b) stop("passes a structure over 256 bytes by value", f);
+            memcpy(a->b, (const void *)(uintptr_t)gsp, (size_t)a->size); gsp += ((uint64_t)a->size + 7) & ~7ull;
+            break;
+        default: {
+            uint64_t v = GNEXT();
+            switch (a->k) {
+            case 'b': v = (uint8_t)v; break;
+            case 'B': v = (uint64_t)(int64_t)(int8_t)v; break;
+            case 'h': v = (uint16_t)v; break;
+            case 'H': v = (uint64_t)(int64_t)(int16_t)v; break;
+            case 'u': v = (uint32_t)v; break;
+            case 'i': v = (uint64_t)(int64_t)(int32_t)v; break;
+            case 'c': case 'C': v = host_callback(v, a->k == 'C', f->name); break;
+            case 'F': fmt = (const char *)(uintptr_t)v; fgi = gi; fsi = si; break;
+            }
+            if (!strcmp(f->name, "SDL_OpenAudioDevice") && na == 3) v = audio_spec(v, f->name);
+            if (!strcmp(f->name, "SDL_OpenAudio") && na == 1) v = audio_spec(v, f->name);
+            memcpy(a->b, &v, 8);
+        }
+        }
     }
-    uint64_t sw[8]; memcpy(sw, stk, sizeof sw);
-    if (text) {
-        /* a variadic Mac function: Apple's arm64 ABI passes the variadic part on the stack, so the call is made through
-           a variadic prototype with the fixed arguments it had (the format now "%s") */
+    if (fmt) {
+        /* a variadic Mac function: the format and what follows are formatted here by the program's own vsnprintf and
+           handed over as "%s" and the text, through a variadic prototype with the fixed arguments it had */
+        char *text = guest_format(c, (uint64_t)(uintptr_t)fmt, fgi, fsi);
+        if (!text) stop("needs the program's vsnprintf (a glibc program) to be formatted", f);
+        uint64_t x[4] = {0}; int nx = 0;
+        for (int k = 0; k < na && nx < 4; k++) {
+            if (av[k].k == 'F') { x[nx++] = (uint64_t)(uintptr_t)"%s"; break; }
+            if (strchr("fdLEM", av[k].k)) stop("has floating-point or structure arguments before its format", f);
+            memcpy(&x[nx++], av[k].b, 8);
+        }
         typedef uint64_t (*v1)(uint64_t, ...); typedef uint64_t (*v2)(uint64_t, uint64_t, ...);
         typedef uint64_t (*v3)(uint64_t, uint64_t, uint64_t, ...); typedef uint64_t (*v4)(uint64_t, uint64_t, uint64_t, uint64_t, ...);
-        void *p = fns[id];
         switch (nx) {
         case 1: return (int64_t)((v1)p)(x[0], text);
         case 2: return (int64_t)((v2)p)(x[0], x[1], text);
@@ -282,22 +338,118 @@ int64_t lx_bridge(cpu_t *c, uint32_t id) {
         default: stop("has more fixed arguments before its format than the bridge carries", f);
         }
     }
-    if (f->sig[0] == 'f' || f->sig[0] == 'd') {
-        double r = ((ffn)fns[id])(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
-                                  sw[0], sw[1], sw[2], sw[3], sw[4], sw[5], sw[6], sw[7]);
-        memcpy(&c->x[0].q[0], &r, 8); c->x[0].q[1] = 0;      /* a float result is in the low 32 bits, as in s0 */
-        return 0;
+    /* 2. the same values where the Mac's ABI wants them */
+    uint64_t x[8] = {0}, sw[8] = {0}; double d[8] = {0};
+    static __thread uint8_t copies[8][256]; int ncopy = 0;
+#if defined(__aarch64__)
+    /* Apple arm64: x0-x7, v0-v7, then the stack packed at natural size and alignment; an aggregate of floats in v
+       registers one member each, other aggregates up to 16 bytes in one or two x registers, larger ones by reference */
+    int nx = 0, nd = 0; uint8_t stk[64] = {0}; unsigned so = 0;
+#define PUSH(src, sz, al) do { so = (so + (al) - 1) & ~((unsigned)(al) - 1); if (so + (sz) > sizeof stk) stop("has more stack arguments than the bridge carries", f); memcpy(stk + so, (src), (sz)); so += (sz); } while (0)
+    for (int k = 0; k < na; k++) {
+        xarg *a = &av[k];
+        switch (a->k) {
+        case 'f': if (nd < 8) memcpy(&d[nd++], a->b, 8); else PUSH(a->b, 4, 4); break;
+        case 'd': case 'L': if (nd < 8) memcpy(&d[nd++], a->b, 8); else PUSH(a->b, 8, 8); break;
+        case 'E':
+            if (a->hn) {
+                if (nd + a->hn > 8) { nd = 8; PUSH(a->b, (unsigned)a->size, a->hk == 'f' ? 4 : 8); break; }
+                for (int m = 0; m < a->hn; m++) { uint64_t w = 0; memcpy(&w, a->b + m * (a->hk == 'f' ? 4 : 8), a->hk == 'f' ? 4 : 8); memcpy(&d[nd++], &w, 8); }
+            } else {
+                int n8 = (a->size + 7) / 8;
+                if (nx + n8 > 8) { nx = 8; PUSH(a->b, (unsigned)n8 * 8, 8); break; }
+                for (int m = 0; m < n8; m++) memcpy(&x[nx++], a->b + 8 * m, 8);
+            }
+            break;
+        case 'M': {
+            if (ncopy >= 8) stop("passes more than 8 large structures", f);
+            memcpy(copies[ncopy], a->b, (size_t)a->size); uint64_t v = (uint64_t)(uintptr_t)copies[ncopy++];
+            if (nx < 8) x[nx++] = v; else PUSH(&v, 8, 8);
+            break;
+        }
+        default: {
+            unsigned sz = strchr("bB", a->k) ? 1 : strchr("hH", a->k) ? 2 : strchr("ui", a->k) ? 4 : 8;
+            if (nx < 8) memcpy(&x[nx++], a->b, 8); else PUSH(a->b, sz, sz);
+        }
+        }
     }
-    if (f->sig[0] == 'Q') {
+    memcpy(sw, stk, sizeof sw);
+#else
+    /* SysV x86-64 on the Mac too: six general registers, eight SSE ones, then 8-byte stack words in argument order (the
+       prototype's x[6], x[7] and sw[] are the first ten of them); a long double is native here */
+    uint64_t G[6] = {0}, W[10] = {0}; int ng = 0, ns = 0, nw = 0;
+#define WPUT(src, n8) do { if (nw + (n8) > 10) stop("has more stack arguments than the bridge carries", f); memcpy(&W[nw], (src), 8 * (size_t)(n8)); nw += (n8); } while (0)
+    for (int k = 0; k < na; k++) {
+        xarg *a = &av[k];
+        switch (a->k) {
+        case 'f': case 'd': if (ns < 8) memcpy(&d[ns++], a->b, 8); else WPUT(a->b, 1); break;
+        case 'L': { double v; memcpy(&v, a->b, 8); long double l = v; uint8_t t[16] = {0}; memcpy(t, &l, 10); if (nw & 1) nw++; WPUT(t, 2); break; }
+        case 'E': {
+            int n8 = (a->size + 7) / 8, ci = 0, cs = 0;
+            for (int m = 0; m < n8; m++) { if (a->cls[m] == 'i') ci++; else cs++; }
+            if (ng + ci <= 6 && ns + cs <= 8) for (int m = 0; m < n8; m++) { if (a->cls[m] == 'i') memcpy(&G[ng++], a->b + 8 * m, 8); else memcpy(&d[ns++], a->b + 8 * m, 8); }
+            else WPUT(a->b, n8);
+            break;
+        }
+        case 'M': if (a->align > 8 && (nw & 1)) nw++; WPUT(a->b, (a->size + 7) / 8); break;
+        default: if (ng < 6) memcpy(&G[ng++], a->b, 8); else WPUT(a->b, 1);
+        }
+    }
+    memcpy(x, G, sizeof G); x[6] = W[0]; x[7] = W[1]; memcpy(sw, W + 2, sizeof sw);
+#endif
+    /* 3. the call, and the result where the Linux program reads it: rax (and rdx), xmm0 (and xmm1), st(0), or its
+       buffer (rax then names it) */
+    switch (ret.k) {
+    case 'f': case 'd': {
+        double r = ((ffn)p)(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+                            sw[0], sw[1], sw[2], sw[3], sw[4], sw[5], sw[6], sw[7]);
+        memcpy(&c->x[0].q[0], &r, 8); c->x[0].q[1] = 0;      /* a float result is in the low 32 bits, as in s0 */
+        return (int64_t)c->r[0];
+    }
+    case 'L': {
+        long double r = ((long double (*)(XGARGS))p)(XCARGS);
+        fpush(c, (double)r); return (int64_t)c->r[0];
+    }
+    case 'M': {
+        if (ret.size > (int)sizeof(xbig)) stop("returns a structure over 256 bytes", f);
+        xbig r = ((xbig (*)(XGARGS))p)(XCARGS);
+        memcpy((void *)(uintptr_t)gret, &r, (size_t)ret.size);
+        return (int64_t)gret;
+    }
+    case 'E': {
+        uint8_t raw[16] = {0};
+#if defined(__aarch64__)
+        if (ret.hn && ret.hk == 'd') { xhd4 r = ((xhd4 (*)(XGARGS))p)(XCARGS); memcpy(raw, &r, (size_t)ret.size); }
+        else if (ret.hn) { xhf4 r = ((xhf4 (*)(XGARGS))p)(XCARGS); memcpy(raw, &r, (size_t)ret.size); }
+        else { xtwo r = ((xtwo (*)(XGARGS))p)(XCARGS); memcpy(raw, &r, (size_t)ret.size); }
+#else
+        /* the same classes on the Mac: a structure of the right two kinds puts each eightbyte where SysV returns it */
+        const char *cl = ret.cls;
+        if (ret.size <= 8) {
+            if (cl[0] == 'i') { uint64_t r = ((gfn)p)(XCARGS); memcpy(raw, &r, 8); }
+            else { double r = ((ffn)p)(XCARGS); memcpy(raw, &r, 8); }
+        } else if (cl[0] == 'i' && cl[1] == 'i') { xii r = ((xii (*)(XGARGS))p)(XCARGS); memcpy(raw, &r, 16); }
+        else if (cl[0] == 'i') { xid r = ((xid (*)(XGARGS))p)(XCARGS); memcpy(raw, &r, 16); }
+        else if (cl[1] == 'i') { xdi r = ((xdi (*)(XGARGS))p)(XCARGS); memcpy(raw, &r, 16); }
+        else { xdd r = ((xdd (*)(XGARGS))p)(XCARGS); memcpy(raw, &r, 16); }
+#endif
+        /* the Linux side: INTEGER eightbytes in rax then rdx, SSE ones in xmm0 then xmm1 */
+        int ri = 0, rs = 0; static const int rr[2] = {0, 2};
+        for (int k = 0; k < (ret.size + 7) / 8; k++) {
+            uint64_t w; memcpy(&w, raw + 8 * k, 8);
+            if (ret.cls[k] == 'i') c->r[rr[ri++]] = w; else { c->x[rs].q[0] = w; c->x[rs].q[1] = 0; rs++; }
+        }
+        return (int64_t)c->r[0];
+    }
+    case 'Q': {
         /* a 16-byte structure of integers (xcb's iterators): x0:x1 on the Mac, rax:rdx for the program */
-        typedef struct { uint64_t a, b; } two;
-        typedef two (*qfn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-        two r = ((qfn)fns[id])(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
+        xtwo r = ((xtwo (*)(XGARGS))p)(XCARGS);
         c->r[2] = r.b;
         return (int64_t)r.a;
     }
-    return (int64_t)((gfn)fns[id])(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
-                                   sw[0], sw[1], sw[2], sw[3], sw[4], sw[5], sw[6], sw[7]);
+    default:
+        return (int64_t)((gfn)p)(XCARGS);
+    }
 }
 
 /* ================================================================ arm64 programs (linux/la_rt.c, docs/LINUX.md 6)
@@ -316,6 +468,12 @@ int64_t lx_bridge(cpu_t *c, uint32_t id) {
    Structures over 16 bytes as arguments go by reference on both sides (a pointer: no conversion). */
 #include "la_cpu.h"
 #include <math.h>
+/* an x86-64 program links this file without linux/la_rt.c: these stand in (weak), never reached, as la_bridge is only
+   called from la_rt.c's la_svc (an x86-64 link of every Linux program failed on them without these) */
+__attribute__((weak)) uint64_t la_guest_call(uint64_t fn, const uint64_t *args, int n, const uint64_t *fargs, int nf, uint64_t *fret) {
+    (void)fn; (void)args; (void)n; (void)fargs; (void)nf; (void)fret; fprintf(stderr, "linux: an arm64 guest call in an x86-64 program\n"); _exit(79);
+}
+__attribute__((weak)) uint64_t la_guest_redirect(la_cpu *c, uint64_t fn) { (void)c; (void)fn; fprintf(stderr, "linux: an arm64 guest call in an x86-64 program\n"); _exit(79); }
 
 /* binary128 (Linux arm64 long double) <-> the host's long double (a double on Apple arm64, x87 extended on Intel) */
 static long double q2ld(const uint8_t q[16]) {

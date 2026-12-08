@@ -167,6 +167,21 @@ IRELATIVE 1032), Debian's aarch64 library folders, and the kit's slots (`KIT_SLO
   MOPS forms) and stopped compiling libc on a conditional branch whose not-taken path starts the next region; fixed
   (`GuestLifter.cond_br`, with a selftest arm).
 
+**Bridges for x86-64 programs: every SysV case (2026-12-08, `lx-gaps2`).** `c_api` reads the headers with the program's
+own x86-64 Linux layouts and classifies each structure by value per eightbyte (`sysv_classes`): `E<size>:<classes>:<host
+aggregate>;` up to 16 bytes (each eightbyte INTEGER `i` or SSE `s`, and `f<n>`/`d<n>` when the Mac's arm64 ABI passes it
+as an aggregate of floats), `M<size>,<align>;` over 16 bytes or with a long double (on the stack by value as an
+argument; through the hidden pointer in rdi as a result, rax naming it), `L` a long double (x87 80-bit in a 16-byte stack
+slot; returned in st(0)). `lx_bridge` reads the arguments by SysV (registers, then the stack in argument order) and
+places them by the host's ABI: Apple arm64 (x0-x7, v0-v7, aggregates of floats one member per v register, other
+aggregates in x registers, larger ones by reference, the stack packed) or SysV again on an Intel Mac (six general,
+eight SSE, then stack words; a long double native). Results come back to rax/rdx and xmm0/xmm1 by class. Proof:
+`tests/linux/brx` (floats and doubles interleaved with integers, three floats, two doubles, a double+long, a float+int, a
+40-byte structure as argument and result, long double in and out, a ninth argument on the stack) on both slices, in the
+selftest when capstone is there. Also found: since the arm64 route's merge every x86-64 Linux build failed to link
+(`la_guest_call` from `la_bridge`); weak stand-ins in `lx_bridge.c` now. On arm64, a structure up to 16 bytes mixing
+float and integer members is carried in x registers (both AAPCS64s agree), no longer refused.
+
 **The processor features offered (AT_HWCAP, `la64.HWCAP_ON`).** FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS (LSE),
 FPHP, ASIMDHP, JSCVT, LRCPC, DCPOP, SHA3, ASIMDDP, SHA512, ASIMDFHM, ILRCPC, FLAGM, SB; AT_HWCAP2: DCPODP, FLAGM2, RNG.
 Each one but RNG is proved by `tests/linux-a64/featdiff.py` against the processor (an M1 Pro, 2026-12-08): its

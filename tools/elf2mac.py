@@ -1231,19 +1231,44 @@ def struct_layouts(paths, names, mach='x86_64'):
         open(pr, 'w').write(body)
         r = subprocess.run(['clang', '-target', MACH[mach]['target'], '-fsyntax-only', '-ferror-limit=0', '-w', '-D_REENTRANT',
                             '-Xclang', '-fdump-record-layouts-complete'] + inc + [pr], capture_output=True, text=True)
-        cur = None; flt = False; leaves = []
+        cur = None; flt = False; leaves = []; offs = []
+        FSZ = {'float': 4, 'double': 8, 'long double': 16}
         for ln in r.stdout.splitlines():
             m = re.search(r'\|\s*struct __daisy_(\w+)\s*$', ln)
-            if m: cur, flt, leaves = m.group(1), False, []; continue
+            if m: cur, flt, leaves, offs = m.group(1), False, [], []; continue
             if cur is None: continue
             f = re.search(r'\|\s+(?:const\s+)?([\w ]+?)(\[(\d+)\])?\s+\w+\s*$', ln)
             if f:
                 if f.group(1) in ('float', 'double', 'long double'): flt = True
                 leaves += [f.group(1)] * int(f.group(3) or 1)
-            sz = re.search(r'\[sizeof=(\d+)', ln)
+                # with its byte offset (the complete dump gives every member's offset from the outer record): the
+                # SysV classes are per eightbyte, and what is in each one decides it
+                o = re.match(r'^\s*(\d+)(:\d+-\d+)?\s*\|', ln)
+                if o:
+                    t_ = f.group(1); n_ = int(f.group(3) or 1); es = FSZ.get(t_, 0)
+                    for k in range(n_): offs.append((int(o.group(1)) + k * es, t_, bool(o.group(2))))
+            sz = re.search(r'\[sizeof=(\d+), align=(\d+)', ln) or re.search(r'\[sizeof=(\d+)', ln)
             if sz and ln.strip().startswith('|'):
-                out[cur] = (int(sz.group(1)), flt, leaves[1:]); cur = None   # leaves[0] is the wrapper's own member
+                al = int(sz.group(2)) if sz.lastindex and sz.lastindex >= 2 else 8
+                out[cur] = (int(sz.group(1)), flt, leaves[1:], al, offs[1:]); cur = None   # [0] is the wrapper's member
     return out
+
+
+def sysv_classes(size, offs):
+    """the SysV x86-64 classes of a structure up to 16 bytes, one letter per eightbyte: i (INTEGER: any non-float
+    member in it) or s (SSE: only float/double); None when it is passed in memory (a long double member, or a float or
+    double that is not at its natural alignment). offs: (offset, type, bitfield) of every member, nested ones flattened
+    (struct_layouts); a nested record's own line is skipped (its members follow)"""
+    n = (size + 7) // 8
+    cls = [None] * n
+    for o, t, bf in offs:
+        if t.startswith(('struct', 'union')) and not bf: continue
+        if t == 'long double': return None
+        if t in ('float', 'double'):
+            if o % (4 if t == 'float' else 8): return None
+            if o // 8 < n and cls[o // 8] != 'i': cls[o // 8] = 's'
+        elif o // 8 < n: cls[o // 8] = 'i'
+    return ''.join(c or 'i' for c in cls)
 
 
 def hfa(leaves):
@@ -1293,7 +1318,7 @@ def c_api(paths, export, decl='extern', mach='x86_64'):
         kw = lambda x: ' '.join(re.sub(r'\b(struct|enum|union)\s+', ' ', x).split())   # whole words: GLenum stays GLenum
         t = kw(t)
         for _ in range(8):
-            if mach == 'arm64' and t == 'long double': return 'L', ''   # binary128 in a q register on Linux, a double on the Mac
+            if t == 'long double': return 'L', ''   # arm64: binary128 in a q register; x86-64: x87 80-bit in memory
             if mach == 'arm64' and t == 'char': return 'b', ''          # char is unsigned on arm64 Linux
             if t in C_TYPES: return C_TYPES[t], ''
             if t in handles: return 'p', ''
@@ -1308,7 +1333,7 @@ def c_api(paths, export, decl='extern', mach='x86_64'):
             if t in structs:
                 # a structure of integers up to 16 bytes travels in one or two integer registers on both sides (x86-64
                 # Linux and the Mac); larger ones and ones holding floats are classified differently by the two ABIs
-                sz, fl, leaves = layouts.get(t, (0, True, []))
+                sz, fl, leaves, al, offs = layouts.get(t, (0, True, [], 8, []))
                 if not sz: return None, f'{t} by value (its layout was not read)'
                 if mach == 'arm64':
                     # AAPCS64 on both sides: a floating-point aggregate of 1-4 members rides in v registers (w/W + count),
@@ -1319,8 +1344,20 @@ def c_api(paths, export, decl='extern', mach='x86_64'):
                     # line (struct {struct {float x, y;} p; float z;} read as 4 members) and each member of a union
                     n_ = sz // (4 if h == 'f' else 8) if h else 0
                     if h and 1 <= n_ <= 4 and sz == n_ * (4 if h == 'f' else 8): return ('w' if h == 'f' else 'W') + str(n_), ''
-                    if fl: return None, f'{t} by value (mixed floating-point members)'
                     if sz > 16: return f'X{sz};', ''
+                    # mixed float and integer members, up to 16 bytes: not an aggregate of floats, so both AAPCS64s pass
+                    # its bytes in one or two x registers (and return them in x0:x1)
+                    if fl: return ('p' if sz <= 8 else 'Q'), ''
+                if mach == 'x86_64' and (fl or sz > 16):
+                    # SysV on the Linux side: up to 16 bytes, each eightbyte in a general or an SSE register by what it
+                    # holds (E<size>:<classes>:<host aggregate>;); over 16 bytes, or with a long double, in memory
+                    # (M<size>,<align>;: by value on the stack as an argument, through a hidden pointer as a result).
+                    # The host aggregate (f<n>/d<n>) is how the Mac's arm64 ABI passes it: n floats/doubles in v registers
+                    c_ = sysv_classes(sz, offs) if sz <= 16 else None
+                    if c_ is None: return f'M{sz},{al};', ''
+                    h = hfa(leaves); n_ = sz // (4 if h == 'f' else 8) if h else 0
+                    ht = f'{h}{n_}' if h and 1 <= n_ <= 4 and sz == n_ * (4 if h == 'f' else 8) else ''
+                    return f'E{sz}:{c_}:{ht};', ''
                 if fl: return None, f'{t} by value (floating-point members)'
                 if sz <= 8: return 'p', ''
                 if sz <= 16: return 'Q', ''
@@ -2342,7 +2379,7 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
         objs.append(compile_(os.path.join(rt, n), ['-O1', '-fno-objc-arc'] + (['-I', xinc] if n.endswith('.c') and os.path.isdir(xinc) else [])))
     objs.append(compile_(os.path.join(src, 'lx_image.c'), ['-O1']))
     o = os.path.join(src, 'image.o')
-    r = subprocess.run(['clang', '-arch', arch, '-c', 'image.s', '-o', o], cwd=src, capture_output=True, text=True)
+    r = subprocess.run(['clang', '-arch', arch, '-mmacosx-version-min=14.4', '-c', 'image.s', '-o', o], cwd=src, capture_output=True, text=True)
     if r.returncode: raise SystemExit('elf2mac: image: ' + r.stderr[-1000:])
     objs.append(o)
     exe = os.path.join(out, name)
@@ -3026,7 +3063,7 @@ def build32(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), c
         objs.append(compile_(os.path.join(rt, n), ['-O1']))
     objs.append(compile_(os.path.join(src, 'lx32_image.c'), ['-O1']))
     o = os.path.join(src, 'image.o')
-    r = subprocess.run(['clang', '-arch', arch, '-c', 'image.s', '-o', o], cwd=src, capture_output=True, text=True)
+    r = subprocess.run(['clang', '-arch', arch, '-mmacosx-version-min=14.4', '-c', 'image.s', '-o', o], cwd=src, capture_output=True, text=True)
     if r.returncode: raise SystemExit('elf2mac: image: ' + r.stderr[-1000:])
     objs.append(o)
     exe = os.path.join(out, name)
@@ -3235,6 +3272,49 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
     return exe
 
 
+def x86_bridge_arms(arm, d):
+    """the x86-64 route's bridges: SysV classes read from a header (tests/linux/brx/bx.h), and the program that calls
+    them through a Mac dylib on both slices (needs capstone for the x86-64 lifter)"""
+    t = os.path.join(H, 'tests', 'linux', 'brx')
+    sig = {k: v[0] for k, v in c_api([os.path.join(t, 'bx.h')], r'bx_\w+', 'extern', 'x86_64').items()}
+    want = {'bx_ldmul': 'LLd', 'bx_vadd': 'E12:ss:f3;E12:ss:f3;E12:ss:f3;', 'bx_swap': 'E16:ss:d2;E16:ss:d2;',
+            'bx_dlmix': 'E16:si:;E16:si:;d', 'bx_fimix': 'E8:i:;E8:i:;i', 'bx_bigmake': 'M40,8;p', 'bx_bigsum': 'ppM40,8;d',
+            'bx_fmix': 'fifpd', 'bx_sum9': 'pppppppppi'}
+    arm('x86-64 bridge classes: SSE/INTEGER per eightbyte, a float aggregate for the Mac\'s arm64, memory over 16 bytes, long double',
+        sig == want, {k: v for k, v in sig.items() if want.get(k) != v})
+    hd = os.path.join(d, 'bxneg.h')
+    open(hd, 'w').write('typedef struct { long double v; } bx_q;\ntypedef struct { char c; float f; } bx_s;\n'
+                        'extern bx_q bx_qf(bx_q a);\nextern bx_s bx_sf(bx_s a);\n')
+    neg = {k: v[0] for k, v in c_api([hd], r'bx_\w+', 'extern', 'x86_64').items()}
+    arm('a structure holding a long double goes in memory, one mixing a char and a float in one eightbyte is INTEGER (negative controls)',
+        neg.get('bx_qf') == 'M16,16;M16,16;' and neg.get('bx_sf') == 'E8:i:;E8:i:;', neg)
+    try:
+        import capstone  # noqa: F401
+    except ImportError:
+        print('UNKNOWN the x86-64 bridge program did not run: capstone is not installed in this Python'); return
+    od = os.path.join(d, 'brx')
+    r = subprocess.run(['sh', os.path.join(t, 'build.sh'), od], capture_output=True, text=True)
+    if r.returncode: print('UNKNOWN the x86-64 bridge program did not build: ' + r.stderr.strip()[-200:]); return
+    host = 'arm64' if os.uname().machine == 'arm64' else 'x86_64'
+    slices = [host] + (['x86_64'] if host == 'arm64' and subprocess.run(['arch', '-x86_64', '/usr/bin/true'], capture_output=True).returncode == 0 else [])
+    exp = open(os.path.join(t, 'prog.expect')).read()
+    BRIDGES['libbx.so.1'] = dict(name='daisytest', headers=['usr/include/bx.h'], export=r'bx_\w+')
+    try:
+        import contextlib
+        for a in slices:
+            lib = os.path.join(od, f'libbx_mac_{a}.dylib')
+            if not os.path.exists(lib):
+                subprocess.run(['clang', '-arch', a, '-dynamiclib', '-O1', '-I', t, os.path.join(t, 'bx_mac.c'), '-o', lib], check=True)
+            with contextlib.redirect_stdout(io.StringIO()):
+                exe = build(os.path.join(od, 'prog'), os.path.join(od, 'o-' + a), 'prog', a, root=od)
+            r = subprocess.run((['arch', '-x86_64'] if a != host else []) + [exe], capture_output=True, text=True, timeout=60,
+                               env=dict(os.environ, DAISY_TESTLIB=lib))
+            arm(f'an x86-64 program calls a bridged Mac library with every SysV case, lifted for {a}' + (' (under Rosetta)' if a != host else ''),
+                r.returncode == 9 and r.stdout == exp, f'rc={r.returncode} {r.stderr[-200:]} out: {r.stdout[-300:]}')
+    finally:
+        BRIDGES.pop('libbx.so.1', None)
+
+
 def mmx_layout_arm(arm, d):
     """the i386 lifter's MMX operand layouts (Lifter32.mmx) against the processor's own MMX: tests/linux/mmxlayout.c,
     run natively on an Intel Mac or under Rosetta"""
@@ -3366,8 +3446,8 @@ def a64_arms(arm, d):
         sn.get('br_un') == 'w2w2' and sn.get('br_nest') == 'w3w3' and sn.get('br_arr') == 'W3W3', sn)
     mixed = os.path.join(d, 'mixed.h'); open(mixed, 'w').write('typedef struct { float a; int b; } br_mix;\nextern br_mix br_m(br_mix x);\n')
     api2 = c_api([mixed], r'br_\w+', 'extern', 'arm64')
-    arm('a structure of mixed float and integer members by value is refused by name (negative control)',
-        'mixed floating-point' in api2.get('br_m', ('', ''))[1], api2)
+    arm('a structure of mixed float and integer members up to 16 bytes travels in x registers on both arm64 sides',
+        api2.get('br_m') == ('pp', ''), api2)
     nr = {n: a for n, _, a, _, _ in SYSCALLS}
     arm('the arm64 system call numbers the probe uses map to the layer\'s names',
         (nr['write'], nr['exit_group'], nr['clone'], nr['futex'], nr['rt_sigaction'], nr['kill']) == (64, 94, 220, 98, 134, 129), '')
@@ -4108,6 +4188,7 @@ def selftest():
         arm('ElfImage-style facts: entry and loads read back', e.entry == 0x1000 and e.phdrs[0]['type'] == PT_LOAD)
         a64_arms(arm, d)
         mmx_layout_arm(arm, d)
+        x86_bridge_arms(arm, d)
     finally:
         shutil.rmtree(d, ignore_errors=True)
     print(f'{"PASS" if not fails else "FAIL"}: {len(fails)} failed')
