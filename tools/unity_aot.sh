@@ -10,8 +10,8 @@
 #      it was compiled for and the runtime refuses an image made for another):
 #        compiler - an ordinary Mono with its JIT, run on THIS machine at build time only, used as `mono --aot=full`.
 #                   For a target arch that is not this machine's, it is a cross compiler (--target, offsets header).
-#        runtime  - the dylib the app ships: --enable-minimal=jit (no code generator in it at all) and the
-#                   interpreter off. It can only run code that was compiled ahead of time.
+#        runtime  - the dylib the app ships: --enable-minimal=jit (no code generator in it at all). The interpreter
+#                   stays in: it runs what full AOT cannot (dynamic methods, Reflection.Emit) and writes no code.
 #   4. `mono --aot=full` over every assembly in X_Data/Managed (corlib first), assembled and linked per arch with
 #      clang, then one universal X.dll.dylib per assembly beside its X.dll (where the runtime looks for it).
 #   5. A manifest: branch, commit, flags, and the sha256 of every file produced; a summary of methods that did not
@@ -109,17 +109,18 @@ gcflags() {
     elif grep -q -- '--with-libgc' <<<"$h"; then echo "--with-libgc=included --with-sgen=no"
     else die "configure names no Boehm option; set UNITY_MONO_GC_FLAGS"; fi
 }
-# the runtime's code generator and interpreter, compiled out: --enable-minimal takes a list, and newer Mono also has
-# --disable-interpreter. Whatever the fork accepts is used; the runtime must end up with neither.
-noexec_flags() {
-    local h; h=$( [ "$DRY" = 1 ] && [ ! -x "$SRC/configure" ] && echo "jit interpreter" || "$SRC/configure" --help 2>/dev/null )
-    local m=jit; grep -q 'interpreter' <<<"$h" && m="$m,interpreter"
-    echo "--enable-minimal=$m"; grep -q -- '--disable-interpreter' <<<"$h" && echo "--disable-interpreter" || true
-}
+# the runtime's code generator, compiled out. The interpreter stays: with both gone the fork's configure also drops
+# the IL generator (ENABLE_ILGEN), which boehm-gc.c and mini-arm64.c still call, so the runtime does not link.
+noexec_flags() { echo "--enable-minimal=com,shared_perfcounters,jit"; }
 triple() { [ "$1" = arm64 ] && echo aarch64-apple-darwin || echo x86_64-apple-darwin; }
 # no class libraries (the game brings its own, matched to this runtime by branch), no BoringSSL (Unity's TLS is the
 # engine's unitytls), no DTrace probes
-COMMON="--disable-nls --disable-mcs-build --disable-btls --disable-dtrace"
+# the options Unity's own build passes on every platform and on macOS (external/buildscripts/build.pl): the engine
+# registers its threads itself, loads no assemblies' native parts behind the runtime's back, and is built with UNITY
+# defined (the mono_unity_* embedding API it calls); COM and shared perf counters are left out as Unity leaves them
+COMMON="--disable-nls --disable-mcs-build --disable-btls --disable-dtrace --enable-no-threads-discovery=yes \
+ --enable-ignore-dynamic-loading=yes --enable-dont-register-main-static-data=yes --enable-thread-local-alloc=no \
+ --enable-unity-define=yes --disable-parallel-mark --enable-verify-defines"
 
 if [ ! -x "$SRC/configure" ]; then
     ( cd "$SRC" 2>/dev/null || [ "$DRY" = 1 ]; run env NOCONFIGURE=1 ./autogen.sh ) || die "autogen failed"
@@ -146,11 +147,15 @@ build() {   # build <kind compiler|runtime> <arch> <prefix>
         flags="$flags --target=$t --with-cross-offsets=$off"
         cc="clang -arch $HOSTARCH -isysroot $SDK"
     fi
+    # the fork is older than clang 16, which made two of its warnings errors: a pointer stored into an integer register
+    # field (exceptions-arm64.c) and a GC callback declared with its own argument type (boehm-gc.c); both are as meant
+    OLDC="-Wno-error=int-conversion -Wno-error=incompatible-function-pointer-types"
     say "$kind $a: configure $flags"
     ( cd "$b" 2>/dev/null || [ "$DRY" = 1 ]
-      runlog "$OUT/logs/configure-$kind-$a.log" env CC="$cc" CXX="${cc/clang/clang++}" CFLAGS="-O2 -g" "$SRC/configure" --prefix="$pre" $flags &&
-      runlog "$OUT/logs/make-$kind-$a.log" make -j"$JOBS" &&
-      runlog "$OUT/logs/install-$kind-$a.log" make install ) || die "$kind $a failed: see $OUT/logs/*-$kind-$a.log"
+      runlog "$OUT/logs/configure-$kind-$a.log" env CC="$cc" CXX="${cc/clang/clang++}" CFLAGS="-O2 -g $OLDC" "$SRC/configure" --prefix="$pre" $flags &&
+      # Mono's own unit tests link against SGen, which this build leaves out: skipped in every sub-make
+      runlog "$OUT/logs/make-$kind-$a.log" make -j"$JOBS" native_unit_test_dirs= managed_unit_test_dirs= &&
+      runlog "$OUT/logs/install-$kind-$a.log" make install native_unit_test_dirs= managed_unit_test_dirs= ) || die "$kind $a failed: see $OUT/logs/*-$kind-$a.log"
     run touch "$pre/.done"
 }
 
@@ -160,10 +165,13 @@ build() {   # build <kind compiler|runtime> <arch> <prefix>
 check_nojit() {
     local lib=$1
     [ "$DRY" = 1 ] && { say "dry run: would check $lib for the JIT's code generator (mono_arch_output_basic_block)"; return; }
-    if nm -a "$lib" 2>/dev/null | grep -q 'mono_arch_output_basic_block\|_mono_arch_emit_prolog'; then
+    # nm's list is read whole first: under pipefail, grep -q stopping at the first match kills nm with SIGPIPE and the
+    # pipe reads as failed whatever grep found (the JIT check then passed and the loader check failed, both wrongly)
+    local syms; syms=$(nm -a "$lib" 2>/dev/null)
+    if grep -q 'mono_arch_output_basic_block\|_mono_arch_emit_prolog' <<<"$syms"; then
         die "$lib still holds the JIT's code generator (mono_arch_output_basic_block): the runtime was not built with --enable-minimal=jit"
     fi
-    nm -a "$lib" 2>/dev/null | grep -q 'mono_aot_get_method' || die "$lib has no AOT loader (mono_aot_get_method): it cannot run the images"
+    grep -q 'mono_aot_get_method' <<<"$syms" || die "$lib has no AOT loader (mono_aot_get_method): it cannot run the images"
     say "$(basename "$lib"): no code generator, AOT loader present"
 }
 
