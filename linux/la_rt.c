@@ -185,10 +185,42 @@ static __thread uint64_t clear_tid;
 static int64_t gettid_(void) { if (!my_tid) my_tid = getpid(); return my_tid; }
 static cpu_t dummy_cpu;              /* lx_sys's x86-64 register argument: no arm64 call it serves reads it */
 
-struct boot { la_cpu *c; int64_t tid; uint64_t clear; };
+/* Signals are kept two ways, as Linux keeps them: process-directed ones (kill, a Mac signal) in `pending`, any thread
+   that does not block one takes it; thread-directed ones (tgkill, tkill) in the target thread's own tpending. glibc
+   needs the second: pthread_cancel and setuid/setgid in a threaded program (SIGCANCEL, SIGSETXID) tgkill one thread
+   each, and their handlers act only on si_code SI_TKILL from this pid (glibc's sigcancel_handler and
+   sighandler_setxid return at once otherwise; setxid then waits forever for the threads to answer). */
+static __thread uint64_t tpending;          /* atomic: this thread's own */
+static __thread int32_t tcode[65];          /* the si_code each of them came with */
+static int32_t pcode[65], ppid_[65];         /* the same for process-directed ones (and the sender's pid) */
+static __thread uint64_t blocked;
+#define LA_MAXTHR 1024
+static struct { int64_t tid; uint64_t *pend; int32_t *code; } thr[LA_MAXTHR];
+static pthread_mutex_t thr_mu = PTHREAD_MUTEX_INITIALIZER;
+static int thr_top;                          /* slots in use are below this (a blocked signal keeps la_go looking) */
+static void reg_thread(int64_t tid) {
+    pthread_mutex_lock(&thr_mu);
+    for (int k = 0; k < LA_MAXTHR; k++) if (!thr[k].tid) { thr[k].tid = tid; thr[k].pend = &tpending; thr[k].code = tcode; if (k >= thr_top) thr_top = k + 1; break; }
+    pthread_mutex_unlock(&thr_mu);
+}
+static void unreg_thread(void) {
+    pthread_mutex_lock(&thr_mu);
+    for (int k = 0; k < LA_MAXTHR; k++) if (thr[k].pend == &tpending) { thr[k].tid = 0; thr[k].pend = 0; thr[k].code = 0; }
+    pthread_mutex_unlock(&thr_mu);
+}
+static int any_thread_pending(void) {
+    int r = 0;
+    pthread_mutex_lock(&thr_mu);
+    for (int k = 0; k < thr_top && !r; k++) if (thr[k].pend && __atomic_load_n(thr[k].pend, __ATOMIC_SEQ_CST)) r = 1;
+    pthread_mutex_unlock(&thr_mu);
+    return r;
+}
+
+struct boot { la_cpu *c; int64_t tid; uint64_t clear, mask; };
 static void *thread_boot(void *p) {
     struct boot *b = p;
-    my_tid = b->tid; clear_tid = b->clear; la_cpu *c = b->c; free(b);
+    my_tid = b->tid; clear_tid = b->clear; blocked = b->mask; la_cpu *c = b->c; free(b);
+    reg_thread(my_tid);
     la_cur = c;
     la_go(c);   /* returns only by thread_exit */
     return 0;
@@ -199,16 +231,29 @@ static void futex_wake(uint64_t addr) {
 }
 static __attribute__((noreturn)) void thread_exit(void) {
     if (clear_tid) { *(volatile uint32_t *)(uintptr_t)clear_tid = 0; futex_wake(clear_tid); }
+    unreg_thread();
     pthread_exit(0);
 }
 enum { CL_VM = 0x100, CL_VFORK = 0x4000, CL_THREAD = 0x10000, CL_SETTLS = 0x80000, CL_PARENT_SETTID = 0x100000,
        CL_CHILD_CLEARTID = 0x200000, CL_CHILD_SETTID = 0x1000000 };
 static int64_t do_clone(la_cpu *c, uint64_t next, uint64_t flags, uint64_t sp, uint64_t ptid, uint64_t tls, uint64_t ctid) {
-    if (!(flags & CL_VM)) {
-        /* a new process: fork, the child goes on from the same instruction with 0 */
+    if (!(flags & CL_VM) || ((flags & CL_VFORK) && !(flags & CL_THREAD))) {
+        /* a new process: fork, the child goes on from the same instruction with 0. A vfork (arm64 has no vfork call:
+           glibc's vfork and posix_spawn are clone(CLONE_VM | CLONE_VFORK)) runs as a fork child on the stack it names.
+           glibc's _Fork asks for CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID on its own tid word: without them the child
+           kept the parent's tid there (owner checks of its mutexes, raise) */
+        fflush(0);
         pid_t p = fork();
         if (p < 0) return -lx_errno(errno);
-        if (p == 0) { my_tid = 0; if (sp) c->sp = sp; return 0; }
+        if (p == 0) {
+            my_tid = 0; clear_tid = 0;
+            /* the child has only this thread, as on Linux (and the lock another thread may have held is new) */
+            pthread_mutex_init(&thr_mu, 0); memset(thr, 0, sizeof thr); thr_top = 0; reg_thread(getpid());
+            if (flags & CL_CHILD_SETTID) *(uint32_t *)(uintptr_t)ctid = (uint32_t)getpid();
+            if (flags & CL_CHILD_CLEARTID) clear_tid = ctid;
+            if (sp) c->sp = sp;
+            return 0;
+        }
         if (flags & CL_PARENT_SETTID) *(uint32_t *)(uintptr_t)ptid = (uint32_t)p;
         return p;
     }
@@ -220,7 +265,7 @@ static int64_t do_clone(la_cpu *c, uint64_t next, uint64_t flags, uint64_t sp, u
     if (flags & CL_PARENT_SETTID) *(uint32_t *)(uintptr_t)ptid = (uint32_t)tid;
     if (flags & CL_CHILD_SETTID) *(uint32_t *)(uintptr_t)ctid = (uint32_t)tid;
     struct boot *b = malloc(sizeof *b);
-    b->c = n; b->tid = tid; b->clear = (flags & CL_CHILD_CLEARTID) ? ctid : 0;
+    b->c = n; b->tid = tid; b->clear = (flags & CL_CHILD_CLEARTID) ? ctid : 0; b->mask = blocked;   /* the mask is inherited */
     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 1u << 20);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     pthread_t pt;
@@ -232,7 +277,6 @@ static int64_t do_clone(la_cpu *c, uint64_t next, uint64_t flags, uint64_t sp, u
 /* the kernel's struct sigaction on arm64: handler, flags, restorer, mask (rt_sigaction with an 8-byte sigset) */
 typedef struct { uint64_t handler, flags, restorer, mask; } la_sigact;
 static la_sigact acts[65];
-static __thread uint64_t blocked;
 static uint64_t pending;   /* process-wide, atomic: arrived and not yet delivered */
 enum { SA_SIGINFO_ = 4, SA_NODEFER_ = 0x40000000 };
 #define SA_RESETHAND_ 0x80000000ull
@@ -245,7 +289,7 @@ static int linux_sig(int m) { for (int k = 1; k < 32; k++) if (l2m[k] == m) retu
 static void host_signal(int m) {
     /* an asynchronous signal for a handler the program installed: delivered at the next region boundary (la_go) */
     int s = linux_sig(m);
-    if (s) { __atomic_or_fetch(&pending, 1ull << (s - 1), __ATOMIC_SEQ_CST); lx_sig_flag = 1; }
+    if (s) { pcode[s] = 0; ppid_[s] = 0; __atomic_or_fetch(&pending, 1ull << (s - 1), __ATOMIC_SEQ_CST); lx_sig_flag = 1; }
 }
 static void host_fault(int m, siginfo_t *si, void *uc) {
     (void)uc;
@@ -260,13 +304,13 @@ static void host_fault(int m, siginfo_t *si, void *uc) {
    the sigcontext at 176 (fault_address, x0-x30, sp, pc, pstate, then 4096 bytes of records: fpsimd_context) */
 enum { UC_SIGMASK = 40, UC_MCTX = 176, MC_REGS = 8, MC_SP = 256, MC_PC = 264, MC_PSTATE = 272, MC_RES = 288,
        UC_SIZE = MC_RES + 4096 + UC_MCTX, FPSIMD_MAGIC = 0x46508001, FPSIMD_SIZE = 528 };
-static void deliver(la_cpu *c, int s) {
+static void deliver(la_cpu *c, int s, int code, int pid) {
     la_sigact *a = &acts[s];
     uint64_t sp = c->sp - 128 - UC_SIZE;      /* below the red zone arm64 does not have, 16-aligned */
     sp &= ~15ull;
     uint8_t *f = (uint8_t *)(uintptr_t)sp, *uc = f + 128, *mc = uc + UC_MCTX;
     memset(f, 0, 128 + UC_SIZE);
-    int32_t si[4] = {s, 0, 0 /* SI_USER */, 0}; memcpy(f, si, 16);
+    int32_t si[6] = {s, 0, code, 0, pid, pid ? (int32_t)getuid() : 0}; memcpy(f, si, 24);   /* signo, errno, code; si_pid, si_uid at 16 */
     memcpy(uc + UC_SIGMASK, &blocked, 8);
     memcpy(mc + MC_REGS, c->x, 31 * 8); memcpy(mc + MC_SP, &c->sp, 8); memcpy(mc + MC_PC, &c->pc, 8);
     uint64_t ps = ((uint64_t)c->nzcv[0] << 31) | ((uint64_t)c->nzcv[1] << 30) | ((uint64_t)c->nzcv[2] << 29) | ((uint64_t)c->nzcv[3] << 28);
@@ -290,10 +334,12 @@ static void sig_return(la_cpu *c) {
     lx_sig_flag = 1;   /* one the return unblocked may be waiting */
 }
 static void sig_check(la_cpu *c) {
-    uint64_t p = __atomic_load_n(&pending, __ATOMIC_SEQ_CST) & ~blocked;
-    if (!p) { if (!(__atomic_load_n(&pending, __ATOMIC_SEQ_CST))) lx_sig_flag = 0; return; }
-    int s = __builtin_ctzll(p) + 1;
-    __atomic_and_fetch(&pending, ~(1ull << (s - 1)), __ATOMIC_SEQ_CST);
+    uint64_t pp = __atomic_load_n(&pending, __ATOMIC_SEQ_CST), tp_ = __atomic_load_n(&tpending, __ATOMIC_SEQ_CST);
+    uint64_t p = (pp | tp_) & ~blocked;
+    if (!p) { if (!pp && !any_thread_pending()) lx_sig_flag = 0; return; }   /* another thread's may still wait */
+    int s = __builtin_ctzll(p) + 1, code, pid;
+    if (tp_ & (1ull << (s - 1))) { __atomic_and_fetch(&tpending, ~(1ull << (s - 1)), __ATOMIC_SEQ_CST); code = tcode[s]; pid = getpid(); }
+    else { __atomic_and_fetch(&pending, ~(1ull << (s - 1)), __ATOMIC_SEQ_CST); code = pcode[s]; pid = ppid_[s]; }
     uint64_t h = acts[s].handler;
     if (h == 1) return;                                   /* SIG_IGN */
     if (h == 0) {                                         /* SIG_DFL: what the Mac does by default with it */
@@ -301,15 +347,28 @@ static void sig_check(la_cpu *c) {
         if (s == 17 || s == 23 || s == 28 || s == 18 || !m) return;   /* CHLD, URG, WINCH, CONT: ignored */
         signal(m, SIG_DFL); kill(getpid(), m); die(128 + m);
     }
-    deliver(c, s);
+    deliver(c, s, code, pid);
 }
 static int64_t send(int64_t pid, int s) {
     if (s < 0 || s > 64) return -22;
     if (pid == getpid() || pid == 0 || pid == -getpid() || s >= 32 || !lx_mac_sig(s)) {
-        if (s) { __atomic_or_fetch(&pending, 1ull << (s - 1), __ATOMIC_SEQ_CST); lx_sig_flag = 1; }
+        if (s) { pcode[s] = 0 /* SI_USER */; ppid_[s] = getpid(); __atomic_or_fetch(&pending, 1ull << (s - 1), __ATOMIC_SEQ_CST); lx_sig_flag = 1; }
         return 0;
     }
     return kill((pid_t)pid, lx_mac_sig(s)) < 0 ? -lx_errno(errno) : 0;
+}
+/* tgkill/tkill: to one thread of this process, SI_TKILL (-6) */
+static int64_t send_tid(int64_t tid, int s) {
+    if (s < 0 || s > 64) return -22;
+    uint64_t *pend = 0; int32_t *code = 0;
+    pthread_mutex_lock(&thr_mu);
+    for (int k = 0; k < thr_top; k++) if (thr[k].tid == tid && thr[k].pend) { pend = thr[k].pend; code = thr[k].code; break; }
+    pthread_mutex_unlock(&thr_mu);
+    if (!pend) return -3;                                 /* ESRCH */
+    if (!s) return 0;
+    code[s] = -6;
+    __atomic_or_fetch(pend, 1ull << (s - 1), __ATOMIC_SEQ_CST); lx_sig_flag = 1;
+    return 0;
 }
 
 /* the thread, signal and process calls lx_sys hands back (the same names as linux/lx_sig.c serves for x86-64) */
@@ -362,7 +421,7 @@ int64_t lx_sig_call(int id, const uint64_t *a, cpu_t *unused) {
     case LX_sigaltstack: if (a[1]) memset((void *)(uintptr_t)a[1], 0, 24); return 0;   /* handlers run on the thread's stack */
     case LX_rt_sigreturn: sig_return(c); return 0;
     case LX_kill: return send((int64_t)a[0], (int)a[1]);
-    case LX_tgkill: return send(getpid(), (int)a[2]);
+    case LX_tgkill: return (int64_t)a[0] != getpid() ? -3 : send_tid((int64_t)a[1], (int)a[2]);
     case LX_alarm: return alarm((unsigned)a[0]);
     case LX_pause: pause(); return -4;
     default: return -38;
@@ -390,7 +449,7 @@ int la_svc(la_cpu *c, uint64_t next) {
         }
     }
     c->x[0] = (uint64_t)r;
-    if (lx_sig_flag && (__atomic_load_n(&pending, __ATOMIC_SEQ_CST) & ~blocked)) return 1;   /* la_go delivers it */
+    if (lx_sig_flag && ((__atomic_load_n(&pending, __ATOMIC_SEQ_CST) | __atomic_load_n(&tpending, __ATOMIC_SEQ_CST)) & ~blocked)) return 1;   /* la_go delivers it */
     return 0;
 }
 
@@ -441,7 +500,7 @@ int main(int argc, char **argv) {
     struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = host_fault; sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGFPE, &sa, 0);
     la_cpu *c = aligned_alloc(64, (sizeof(la_cpu) + 63) & ~(size_t)63); memset(c, 0, sizeof *c);
-    c->sp = sp; c->pc = d->entry; my_tid = getpid(); la_cur = c; main_cpu = c;
+    c->sp = sp; c->pc = d->entry; my_tid = getpid(); la_cur = c; main_cpu = c; reg_thread(my_tid);
     if (LX_GLIBC()) {
         /* a glibc set: ld.so starts the process as on Linux (AT_BASE names it, AT_PHDR/AT_ENTRY the program); it maps
            the libraries through the layer, relocates, lays out TLS and runs the inits itself */
