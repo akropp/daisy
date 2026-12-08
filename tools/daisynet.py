@@ -654,6 +654,22 @@ def build(a, arch, out):
             if not f.lower().endswith(('.dll', '.exe')) or not clr(x): continue
             if f.lower() in refs: continue
             (mine if ilonly(x) and not cppcli(x) else mixed).append(x)
+    # one assembly name, several copies (a plug-in folder carrying its own copy of a library): the compiled program can
+    # hold one, and the copies overwrote each other in the work folder by file name. The newest version wins, the
+    # program's own folder first on a tie, and the choice is printed.
+    def _dedupe(lst):
+        best = {}
+        for x in lst:
+            i = asm_info(x); k = (i[0] if i else os.path.basename(x)[:-4]).lower()
+            rank_ = (vtuple(i[1]) if i and i[1] else (0,), os.path.dirname(x) == top, -len(x))
+            if k not in best or rank_ > best[k][0]: best[k] = (rank_, x)
+        keep = {v[1] for v in best.values()}
+        for x in lst:
+            if x not in keep:
+                k = (asm_info(x) or (os.path.basename(x)[:-4],))[0].lower()
+                print(f'daisynet: {os.path.relpath(x, top)}: a second copy of {k}; {os.path.relpath(best[k][1], top)} is the one built')
+        return [x for x in lst if x in keep]
+    mine = _dedupe(mine); mixed = _dedupe(mixed)
     # XNA, MonoGame and FNA games: the framework the game was built on is swapped for its Mac-capable twin (game_route)
     fk = os.path.abspath(getattr(a, 'fnalibs', None) or os.environ.get('DAISY_FNALIBS') or f'{kit}/fnalibs')
     route = game_route({x: i for x in mine + mixed for i in [asm_info(x)] if i}); homes = []

@@ -26,7 +26,7 @@ sealed class Resolver : IAssemblyResolver
         if (_paths.TryGetValue(name, out var p))
             // read from memory: a program with many assemblies (Greenshot's plug-ins) ran out of open files
             try { a = AssemblyDefinition.ReadAssembly(new MemoryStream(File.ReadAllBytes(p)), new ReaderParameters { AssemblyResolver = this, ReadingMode = ReadingMode.Deferred }); }
-            catch (BadImageFormatException) { }
+            catch (BadImageFormatException e) { Console.WriteLine($"netfix: {name}: not readable as .NET metadata, the original is built as it is ({e.Message})"); }
         return _loaded[name] = a;
     }
     public void Add(string name, string path) { _paths[name] = path; _loaded.Remove(name); }
