@@ -74,6 +74,7 @@ SPECIAL = {
 }
 MONO_AOT_MODE_FULL = 3   # enum MonoAotMode: NONE 0, NORMAL 1, HYBRID 2, FULL 3, LLVMONLY 4, INTERP 5 (mono/mini/jit.h)
 NARGS = 8
+RPOOL = 512   # Mac entries per shape for GetDelegateForFunctionPointer (fp_c, rpool)
 
 def names_from(path):
     """the engine's mono_* names: a text file (one per line, a tab and a note allowed) or the engine binary itself"""
@@ -650,7 +651,10 @@ def thunks_c(icalls, pinvokes, pool=64, delegates=()):
     for key, i in g.dshapes.items(): out.append(g.dpool(key, pool))
     for s in g.shapes: out.append(g.caller(s))
     rshapes = sorted({s for _, s in dok.values()}, key=lambda s: g.shapes[s])
-    for s in rshapes: out.append(g.rpool(s, pool))
+    # Windows functions turned into delegates are as many as the engine or Burst hands out of one shape (Burst: one per
+    # compiled function), far more than the scripts' own callbacks; the pool stops the game by name when it runs out,
+    # so it is sized for that. These entries are Mac code (no arm64 thunk each), so the size costs little.
+    for s in rshapes: out.append(g.rpool(s, RPOOL))
     out.append(fp_c(g, dok, pool))
     # one entry per name: the runtime calls it with the Mac convention, it calls the bound engine function
     for kind, tab, slot in (('ic', ic, 'g_ic'), ('pi', pi, 'g_pi')):
