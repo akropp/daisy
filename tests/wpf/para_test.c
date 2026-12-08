@@ -91,14 +91,15 @@ static void send(const void *p, uint32_t n) { w_wpfgfx_cor3_MilResource_SendComm
 static void big(const void *hd, uint32_t hn, const void *x, uint32_t xn) {
     w_wpfgfx_cor3_MilChannel_BeginCommand(ch, hd, hn, xn); w_wpfgfx_cor3_MilChannel_AppendCommandData(ch, x, xn); w_wpfgfx_cor3_MilChannel_EndCommand(ch);
 }
-/* one glyph run resource, as GlyphRun.cs sends it */
+/* one glyph run resource, as GlyphRun.cs sends it: a 76-byte header (count, bidi level, measuring mode are 4-byte
+   fields at 64, 68, 72), as read back from a real WPF program's recording */
 static uint32_t glyphrun(void *face, float ox, float oy, float em, int level, uint32_t n, const uint16_t *g, const float *adv, const float *off) {
-    uint32_t h = res(42); uint8_t hd[74] = {0}; CALL(face, 1, uint32_t (*)(void *));   /* the engine owns this reference */
+    uint32_t h = res(42); uint8_t hd[76] = {0}; CALL(face, 1, uint32_t (*)(void *));   /* the engine owns this reference */
     int offs = 0; for (uint32_t i = 0; i < 2 * n; i++) offs |= off[i] != 0;
     pu(hd, 0, 0x3a); pu(hd, 4, h); memcpy(hd + 8, &face, 8); uint16_t fl = offs ? 0x10 : 0; memcpy(hd + 16, &fl, 2);
     pf(hd, 20, ox); pf(hd, 24, oy); pf(hd, 28, em); uint16_t cnt = (uint16_t)n, lv = (uint16_t)level; memcpy(hd + 64, &cnt, 2); memcpy(hd + 68, &lv, 2);
     uint32_t xn = n * 6 + (offs ? n * 8 : 0); uint8_t *x = malloc(xn); memcpy(x, g, n * 2); memcpy(x + n * 2, adv, n * 4); if (offs) memcpy(x + n * 6, off, n * 8);
-    big(hd, 74, x, xn); free(x); return h;
+    big(hd, 76, x, xn); free(x); return h;
 }
 
 int main(int argc, char **argv) {

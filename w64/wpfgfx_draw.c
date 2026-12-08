@@ -422,7 +422,8 @@ static void draw_image(rctx *r, uint32_t h, CGRect dst) {
 }
 
 /* ---------------------------------------------------------------- glyph runs
-   MILCMD_GLYPHRUN_CREATE (74 bytes: font @8, flags @16, origin (2 floats) @20, em size @28, bounds @32, count @64), then
+   MILCMD_GLYPHRUN_CREATE (76 bytes: font @8, flags @16, origin (2 floats) @20, em size @28, bounds @32, count @64, bidi
+   level @68, measuring mode @72, each a 4-byte field: a recorded "Hello, World" run is exactly 76 + 12 * 14 bytes), then
    count glyph indices (u16), count advances (float), and with flag HasOffsets (0x10) count (x, y) offsets (float):
    DWrite's advance offset along the line and ascender offset upward. BidiLevel @68: an odd level runs right to left from
    the origin, each glyph at origin - advances so far - (its nominal advance + offset), as GlyphRun.cs places them.
@@ -431,7 +432,7 @@ static void draw_image(rctx *r, uint32_t h, CGRect dst) {
 static void draw_glyphrun(rctx *r, uint32_t brush, uint32_t run) {
     sres *s = live(r->ch, run); if (!s || !s->pk || U(s->pk, s->npk, 0) != C_GLYPHRUN) return;
     const uint8_t *p = s->pk; uint32_t n = s->npk, cnt = U(p, n, 64) & 0xffff, flags = U(p, n, 16) & 0xffff;
-    uint32_t need = 74 + cnt * 6 + (flags & 0x10 ? cnt * 8 : 0);
+    uint32_t need = 76 + cnt * 6 + (flags & 0x10 ? cnt * 8 : 0);
     if (!cnt || need > n) return;
     void *fp = 0; memcpy(&fp, p + 8, sizeof fp);
     uint32_t sims = 0; CTFontRef base = font_of(fp, &sims); float em = F(p, n, 28), ox = F(p, n, 20), oy = F(p, n, 24);
@@ -441,9 +442,9 @@ static void draw_glyphrun(rctx *r, uint32_t brush, uint32_t run) {
     CTFontRef f = CTFontCreateCopyWithAttributes(base, em, &shear, 0); if (!f) return;
     CGGlyph *g = malloc(cnt * sizeof *g); CGPoint *pt = malloc(cnt * sizeof *pt); double acc = 0, extra = sims & 1 ? em / 32.0 : 0;
     for (uint32_t i = 0; i < cnt; i++) {
-        uint16_t gi; memcpy(&gi, p + 74 + 2 * i, 2); g[i] = gi;
-        float adv = F(p, n, 74 + cnt * 2 + 4 * i), dx = 0, dy = 0;
-        if (flags & 0x10) { dx = F(p, n, 74 + cnt * 6 + 8 * i); dy = F(p, n, 74 + cnt * 6 + 8 * i + 4); }
+        uint16_t gi; memcpy(&gi, p + 76 + 2 * i, 2); g[i] = gi;
+        float adv = F(p, n, 76 + cnt * 2 + 4 * i), dx = 0, dy = 0;
+        if (flags & 0x10) { dx = F(p, n, 76 + cnt * 6 + 8 * i); dy = F(p, n, 76 + cnt * 6 + 8 * i + 4); }
         double x;
         if (rtl) { CGSize nom = {0}; CTFontGetAdvancesForGlyphs(f, kCTFontOrientationHorizontal, &g[i], &nom, 1); x = ox - acc - (nom.width + extra + dx); }
         else x = ox + acc + dx;

@@ -286,7 +286,7 @@ functions: the TrueType subsetter used for XPS font embedding, CRT helpers). `to
 change) or, if one turns out to be on the window path, build from DirectWriteForwarder's MIT C++ source with clang into
 a native object daisynet links.
 
-**Glyph runs.** `MilCmdGlyphRunCreate` (74-byte packet, then glyph indices, advances and optional offsets) is kept like
+**Glyph runs.** `MilCmdGlyphRunCreate` (76-byte packet, then glyph indices, advances and optional offsets) is kept like
 any resource; `DrawGlyphRun` draws it with CoreText from the IDWriteFont it carries (the engine releases the reference
 the managed side gave it), grayscale anti-aliased, with solid or gradient brushes. A recording keeps only the font
 pointer, so the live engine writes one font record per font (record kind 11: pointer, traits, system-UI flag,
