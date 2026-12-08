@@ -62,6 +62,23 @@ namespace DAISY.Compat
             var typed = (object[])Array.CreateInstance(t, r.Length); Array.Copy(r, typed, r.Length); return typed;
         }
 
+        // A compiled program loads no code from files: every assembly the program ships (its plug-ins too, which
+        // daisynet roots) is already in it. LoadFrom and LoadFile answer with that assembly, named by the file's own
+        // metadata (its file name when the file cannot be read), and fail as Windows does when the program has no such
+        // assembly. Greenshot's PluginHelper loaded every plug-in this way and got PlatformNotSupportedException.
+        public static Assembly LoadFrom(string path) => Compiled(path);
+        public static Assembly LoadFile(string path) => Compiled(path);
+        static Assembly Compiled(string path)
+        {
+            if (path == null) throw new ArgumentNullException(nameof(path));
+            AssemblyName n;
+            try { n = AssemblyName.GetAssemblyName(path); }
+            catch (Exception) { n = new AssemblyName(Path.GetFileNameWithoutExtension(path.Replace('\\', '/'))); }
+            try { return Assembly.Load(n); }
+            catch (Exception e) when (e is FileNotFoundException || e is FileLoadException || e is PlatformNotSupportedException)
+            { throw new FileNotFoundException($"Could not load file or assembly '{n.FullName}' (not compiled into this program).", path); }
+        }
+
         // in the program's Windows form, C:\daisy\<name>.exe or .dll
         public static string get_Location(Assembly a)
         {

@@ -138,6 +138,18 @@ static class Program
                 modcc.Body.GetILProcessor().Emit(OpCodes.Ret); changed = true;
                 Console.WriteLine($"netfix: {ad.Name.Name}: C++/CLI runtime start-up removed");
             }
+            // Newtonsoft.Json's .NET Framework builds decide they may generate code by demanding code-access permissions,
+            // which .NET 8 grants without a check; a compiled program cannot generate code, so every contract it made
+            // threw PlatformNotSupportedException (Greenshot's update check). Its own fallback, late-bound reflection,
+            // is taken when the answer is no.
+            var jtr = mod.GetType("Newtonsoft.Json.Serialization.JsonTypeReflector");
+            var dcg = jtr?.Methods.FirstOrDefault(x => x.Name == "get_DynamicCodeGeneration" && x.IsStatic && x.HasBody && x.ReturnType.FullName == "System.Boolean");
+            if (dcg != null)
+            {
+                dcg.Body.Instructions.Clear(); dcg.Body.ExceptionHandlers.Clear(); dcg.Body.Variables.Clear();
+                var il = dcg.Body.GetILProcessor(); il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Ret); changed = true;
+                Console.WriteLine($"netfix: {ad.Name.Name}: dynamic code generation answered no (late-bound reflection instead)");
+            }
             // A C++/CLI method whose body is machine code (code type Native, or Unmanaged; not a P/Invoke) cannot be compiled
             // by NativeAOT, and its RVA points at Windows x86-64 code. DirectWriteForwarder's are its TrueType subsetter
             // (font embedding for XPS printing) and CRT helpers; its calls into DirectWrite are IL (calli) and stay as they
