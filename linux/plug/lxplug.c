@@ -40,7 +40,8 @@ static void ed_place(int x, int y) { (void)x; (void)y; }
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     if (getenv("M32_SERVE")) ph_log_to_file();
-    if (!strcmp(PLUG_SO, PLUG_SLOT_MARK)) { fprintf(stderr, "vst: no plug-in named in this helper (elf2mac.py plugslot)\n"); return 1; }
+    /* still the marker (compared past its first 6 bytes: the whole marker must be in the file once, in the slot) */
+    if (!strcmp(PLUG_SO + 6, "LXPLUG-SLOT")) { fprintf(stderr, "vst: no plug-in named in this helper (elf2mac.py plugslot)\n"); return 1; }
     void *h = dlopen(PLUG_SO, RTLD_NOW | RTLD_LOCAL);
     if (!h) { fprintf(stderr, "vst: %s did not load: %s\n", PLUG_SO, dlerror()); return 1; }
     void *(*entry)(void *) = (void *(*)(void *))dlsym(h, "VSTPluginMain"); if (!entry) entry = (void *(*)(void *))dlsym(h, "main");
