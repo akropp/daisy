@@ -216,6 +216,9 @@ class Disc:
             out['call'] = True
         elif nm == 'svc':
             out['svc'] = True
+        elif nm == 'bx' and ops and ops[0].type == A.ARM_OP_REG and i.reg_name(ops[0].reg) == 'pc':
+            # bx pc: to ARM at the next word (Thumb: Align(pc, 4) - a linker's Thumb-to-ARM veneer); a known target
+            out['targets'].append(key(self.pcval(i, t) & ~3, False)); out['stop'] = not cond; out['cond_exit'] = cond
         elif nm in ('tbb', 'tbh'):
             out['targets'] += self.tb_table(i, nm, self.bound(i, ops[0].mem.index, lits)); out['stop'] = not cond
         elif nm in ('udf', 'bkpt'):
@@ -277,6 +280,8 @@ class Disc:
     def is_return(i, nm):
         """bx lr / mov pc, lr: a return, not a computed jump"""
         ops = i.operands
+        if nm == 'ldr' and len(ops) >= 2 and ops[1].type == A.ARM_OP_MEM and i.reg_name(ops[1].mem.base) == 'sp' and i.writeback:
+            return True                                         # ldr pc, [sp], #4: a one-register pop {pc}
         if not ops or ops[-1].type != A.ARM_OP_REG: return False
         return i.reg_name(ops[-1].reg) == 'lr' and (nm == 'bx' or (nm == 'mov' and len(ops) == 2))
 
@@ -336,8 +341,24 @@ class Disc:
                 w = self.u32(at)
                 if w is None or (w >> 24) & 0xf != 0xa or w >> 28 != 0xe: break   # an unconditional b
                 out.append(key(at, False))
-            return out
+            if out: return out
+        if nm == 'add' and ops and i.reg_name(ops[0].reg) == 'pc' and any(o.type == A.ARM_OP_REG and i.reg_name(o.reg) == 'pc' for o in ops[1:]) \
+                and ops[-1].type == A.ARM_OP_REG and i.reg_name(ops[-1].reg) != 'pc':
+            return self.ladder(i, t)
         return []
+
+    def ladder(self, i, t):
+        """add pc, pc, rX[, lsl #n] (Thumb: add pc, rX) not followed by a run of branches: a jump into the straight-line
+        code after it, at a computed instruction (glibc's ARM memcpy and memset: a ladder of ldr/str pairs entered so that
+        only the words left are copied; a copy under 4 bytes lands on the tail after the ladder). Every instruction from
+        the next one to the end of the run is an entry."""
+        out, a = [], i.address + i.size
+        for j in self.run(a, t, a + 4096):
+            nm = j.insn_name()
+            if nm in self.BOGUS: break
+            out.append(key(j.address, t))
+            if j.cc in (A.ARM_CC_AL, A.ARM_CC_INVALID) and (nm in ('b', 'bx', 'udf') or self.writes_pc(j, nm)): break
+        return out
 
     def computed(self):
         """a jump no table explains (gcc's computed goto, a tail call through a register): every instruction of the
@@ -822,6 +843,8 @@ class Lifter:
             b.w(14, f'{ret:#x}u')
             b.out.append(b.go_key(key(ops[0].imm, tt))); b.end = i.cc in (A.ARM_CC_AL, A.ARM_CC_INVALID)
             return
+        if nm == 'bx' and b.rn(i, ops[0].reg) == 15:          # bx pc: ARM at the next word, a direct transfer
+            b.out.append(b.go_key(key(b.pc & ~3, False))); b.end = i.cc in (A.ARM_CC_AL, A.ARM_CC_INVALID); return
         v = b.r(i, ops[0].reg)
         if nm == 'blx':
             t = b.T(); b.out.append(f'uint32_t {t} = {v};'); b.w(14, f'{ret:#x}u')
@@ -1099,6 +1122,8 @@ SEM = [
     ('ldmib with writeback', 'a', '0600b0e9', 'ldmib r0!, {r1, r2}', dict(r0=0x2000, m0x2004=0x11, m0x2008=0x22), dict(r0=0x2008, r1=0x11, r2=0x22)),
     ('stmdb with writeback (push order)', 'a', '060020e9', 'stmdb r0!, {r1, r2}', dict(r0=0x2010, r1=1, r2=2), dict(r0=0x2008, m0x2008=1, m0x200c=2)),
     ('ldrd pre-indexed with writeback', 'a', 'd820e0e1', 'ldrd r2, r3, [r0, #8]!', dict(r0=0x2000, m0x2008=0xa, m0x200c=0xb), dict(r0=0x2008, r2=0xa, r3=0xb)),
+    ('add pc, pc, r3, lsl #1 enters a ladder of loads and stores at the computed one', 'a', '83f08fe0083011e508300ce5043011e504300ce51eff2fe1',
+     'add pc, pc, r3, lsl #1', dict(r3=2, r1=0x2010, r12=0x2110, m0x2008=0x11, m0x200c=0x22), dict(m0x2108=0, m0x210c=0x22)),
     ('ldr with a subtracted scaled index', 'a', '020111e7', 'ldr r0, [r1, -r2, lsl #2]', dict(r1=0x2010, r2=2, m0x2008=0x77), dict(r0=0x77)),
     ('ldrsh sign-extends', 'a', 'f200d1e1', 'ldrsh r0, [r1, #2]', dict(r1=0x2000, m0x2000=0x80010000), dict(r0=0xffff8001)),
     ('ldrex then strex stores and reports 0', 'a', '9f3f91e1902f81e1', 'ldrex r3, [r1]', dict(r0=7, r1=0x2000, m0x2000=5), dict(r3=5, r2=0, m0x2000=7)),
@@ -1165,6 +1190,13 @@ def selftest(run=True):
     d, lf, bl = lift(bytes.fromhex('00f002f8') + _snip('', True)[:2] + b'\x00\x00' + _snip('', True), True, at=0xe0001000)
     arm('a call above 2 GB is followed (capstone gives the target as a negative number)',
         key(0xe0001008, True) in d.entries and 'B e0001008t'.replace(' ', '') + '(c)' in bl[key(0xe0001000, True)], sorted(hex(x) for x in d.entries))
+    d, lf, bl = lift(bytes.fromhex('7847c046') + bytes.fromhex('1eff2fe1'), True, at=0xe0001000)   # bx pc; nop | (ARM) bx lr
+    arm('Thumb bx pc goes to ARM code at the next word (a linker veneer): a known entry, and the block jumps there',
+        key(0xe0001004, False) in d.entries and 'MUSTTAIL return B' + 'e0001004a(c)' in bl[key(0xe0001000, True)], bl[key(0xe0001000, True)][-200:])
+    ladder = bytes.fromhex('83f08fe0' '083011e5' '08300ce5' '043011e5' '04300ce5' '1eff2fe1')
+    d, lf, bl = lift(ladder, False, at=0xe0014a5c)
+    arm('add pc, pc, r3, lsl #1 (glibc memcpy\'s ladder): every instruction after it to the run\'s end is an entry, the tail too',
+        all(key(0xe0014a5c + 4 * j, False) in d.entries for j in range(1, 6)), sorted(hex(x) for x in d.entries))
     d, lf, bl = lift(bytes.fromhex('000000fa') + _snip('', False)[:4] + _snip('', True), False)
     arm('blx from ARM to a label switches to Thumb (the target key has bit 0)', key(0x1008, True) in d.entries, sorted(hex(x) for x in d.entries))
 
