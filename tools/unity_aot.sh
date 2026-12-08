@@ -112,7 +112,9 @@ if [ "$DRY" != 1 ] && [ -d "$AP" ] && [ "$(cat "$AP/set" 2>/dev/null)" != "$PSUM
     done
     run rm -rf "$AP"
 fi
-if [ -d "$PATCHES" ]; then
+# a clone that already carries exactly this set is left as it is: a later patch may change text an earlier one added
+# (08 edits 06's function), so the earlier one then neither applies nor reverses on its own and must not be checked alone
+if [ -d "$PATCHES" ] && { [ "$DRY" = 1 ] || [ "$(cat "$AP/set" 2>/dev/null)" != "$PSUM" ]; }; then
     [ "$DRY" = 1 ] || mkdir -p "$AP"
     for p in "$PATCHES"/*.patch; do
         [ -e "$p" ] || continue
