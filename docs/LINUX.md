@@ -61,7 +61,8 @@ clang + ld.lld:
 | 32-bit ARM ELF (armhf, armel) | A32 and Thumb-2 with VFPv3 lifted to C (`tools/a32lift/la32.py`, section 8d) in a 4 GB window, the i386 layer built for ARM | the same lifted C compiled for x86_64 | the static probe runs on both, equal to the Mac's own; the glibc set lifts, its run waits for a build Mac; NEON stops by name |
 | riscv64 ELF (RV64GC + Zba, Zbb, Zbs, Zicond) | decoded and lifted to LLVM IR here (`tools/glift/rv64.py`), section 1b | the same lift compiled for x86_64 | runs: no-libc probes, fixed and static-pie, both slices; glibc static and dynamic written, proof not yet run |
 | ppc64le ELF (ELFv2, POWER8: VMX and VSX) | decoded and lifted to LLVM IR here (`tools/glift/ppc64.py`), section 1b | the same lift compiled for x86_64 | runs: no-libc probes, fixed and static-pie, both slices; glibc static and dynamic written, proof not yet run |
-| mips, sparc ELF | - | - | not started: identified and named |
+| mips64el ELF (n64, MIPS64r2) | decoded and lifted to LLVM IR here (`tools/glift/mips64.py`), section 1c | the same lift compiled for x86_64 | runs: the no-libc probe, both slices; glibc static and dynamic written, proof not yet run |
+| mipsel (o32), big-endian mips and ppc64 (ELFv1), sparc ELF | - | - | identified and refused by name; what a route needs is in section 1c |
 | Flatpak (installed app, `.flatpak` bundle, `.flatpakref`) | the app's ELF by its machine's route above, its runtime's libraries beside it (`tools/ostree.py`, signatures by `tools/openpgp.py`) | the same | read and checked in the selftests (GLib reads the test data as GVariant normal form); a real Flathub app not yet converted |
 
 **The lift (x86-64).** `ElfImage` lays an ELF out the way `Disc64` reads a PE (image by address, base, entry,
@@ -306,6 +307,61 @@ compiled (195 riscv64 shapes, 359 ppc64le shapes, all compile; only POWER9-and-l
 Not run here (no heavy lifts): `tests/linux-glift/glibc/proof.sh <riscv64|ppc64le> <static|dynamic>`, the same
 glibc program as the arm64 proof (printf, malloc, libm, two pthreads with TLS and a mutex, dlopen) static and on the
 lifted ld.so, prebuilt for both machines.
+
+## 1c. mips64el, and what remains of the other machines (written 2026-12-08)
+
+**mips64el (n64).** `tools/glift/mips64.py`: MIPS64 release 2 as Debian 12's mips64el is built (the port left Debian
+with 13, so its kit is bookworm's, `USERLAND_MIPS64`: libc6 2.36-9+deb12u14, gcc-12 runtime 12.2.0-14+deb12u1, pinned
+the same way). Every branch and jump has a delay slot: the slot is decoded with it as one eight-byte instruction whose
+IR reads the branch's operands, runs the slot, then transfers (a likely branch runs its slot only when taken; a branch
+in a slot is refused by name); a fault in the slot is reported at the branch, as the kernel reports it. HI/LO, the
+release 2 bit-field, rotate and byte-swap instructions, lwl/lwr/ldl/ldr and the stores (`linux/mp_fp.c`), ll/sc and
+lld/scd as compare-and-swap, the trapping add forms and the conditional traps (break 6/7 and code 7 are SIGFPE), the
+FPU in 64-bit mode with FCSR's eight condition codes, the legacy default NaN (0x7ff7ffffffffffff), conversions whose
+invalid result is the largest positive value, madd/msub rounded twice (release 2 does not fuse), and rdhwr $29 for
+the thread pointer set_thread_area sets. j/jal name their 256 MB region at the file's own addresses. Absolute
+addresses in code are not moved: Debian's code is position-independent (addresses from the GOT, which is data and moves
+with the image; $gp from t9, which the runtime sets at the entry and for every guest call); non-PIC code builds one
+with a lui/daddiu/dsll chain no single instruction shows, so such a fixed-address program stops at the first one, by
+name. A static-pie is relocated by its own start-up (MIPS has REL relocations and an implicit local GOT; glibc's
+`_dl_relocate_static_pie` applies them against the address it finds itself at), so the build writes nothing in it.
+
+What leaves the program: `syscall` with v0 the number (5000 + n), a0-a5, the result in v0 and a3 the error flag;
+MIPS numbers much of the ABI its own way, converted around lx_sys by `linux/mp_abi.c`: errno past 34, open and mmap
+flags, socket types and SOL_SOCKET (0xffff) options, resource numbers, the terminal ioctls and termios (23 control
+characters, three local-mode bits), struct stat (32-bit device numbers and times); and in `linux/la_rt.c`
+(LA_ISA_MIPS64): the signal numbers (SIGUSR1 16, SIGCHLD 18, SIGSTOP 23, ...), sigaction (flags first, a 128-bit mask),
+stack_t (sp, size, flags), siginfo (code before errno), the n64 signal frame, restart (v0 the number again, a3 as it
+was). A dynamic program goes through `Link` with ld.so (`ld.so.1`) lifted; relocations are ld.so's alone (Module.rela
+reads none), so a program with libraries and no glibc, and the Mac-library bridges and stand-ins, are refused by name.
+
+Proof (`tools/elf2mac.py --selftest`, Apple silicon, 2026-12-08): `tests/linux-mips64/mpprobe.c`, position-independent
+code linked at a fixed address (clang `--target=mips64el-linux-gnuabi64 -march=mips64r2`, no C library), lifted and run
+on the arm64 slice and on the x86_64 slice: every check equal to `mpprobe.expect` (delay slots taken and nullified,
+dmultu/mult into HI/LO, addu's sign extension, dext/dins/ext, wsbh/dsbh/dshd, rotations, clz/clo, unaligned words and
+doublewords, atomics, the legacy NaN, an invalid trunc.w.d, trunc.l.d, an unfused madd.d, c.lt/c.un with bc1t/bc1f,
+rdhwr after set_thread_area, openat's error as v0 = 2 with a3 = 1, EINVAL as 22, SIGUSR1 = 16), exit 7; a planted
+wrong NaN is caught. The decoder agrees with llvm-objdump on Debian 12's libc (364,000 instructions; it names dext's
+and dins's long-field forms dextm/dextu/dinsm/dinsu), and one instance of each of the 815 instruction shapes in its
+libc, libm and libstdc++ lifts and compiles. Not run here (no heavy lifts): `tests/linux-glift/glibc/proof.sh mips64el
+static|dynamic`, prebuilt against bookworm's glibc.
+
+**What remains, refused by name until done.**
+- *mipsel (o32, 32-bit).* The instruction set is the 32-bit subset of the one above (mips64.py's semantics, with
+  32-bit registers and addresses), so the front end is small; the rest is a 32-bit route: the 4 GB window and the
+  32-bit layer the i386 and ARM routes share (`linux/lx32_*.c`, as `LX32_ARM` does it, an `LX32_MIPS` beside it) with
+  o32's own system calls (numbers from 4000, the fifth and sixth arguments on the stack at sp + 16 and sp + 20, 64-bit
+  arguments in aligned register pairs, the error in a3), its struct stat64 and every structure o32 lays out (the same
+  MIPS numbering of errno, flags, signals and sockets as n64), the o32 signal frames, and Debian 12's mipsel kit.
+- *Big-endian ppc64 (ELFv1).* Three pieces, each across the whole route: (1) big-endian memory: every load and store
+  in the lifted IR byte-swapped (the decoder and semantics of ppc64.py stay; `core.Ctx.ld/st` take a swap), and the
+  image laid out from big-endian bytes; (2) function descriptors: a function pointer is the address of a descriptor in
+  `.opd` (entry, TOC, environment), so every indirect call loads its target and r2 from it, entry points are read from
+  `.opd`, and a guest call or callback from the Mac goes through one; (3) the layer: every structure the Linux layer
+  reads or writes in the program's memory (stat, timespec, sockaddr, iovec, msghdr, termios, siginfo, the signal
+  frame, the auxiliary vector and the initial stack, and the bridges' arguments) written big-endian - which is the
+  shared `lx_sys.c`, `lx_common.c` and `la_rt.c` gaining a byte-order seam they do not have. The same seam would carry
+  big-endian MIPS and s390x. Not done: it is a route of its own, not a variant of ppc64le.
 
 ## 2a. glibc: ld.so is lifted, not replaced (decided 2026-12-07)
 

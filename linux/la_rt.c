@@ -41,6 +41,8 @@
 #include "rv_cpu.h"
 #elif defined(LA_ISA_PPC64)
 #include "pp_cpu.h"
+#elif defined(LA_ISA_MIPS64)
+#include "mp_cpu.h"
 #else
 #include "la_cpu.h"
 #endif
@@ -60,7 +62,20 @@
 #include <os/os_sync_wait_on_address.h>
 
 extern char **environ;
-extern int lx_abi_a64, lx_abi_rv, lx_abi_ppc;
+extern int lx_abi_a64, lx_abi_rv, lx_abi_ppc, lx_abi_mips;
+/* the register a function and a system call return in (MIPS: v0, the first argument being a0), and the signal numbers
+   this file names (MIPS numbers them its own way: linux/mp_cpu.h) */
+#ifndef LA_RET
+#define LA_RET(c) LA_A(c, 0)
+#endif
+#ifndef LA_SIGKILL
+#define LA_SIGKILL 9
+#define LA_SIGSTOP 19
+#define LA_SIGCHLD 17
+#define LA_SIGURG 23
+#define LA_SIGWINCH 28
+#define LA_SIGCONT 18
+#endif
 char lx_exe[1024];
 uint64_t lx_brk_lo, lx_brk_cur, lx_brk_hi;
 uint64_t lx_stack_size = 8ull << 20;
@@ -110,7 +125,7 @@ static void stub(la_cpu *c, int k) {
         const lx_link *L = lx_img_desc.link;
         if (!L || ti[0] < 1 || ti[0] > L->ntls) { fprintf(stderr, "linux: __tls_get_addr for module %llu\n", (unsigned long long)ti[0]); _exit(70); }
         /* DTPREL is biased by LA_DTV_BIAS on riscv64 (0x800) and ppc64 (0x8000): the address adds it back */
-        LA_A(c, 0) = LA_TP(c) + (uint64_t)L->tls[ti[0] - 1].tpoff + ti[1] + LA_DTV_BIAS; c->pc = LA_LR(c); return;
+        LA_RET(c) = LA_TP(c) + (uint64_t)L->tls[ti[0] - 1].tpoff + ti[1] + LA_DTV_BIAS; c->pc = LA_LR(c); return;
     }
     case STUB_TLSDESC:                /* a static TLS descriptor's resolver: the offset from tp is its argument */
         LA_A(c, 0) = *(const uint64_t *)(uintptr_t)(LA_A(c, 0) + 8); c->pc = LA_LR(c); return;
@@ -323,7 +338,10 @@ static int64_t do_clone(la_cpu *c, uint64_t next, uint64_t flags, uint64_t sp, u
     }
     if (!(flags & CL_THREAD)) return -38;   /* shared memory without a shared thread group: not in the layer */
     la_cpu *n = aligned_alloc(64, (sizeof(la_cpu) + 63) & ~(size_t)63); memcpy(n, c, sizeof *n);
-    LA_A(n, 0) = 0; n->pc = next; if (sp) LA_SP(n) = sp;
+    LA_RET(n) = 0; n->pc = next; if (sp) LA_SP(n) = sp;
+#if defined(LA_ISA_MIPS64)
+    n->r[7] = 0;                            /* a3: no error */
+#endif
 #if defined(LA_ISA_PPC64)
     n->cr[0] &= ~1;                         /* a system call's success: CR0.SO clear */
 #endif
@@ -347,9 +365,17 @@ static la_sigact acts[65];
 static uint64_t pending;   /* process-wide, atomic: arrived and not yet delivered */
 enum { SA_SIGINFO_ = 4, SA_NODEFER_ = 0x40000000 };
 #define SA_RESETHAND_ 0x80000000ull
+#if defined(LA_ISA_MIPS64)
+/* MIPS: HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM USR1 USR2 CHLD PWR WINCH URG IO STOP TSTP
+   CONT TTIN TTOU VTALRM PROF XCPU XFSZ (asm/signal.h); EMT and PWR have no Mac twin that means them */
+static const int l2m[32] = {0, SIGHUP, SIGINT, SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGEMT, SIGFPE, SIGKILL, SIGBUS, SIGSEGV,
+                            SIGSYS, SIGPIPE, SIGALRM, SIGTERM, SIGUSR1, SIGUSR2, SIGCHLD, 0, SIGWINCH, SIGURG, SIGIO, SIGSTOP,
+                            SIGTSTP, SIGCONT, SIGTTIN, SIGTTOU, SIGVTALRM, SIGPROF, SIGXCPU, SIGXFSZ};
+#else
 static const int l2m[32] = {0, SIGHUP, SIGINT, SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGKILL, SIGUSR1,
                             SIGSEGV, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM, 0, SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN,
                             SIGTTOU, SIGURG, SIGXCPU, SIGXFSZ, SIGVTALRM, SIGPROF, SIGWINCH, SIGIO, 0, SIGSYS};
+#endif
 int lx_mac_sig(int s) { return s > 0 && s < 32 ? l2m[s] : 0; }
 static int linux_sig(int m) { for (int k = 1; k < 32; k++) if (l2m[k] == m) return k; return 0; }
 
@@ -390,6 +416,12 @@ enum { UC_SIGMASK = 40, UC_MCTX = 176, MC_REGS = 8, MC_SP = 256, MC_PC = 264, MC
 enum { SA_ONSTACK_ = 0x08000000, SA_RESTART_ = 0x10000000, SS_ONSTACK_ = 1, SS_DISABLE_ = 2, UC_STACK = 16 };
 static int on_altstack(uint64_t sp) { return ss_size && sp - ss_sp < ss_size; }
 #endif
+/* stack_t as the program reads it: sp, flags, size; MIPS: sp, size, flags */
+#if defined(LA_ISA_MIPS64)
+#define STACK_T_ORDER(st) do { uint64_t t_ = (st)[1]; (st)[1] = (st)[2]; (st)[2] = t_; } while (0)
+#else
+#define STACK_T_ORDER(st) (void)0
+#endif
 __attribute__((unused)) static void siginfo_fill(uint8_t *f, int s, int code, int pid, int fault, uint64_t addr, int tmr, uint64_t val) {
     int32_t si[4] = {s, 0, code, 0}; memcpy(f, si, 16);              /* signo, errno, code */
     if (fault) memcpy(f + 16, &addr, 8);                              /* si_addr */
@@ -425,6 +457,40 @@ static void sig_return(la_cpu *c) {
     memcpy(&c->pc, mc, 8); memcpy(&c->x[1], mc + 8, 31 * 8);
     memcpy(c->f, mc + RV_FP, 256); uint32_t fc; memcpy(&fc, mc + RV_FP + 256, 4); rv_fcsr_set(c, fc);
     memcpy(&blocked, uc + UC_SIGMASK, 8);
+    lx_sig_flag = 1;
+}
+#elif defined(LA_ISA_MIPS64)
+/* rt_sigframe on mips64 n64: 24 bytes (argument save space), siginfo (128: signo, code, errno), the ucontext (656):
+   flags, link, stack (sp, size, flags), the sigcontext at 40 (regs[32], fpregs[32], mdhi at 512, mdlo at 544, pc at
+   576, fpc_csr at 584, used_math at 588), the sigmask (16 bytes) at 640. The handler gets a0 = signal, a1 = siginfo,
+   a2 = ucontext, t9 = its own address, ra = the return through rt_sigreturn. */
+enum { MP_INFO = 24, MP_UC = 152, MP_UC_SIZE = 656, MP_MC = 40, MP_MASK = 640 };
+enum { SA_ONSTACK_ = 0x08000000, SA_RESTART_ = 0x10000000, SS_ONSTACK_ = 1, SS_DISABLE_ = 2, UC_STACK = 16, UC_SIGMASK = MP_MASK };
+static int on_altstack(uint64_t sp) { return ss_size && sp - ss_sp < ss_size; }
+static void deliver(la_cpu *c, int s, int code, int pid, int fault, uint64_t addr, int tmr, uint64_t val) {
+    la_sigact *a = &acts[s];
+    uint64_t top = LA_SP(c);
+    if ((a->flags & SA_ONSTACK_) && ss_size && !on_altstack(top)) top = ss_sp + ss_size;
+    uint64_t sp = (top - MP_UC - MP_UC_SIZE) & ~15ull;
+    uint8_t *f = (uint8_t *)(uintptr_t)sp, *info = f + MP_INFO, *uc = f + MP_UC, *mc = uc + MP_MC;
+    memset(f, 0, MP_UC + MP_UC_SIZE);
+    siginfo_fill(info, s, code, pid, fault, addr, tmr, val);
+    { int32_t e_ = 0, c_; memcpy(&c_, info + 8, 4); memcpy(info + 4, &c_, 4); memcpy(info + 8, &e_, 4); }   /* MIPS: code before errno */
+    uint64_t st[3] = {ss_sp, ss_size, (uint64_t)(ss_size ? (on_altstack(LA_SP(c)) ? SS_ONSTACK_ : 0) : SS_DISABLE_)};
+    memcpy(uc + UC_STACK, st, 24); memcpy(uc + MP_MASK, &blocked, 8);
+    memcpy(mc, c->r, 256); memcpy(mc + 256, c->f, 256); memcpy(mc + 512, &c->hi, 8); memcpy(mc + 544, &c->lo, 8);
+    memcpy(mc + 576, &c->pc, 8); uint32_t fc = (uint32_t)mp_fcsr(c, 0, 0), one = 1; memcpy(mc + 584, &fc, 4); memcpy(mc + 588, &one, 4);
+    blocked |= a->mask | ((a->flags & SA_NODEFER_) ? 0 : 1ull << (s - 1));
+    uint64_t h = a->handler;
+    if (a->flags & SA_RESETHAND_) a->handler = 0;
+    LA_A(c, 0) = (uint64_t)s; LA_A(c, 1) = (uint64_t)(uintptr_t)info; LA_A(c, 2) = (uint64_t)(uintptr_t)uc;
+    LA_SP(c) = sp; c->r[25] = h; LA_LR(c) = LA_SIGRET; c->pc = h;
+}
+static void sig_return(la_cpu *c) {
+    uint8_t *uc = (uint8_t *)(uintptr_t)LA_SP(c) + MP_UC, *mc = uc + MP_MC;
+    memcpy(c->r, mc, 256); c->r[0] = 0; memcpy(c->f, mc + 256, 256); memcpy(&c->hi, mc + 512, 8); memcpy(&c->lo, mc + 544, 8);
+    memcpy(&c->pc, mc + 576, 8); uint32_t fc; memcpy(&fc, mc + 584, 4); mp_fcsr(c, 1, fc);
+    memcpy(&blocked, uc + MP_MASK, 8);
     lx_sig_flag = 1;
 }
 #elif defined(LA_ISA_PPC64)
@@ -537,7 +603,7 @@ static void sig_check(la_cpu *c) {
     if (h == 1) return;                                   /* SIG_IGN */
     if (h == 0) {                                         /* SIG_DFL: what the Mac does by default with it */
         int m = lx_mac_sig(s);
-        if (s == 17 || s == 23 || s == 28 || s == 18 || !m) return;   /* CHLD, URG, WINCH, CONT: ignored */
+        if (s == LA_SIGCHLD || s == LA_SIGURG || s == LA_SIGWINCH || s == LA_SIGCONT || !m) return;   /* ignored by default */
         signal(m, SIG_DFL); kill(getpid(), m); die(128 + m);
     }
     deliver(c, s, code, pid, 0, 0, tmr, val);
@@ -617,8 +683,15 @@ int64_t lx_sig_call(int id, const uint64_t *a, cpu_t *unused) {
     }
     case LX_rt_sigaction: {
         int s = (int)a[0];
-        if (s < 1 || s > 64 || s == 9 || s == 19) return -22;
-#if defined(LA_ISA_RV64)
+        if (s < 1 || s > 64 || s == LA_SIGKILL || s == LA_SIGSTOP) return -22;
+#if defined(LA_ISA_MIPS64)
+        /* MIPS: flags (32 bits, then 4 bytes), handler, mask (16 bytes) */
+        if (a[2]) { uint8_t o[32] = {0}; uint32_t fl = (uint32_t)acts[s].flags; memcpy(o, &fl, 4); memcpy(o + 8, &acts[s].handler, 8);
+                    memcpy(o + 16, &acts[s].mask, 8); memcpy((void *)(uintptr_t)a[2], o, 32); }
+        if (a[1]) {
+            const uint8_t *n_ = (const uint8_t *)(uintptr_t)a[1]; uint32_t fl;
+            memcpy(&fl, n_, 4); acts[s].flags = fl; memcpy(&acts[s].handler, n_ + 8, 8); memcpy(&acts[s].mask, n_ + 16, 8); acts[s].restorer = 0;
+#elif defined(LA_ISA_RV64)
         /* riscv64's struct sigaction has no restorer: handler, flags, mask */
         if (a[2]) { uint64_t o[3] = {acts[s].handler, acts[s].flags, acts[s].mask}; memcpy((void *)(uintptr_t)a[2], o, 24); }
         if (a[1]) {
@@ -637,10 +710,10 @@ int64_t lx_sig_call(int id, const uint64_t *a, cpu_t *unused) {
     case LX_rt_sigprocmask: {
         uint64_t old = blocked;
         if (a[1]) {
-            uint64_t m = *(const uint64_t *)(uintptr_t)a[1] & ~((1ull << 8) | (1ull << 18));   /* KILL, STOP */
+            uint64_t m = *(const uint64_t *)(uintptr_t)a[1] & ~((1ull << (LA_SIGKILL - 1)) | (1ull << (LA_SIGSTOP - 1)));
             if (a[0] == 0) blocked |= m; else if (a[0] == 1) blocked &= ~m; else if (a[0] == 2) blocked = m; else return -22;
         }
-        if (a[2]) memcpy((void *)(uintptr_t)a[2], &old, 8);
+        if (a[2]) { memcpy((void *)(uintptr_t)a[2], &old, 8); if (a[3] == 16) memset((void *)(uintptr_t)(a[2] + 8), 0, 8); }   /* MIPS: 128 signals */
         if (__atomic_load_n(&pending, __ATOMIC_SEQ_CST) & ~blocked) lx_sig_flag = 1;
         return 0;
     }
@@ -650,15 +723,19 @@ int64_t lx_sig_call(int id, const uint64_t *a, cpu_t *unused) {
         int on = on_altstack(LA_SP(c));
         if (a[0]) {
             const uint8_t *n = (const uint8_t *)(uintptr_t)a[0]; uint64_t nsp, nsz; int32_t fl;
+#if defined(LA_ISA_MIPS64)
+            memcpy(&nsp, n, 8); memcpy(&nsz, n + 8, 8); memcpy(&fl, n + 16, 4);   /* MIPS: sp, size, flags */
+#else
             memcpy(&nsp, n, 8); memcpy(&fl, n + 8, 4); memcpy(&nsz, n + 16, 8);
+#endif
             if (on) return -1;                                            /* EPERM: running on it */
             if (fl & ~(SS_DISABLE_ | (int32_t)0x80000000)) return -22;   /* only SS_DISABLE and SS_AUTODISARM */
-            if (a[1]) { uint64_t st[3] = {ss_sp, (uint64_t)(ss_size ? 0 : SS_DISABLE_), ss_size}; memcpy((void *)(uintptr_t)a[1], st, 24); }
+            if (a[1]) { uint64_t st[3] = {ss_sp, (uint64_t)(ss_size ? 0 : SS_DISABLE_), ss_size}; STACK_T_ORDER(st); memcpy((void *)(uintptr_t)a[1], st, 24); }
             if (fl & SS_DISABLE_) { ss_sp = ss_size = 0; ss_flags = 0; return 0; }
             if (nsz < LA_MINSIGSTKSZ) return -12;                         /* ENOMEM */
             ss_sp = nsp; ss_size = nsz; ss_flags = fl; return 0;
         }
-        if (a[1]) { uint64_t st[3] = {ss_sp, (uint64_t)(ss_size ? (on ? SS_ONSTACK_ : 0) : SS_DISABLE_), ss_size}; memcpy((void *)(uintptr_t)a[1], st, 24); }
+        if (a[1]) { uint64_t st[3] = {ss_sp, (uint64_t)(ss_size ? (on ? SS_ONSTACK_ : 0) : SS_DISABLE_), ss_size}; STACK_T_ORDER(st); memcpy((void *)(uintptr_t)a[1], st, 24); }
         return 0;
     }
     case LX_rt_sigreturn: sig_return(c); return 0;
@@ -669,7 +746,7 @@ int64_t lx_sig_call(int id, const uint64_t *a, cpu_t *unused) {
     case LX_rt_sigtimedwait: {
         /* the signals in set (which the program blocks): the first pending one, the thread's own or the process's, is
            taken and its siginfo written; else the wait goes on until one is marked (sigseq moves) or the timeout passes */
-        uint64_t set = *(const uint64_t *)(uintptr_t)a[0] & ~((1ull << 8) | (1ull << 18));
+        uint64_t set = *(const uint64_t *)(uintptr_t)a[0] & ~((1ull << (LA_SIGKILL - 1)) | (1ull << (LA_SIGSTOP - 1)));
         int64_t ns = -1;
         if (a[2]) { const int64_t *q = (const int64_t *)(uintptr_t)a[2]; ns = q[0] * 1000000000ll + q[1]; }
         struct timespec t0; clock_gettime(CLOCK_UPTIME_RAW, &t0);
@@ -683,7 +760,11 @@ int64_t lx_sig_call(int id, const uint64_t *a, cpu_t *unused) {
                 else { if (!(__atomic_fetch_and(&pending, ~b, __ATOMIC_SEQ_CST) & b)) continue; code = pcode[s]; pid = ppid_[s]; tmr = ptmr[s]; val = pval[s]; }
                 if (a[1]) {
                     uint8_t *o = (uint8_t *)(uintptr_t)a[1]; memset(o, 0, 128);
+#if defined(LA_ISA_MIPS64)
+                    int32_t h3[3] = {s, code, 0}; memcpy(o, h3, 12);       /* MIPS: signo, code, errno */
+#else
                     int32_t h3[3] = {s, 0, code}; memcpy(o, h3, 12);
+#endif
                     if (code == -2) { int32_t tv[2] = {tmr, 0}; memcpy(o + 16, tv, 8); memcpy(o + 24, &val, 8); }
                     else { int32_t pu[2] = {pid, (int32_t)getuid()}; memcpy(o + 16, pu, 8); }
                 }
@@ -765,6 +846,8 @@ int la_svc(la_cpu *c, uint64_t next) {
 #endif
 #if defined(LA_ISA_PPC64)
     int id = nr < LX_PPC_COUNT ? lx_ppc_ids[nr] : -1;
+#elif defined(LA_ISA_MIPS64)
+    int id = nr - 5000 < LX_MIPS_COUNT ? lx_mips_ids[nr - 5000] : -1;   /* n64 numbers start at 5000 */
 #else
     int id = nr < LX_A64_COUNT ? lx_a64_ids[nr] : -1;
 #endif
@@ -778,7 +861,14 @@ int la_svc(la_cpu *c, uint64_t next) {
     uint64_t args[6] = {LA_A(c, 0), LA_A(c, 1), LA_A(c, 2), LA_A(c, 3), LA_A(c, 4), LA_A(c, 5)};
 #endif
     int64_t r;
-#if defined(LA_ISA_RV64)
+#if defined(LA_ISA_MIPS64)
+    uint64_t a3 = c->r[7];
+    mp_scratch scr;
+    if (nr == 5242) { c->tp = args[0]; r = 0; }                       /* set_thread_area: the thread pointer */
+    else if (nr == 5197) r = 0;                                       /* cacheflush: the code never changes */
+    else { if (id >= 0) mp_in(id, args, &scr); r = id >= 0 ? lx_sys(id, args, &dummy_cpu) : -38; if (id >= 0) r = mp_out(id, args, r, &scr); }
+    if (0)
+#elif defined(LA_ISA_RV64)
     if (nr == 258) r = rv_hwprobe(args[0], args[1]);
     else if (nr == 259) r = 0;                                        /* riscv_flush_icache: the code never changes */
     else
@@ -790,7 +880,11 @@ int la_svc(la_cpu *c, uint64_t next) {
            with its first argument back (the handler's return lands there: sig_return restores pc and x0) */
         uint64_t p = (__atomic_load_n(&pending, __ATOMIC_SEQ_CST) | __atomic_load_n(&tpending, __ATOMIC_SEQ_CST)) & ~blocked;
         if (p && acts[__builtin_ctzll(p) + 1].handler > 1 && (acts[__builtin_ctzll(p) + 1].flags & SA_RESTART_)) {
+#if defined(LA_ISA_MIPS64)
+            c->r[2] = nr; c->r[7] = a3; c->pc = next - 4; return 1;  /* MIPS: v0 the number again, a3 as it was */
+#else
             LA_A(c, 0) = x0; c->pc = next - 4; return 1;
+#endif
         }
     }
     if (r == -38 && id != LX_rseq) {
@@ -800,7 +894,11 @@ int la_svc(la_cpu *c, uint64_t next) {
             fprintf(stderr, "linux: system call %s (%s %llu) is not in the Linux layer yet\n", id >= 0 ? lx_names[id] : "?", LA_ISA_NAME, (unsigned long long)nr);
         }
     }
-#if defined(LA_ISA_PPC64)
+#if defined(LA_ISA_MIPS64)
+    /* MIPS answers in v0 with a3 the error flag: an error is its positive MIPS errno */
+    if (r < 0 && r > -4096) { c->r[2] = (uint64_t)mp_errno(r); c->r[7] = 1; } else { c->r[2] = (uint64_t)r; c->r[7] = 0; }
+    (void)x0;
+#elif defined(LA_ISA_PPC64)
     /* ppc64 answers an error as a positive errno with CR0.SO set */
     if (r < 0 && r > -4096) { LA_A(c, 0) = (uint64_t)-r; c->cr[0] |= 1; } else { LA_A(c, 0) = (uint64_t)r; c->cr[0] &= ~1; }
 #else
@@ -818,7 +916,9 @@ enum { AT_NULL_ = 0, AT_PHDR_ = 3, AT_PHENT_ = 4, AT_PHNUM_ = 5, AT_PAGESZ_ = 6,
 
 int main(int argc, char **argv) {
     const lx_image *d = &lx_img_desc;
-#if defined(LA_ISA_RV64)
+#if defined(LA_ISA_MIPS64)
+    lx_abi_mips = 1;
+#elif defined(LA_ISA_RV64)
     lx_abi_rv = 1;
 #elif defined(LA_ISA_PPC64)
     lx_abi_ppc = 1;
@@ -904,6 +1004,8 @@ int main(int argc, char **argv) {
     }
 #if defined(LA_ISA_PPC64)
     c->r[12] = c->pc;                      /* ELFv2: a global entry point computes its TOC from r12 */
+#elif defined(LA_ISA_MIPS64)
+    c->r[25] = c->pc;                      /* t9: position-independent code computes $gp from its own address */
 #endif
     la_run(c);
 }
@@ -953,9 +1055,12 @@ la_cpu *la_thread_cpu(void) {
 uint64_t la_guest_call(uint64_t fn, const uint64_t *args, int n, const uint64_t *fargs, int nf, uint64_t *fret) {
     la_cpu *c = la_thread_cpu(), save; memcpy(&save, c, sizeof save);
     for (int k = 0; k < n && k < 8; k++) LA_A(c, k) = args[k];
-#if defined(LA_ISA_RV64)
+#if defined(LA_ISA_RV64) || defined(LA_ISA_MIPS64)
     for (int k = 0; k < nf && k < 8; k++) LA_FARG(c, k) = fargs[k];
     LA_SP(c) = (LA_SP(c) - 256) & ~15ull;
+#if defined(LA_ISA_MIPS64)
+    c->r[25] = fn;
+#endif
 #elif defined(LA_ISA_PPC64)
     for (int k = 0; k < nf && k < 13; k++) LA_FPRBITS(c, 1 + k) = fargs[k];
     /* ELFv2: the caller's frame (back chain, the callee's LR and TOC save slots, a parameter save area) and r12 */
@@ -969,9 +1074,11 @@ uint64_t la_guest_call(uint64_t fn, const uint64_t *args, int n, const uint64_t 
     jmp_buf jb, *prev = host_ret; host_ret = &jb;
     if (!_setjmp(jb)) la_go(c);
     host_ret = prev;
-    uint64_t r = LA_A(c, 0);
+    uint64_t r = LA_RET(c);
 #if defined(LA_ISA_RV64)
     if (fret) *fret = LA_FARG(c, 0);
+#elif defined(LA_ISA_MIPS64)
+    if (fret) *fret = c->f[0];                                       /* n64 returns floating point in $f0 */
 #elif defined(LA_ISA_PPC64)
     if (fret) *fret = LA_FPRBITS(c, 1);
 #else
@@ -986,12 +1093,14 @@ uint64_t la_guest_redirect(la_cpu *c, uint64_t fn) {
     LA_LR(c) = LX_STUB(LX_STUB_HOST_RET); c->pc = fn;
 #if defined(LA_ISA_PPC64)
     c->r[12] = fn;
+#elif defined(LA_ISA_MIPS64)
+    c->r[25] = fn;
 #endif
     jmp_buf jb, *prev = host_ret; host_ret = &jb;
     if (!_setjmp(jb)) la_go(c);
     host_ret = prev;
     LA_LR(c) = lr; c->pc = pc;
-    return LA_A(c, 0);
+    return LA_RET(c);
 }
 /* the x86-64 layer's names for the same (lx_bridge.c's callback trampolines and the X11 layer call these) */
 uint64_t lx_guest_call2(uint64_t fn, const uint64_t *args, int n, const uint64_t *fargs, int nf, uint64_t *fret) {

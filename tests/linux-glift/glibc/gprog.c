@@ -12,6 +12,8 @@
 #define MACHINE "riscv64"
 #elif defined(__powerpc64__)
 #define MACHINE "ppc64le"
+#elif defined(__mips__)
+#define MACHINE "mips64el"
 #else
 #define MACHINE "this"
 #endif

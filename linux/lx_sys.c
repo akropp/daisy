@@ -64,7 +64,8 @@ static inline void w32(uint8_t *o, uint32_t v) { memcpy(o, &v, 4); }
 
 /* ---------------------------------------------------------------- flags */
 int lx_abi_a64;   /* the program is arm64 Linux (linux/la_rt.c sets it before the first call) */
-int lx_abi_rv, lx_abi_ppc;   /* riscv64, ppc64le (the same runtime, built for that machine) */
+int lx_abi_rv, lx_abi_ppc, lx_abi_mips;   /* riscv64, ppc64le, mips64el (the same runtime, built for that machine;
+                                            mips64el's own numbers are converted around lx_sys, linux/mp_abi.c) */
 static int dfd(uint64_t v) { return (int)v == LX_AT_FDCWD ? AT_FDCWD : (int)v; }
 /* arm64 Linux numbers four open flags differently: O_DIRECTORY 040000, O_NOFOLLOW 0100000, O_DIRECT 0200000,
    O_LARGEFILE 0400000 (x86-64: 0200000, 0400000, 040000, 0100000); moved to the x86-64 bits, the rest is equal */
@@ -202,7 +203,7 @@ static void put_stat_a64(uint8_t *o, const struct stat *s) {   /* struct stat, a
     w64(o + 104, (uint64_t)s->st_ctimespec.tv_sec); w64(o + 112, (uint64_t)s->st_ctimespec.tv_nsec);
 }
 static void put_stat(uint8_t *o, const struct stat *s) {   /* struct stat, x86-64: 144 bytes */
-    if (lx_abi_a64 || lx_abi_rv) { put_stat_a64(o, s); return; }
+    if (lx_abi_a64 || lx_abi_rv || lx_abi_mips) { put_stat_a64(o, s); return; }
     memset(o, 0, 144);
     w64(o + 0, (uint64_t)s->st_dev); w64(o + 8, s->st_ino); w64(o + 16, s->st_nlink);
     w32(o + 24, s->st_mode); w32(o + 28, s->st_uid); w32(o + 32, s->st_gid);   /* S_IFMT and permission bits are equal */
@@ -720,7 +721,7 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
     /* the system */
     case LX_uname: {   /* six fields of 65 bytes; a Linux program asks which kernel it is on, so it is told Linux */
         char *o = P(0); memset(o, 0, 6 * 65);
-        strcpy(o, "Linux"); gethostname(o + 65, 64); strcpy(o + 130, "6.8.0"); strcpy(o + 195, "#1 SMP"); strcpy(o + 260, lx_abi_a64 ? "aarch64" : lx_abi_rv ? "riscv64" : lx_abi_ppc ? "ppc64le" : "x86_64");
+        strcpy(o, "Linux"); gethostname(o + 65, 64); strcpy(o + 130, "6.8.0"); strcpy(o + 195, "#1 SMP"); strcpy(o + 260, lx_abi_a64 ? "aarch64" : lx_abi_rv ? "riscv64" : lx_abi_ppc ? "ppc64le" : lx_abi_mips ? "mips64" : "x86_64");
         return 0;
     }
     case LX_sysinfo: {

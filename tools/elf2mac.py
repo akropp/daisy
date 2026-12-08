@@ -213,6 +213,11 @@ def route(f):
         # the code is rewritten for the Mac (tools/a64lift/la64.py); a dynamic one is linked at build time first
         if f['type'] in ('static', 'static-pie'): return 'lift-arm64'
         return 'lift-arm64-dynamic'
+    if f['machine'] == 'mips':
+        # little-endian MIPS (big-endian is refused before this, by name): n64 (64-bit) is lifted by tools/glift
+        # (mips64.py); o32 (32-bit, mipsel) has no route yet - its 32-bit layer and lift are named in docs/LINUX.md 1c
+        if f['cls'] == 64: return 'lift-mips64el' + ('' if f['type'] in ('static', 'static-pie') else '-dynamic')
+        return 'refused: mipsel (o32, 32-bit MIPS) has no route yet: its 4 GB layer and o32 system calls are not written'
     if f['cls'] == 64 and f['machine'] in ('riscv64', 'ppc64le'):
         # lifted the same way, by tools/glift (rv64.py, ppc64.py): decoded here, never run as it was
         if f['type'] in ('static', 'static-pie'): return 'lift-' + f['machine']
@@ -1099,7 +1104,7 @@ def rank(root, name=''):
         # the 64-bit build of a pair (game.x86 and game.x86_64 beside each other)
         if mach in ('x86_64', 'arm64'): pts += 200
         if fn == 'apprun': pts -= 500; why.insert(0, "the AppImage's launcher (it runs the .desktop program)")
-        if mach not in ('x86_64', 'arm64', 'i386', 'arm', 'riscv64', 'ppc64le'): pts -= 2000; why.insert(0, f'{mach}: no route')
+        if mach not in ('x86_64', 'arm64', 'i386', 'arm', 'riscv64', 'ppc64le', 'mips'): pts -= 2000; why.insert(0, f'{mach}: no route')
         sz = os.path.getsize(rp); pts += min(60, sz.bit_length() * 2)
         why.append(f'{mach} {kind}, {sz / 1048576:.1f} MB')
         out.append(dict(path=rel, score=pts, why=', '.join(why), machine=mach, type=kind))
@@ -1166,6 +1171,24 @@ PPC64_NR = {'read': 3, 'write': 4, 'open': 5, 'close': 6, 'stat': 106, 'fstat': 
             'getpeername': 332, 'sendto': 335, 'recvfrom': 337, 'setsockopt': 339, 'getsockopt': 340, 'shutdown': 338, 'sendmsg': 341,
             'recvmsg': 342, 'timer_create': 240, 'timer_settime': 241, 'timer_gettime': 242, 'timer_getoverrun': 243,
             'timer_delete': 244, 'timerfd_create': 306, 'timerfd_settime': 311, 'timerfd_gettime': 312, 'rt_sigtimedwait': 176}
+# the mips64 n64 numbers, less 5000 (__NR_Linux), as Debian 13's linux-libc-dev asm/unistd_n64.h lists them
+MIPS64_NR = {'read': 0, 'write': 1, 'open': 2, 'close': 3, 'stat': 4, 'fstat': 5, 'lstat': 6, 'poll': 7, 'lseek': 8, 'mmap': 9,
+             'mprotect': 10, 'munmap': 11, 'brk': 12, 'rt_sigaction': 13, 'rt_sigprocmask': 14, 'rt_sigreturn': 211, 'ioctl': 15,
+             'pread64': 16, 'pwrite64': 17, 'readv': 18, 'writev': 19, 'access': 20, 'pipe': 21, 'sched_yield': 23, 'mremap': 24,
+             'msync': 25, 'madvise': 27, 'shmget': 28, 'shmat': 29, 'shmctl': 30, 'shmdt': 65, 'pselect6': 260, 'pause': 33,
+             'alarm': 37, 'dup': 31, 'dup2': 32, 'nanosleep': 34, 'getpid': 38, 'socket': 40, 'connect': 41, 'clone': 55, 'fork':
+             56, 'execve': 57, 'exit': 58, 'wait4': 59, 'kill': 60, 'uname': 61, 'fcntl': 70, 'fsync': 72, 'getcwd': 77, 'chdir':
+             78, 'rename': 80, 'mkdir': 81, 'rmdir': 82, 'unlink': 85, 'readlink': 87, 'umask': 93, 'gettimeofday': 94,
+             'getrlimit': 95, 'sysinfo': 97, 'getuid': 100, 'getgid': 102, 'geteuid': 105, 'getegid': 106, 'getppid': 108,
+             'sigaltstack': 129, 'prctl': 153, 'gettid': 178, 'futex': 194, 'sched_getaffinity': 196, 'getdents64': 308,
+             'set_tid_address': 212, 'clock_gettime': 222, 'clock_getres': 223, 'clock_nanosleep': 224, 'exit_group': 205,
+             'tgkill': 225, 'openat': 247, 'mkdirat': 248, 'newfstatat': 252, 'unlinkat': 253, 'renameat': 254, 'readlinkat': 257,
+             'faccessat': 259, 'ppoll': 261, 'set_robust_list': 268, 'epoll_create1': 285, 'dup3': 286, 'pipe2': 287, 'eventfd2':
+             284, 'prlimit64': 297, 'getrandom': 313, 'memfd_create': 314, 'statx': 326, 'rseq': 327, 'clone3': 435, 'faccessat2':
+             439, 'socketpair': 52, 'bind': 48, 'listen': 49, 'accept': 42, 'accept4': 293, 'getsockname': 50, 'getpeername': 51,
+             'sendto': 43, 'recvfrom': 44, 'setsockopt': 53, 'getsockopt': 54, 'shutdown': 47, 'sendmsg': 45, 'recvmsg': 46,
+             'timer_create': 216, 'timer_settime': 217, 'timer_gettime': 218, 'timer_getoverrun': 219, 'timer_delete': 220,
+             'timerfd_create': 280, 'timerfd_settime': 282, 'timerfd_gettime': 281, 'rt_sigtimedwait': 126}
 # what a program that only prints and exits needs, and what a static glibc asks for before main
 CORE = ['read', 'write', 'openat', 'close', 'fstat', 'lseek', 'mmap', 'munmap', 'mprotect', 'brk', 'exit', 'exit_group',
         'arch_prctl', 'set_tid_address', 'set_robust_list', 'rseq', 'prlimit64', 'uname', 'readlinkat', 'getrandom',
@@ -1181,20 +1204,25 @@ def gen_header():
     ar = ['-1'] * amax
     for n, _, a, _, _ in SYSCALLS:
         if a is not None: ar[a] = f'LX_{n}'
+    mmax = max(MIPS64_NR.values()) + 1
+    mr = ['-1'] * mmax
+    for n, v in MIPS64_NR.items(): mr[v] = f'LX_{n}'
     pmax = max(PPC64_NR.values()) + 1
     pr = ['-1'] * pmax
     for n, v in PPC64_NR.items(): pr[v] = f'LX_{n}'
     rows = lambda v: ''.join(('\n    ' if k % 8 == 0 else ' ') + s + ',' for k, s in enumerate(v))
     return ('/* generated by tools/elf2mac.py gen-header from its SYSCALLS table - do not edit */\n#pragma once\n'
             'enum {' + ''.join(f'\n    LX_{n} = {k},' for k, (n, *_) in enumerate(SYSCALLS)) + f'\n    LX_COUNT = {len(SYSCALLS)}\n}};\n'
-            f'#define LX_X64_COUNT {xmax}\n#define LX_A64_COUNT {amax}\n#define LX_PPC_COUNT {pmax}\n'
+            f'#define LX_X64_COUNT {xmax}\n#define LX_A64_COUNT {amax}\n#define LX_PPC_COUNT {pmax}\n#define LX_MIPS_COUNT {mmax}\n'
             'static const char *const lx_names[LX_COUNT] = {' + ''.join(f'\n    "{n}",' for n, *_ in SYSCALLS) + '\n};\n'
             '/* x86-64 system call number -> id (-1: not in the table) */\n'
             f'static const short lx_x64_ids[LX_X64_COUNT] = {{{rows(xs)}\n}};\n'
             '/* arm64 (the generic Linux numbering) -> id */\n'
             f'static const short lx_a64_ids[LX_A64_COUNT] __attribute__((unused)) = {{{rows(ar)}\n}};\n'
             '/* ppc64 -> id */\n'
-            f'static const short lx_ppc_ids[LX_PPC_COUNT] __attribute__((unused)) = {{{rows(pr)}\n}};\n')
+            f'static const short lx_ppc_ids[LX_PPC_COUNT] __attribute__((unused)) = {{{rows(pr)}\n}};\n'
+            '/* mips64 n64, less 5000 -> id */\n'
+            f'static const short lx_mips_ids[LX_MIPS_COUNT] __attribute__((unused)) = {{{rows(mr)}\n}};\n')
 
 
 # The i386 numbers (arch/x86/entry/syscalls/syscall_32.tbl) the i386 layer knows, by name: 1 = answered in
@@ -1414,6 +1442,15 @@ MACH['ppc64le'] = dict(em=21, target='powerpc64le-linux-gnu', slots=KIT_SLOTS_PP
                        libdirs=('lib/powerpc64le-linux-gnu', 'usr/lib/powerpc64le-linux-gnu', 'lib64', 'usr/lib64', 'lib', 'usr/lib', 'usr/local/lib'),
                        rel=dict(NONE=0, ABS64=38, COPY=19, GLOB_DAT=20, JUMP_SLOT=21, RELATIVE=22, DTPMOD=68, DTPOFF=78, TPOFF=73,
                                 TLSDESC=-1, IRELATIVE=248))
+KIT_SLOTS_MIPS64 = (('ld.so.1', 4), ('libc.so.6', 8), ('libm.so.6', 4), ('libgcc_s.so.1', 2), ('libstdc++.so.6', 8),
+                    ('libpthread.so.0', 2), ('libdl.so.2', 2), ('librt.so.1', 2), ('libresolv.so.2', 2), ('libutil.so.1', 2),
+                    ('libanl.so.1', 2), ('libnss_files.so.2', 2), ('libnss_dns.so.2', 2))
+# mips64el (n64, tools/glift/mips64.py): only glibc sets (ld.so relocates); TLS as POWER's (tp 0x7000 past the first
+# block, DTPREL -0x8000); the relocation numbers are never read (Module.rela)
+MACH['mips64el'] = dict(em=8, target='mips64el-linux-gnuabi64', slots=KIT_SLOTS_MIPS64, tls='I', tcb=0, tpbias=0x7000, dtv=0x8000,
+                        libdirs=('lib/mips64el-linux-gnuabi64', 'usr/lib/mips64el-linux-gnuabi64', 'lib64', 'usr/lib64', 'lib', 'usr/lib', 'usr/local/lib'),
+                        rel=dict(NONE=0, ABS64=-1, COPY=-2, GLOB_DAT=-3, JUMP_SLOT=-4, RELATIVE=-5, DTPMOD=-6, DTPOFF=-7, TPOFF=-8,
+                                 TLSDESC=-9, IRELATIVE=-10))
 MACH_OF = {v['em']: k for k, v in MACH.items()}
 # libraries answered by the Mac's own (docs/LINUX.md 6): the program's calls go to a generated stub library of the same
 # soname whose every function is `mov eax, LX_BRIDGE_NR + id; syscall; ret`; linux/lx_bridge.c calls the Mac
@@ -2069,7 +2106,7 @@ class Module:
     def __init__(self, path, data):
         self.path, self.e = path, Elf(data, path)
         e = self.e
-        if (e.cls, e.machine) not in ((64, 62), (64, 183), (32, 3), (32, 40), (64, 243), (64, 21)):
+        if (e.cls, e.machine) not in ((64, 62), (64, 183), (32, 3), (32, 40), (64, 243), (64, 21), (64, 8)):
             raise SystemExit(f'{path}: not x86-64, arm64, riscv64, ppc64le, i386 or 32-bit ARM ({EM.get(e.machine, e.machine)}, {e.cls}-bit)')
         # the 64-bit machines' relocation numbers by meaning (MACH); an i386 module's are read by rel32 and Link32
         self.mach = MACH_OF.get(e.machine, 'i386'); self.R = MACH[self.mach]['rel'] if self.mach in MACH else {}
@@ -2116,6 +2153,9 @@ class Module:
         """(offset, type, symbol index, addend) of every dynamic relocation, RELR included"""
         e, out = self.e, []
         if e.cls == 32: return self.rel32()
+        # MIPS64: REL relocations with three packed types and an implicit local GOT; only glibc's ld.so (lifted) applies
+        # them, so nothing here reads them (a mips64el program with libraries and no glibc is refused by build_a64)
+        if e.machine == 8: return out
         for tag, sz in ((DT_RELA, DT_RELASZ), (DT_JMPREL, DT_PLTRELSZ)):
             if tag in e.dyn and sz in e.dyn:
                 o = e.off(e.dyn[tag][0])
@@ -2184,6 +2224,8 @@ class Link:
         k = 0
 
         def add(n, by, dl=False):
+            if (bridges and n in BRIDGES or n in ABSENT_LIBS) and self.mach == 'mips64el':
+                raise SystemExit(f'elf2mac: {n}: the mips64el route has no Mac bridge or stand-in yet (docs/LINUX.md 1c)')
             if bridges and n in BRIDGES:
                 # answered by the Mac's own library: a stub of the same soname, never the package's file (its code
                 # would need X11, ALSA, PulseAudio, a GPU driver: the things the Mac has its own of)
@@ -2254,7 +2296,7 @@ class Link:
         # like the others and does its own work at run time: the image keeps the files' bytes, and the relocations
         # are read only to find code. libc's private interface to ld.so (_rtld_global and the rest) is then glibc's
         # own, for whatever version the package ships.
-        self.ldso = next((m for m in self.mods if m.name.startswith(('ld-linux', 'ld64.so'))), None)
+        self.ldso = next((m for m in self.mods if m.name.startswith(('ld-linux', 'ld64.so')) or m.name == 'ld.so.1'), None)
         if self.ldso is self.exe: raise SystemExit(f'{exe}: this is ld.so itself, not a program')
         # layout: the program at LX_BASE, each library after it on a 2 MB boundary (16 KB Mac pages inside). A glibc
         # set's kit libraries go to their fixed slots and the program after them (KIT_SLOTS, the lift cache)
@@ -2813,7 +2855,13 @@ USERLAND_PPC64 = (
     ('libgcc-s1_14.2.0-19_ppc64el.deb', 'pool/main/g/gcc-14/', '9fef01c88bc508ff05ff9ce5d0cc05de36798591e060b07749c3835616ed5696', '52bb552f44c5793b9294c82b817a69acec28e12a'),
     ('libstdc++6_14.2.0-19_ppc64el.deb', 'pool/main/g/gcc-14/', 'ee601ab87b7c7ac01f3d7be0fe2423f0ddc3a51b46d3331b4e9dff4110e6a8b9', '7a36d24fee10bbf726f8ad831d9275199cf7b57a'),
 )
-USERLAND = {'x86_64': USERLAND_X64, 'arm64': USERLAND_A64, 'riscv64': USERLAND_RV64, 'ppc64le': USERLAND_PPC64}
+# mips64el left Debian with 13: its kit is Debian 12's (bookworm), pinned the same way
+USERLAND_MIPS64 = (
+    ('libc6_2.36-9+deb12u14_mips64el.deb', 'pool/main/g/glibc/', '316a6904b4775e6e0e82545c92ae7b955896ab5412125f873f27467d52e91046', '82d413c57eb76967a00ce5aa9106f990c758d0ee'),
+    ('libgcc-s1_12.2.0-14+deb12u1_mips64el.deb', 'pool/main/g/gcc-12/', 'b7eae32a2617f29a602052f143fce4e0769011acf3dbe2f0945d500e8fd12923', 'b868f4ea0ed217953d57c055143280e8aea68c0a'),
+    ('libstdc++6_12.2.0-14+deb12u1_mips64el.deb', 'pool/main/g/gcc-12/', '4150ac3ed907e39e57970ac1e96af062e09b66cf71f5ad79e8fd31b98c051f01', 'bbf1f3bc108f95b1d14af36cf4ea0ccec0449131'),
+)
+USERLAND = {'x86_64': USERLAND_X64, 'arm64': USERLAND_A64, 'riscv64': USERLAND_RV64, 'ppc64le': USERLAND_PPC64, 'mips64el': USERLAND_MIPS64}
 # the headers, start files and libgcc a test program for arm64 Linux is compiled against (tests/linux-a64/glibc, the
 # proof): pinned the same way, never part of a converted program
 A64_DEV = (
@@ -2830,6 +2878,10 @@ PPC64_DEV = (
     ('libc6-dev_2.41-12+deb13u5_ppc64el.deb', 'pool/main/g/glibc/', '7dd33f1557fe7f88b2a8bdd03cdec44935b640835e0c97cf293f890704b1f50d', '9447f1a83c9f535232f30bdd90215de6da68a9df'),
     ('libgcc-14-dev_14.2.0-19_ppc64el.deb', 'pool/main/g/gcc-14/', '8e47abc40fe731fa380d3226fbdfda100274035d7295cf94fd86ea729e4edaea', '8a53e02f59256e0e0b917ebcef9c05480c523f01'),
 ) + A64_DEV[2:]
+MIPS64_DEV = (
+    ('libc6-dev_2.36-9+deb12u14_mips64el.deb', 'pool/main/g/glibc/', 'f0d0ea27a4e5eef72010df0330ca3299b70b702a685c8ad197f2fc421f33f425', 'cb0ee4fdd3f502cdb39fb31fc28f9af16541fdc5'),
+    ('libgcc-12-dev_12.2.0-14+deb12u1_mips64el.deb', 'pool/main/g/gcc-12/', '94aba9432214387ab343a723ad12835cc9d4bb851da80c077df8c3d41353c791', '6939635a0f0aed3e5d57f6c6e5e720f1ef2fa0ef'),
+) + A64_DEV[2:]
 A64_SYSROOT = os.environ.get('DAISY_A64_SYSROOT') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian13-arm64-dev')
 
 
@@ -2842,7 +2894,7 @@ def a64_sysroot(where=None, fetch=None):
 def glift_sysroot(mach, where=None, fetch=None):
     """a riscv64 or ppc64le Linux sysroot for building the glibc proof's programs: the userland kit plus the machine's
     development packages, with Debian's merged /lib -> usr/lib (and /lib64 -> usr/lib64, where ppc64el keeps ld64.so.2)"""
-    dev = {'riscv64': RV64_DEV, 'ppc64le': PPC64_DEV}[mach]
+    dev = {'riscv64': RV64_DEV, 'ppc64le': PPC64_DEV, 'mips64el': MIPS64_DEV}[mach]
     where = userland_kit(where or os.path.expanduser(f'~/Library/Caches/DAISY/linux-kit/debian13-{mach}-dev'), fetch, mach, USERLAND[mach] + dev)
     for ln, to in (('lib', 'usr/lib'), ('lib64', 'usr/lib64')):
         if not os.path.lexists(os.path.join(where, ln)): os.symlink(to, os.path.join(where, ln))
@@ -2851,7 +2903,8 @@ KIT_DIR = os.environ.get('DAISY_LINUX_KIT') or os.path.expanduser('~/Library/Cac
 KIT_DIR_A64 = os.environ.get('DAISY_LINUX_KIT_A64') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian13-arm64')
 KIT_DIRS = {'arm64': KIT_DIR_A64,
             'riscv64': os.environ.get('DAISY_LINUX_KIT_RV64') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian13-riscv64'),
-            'ppc64le': os.environ.get('DAISY_LINUX_KIT_PPC64') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian13-ppc64el')}
+            'ppc64le': os.environ.get('DAISY_LINUX_KIT_PPC64') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian13-ppc64el'),
+            'mips64el': os.environ.get('DAISY_LINUX_KIT_MIPS64') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian12-mips64el')}
 
 
 def userland_kit(where=None, fetch=None, mach='x86_64', pkgs=None):
@@ -3241,7 +3294,7 @@ class Link32(Link):
             kit_ = [n for n, _ in self.missing if n.startswith(self.GLIBC_SET)]
             raise SystemExit('elf2mac: libraries not found in the package: ' + ', '.join(f'{n} (for {w})' for n, w in self.missing)
                              + ('; ' + ', '.join(kit_) + ' come from the Linux userland kit (docs/LINUX.md D2 step 3)' if kit_ else ''))
-        self.ldso = next((m for m in self.mods if m.name.startswith(('ld-linux', 'ld64.so'))), None)
+        self.ldso = next((m for m in self.mods if m.name.startswith(('ld-linux', 'ld64.so')) or m.name == 'ld.so.1'), None)
         if self.ldso is self.exe: raise SystemExit(f'{exe}: this is ld.so itself, not a program')
         if self.ldso is None:
             raise SystemExit(f'{exe}: an {self.ARCH} program whose libraries do not include glibc\'s ld.so: only a glibc set is '
@@ -3957,6 +4010,9 @@ LIFT_ISA = {
     243: dict(mod='rv64', bridge='lg_bridge.c', dir='glift', mach='riscv64', define=['-DLA_ISA_RV64'], hdr='rv_cpu.h', cache='-rv64',
               rt=('la_rt.c', 'rv_fp.c', 'lx_sys.c', 'lx_common.c'),
               files=('tools/glift/core.py', 'tools/glift/rv64.py', 'linux/rv_cpu.h')),
+    8: dict(mod='mips64', bridge=None, dir='glift', mach='mips64el', define=['-DLA_ISA_MIPS64'], hdr='mp_cpu.h', cache='-mips64',
+            rt=('la_rt.c', 'mp_fp.c', 'mp_abi.c', 'lx_sys.c', 'lx_common.c'),
+            files=('tools/glift/core.py', 'tools/glift/mips64.py', 'linux/mp_cpu.h')),
     21: dict(mod='ppc64', bridge='lg_bridge.c', dir='glift', mach='ppc64le', define=['-DLA_ISA_PPC64'], hdr='pp_cpu.h', cache='-ppc64',
              rt=('la_rt.c', 'pp_vec.c', 'lx_sys.c', 'lx_common.c'),
              files=('tools/glift/core.py', 'tools/glift/ppc64.py', 'linux/pp_cpu.h', 'linux/pp_vec_ops.h')),
@@ -3967,6 +4023,7 @@ def glift_check(e, path, I):
     """why a riscv64 or ppc64le ELF cannot be built, or None"""
     if e.type not in (2, 3): return f'{path}: ELF type {e.type} is not a program'
     if e.interp and e.type != 3: return f'{path}: a dynamic {I["mach"]} program linked at a fixed address (not PIE): not in this step'
+    if e.machine == 8 and e.cls != 64: return f'{path}: 32-bit MIPS (o32) is not in this route'
     if e.machine == 21 and (struct.unpack_from('<I', e.b, 48)[0] & 3) not in (0, 2): return f'{path}: a ppc64 ELFv1 program (only ELFv2, little-endian, is lifted)'
     return None
 
@@ -4012,6 +4069,9 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
             if kit or 'come from the Linux userland kit' not in str(ex): raise
             kit = userland_kit(mach=I['mach']); print(f'elf2mac: glibc from the {I["mach"]} userland kit ({kit})')
             link = Link(elf, root, kit, dlopen, work=os.path.join(src, 'work'))
+        if e.machine == 8 and not link.ldso:
+            raise SystemExit(f'elf2mac: {elf}: a mips64el program with libraries but without glibc is not in this route '
+                             '(MIPS relocations and the implicit GOT are applied only by glibc\'s lifted ld.so)')
         print(f'linked: {", ".join(f"{m.name} at {m.bias + m.lo:#x}" for m in link.mods)}; init order {link.init_order}; '
               f'{len(link.inits)} start-up functions, {len(link.irel)} IRELATIVE, TLS {link.tls_size} bytes in {len(link.tls)} modules'
               + ('; ld.so does the relocations' if link.ldso else ''))
@@ -4112,10 +4172,10 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
                     f'const uint64_t la_hwcap = {la64.HWCAP:#x}ull, la_hwcap2 = {la64.HWCAP2:#x}ull;\n' +
                     (f'const uint64_t rv_hwprobe_ext = {la64.RV_HWPROBE_EXT:#x}ull;\n' if hasattr(la64, 'RV_HWPROBE_EXT') else ''))
         objs.append(cc(os.path.join(sd, 'la_image.c'), ['-O1'] + inc + I['define']))
-        rt = list(I['rt']) + ([I['bridge'], 'lx_audio.c'] if link else [])
+        rt = list(I['rt']) + ([I['bridge'], 'lx_audio.c'] if link and I.get('bridge') else [])
         for n in rt: objs.append(cc(os.path.join(H, 'linux', n), ['-O1'] + inc + I['define']))
         fw = []
-        if link:
+        if link and I.get('bridge'):
             # the X11 layer, as the x86-64 route builds it: its Xlib half with the kit's own X11 and GL headers
             xinc = os.path.join(src, 'x11inc')
             for r in (link.roots[1:] + link.roots[:1]):
@@ -4452,6 +4512,92 @@ def glift_bridge_arms(arm, d, host):
     arm('a big-endian ppc64 program (ELFv1) is identified with its machine and refused by name, by identify and by build',
         f.get('machine') == 'ppc64' and f.get('endian') == 'big' and 'ELFv1' in f['route'] and f['route'].startswith('refused')
         and 'ELFv1' in berr, (f, berr))
+
+
+def glift_mips_arms(arm, d, host):
+    """the mips64el route (tools/glift/mips64.py): words llvm-mc encoded decode to their instructions, a branch and its
+    delay slot as one, a branch in a delay slot refused; the n64 numbers; the routes (32-bit and big-endian MIPS named
+    and refused); the probe lifted and run on both slices, and a planted wrong semantics caught; every instruction
+    shape in Debian 12's mips64el libraries lifted and compiled when the kit is here"""
+    import contextlib
+    sys.path.insert(0, os.path.join(H, 'tools', 'glift'))
+    import core as gc, mips64
+    mh = open(os.path.join(H, 'linux', 'mp_cpu.h')).read()
+    arm('mp_cpu.h asserts the offsets the IR uses', all(w in mh for w in (f'offsetof(la_cpu, hi) == {mips64.OFF_HI}', f'offsetof(la_cpu, tp) == {mips64.OFF_TP}',
+        f'offsetof(la_cpu, fcsr) == {mips64.OFF_FCSR}', f'offsetof(la_cpu, f) == {mips64.OFF_F}', f'sizeof(la_cpu) == {mips64.CPU_SIZE}')), '')
+    words = [('f0ffbd67', 'daddiu'), ('0339627c', 'dext'), ('067a627c', 'dinsu'), ('03008288', 'lwl'), ('000082c0', 'll'),
+             ('35102446', 'c.5.d'), ('2120464c', 'madd.d'), ('0d100046', 'trunc.w.s'), ('3be8037c', 'rdhwr'), ('f401a000', 'teq'),
+             ('0c000000', 'syscall')]
+    got = [(lambda i: i.name if i else None)(mips64.decode32(struct.unpack('<I', bytes.fromhex(h))[0], 0x1000)) for h, _ in words]
+    arm('mips64el: words llvm-mc encoded (release 2 bit fields, unaligned, ll, FPU compare and madd, rdhwr, traps) decode to them',
+        got == [n for _, n in words], got)
+    pair = mips64.decode(bytes.fromhex('09f82003' + 'f0ffbd67'), 0, 0x1000)
+    likely = mips64.decode(bytes.fromhex('02004350' + 'f0ffbd67'), 0, 0x1000)
+    inslot = mips64.decode(bytes.fromhex('0800e003' + '09f82003'), 0, 0x1000)
+    arm('a jump and its delay slot are one instruction of eight bytes (jalr $25 a call, its slot the daddiu); a likely '
+        'branch keeps its flag; a branch in a delay slot is refused by name',
+        pair.size == 8 and pair.kind == 'icall' and pair.f['ds'].name == 'daddiu' and likely.f.get('likely') and likely.kind == 'cond'
+        and inslot.kind == 'bad' and 'delay slot' in inslot.why, (pair, likely, inslot))
+    lm, _ = mips64.lift([(likely.addr, likely.name, likely)], {0x1000}, 0x1000, 'arm64')
+    arm('a likely branch runs its delay slot only on the taken path (a block of its own)', lm[0][1].count('br i1') >= 2, '')
+    arm('the n64 numbers the probe uses map to the layer\'s names (less 5000)',
+        (MIPS64_NR['write'], MIPS64_NR['exit_group'], MIPS64_NR['rt_sigaction'], MIPS64_NR['openat'], MIPS64_NR['kill']) == (1, 205, 13, 247, 60)
+        and 'lx_mips_ids[LX_MIPS_COUNT]' in open(os.path.join(H, 'linux', 'lx_sysnr.h')).read(), '')
+    rd_ = os.path.join(d, 'mr'); os.makedirs(rd_)
+    def put(n, b): pth = os.path.join(rd_, n); open(pth, 'wb').write(b); return pth
+    f64 = identify(put('m64', _elf(machine=8, etype=2, payload=b'\0' * 16)))
+    f32 = identify(put('m32', _elf(machine=8, cls=32, etype=2)))
+    be = bytearray(64); be[0:4] = b'\x7fELF'; be[4] = 2; be[5] = 2; be[6] = 1; struct.pack_into('>HH', be, 16, 2, 8)
+    fbe = identify(put('mbe', bytes(be) + bytes(64)))
+    arm('a mips64el ELF takes the mips64el route; 32-bit mipsel and big-endian MIPS are refused by name',
+        f64['route'] == 'lift-mips64el' and f32['route'].startswith('refused: mipsel') and fbe['route'].startswith('refused: big-endian mips'),
+        (f64['route'], f32['route'], fbe['route']))
+    t = os.path.join(H, 'tests', 'linux-mips64'); pd = os.path.join(d, 'mips64'); os.makedirs(pd, exist_ok=True)
+    r = subprocess.run(['sh', os.path.join(t, 'build.sh'), pd], capture_output=True, text=True)
+    src = pd if r.returncode == 0 else os.path.join(t, 'prebuilt')
+    want = open(os.path.join(t, 'mpprobe.expect')).read()
+    with contextlib.redirect_stdout(io.StringIO()):
+        exe = build_a64(os.path.join(src, 'mpprobe'), os.path.join(pd, 'o'), 'probe', host, cache=False)
+    r = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+    arm(f'the mips64el probe lifted for {host} passes every check (delay slots, HI/LO, bit fields, unaligned, ll/sc, the '
+        f'legacy NaN, unfused madd, FCC branches, rdhwr, a3 errors in MIPS numbers, SIGUSR1 = 16) and exits 7',
+        r.stdout == want and r.returncode == 7, f'rc={r.returncode} {r.stderr[-200:]} ' + ' | '.join(x for x in r.stdout.splitlines() if x.startswith('BAD'))[:300])
+    if host == 'arm64' and subprocess.run(['arch', '-x86_64', '/usr/bin/true'], capture_output=True).returncode == 0:
+        with contextlib.redirect_stdout(io.StringIO()):
+            exe = build_a64(os.path.join(src, 'mpprobe'), os.path.join(pd, 'o-x86'), 'probe', 'x86_64', cache=False)
+        r = subprocess.run(['arch', '-x86_64', exe], capture_output=True, text=True, timeout=60)
+        arm('the same mips64el probe lifted for x86_64 (under Rosetta here) passes and exits 7', r.stdout == want and r.returncode == 7,
+            f'rc={r.returncode} {r.stderr[-200:]}')
+    saved = mips64.NAN_D; mips64.NAN_D = 0x7ff8000000000000
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            exe = build_a64(os.path.join(src, 'mpprobe'), os.path.join(pd, 'o-plant'), 'probe', host, cache=False)
+        r = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+    finally:
+        mips64.NAN_D = saved
+    arm('negative control: the host\'s NaN in place of MIPS\'s legacy one turns that check BAD and the probe fails',
+        'BAD default-nan' in r.stdout and r.returncode == 1, r.stdout[-200:])
+    kit = KIT_DIRS['mips64el']
+    libs = [next((os.path.join(kit, sub, 'mips64el-linux-gnuabi64', n) for sub in ('lib', 'usr/lib')
+                  if os.path.isfile(os.path.join(kit, sub, 'mips64el-linux-gnuabi64', n))), '') for n in ('libc.so.6', 'libm.so.6', 'libstdc++.so.6')]
+    if not all(libs):
+        print(f'UNKNOWN the mips64el shape census did not run: no mips64el userland kit in {kit} (tools/elf2mac.py userland_kit fetches it)')
+        return
+    samples = {}
+    for k_, f in enumerate(libs):
+        for a, n, i in mips64.disassemble(f, k_ << 32):
+            if n in gc.DATA: continue
+            ds = i.f.get('ds')
+            samples.setdefault((n, i.kind, ds.name if ds else None, i.f.get('likely'), i.f.get('cond'), i.f.get('hw')), i)
+    ins = sorted(samples.values(), key=lambda i: i.addr)
+    ms, inf = mips64.lift([(i.addr, i.name, i) for i in ins], {i.addr for i in ins}, ins[0].addr, host)
+    errs = []
+    for n, t_ in ms:
+        pth = os.path.join(d, f'census-mips-{n}'); open(pth, 'w').write(t_)
+        r = subprocess.run(['clang', '-target', f'{host}-apple-macos14.4', '-O0', '-c', '-x', 'ir', pth, '-o', pth + '.o', '-Wno-override-module'], capture_output=True, text=True)
+        if r.returncode: errs.append(r.stderr[-300:])
+    arm(f'every instruction shape in Debian 12\'s mips64el libc, libm and libstdc++ ({len(ins)} shapes, delay slots with '
+        f'their branches) lifts and compiles, nothing stops by name', not errs and not inf['unlifted'], (errs[:2], inf['unlifted'][:6]))
 
 def absent_arms(arm, d):
     """Wayland and the kernel's GPU libraries are absent on the Mac: a program that links them gets a library of the
@@ -5687,6 +5833,7 @@ def selftest():
         arm32_arms(arm, d)
         glift_arms(arm, d)
         glift_bridge_arms(arm, d, 'arm64' if os.uname().machine == 'arm64' else 'x86_64')
+        glift_mips_arms(arm, d, 'arm64' if os.uname().machine == 'arm64' else 'x86_64')
         mmx_layout_arm(arm, d)
         mmx_lifted_arm(arm, d)
         x86_bridge_arms(arm, d)
