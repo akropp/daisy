@@ -118,7 +118,7 @@ and prints the fork's prototypes for the positions written from memory. What is 
   thread-local for the call and a Mac stand-in forwards the arguments to it, unchanged, with the Windows convention;
 - callbacks the runtime keeps (`KEEP`: log handler, profiler, liveness): a fixed pool of 32 Mac stand-ins, one per
   engine pointer; the engine's thread block is attached first on threads the runtime made;
-- `mono_jit_init_version`: `mono_jit_set_aot_mode(MONO_AOT_MODE_FULL)` first, then init, then the bridge's own dl
+- `mono_jit_init_version`: `mono_jit_set_aot_mode(MONO_AOT_MODE_INTERP)` (full AOT, the interpreter for what has no image) first, then init, then the bridge's own dl
   fallback (4.4); `mono_add_internal_call`: binds into the thunk table (4.3); `mono_dl_fallback_register` and
   `mono_set_find_plugin_callback`: not forwarded (the bridge's fallback does their work); `mono_unity_set_vprintf_func`:
   formats with the Mac `va_list`, hands the engine `"%s"` and a Windows `va_list` of the finished text;
