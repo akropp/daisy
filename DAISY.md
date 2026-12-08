@@ -1,5 +1,8 @@
 # DAISY map (2026-11-24)
 
+This is the map DAISY started from, kept as it was written (Battlefield 2, the first 32-bit route). Where things stand
+now: DAISY-1.3.md (every route and what is still open) and README.md (what DAISY converts, for users).
+
 Goal: a Mac app. The user points it at a Windows program they legally own; DAISY reads it, rewrites it and builds a
 native .app on their own machine. Nothing of the program is ever redistributed.
 Out of scope: kernel anti-cheat, defeating copy protection or licence checks, guaranteed online play.
@@ -192,7 +195,7 @@ Review findings above were fixed on 2026-11-26 (g_err, TLS for earlier threads, 
 - DirectSound, 64-bit: PROVEN, tests/dsound 7 of 7 (buffer, lock, play cursor, notify event, status).
 - Fixed for both builds: default viewport cleared at CreateDevice; untextured fixed-function stage reads white;
   ps1.x texm3x2tex / texm3x3 / texm3x3tex / texm3x3spec / texm3x3vspec / texdp3 / texdp3tex (all 750 BF2 shaders compile).
-TODO: Vulkan (needs a Vulkan-on-Metal layer and build-time SPIR-V conversion), .NET (needs a CLR), 16-bit.
+TODO: Vulkan for Windows programs (needs a Vulkan-on-Metal layer and build-time SPIR-V conversion), 16-bit. (.NET: done in 1.3, compiled ahead of time; DAISY-1.3.md A.)
 
 ## Geometry shaders and tessellation (Direct3D 12)
 `tools/stagemerge.py` joins vertex + geometry, or vertex + hull + domain, into one vertex shader at build; it reads its own vertices.

@@ -29,12 +29,12 @@ button{font:inherit;cursor:pointer}.choose{margin-top:18px;border:0;border-radiu
     <svg viewBox="0 0 40 40" fill="none"><g fill="#f5f0ff"><ellipse cx="20" cy="8.5" rx="4.1" ry="7"/><ellipse cx="20" cy="31.5" rx="4.1" ry="7"/><ellipse cx="8.5" cy="20" rx="7" ry="4.1"/><ellipse cx="31.5" cy="20" rx="7" ry="4.1"/><ellipse cx="11.9" cy="11.9" rx="4.1" ry="7" transform="rotate(-45 11.9 11.9)"/><ellipse cx="28.1" cy="11.9" rx="4.1" ry="7" transform="rotate(45 28.1 11.9)"/><ellipse cx="11.9" cy="28.1" rx="4.1" ry="7" transform="rotate(45 11.9 28.1)"/><ellipse cx="28.1" cy="28.1" rx="4.1" ry="7" transform="rotate(-45 28.1 28.1)"/></g><circle cx="20" cy="20" r="5.1" fill="#f2c65f"/></svg>
   </div><div class="brand">DAISY<small>WIN TO MAC</small></div>
 </header>
-<div class="kicker">WINDOWS <span aria-hidden="true">→</span> macOS</div>
+<div class="kicker">WINDOWS · LINUX · JAVA <span aria-hidden="true">→</span> macOS</div>
 <h1>Your games.<br>Native on Mac.</h1>
-<p class="intro">Convert Windows games and old 32-bit Mac games into macOS applications, locally on your machine.</p>
-<section class="drop" id="drop" tabindex="0" role="button" aria-label="Choose a Windows game">
+<p class="intro">Convert Windows, Linux and Java programs and old 32-bit Mac apps into Mac applications, locally on your machine.</p>
+<section class="drop" id="drop" tabindex="0" role="button" aria-label="Choose a program to convert">
   <div class="fileglyph" aria-hidden="true"><svg width="24" height="29" viewBox="0 0 24 28" fill="none"><path d="M4 1.5h10l6 6V25a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 25V1.5Z" stroke="currentColor" stroke-width="1.5"/><path d="M14 2v6h6M8 14h8M8 18h8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></div>
-  <strong id="dropTitle">Drop your game here</strong><div class="hint" id="dropHint">A Windows game (.exe, folder, installer, archive) or an old 32-bit Mac app</div>
+  <strong id="dropTitle">Drop a program here</strong><div class="hint" id="dropHint">A Windows or Linux program (.exe, folder, installer, archive, package), a Java .jar, an audio plug-in, or an old 32-bit Mac app</div>
   <button class="choose" id="choose" type="button">Choose file</button>
 </section>
 <div class="file" id="fileRow"><div class="exe" id="kind">EXE</div><div style="min-width:0"><div class="filename" id="fileName"></div><div class="filesize" id="fileSize"></div></div><button class="remove" id="remove" aria-label="Remove">×</button></div>
@@ -55,10 +55,10 @@ function say(t,cls){msg.className='msg'+(cls?' '+cls:'');msg.style.display=t?'bl
 function paint(){const busy=state==='busy';convert.textContent=label[state];convert.disabled=busy||state==='checking'||state==='installing'||(state==='ready'&&!picked);drop.classList.toggle('busy',busy);$('progs').classList.toggle('busy',busy);$('remove').disabled=busy}
 // the game's programs, best first (DAISY's own pick first, so selecting it sends no override)
 function listProgs(list,sel){const box=$('progList');box.textContent='';list.forEach((c,i)=>{const l=document.createElement('label');l.className='prow';const r=document.createElement('input');r.type='radio';r.name='prog';r.checked=i===sel;r.onchange=()=>post({cmd:'exe',path:i?c.exe:''});const t=document.createElement('div'),n=document.createElement('div'),w=document.createElement('div');n.className='pn';n.textContent=c.exe;w.className='pw';w.textContent=c.why||'';t.append(n,w);l.append(r,t);box.appendChild(l)});$('progs').style.display='block'}
-function clear(){if(state==='busy')return;picked=false;progs=[];$('progs').style.display='none';row.style.display='none';prog.style.display='none';say('');$('dropTitle').textContent='Drop your game here';$('dropHint').textContent='A Windows game (.exe, folder, installer, archive) or an old 32-bit Mac app';paint()}
+function clear(){if(state==='busy')return;picked=false;progs=[];$('progs').style.display='none';row.style.display='none';prog.style.display='none';say('');$('dropTitle').textContent='Drop a program here';$('dropHint').textContent='A Windows or Linux program (.exe, folder, installer, archive, package), a Java .jar, an audio plug-in, or an old 32-bit Mac app';paint()}
 window.daisy={
  tools(ok){state=ok?'ready':(state==='installing'?'installing':'needtools');if(state==='needtools'){say('DAISY uses Apple’s free developer tools to build games. Install them once, then convert.');show(msg)}else if(ok&&!doneShown)say('');paint()},
- chosen(name,sz,kind){if(state==='busy')return;picked=true;doneShown=false;$('fileName').textContent=name;$('fileSize').textContent=sz;$('kind').textContent=kind;row.style.display='flex';progs=[];$('progs').style.display='none';prog.style.display='none';if(state==='ready')say('');$('dropTitle').textContent='Game selected';$('dropHint').textContent='Drop another to replace it';paint()},
+ chosen(name,sz,kind){if(state==='busy')return;picked=true;doneShown=false;$('fileName').textContent=name;$('fileSize').textContent=sz;$('kind').textContent=kind;row.style.display='flex';progs=[];$('progs').style.display='none';prog.style.display='none';if(state==='ready')say('');$('dropTitle').textContent='Program selected';$('dropHint').textContent='Drop another to replace it';paint()},
  candidates(list,plausible){if(state==='busy'||!picked)return;progs=list||[];if(progs.length)listProgs(progs,0)},
  exeChosen(rel){let i=progs.findIndex(c=>c.exe===rel);if(i<0){progs.push({exe:rel,why:'chosen by you'});i=progs.length-1}listProgs(progs,i)},
  stage(t){$('stage').textContent=t},

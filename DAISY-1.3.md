@@ -96,7 +96,7 @@ Each step: corpus of real Windows-only programs, one test round, results in this
   keeps the native route it took on 11-28 (the old refusal had broken it). convert.sh: managed -> program files beside
   the Mac program in Contents/MacOS, daisynet --fetch builds it. The compiler kit is NOT in DAISY.app (~800 MB): daisynet
   downloads Microsoft's NuGet packages once into ~/Library/Application Support/DAISY/net, each checked against a pinned
-  SHA-512. Unity Mono still refused (step 5), by name.
+  SHA-512. Unity Mono still refused (step 5), by name (routed since 12-08: docs/UNITY.md 9).
 - 12-06 first real Windows-only app, KeePass 2.57 (net 2/4 WinForms): ilc stops, "Failed to load type ContextMenu".
   daisynet --gap (clrmeta typerefs/memberrefs/forwarders, followed through .NET 8's facades and base types) lists 15:
   WinForms Menu/MenuItem/ContextMenu/Control.ContextMenu (dropped after Framework), MutexSecurity/FileIOPermission/
@@ -138,23 +138,24 @@ Status key: DONE seen on screen · WIP · OPEN.
   cast (fix built), settings writer reflection (IniValue.Write), first main window. Office export (C# dynamic) refused by name.
 - A3 OPEN reflection gaps from the compiler's own list (aotwarn.<arch>.txt): batch per app, not per crash.
 - A4 OPEN arm64 for every managed app (KeePass done) + universal default.
-- A5 OPEN XNA 4.0 -> FNA; MonoGame (DesktopGL) -> NativeAOT. A6 OPEN Unity Mono full AOT (drop W64_JIT).
+- A5 OPEN XNA 4.0 -> FNA; MonoGame (DesktopGL) -> NativeAOT. A6 DONE 12-08 Unity Mono full AOT, no interpreter,
+  W64_JIT gone (docs/UNITY.md 9; the run on the interpreter-free runtime is next).
 - A7 OPEN WPF: wpfgfx_cor3 / PresentationNative_cor3 rewritten (241 imports with no function today), DirectWriteForwarder.
 - A8 OPEN startup/link cost of big programs: 570 MB binary, ~11 min link; .NET 10 ILC (compact unwind, smaller
   eh_frame, GetCallingAssembly) is the candidate shortcut.
 **B. No translation anywhere**
 - B1 OPEN Windows 64-bit native -> lifted arm64 (today x86_64 kept and run through Rosetta). B2 OPEN convert.sh default
   arch = the Mac's chip, universal output. B3 OPEN shader tools arm64. B4 OPEN D3D shaders harvested at build time.
-  B5 OPEN remove --jit / W64_JIT. B6 OPEN Intel-only 64-bit Mac apps -> arm64.
+  B5 DONE 12-08 --jit / W64_JIT removed (daisy64.py refuses it). B6 OPEN Intel-only 64-bit Mac apps -> arm64.
 **C. Picking the right program (Owner 12-07: some 1.2 conversions picked the wrong .exe)**
 - C1 OPEN intake ranks from the game's own launch data first: GOG goggame-*.info playTasks, Steam/Epic manifests,
   installer shortcuts (.lnk), Unity *_Data, Unreal *-Shipping, version-info names; launchers/updaters/crash tools last.
 - C2 OPEN the user chooses: DAISY.app lists the candidates (best first, with why) and "Choose the program…" in the
   game's folder; convert.sh honours the choice (DAISY_EXE).
 **D. Linux programs (ELF x86-64 / arm64) -> Intel + Apple-silicon Macs**
-- D1 OPEN intake: ELF, AppImage, .deb/.rpm/.tar, Flatpak bundles. D2 OPEN the Linux layer: glibc/libstdc++ calls onto
+- D1 DONE intake: ELF, AppImage, .deb/.rpm/.tar, snap, makeself, Flatpak (installed, bundles, .flatpakref). D2 OPEN the Linux layer: glibc/libstdc++ calls onto
   libSystem, X11/Wayland onto AppKit, ALSA/Pulse onto CoreAudio, GL/Vulkan onto Metal, /proc and /sys facts.
-  D3 OPEN x86-64 ELF code lifted to arm64 with the same lifter as B1; arm64 ELF re-linked. D4 OPEN corpus + one round.
+  D3 DONE x86-64, i386, arm64 ELF lifted (both slices); armhf written. D4 OPEN corpus + one round.
 **E. Release**: corpus round on the PC (x86_64) and the M4 (arm64), DAISY.app rebuilt, notes, identity scan — Owner's go.
 
 ## Review and research, 12-07 (code review of the whole app, prior-art research)
@@ -191,23 +192,23 @@ Open, from the research (licences checked; links in the research notes):
 - P10 PyInstaller: unpack (pyinstxtractor as a separate program, GPL-3), python-build-standalone runtime, macOS wheels.
 
 ## No refusals (Owner 12-07): every program is rewritten and works fully
-Each stop that was left in the code is a route to build, in this order:
-| was refused | route to build |
+Each stop that was left in the code is a route to build. State at the end of 12-08 (DONE = proved on a real run;
+WRITTEN = built with its selftests, the run on a build Mac pending; BLOCKED = the reason named):
+| was refused | state |
 |---|---|
-| Java (java -jar) | tools/java2mac.py: the jar compiled ahead of time (GraalVM native-image), LWJGL natives swapped for the Mac's |
-| SteamStub (.bind) | strip the stub statically (the unpacked .text is in the file, the stub's decrypt is known) and lift the result |
-| Unity Mono, legacy runtime | the game's IL through Unity's newest Mono fork that loads the 3.5 profile, full ahead-of-time |
-| Unity Mono, 32-bit | 32-bit player lifted with a 32-bit-pointer Mono build (ILP32 on arm64) |
-| programs that write machine code at run time (--jit) | their generators re-targeted: the emitter's output lifted at build time where it is fixed, the engine's own JIT swapped for its interpreter/AOT mode; decision table: "Run-time code generators" below (written 12-08) |
-| ELF of other machines (arm 32, ppc, mips) | arm 32 (armhf/armel, A32 + Thumb-2 + VFPv3) written 12-08: tools/a32lift/la32.py, route lift-arm, docs/LINUX.md 8d; the static probe runs on both slices, the glibc set lifts and waits for its run on a build Mac; NEON stops by name. ppc, mips: next |
-| installers no reader unpacks | converted themselves (done 12-07); then the installed folder converted in the same run (installer stage) |
-| MonoGame before 3.7, WindowsGL, WindowsDX + SharpDX, XNA 3.x | done 12-07: nearest DesktopGL swap; SharpDX kept onto DAISY's Direct3D 11; XNA 3 onto FNA with netfix listing removed members (XNA 3 shims next) |
-| Linux: arm64 ELF with glibc (lift-arm64-dynamic), 32-bit (lift-i386), statically linked arm | static and dynamic arm64 convert (docs/LINUX.md 1); the glibc run is written and not yet run; lift-i386 is refused by name |
-| Linux programs on Intel Macs | done 12-07: the lifted C compiled for x86-64; tests/linux static suite PASS on the Mac Pro (dynamic/glibc suite on Intel next) |
-| Java in a Windows wrapper, Java with AWT/Swing | done 12-07: jar routed. 12-08: AWT/Swing programs get main on a second thread with the first parked in a CFRunLoop (as the java launcher does; libdaisylaunch.dylib) and the kit's java.desktop classes registered; tests/java/build.sh (Swing window, button, Java2D) not yet run on a build Mac |
-| packed programs (UPX, other W+X sections: pe64.py stops) | 12-08: pe2mac/packers.py names the packer or protector (sections + entry code) and convert.sh stops with the name before the rewrite (MPRESS, ASPack, PECompact, Petite, NsPack, FSG...; Themida, VMProtect, SteamStub, SecuROM, SafeDisc... never unpacked). UPX done 12-07 (upx -d in a clone); other packers: unpacked statically before the rewrite: UPX's NRV/LZMA streams decoded and the PE rebuilt (imports, relocations); other packers through their unpacked image (Detect It Easy names them) |
-| Flatpak bundles (elf2mac stops: OSTree) | read the OSTree static delta format directly (documented), no ostree tool |
-| anti-cheat kernels | the anti-cheat's user-mode half answered by DAISY's layer; kernel half has no Mac part to talk to |
+| Java (java -jar) | WRITTEN: tools/java2mac.py, the jar compiled ahead of time (GraalVM native-image), LWJGL natives swapped for the Mac's; AWT/Swing programs get main on a second thread (called by reflection) with the first parked in a CFRunLoop, as the java launcher does, and the kit's java.desktop classes registered. Mindustry's run was cut by a reboot and is to run again; tests/java/build.sh (Swing window, button, Java2D) not yet run on a build Mac |
+| SteamStub (.bind) | BLOCKED: parked by the owner until "resume steam" (plan: strip the stub statically, the unpacked .text is in the file, then lift the result) |
+| Unity Mono, legacy runtime (Unity 5 to 2018) | WRITTEN (docs/UNITY.md 7, 9): Unity's Mono 2.6 fork full AOT, its own path patch; convert.sh routes it on Intel and refuses it by name on Apple silicon (Mono 2.6 has no arm64 code generator). BLOCKED: its first build needs the Intel build Mac's Mono 2.6 toolchain, not yet okayed by the owner |
+| Unity Mono, 32-bit engines | WRITTEN: the fork built as a 32-bit Windows runtime and every image as a 32-bit DLL, rewritten with the engine by the 32-bit route. The 32-bit layer's part is DONE in code with selftests: the collector's SuspendThread/GetThreadContext by handshake with exact registers on both arches (runtime/tstate.h selftest PASS as arm64 and x86_64), safepoints in lifted code, SEH records in the program's memory on arm64, MMX on the Windows route (tests/arm64/mmxdiff.py: 167 forms equal to the processor). BLOCKED: the runtime's first build needs the mingw cross compiler on the Intel build Mac, not yet okayed. A 32-bit game on the legacy runtime is refused by name (Mono 2.6 cannot cross-compile to 32-bit x86) |
+| programs that write machine code at run time (--jit) | WRITTEN: --jit / W64_JIT removed (daisy64.py refuses it); tools/codegen.py decides per library ("Run-time code generators" below): LuaJIT 2.1 swapped for the Mac's LuaJIT without its JIT, CEF bridged to the Mac's Chromium Embedded Framework, PCRE2/SLJIT/hooking libraries refused code memory, V8/LLVM/Mono/HotSpot/dynarecs stopped by name; selftests pass (codegen 20 arms, cefgen 22); not yet run on a game |
+| ELF of other machines | 32-bit ARM (armhf/armel, A32 + Thumb-2 + VFPv3): WRITTEN, tools/a32lift/la32.py, route lift-arm, docs/LINUX.md 8d; the static probe runs on both slices with the Mac's own output; the glibc set lifts and its run waits for a build Mac; NEON stops by name. riscv64 and ppc64le: in progress. mips: next |
+| installers no reader unpacks | DONE 12-07: converted themselves, then the installed folder converted in the same run |
+| MonoGame before 3.7, WindowsGL, WindowsDX + SharpDX, XNA 3.x | DONE 12-07: nearest DesktopGL swap; SharpDX kept onto DAISY's Direct3D 11; XNA 3 onto FNA with netfix listing removed members (XNA 3 shims next) |
+| Linux: arm64 ELF with glibc, i386 ELF | DONE 12-08: i386 glibc program (libc, libm, pthreads, TLS) lifted and run, PASS on the M4; arm64 glibc program (libm, a dlopen'd library) lifted and run, PASS on the M6 |
+| Linux programs on Intel Macs | DONE 12-07: the lifted C compiled for x86-64; tests/linux static suite PASS on the Mac Pro (the dynamic/glibc suite on Intel next) |
+| packed programs | UPX DONE 12-07 (upx -d in a clone). Every other packer and protector is named and stopped before the rewrite (pe2mac/packers.py: MPRESS, ASPack, PECompact, Petite, NsPack, FSG...; Themida, VMProtect, SteamStub, SecuROM, SafeDisc... never unpacked). BLOCKED: a static unpacker for each packer needs real samples to prove it on; none are in the corpus yet |
+| Flatpak bundles | WRITTEN 12-08: installed apps, .flatpak bundles and .flatpakref repositories read in Python (tools/ostree.py: no ostree tool); every object checked against its SHA-256; signatures checked (tools/openpgp.py: exact RSA PKCS#1 v1.5 and Ed25519, subkey back-signatures, revocation and expiry), summaries checked against replay and expiry, every download size-capped; selftests and GLib's own reading of the test data pass. A real Flathub app not yet converted |
+| anti-cheat kernels | stays a named stop: the anti-cheat's kernel half has no Mac side to talk to (no Mac driver exists for it), and its servers refuse the user-mode half alone |
 Done = the converted app runs fully on a real Mac (window, input, sound, saves), proved on a real run.
 
 ## Run-time code generators (written 12-08, tools/codegen.py; not yet run on a game)
@@ -241,9 +242,9 @@ headers made in its own image; the pinned distribution is fetched on first use),
 - GOG Linux .sh (appended zip), MSI tables (pymsi), UPX (upx -d), launch arguments (GOG/Epic/MSI shortcuts) on
   both 32- and 64-bit routes, plug-ins whatever their number, .NET and 32-bit programs in a sub-folder of their game.
 - WPF Line Services and PTS (wine-mono PresentationNative, MIT): 31 exports built into managed programs.
-Still open: legacy and 32-bit Unity Mono; Linux i386 and arm64 ELF; Flatpak; SteamStub; programs that generate
-code at run time; float or >16-byte structures by value in the Linux bridge; Java AWT on macOS; real-game proof of
-each route (Greenshot, WPF hello, Mindustry running now).
+Still open at the end of 12-07 (state now: "No refusals" above): legacy and 32-bit Unity Mono; Linux i386 and arm64
+ELF (closed 12-08); Flatpak; SteamStub; programs that generate code at run time; float or >16-byte structures by value
+in the Linux bridge (x86-64 bridges take every SysV case since 12-08, 396570a); Java AWT; real-game proof of each route.
 
 ## Closed 12-08 (each with its proof)
 - No interpreter anywhere: the Unity Mono runtime is built --enable-minimal=jit,interpreter, images --aot=full, the
