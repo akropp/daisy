@@ -23,6 +23,11 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__   /* the macOS monotonic clock, for a helper built for Linux and rewritten (linux/plug/lxplug.c) */
+static inline uint64_t ph_clock_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+#define clock_gettime_nsec_np(c) ph_clock_ns()
+#define CLOCK_UPTIME_RAW 0
+#endif
 
 typedef struct {
     uint64_t (*call)(uint32_t fn, const uint32_t *args, uint32_t n);      /* cdecl call into the plug-in */
@@ -290,9 +295,15 @@ static void ph_log_to_file(void) {
     const char *home = getenv("HOME"); if (!home) return;
     char dir[1024], path[1200], name[256] = "plug-in";
     snprintf(dir, sizeof dir, "%s/Library/Logs/DAISY", home); mkdir(dir, 0755);
-    extern int _NSGetExecutablePath(char *, uint32_t *);
-    char exe[2048]; uint32_t n = sizeof exe;
-    if (!_NSGetExecutablePath(exe, &n)) { const char *b = strrchr(exe, '/'); snprintf(name, sizeof name, "%s", b ? b + 1 : exe); }
+    char exe[2048];
+#ifdef __linux__   /* a rewritten Linux helper (linux/lxplug.c) */
+    ssize_t xl = readlink("/proc/self/exe", exe, sizeof exe - 1); if (xl > 0) exe[xl] = 0;
+    if (xl > 0) {
+#else
+    extern int _NSGetExecutablePath(char *, uint32_t *); uint32_t n = sizeof exe;
+    if (!_NSGetExecutablePath(exe, &n)) {
+#endif
+        const char *b = strrchr(exe, '/'); snprintf(name, sizeof name, "%s", b ? b + 1 : exe); }
     char *h = strstr(name, "-host"); if (h && !h[5]) *h = 0;
     snprintf(path, sizeof path, "%s/%s.log", dir, name);
     struct stat st; int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | (stat(path, &st) == 0 && st.st_size > (1 << 20) ? O_TRUNC : 0), 0644);
@@ -302,7 +313,11 @@ static void ph_log_to_file(void) {
     fprintf(stderr, "---- %s: %s started by a host\n", ts, name);
 }
 static int ph_serve(const char *shm_name, uint64_t ae) {
+#ifdef __linux__
+    int fd = fcntl(7, F_GETFD) >= 0 ? 7 : -1; (void)shm_name;   /* the shim hands the block over as fd 7 (plugclient.h) */
+#else
     int fd = shm_open(shm_name, O_RDWR, 0);
+#endif
     /* above 4 GB: the low 4 GB belong to the rewritten code, and its heap claims ranges there that a block the kernel
        happened to place low would be overlaid by (measured: mapped at 0x2319000, then read as zeros and faulted) */
     ph_sh = MAP_FAILED;

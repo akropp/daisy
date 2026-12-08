@@ -1918,6 +1918,48 @@ def lift_fingerprint():
     return h.hexdigest()
 
 
+# ---------------------------------------------------------------- the userland kit a package does not carry (D2 1a)
+# A Linux program links glibc, libgcc and libstdc++ from the system it runs on; a download rarely carries them. These
+# are Debian 13's (trixie) runtime packages, pinned by SHA-256 (and SHA-1, snapshot.debian.org's permanent address for
+# a file), fetched once into the user's cache and unpacked there. Licences: glibc LGPL-2.1+, libgcc and libstdc++ GPL-3
+# with the GCC Runtime Library Exception; the sources are Debian's packages of the same versions (docs/LINUX.md 2a).
+USERLAND = (
+    ('libc6_2.41-12+deb13u5_amd64.deb', 'pool/main/g/glibc/', 'b59b0625cd1a791375d40dab23a4d5d3d0641e3d0a773501becdc3725b7f99cf', '2814165ecd61dee3d64ca4dedfbe47fc9da5e3d1'),
+    ('libgcc-s1_14.2.0-19_amd64.deb', 'pool/main/g/gcc-14/', '3c71917b490d1a17aed43196a2787a256ecf060526cdb20216a74bedc061b150', 'bdc0b54ff7f971ecd56ae54aea604d2ab0e47aaf'),
+    ('libstdc++6_14.2.0-19_amd64.deb', 'pool/main/g/gcc-14/', 'ab1fa05837aa7a92aae748fd07a18a35f7d18bb4a71c4724fe2bbf0e32089de0', '88eff3277c2e74be3878264096b958aab6ed33dd'),
+)
+KIT_DIR = os.environ.get('DAISY_LINUX_KIT') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian13')
+
+
+def userland_kit(where=None, fetch=None):
+    """the unpacked userland kit (a Linux "/" holding the USERLAND packages), fetched and checked on first use;
+    fetch(url) -> bytes is for the selftest"""
+    import urllib.request
+    where = where or KIT_DIR; done = os.path.join(where, '.daisy-kit')
+    want = '\n'.join(f for f, _, _, _ in USERLAND)
+    if os.path.exists(done) and open(done).read() == want: return where
+    def get(url):
+        with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'DAISY'}), timeout=120) as r: return r.read()
+    fetch = fetch or get
+    os.makedirs(where, exist_ok=True)
+    for f, pool, sha256, sha1 in USERLAND:
+        data, tried = None, []
+        for url in (f'https://deb.debian.org/debian/{pool}{f}', f'https://snapshot.debian.org/file/{sha1}'):
+            try: b = fetch(url)
+            except Exception as e: tried.append(f'{url}: {e}'); continue
+            if hashlib.sha256(b).hexdigest() == sha256: data = b; break
+            tried.append(f'{url}: not the pinned file (SHA-256 differs)')
+        if data is None: raise SystemExit(f'elf2mac: the Linux userland kit could not be fetched: {f} ({"; ".join(tried)})')
+        t = tempfile.mkdtemp(prefix='daisy-kit.')
+        try:
+            deb = os.path.join(t, f); open(deb, 'wb').write(data)
+            r = unpack(deb, os.path.join(t, 'root'))
+            shutil.copytree(r['root'], where, symlinks=True, dirs_exist_ok=True)
+        finally: shutil.rmtree(t, ignore_errors=True)
+        print(f'elf2mac: userland kit: {f} fetched and checked')
+    open(done, 'w').write(want); return where
+
+
 def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cache=True):
     """an x86-64 Linux program -> a native Mac program at <out>/<name>: static as it is, dynamic linked at build time
     with the libraries its DT_NEEDED names, found in root (the unpacked package; default: the program's folder) and
@@ -1931,7 +1973,13 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
     out = os.path.abspath(out); src = os.path.join(out, 'src'); shutil.rmtree(src, ignore_errors=True); os.makedirs(src)
     DiscElf, LinuxLifter = lift_classes()
     with open(elf, 'rb') as h: hd = h.read(1 << 20)
-    link = Link(elf, root, kit, dlopen, work=os.path.join(src, 'work')) if any(p['type'] == PT_INTERP for p in Elf(hd, elf, end_only=True).phdrs) else None
+    dyn = any(p['type'] == PT_INTERP for p in Elf(hd, elf, end_only=True).phdrs)
+    try: link = Link(elf, root, kit, dlopen, work=os.path.join(src, 'work')) if dyn else None
+    except SystemExit as ex:
+        # glibc and the GCC runtime the package does not carry: the pinned userland kit, then the same link again
+        if kit or 'come from the Linux userland kit' not in str(ex): raise
+        kit = userland_kit(); print(f'elf2mac: glibc from the userland kit ({kit})')
+        link = Link(elf, root, kit, dlopen, work=os.path.join(src, 'work'))
     if link:
         print(f'linked: {", ".join(f"{m.name} at {m.bias + m.lo:#x}" for m in link.mods)}; init order {link.init_order}; '
               f'{len(link.inits)} start-up functions, {len(link.irel)} IRELATIVE, TLS {link.tls_size} bytes in {len(link.tls)} modules')
@@ -2208,6 +2256,12 @@ def selftest():
         print(('ok    ' if ok else 'FAIL  ') + name + (f'   [{got}]' if not ok else ''))
         if not ok: fails.append(name)
     d = tempfile.mkdtemp(prefix='elf2mac-')
+    # the userland kit: a download that is not the pinned file stops with both addresses named, and nothing is marked done
+    kd = os.path.join(d, 'kit'); asked = []
+    try: userland_kit(kd, fetch=lambda u: asked.append(u) or b'not a deb'); kerr = ''
+    except SystemExit as ex: kerr = str(ex)
+    arm('a userland kit download that is not the pinned file is refused, from Debian and from the snapshot archive',
+        'SHA-256 differs' in kerr and len(asked) == 2 and 'snapshot.debian.org/file/' in asked[1] and not os.path.exists(os.path.join(kd, '.daisy-kit')), kerr or asked)
     def put(n, b):
         p = os.path.join(d, n); open(p, 'wb').write(b); return p
     try:

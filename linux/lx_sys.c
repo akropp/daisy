@@ -190,6 +190,17 @@ const lx_mod *lx_mod_at(uint64_t a, uint64_t len) {
     return 0;
 }
 static int vfd(uint64_t fd) { return fd < 1024 && vmod[fd]; }
+/* the slack past a placed library that ld.so reserved and trims again: a library whose segments ask for more than a
+   page of alignment (2 MB: Airwindows' Linux plug-ins) is first mapped span + alignment long, and the excess unmapped.
+   That excess is no memory of the program's (another module or the heap may be there): its munmap changes nothing */
+static struct { uint64_t lo, hi; } vslack[64]; static int nvslack;
+/* the library ld.so opened last and has not mapped yet: glibc 2.36+ reserves an aligned library's span with an
+   anonymous mapping first (span + alignment), then maps the file MAP_FIXED inside it */
+static const lx_mod *vpend;
+static int in_slack(uint64_t a, uint64_t len) {
+    for (int k = 0; k < nvslack; k++) if (a >= vslack[k].lo && a + len <= vslack[k].hi) return 1;
+    return 0;
+}
 /* a library path ld.so tries (its search list, glibc-hwcaps subfolders, the default folders) */
 static int lib_path(const char *p) {
     const char *b = strrchr(p, '/'); b = b ? b + 1 : p;
@@ -203,7 +214,7 @@ static int64_t vopen(const char *p) {
         int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);   /* a real descriptor number, so nothing else takes it */
         if (fd < 0) return -lx_errno(errno);
         if (fd >= 1024) { close(fd); return -24; }          /* EMFILE */
-        vmod[fd] = m; vpos[fd] = 0; return fd;
+        vmod[fd] = m; vpos[fd] = 0; vpend = m; return fd;
     }
     /* a library outside the build set has no lifted code: it is missing, whatever the Mac has at that path */
     return lib_path(p) ? -LX_ENOENT : -2;
@@ -242,19 +253,39 @@ static int vcall(int id, const uint64_t *a, int64_t *r) {
     case LX_close: if (!vfd(a[0])) return 0; vmod[fd] = 0; *r = close(fd) < 0 ? -lx_errno(errno) : 0; return 1;
     case LX_mmap: {
         uint64_t len = a[1], fl = a[3], off = a[5];
+        static int tr = -1; if (tr < 0) tr = getenv("DAISY_LX_TRACE_MAP") != 0;   /* ld.so's mappings, for a library that will not load */
+        if (tr) { const lx_mod *t = vfd(a[4]) ? vmod[a[4]] : lx_mod_at(a[0], 1);
+                  fprintf(stderr, "lx map: at %#llx len %#llx fl %#llx fd %lld off %#llx  module %s [%#llx, %#llx)\n", (unsigned long long)a[0], (unsigned long long)len,
+                          (unsigned long long)fl, (long long)a[4], (unsigned long long)off, t ? t->file : "-", t ? (unsigned long long)t->lo : 0, t ? (unsigned long long)t->hi : 0); }
         if (!(fl & 0x20) && vfd(a[4])) {
             const lx_mod *m = vmod[a[4]];
             uint64_t at = (fl & 0x10) ? a[0] : m->lo;           /* the first mapping lands where the build placed it */
+            vpend = 0;
+            if (!(fl & 0x10) && at + len > m->hi && len - (m->hi - m->lo) <= (64u << 20)) {
+                if (nvslack < 64) { vslack[nvslack].lo = m->hi; vslack[nvslack].hi = at + len; nvslack++; }
+                len = m->hi - m->lo;   /* only the placed span is the library's */
+            }
             if (at < m->lo || at + len > m->hi) { *r = -LX_EINVAL; return 1; }
             uint64_t n = off < m->size ? m->size - off : 0; if (n > len) n = len;
             memcpy((void *)(uintptr_t)at, m->bytes + off, n);
             memset((void *)(uintptr_t)(at + n), 0, len - n);
             *r = (int64_t)at; return 1;
         }
+        if (!(fl & 0x10) && (fl & 0x20) && vpend && len + 0x10000 >= vpend->hi - vpend->lo && len <= (vpend->hi - vpend->lo) + (64u << 20)) {
+            const lx_mod *m = vpend; vpend = 0;   /* the reservation for the library just opened: its placed span */
+            if (m->lo + len > m->hi && nvslack < 64) { vslack[nvslack].lo = m->hi; vslack[nvslack].hi = m->lo + len; nvslack++; }
+            *r = (int64_t)m->lo; return 1;
+        }
         if ((fl & 0x10) && (fl & 0x20) && lx_mod_at(a[0], len)) { memset((void *)(uintptr_t)a[0], 0, len); *r = (int64_t)a[0]; return 1; }
         return 0;
     }
-    case LX_mprotect: case LX_munmap: if (!lx_mod_at(a[0], a[1])) return 0; *r = 0; return 1;
+    case LX_mprotect: case LX_munmap: {
+        if (lx_mod_at(a[0], a[1]) || in_slack(a[0], a[1])) { *r = 0; return 1; }
+        /* a trim that starts inside a placed library and runs into its slack */
+        const lx_mod *m = lx_mod_at(a[0], 1);
+        if (m && in_slack(m->hi, a[0] + a[1] - m->hi)) { *r = 0; return 1; }
+        return 0;
+    }
     }
     return 0;
 }
