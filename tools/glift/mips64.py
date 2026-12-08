@@ -775,7 +775,7 @@ def code_pointers(insns, at):
                 gp = _gp_of(a)
                 w = _word((gp + g['imm']) & core.M64, 8 if nm == 'ld' else 4) if gp is not None else None
                 if g['rt'] != 28: gpr.discard(g['rt']); stage.pop(g['rt'], None)
-                if w and w[0]:
+                if w:                                        # a page word of 0 is the first 64 KB of the file
                     v = (w[0] + w[1]) & core.M64
                     hi[g['rt']] = v
                     if v in at: out.add(v)

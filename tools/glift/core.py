@@ -168,6 +168,13 @@ def plan(insns, seeds, entry, extra_starts=()):
     entries = {r[0] for r in regions} | {a for a in rets if a in region_of}
     for a, t in cross:
         if t in region_of and region_of.get(a) != region_of[t]: entries.add(t)
+    # a fall-through into another region lands on an entry too: normally the next region starts there, but where
+    # decodes overlap (a MIPS branch with its delay slot, and the slot decoded on its own as a start) the instruction
+    # after the pair is the second of the next region
+    for a, mn, ins in code:
+        if ins.kind in ('jump', 'ijump', 'ret', 'trap', 'bad'): continue          # these never fall through
+        nx = a + ins.size
+        if nx in region_of and region_of.get(a) != region_of[nx]: entries.add(nx)
     for st, body in regions:
         if any(ins.kind in ('ijump', 'cijump') for _, _, ins in body):
             entries.update(a for a, _, _ in body)    # a jump table can land on any instruction of its region

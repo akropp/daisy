@@ -4243,6 +4243,7 @@ def build_mipsel(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=
             at = {x for x, n_, _ in insns if n_ not in mips64.DATA}
             if not at: raise SystemExit(f'elf2mac: {files[0][0]}: no code')
             seeds = {s for s in img.seeds if s in at} | mips64.code_pointers(insns, at)
+            glift_dump(prefix, insns, at, seeds, mips64.STARTS)
             ue = img.start if img.start in at else (img.entry if img.entry in at else min(seeds or at))
             mods_ir, info = mips64.lift(insns, seeds, ue, arch, tab=f'la_entries_{prefix}')
             what = m.name if m is not None else os.path.basename(elf)
@@ -4347,6 +4348,18 @@ def a64_fingerprint(I=None):
     return h.hexdigest()
 
 
+def glift_dump(pfx, insns, at, seeds, starts):
+    """DAISY_GLIFT_DUMP=<folder>: what a glift unit was planned from (its instruction addresses, seeds and region
+    starts), one gzipped JSON per unit, for tests/linux-glift/entrycheck.py to compare with its own replay"""
+    d = os.environ.get('DAISY_GLIFT_DUMP')
+    if not d: return
+    import gzip
+    os.makedirs(d, exist_ok=True)
+    lo, hi = min(at), max(at)
+    with gzip.open(os.path.join(d, f'{pfx}.json.gz'), 'wt') as f:
+        json.dump(dict(insns=sorted(a for a, _, _ in insns), seeds=sorted(seeds), starts=sorted(x for x in starts if lo <= x <= hi)), f)
+
+
 def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cache=True):
     """an arm64 Linux program -> a native Mac program at <out>/<name>, for arch arm64, x86_64 or universal (one lift
     per slice, then lipo). Every instruction is lifted to LLVM IR (tools/a64lift/la64.py) over the guest register file;
@@ -4434,6 +4447,7 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
             at = {x for x, m_, _ in insns if m_ not in la64.DATA}
             seeds = {x for x in seeds_all if x in at} | la64.code_pointers(insns, at)
             ue = start if start in at else (entry if entry in at else min(seeds or at))
+            glift_dump(pfx, insns, at, seeds, getattr(la64, 'STARTS', ()))
             cdir = None
             if cacheable and fp:
                 # what discovery found is part of the key too: the seeds and region starts inside this unit. A change to

@@ -4,6 +4,7 @@ a region start, a seed, and an entry. Run from the repository's top:
 
   python3 -B tests/linux-glift/entrycheck.py <program> <package root> <kit> <address>...
 
+ENTRYCHECK_COMPARE=<folder> compares with what a build run with DAISY_GLIFT_DUMP=<folder> planned each unit from.
 ENTRYCHECK_EMIT=1 also generates the unit's IR the way the build does (no compile) and looks in its entry table.
 
 <program> and the folders are what tools/elf2mac.py build was given (--root, --kit); addresses as printed (moved).
@@ -52,6 +53,17 @@ def main(a):
             if min(at) <= w <= max(at):
                 print(f'{pfx} {[os.path.basename(f) for f, _ in files]} {w:#x}: decoded {w in at}, region start {w in L.STARTS}, '
                       f'code pointer {w in cp}, seed {w in seeds}, entry {w in entries}')
+        dump = os.environ.get('ENTRYCHECK_COMPARE')
+        if dump and os.path.exists(os.path.join(dump, f'{pfx}.json.gz')):
+            # the build's own inputs for this unit (DAISY_GLIFT_DUMP=<folder> on the build), against this replay's
+            import gzip, json
+            got = json.load(gzip.open(os.path.join(dump, f'{pfx}.json.gz'), 'rt'))
+            lo, hi = min(at), max(at)
+            mine = dict(insns={a for a, _, _ in insns}, seeds=seeds, starts={x for x in L.STARTS if lo <= x <= hi})
+            for k in sorted(mine):
+                bs = set(got[k]); only_b, only_m = sorted(bs - mine[k]), sorted(mine[k] - bs)
+                print(f'{pfx} {k}: build {len(bs)}, replay {len(mine[k])}; only in the build {[hex(x) for x in only_b[:12]]}, '
+                      f'only in the replay {[hex(x) for x in only_m[:12]]}')
         if os.environ.get('ENTRYCHECK_EMIT'):
             # the build's own IR generation for this unit (no compile): is the address in the table it writes?
             out, info = L.lift(insns, seeds, min(seeds or at), 'arm64', tab=f'la_entries_{pfx}')
