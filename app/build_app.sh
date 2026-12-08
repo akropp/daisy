@@ -17,7 +17,7 @@ if [ -n "${DAISY_DEBROOT:-}" ] && [ -e "$DAISY_DEBROOT/usr/lib/x86_64-linux-gnu/
 else echo "build_app: no DAISY_DEBROOT: this DAISY converts no Linux plug-ins"; fi
 # only the tools a conversion uses (convert.sh and what they import); the developer's scripts stay in the repository
 mkdir -p "$C/Resources/kit/tools"
-for t in a64thunks.py apiargs.json.gz anticheat.py build.py build_dx11lib.py build_m32.py build_shaderlib.py clickteam.py steam_appid.py steam_sdk.py gen_steam.py daisy64.py dxone.py exeicon.py gsmerge.py inno.py intake.py daisynet.py clrmeta.py known.json sendlogs.py shtool.c stagemerge.py winplug.py elf2mac.py unity.py unity_gen.py unity_aot.sh java2mac.py msi.py malscan.py; do
+for t in a64thunks.py apiargs.json.gz anticheat.py build.py build_dx11lib.py build_m32.py build_shaderlib.py clickteam.py steam_appid.py steam_sdk.py gen_steam.py daisy64.py dxone.py exeicon.py gsmerge.py inno.py intake.py daisynet.py clrmeta.py known.json sendlogs.py shtool.c stagemerge.py winplug.py elf2mac.py unity.py unity_gen.py unity_aot.sh java2mac.py msi.py malscan.py capscan.py; do
     cp "$H/tools/$t" "$C/Resources/kit/tools/" || { echo "missing tools/$t" >&2; exit 1; }
 done
 # the arm64 Linux route (elf2mac.py build_a64): its lifter and the vendored arm64 semantics

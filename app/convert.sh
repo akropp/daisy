@@ -33,17 +33,11 @@ uses_net() {   # uses_net <folder>...: a program or library there names a networ
     find "$@" -type f \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.so' -o -iname '*.so.*' -o -perm -u+x \) -size -400M 2>/dev/null \
       | head -4000 | tr '\n' '\0' | xargs -0 grep -laiE 'ws2_32\.dll|wsock32\.dll|wininet\.dll|winhttp\.dll|urlmon\.dll|System\.Net\.(Http|Sockets)|getaddrinfo|libcurl|SDL2_net|steam_api' 2>/dev/null | head -1 | grep -q .
 }
-uses_mic() {   # uses_mic <folder>...: a program or library there names a sound-capture call (waveIn, WASAPI capture,
-               # DirectSound capture, OpenAL capture, ALSA/Pulse capture on Linux)
+uses_mic() {   # uses_mic <folder>...: a program there calls a sound-capture function (tools/capscan.py decides: imports,
+               # not a sound library's own exports or backends; WASAPI by its IID; Unity by its Microphone class)
     [ $# -gt 0 ] || return 1
-    # WASAPI capture is found by IID_IAudioCaptureClient's 16 bytes (C8ADBD64-E71E-48A0-A4DE-185C395CD317): a program
-    # asks for the interface by its IID, and its name is in no binary that does not log it
-    local pf r=1; pf=$(mktemp) || return 1
-    printf '%s\n' waveInOpen IAudioCaptureClient DirectSoundCaptureCreate alcCaptureOpenDevice SDL_OpenAudioDevice pa_simple_new snd_pcm_open > "$pf"
-    printf '\x64\xbd\xad\xc8\x1e\xe7\xa0\x48\xa4\xde\x18\x5c\x39\x5c\xd3\x17\n' >> "$pf"
-    if find "$@" -type f \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.so' -o -iname '*.so.*' -o -perm -u+x \) -size -400M 2>/dev/null \
-      | head -4000 | tr '\n' '\0' | LC_ALL=C xargs -0 grep -laF -f "$pf" 2>/dev/null | head -1 | grep -q .; then r=0; fi
-    rm -f "$pf"; return $r
+    find "$@" -type f \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.so' -o -iname '*.so.*' -o -perm -u+x \) -size -400M 2>/dev/null \
+      | head -4000 | tr '\n' '\0' | "$PY" -I -B "$K/kit/tools/capscan.py" --stdin0 >/dev/null 2>&1
 }
 install_app() {   # install_app <title> <work folder>: the .app in $1.app moves to $APPS, signed in place
     printf '%s\n' "$2" > "$1.app/Contents/Resources/daisy-root"
