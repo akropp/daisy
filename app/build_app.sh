@@ -16,7 +16,7 @@ for t in a64thunks.py apiargs.json.gz anticheat.py build.py build_dx11lib.py bui
 done
 # MSI reading (msi.py): pymsi (MIT) and olefile (BSD), with their licences
 rsync -a --exclude __pycache__ --exclude '*.pyc' "$H/tools/vendor" "$C/Resources/kit/tools/"
-mkdir -p "$C/Resources/kit/tests/w64"; cp "$H/tests/d3d11/post.m" "$C/Resources/kit/tests/d3d11/"; cp "$H/tests/w64/exe_main.c" "$H/tests/w64/plug_main.c" "$C/Resources/kit/tests/w64/"   # a program's entry, a 64-bit plug-in's entry
+mkdir -p "$C/Resources/kit/tests/w64"; cp "$H/tests/d3d11/post.m" "$C/Resources/kit/tests/d3d11/"; cp "$H/tests/w64/exe_main.c" "$H/tests/w64/plug_main.c" "$H/tests/w64/vst3host.h" "$C/Resources/kit/tests/w64/"   # a program's entry, a 64-bit plug-in's entry
 rsync -a "${DAISY_SYS:-$HOME/Work/pe2mac-data/z64/sys}/" "$C/Resources/kit/sys/"
 # .NET programs: netfix (a universal Mac tool) and DAISY.Compat.dll, built from net/ with the .NET SDK (net/build.sh);
 # Microsoft's compiler kit is not here, daisynet fetches it the first time
