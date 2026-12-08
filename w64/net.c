@@ -20,7 +20,12 @@
 #include <pthread.h>
 void *w64_native_fn(const char *, const char *); int w64_wide(const uint16_t *, char *, int);
 static __thread int g_e;
-static int mape(int e) { static const int t[][2] = {{EWOULDBLOCK, 10035}, {EINPROGRESS, 10035}, {EINTR, 10004}, {EBADF, 10038}, {EACCES, 10013}, {EFAULT, 10014}, {EINVAL, 10022}, {EMFILE, 10024}, {EALREADY, 10037}, {ENOTSOCK, 10038}, {EDESTADDRREQ, 10039}, {EMSGSIZE, 10040}, {EPROTOTYPE, 10041}, {ENOPROTOOPT, 10042}, {EPROTONOSUPPORT, 10043}, {EOPNOTSUPP, 10045}, {EAFNOSUPPORT, 10047}, {EADDRINUSE, 10048}, {EADDRNOTAVAIL, 10049}, {ENETDOWN, 10050}, {ENETUNREACH, 10051}, {ECONNABORTED, 10053}, {ECONNRESET, 10054}, {EPIPE, 10054}, {ENOBUFS, 10055}, {EISCONN, 10056}, {ENOTCONN, 10057}, {ETIMEDOUT, 10060}, {ECONNREFUSED, 10061}, {EHOSTUNREACH, 10065}}; for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (t[i][0] == e) return t[i][1]; return 10022; }
+/* W64_NTRACE=1: every Winsock failure on stderr (the program's log), with the Mac errno and the caller */
+static int mape_(int e);
+static int mape(int e) { static int on = -1; if (on < 0) on = getenv("W64_NTRACE") != 0;
+    if (on) { fprintf(stderr, "w64: winsock error: errno %d (%s) from %p\n", e, strerror(e), __builtin_return_address(0)); fflush(stderr); }
+    return mape_(e); }
+static int mape_(int e) { static const int t[][2] = {{EWOULDBLOCK, 10035}, {EINPROGRESS, 10035}, {EINTR, 10004}, {EBADF, 10038}, {EACCES, 10013}, {EFAULT, 10014}, {EINVAL, 10022}, {EMFILE, 10024}, {EALREADY, 10037}, {ENOTSOCK, 10038}, {EDESTADDRREQ, 10039}, {EMSGSIZE, 10040}, {EPROTOTYPE, 10041}, {ENOPROTOOPT, 10042}, {EPROTONOSUPPORT, 10043}, {EOPNOTSUPP, 10045}, {EAFNOSUPPORT, 10047}, {EADDRINUSE, 10048}, {EADDRNOTAVAIL, 10049}, {ENETDOWN, 10050}, {ENETUNREACH, 10051}, {ECONNABORTED, 10053}, {ECONNRESET, 10054}, {EPIPE, 10054}, {ENOBUFS, 10055}, {EISCONN, 10056}, {ENOTCONN, 10057}, {ETIMEDOUT, 10060}, {ECONNREFUSED, 10061}, {EHOSTUNREACH, 10065}}; for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (t[i][0] == e) return t[i][1]; return 10022; }
 static int rc(int r) { if (r < 0) g_e = mape(errno); return r; }
 #define FD(s) ((int)(s) - 0x100)
 static int toM(const uint8_t *w, int n, struct sockaddr_storage *o) { memset(o, 0, sizeof *o); if (!w || n < 2 || n > 128) return 0; uint16_t f; memcpy(&f, w, 2); memcpy((uint8_t *)o + 2, w + 2, n - 2); o->ss_family = f == 23 ? AF_INET6 : f; int l = f == 23 ? 28 : f == AF_UNIX ? (n < (int)sizeof(struct sockaddr_un) ? n : (int)sizeof(struct sockaddr_un)) : 16; o->ss_len = l; return l; }

@@ -34,7 +34,7 @@ static void *trun(void *p) { obj *o = p; g_self = o; w64_thread_attach(); reg(o)
 static uint64_t thr(void *f, void *arg, uint32_t *id, uint64_t stk, int susp) {
     obj *o = calloc(1, sizeof *o); o->susp = susp; o->kind = 1; o->f = f; o->arg = arg; pthread_mutex_init(&o->m, 0); pthread_cond_init(&o->c, 0);
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, stk < (1 << 20) ? 1 << 20 : (stk + 0xffff) & ~0xffffull); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&o->t, &a, trun, o)) { free(o); return 0; }
+    if (pthread_create(&o->t, &a, trun, o)) { if (getenv("W64_NTRACE")) fprintf(stderr, "w64: CreateThread: pthread_create failed (%s)\n", strerror(errno)); free(o); return 0; }
     uint64_t t; pthread_threadid_np(o->t, &t); if (id) *id = (uint32_t)t; return (uint64_t)o; }
 uint64_t w64_thread(void *f, void *arg, uint32_t *id, uint64_t stk) { return thr(f, arg, id, stk, 0); }
 uint64_t w64_thread_fl(void *f, void *arg, uint32_t *id, uint64_t stk, uint32_t fl) { return thr(f, arg, id, stk, fl >> 2 & 1); }
@@ -114,6 +114,7 @@ K(FreeLibrary, int, void *h) { return 1; }
    lower-case "kuppi's jenga game_Data" made Mono load the same assembly twice under two paths (it compares paths
    by case), so the second copy had no ahead-of-time code. The file is asked for its real path (F_GETPATH); a file
    that is not there keeps the stored name. */
+#include <dirent.h>
 static int hpath(const char *w, char *o, int n);
 static int mod_u16(const char *s, uint16_t *o, int n) {   /* UTF-8 to UTF-16 with its NUL; returns the units before it */
     const uint8_t *p = (const uint8_t *)s; int k = 0;
@@ -131,6 +132,17 @@ static const char *mod_realcase(const char *nm) {
       if (nc < 64 && hpath(w, h, sizeof h)) { int fd = open(h, O_RDONLY); if (fd >= 0) {
           if (!fcntl(fd, F_GETPATH, pth)) { const char *b = strrchr(pth, '/'); if (b && !strcasecmp(b + 1, nm)) { c[nc].k = nm; snprintf(c[nc].v, 256, "%s", b + 1); r = c[nc++].v; } }
           close(fd); } } }
+    /* the file is not in the folder (a converted program ships no .exe): the case comes from the folder's listing,
+       an entry with the same name, or for a program its <name>_Data folder (Unity's), whose stem is the program's */
+    if (r == nm && nc < 64) { char h[1024]; const char *dot = strrchr(nm, '.'); size_t stem = dot ? (size_t)(dot - nm) : strlen(nm);
+        char w[600]; snprintf(w, sizeof w, "%s", w64_exedir());
+        DIR *d = hpath(w, h, sizeof h) ? opendir(h) : 0; struct dirent *e;
+        while (d && (e = readdir(d))) {
+            size_t n = strlen(e->d_name);
+            if (!strcasecmp(e->d_name, nm)) { snprintf(c[nc].v, 256, "%s", e->d_name); c[nc].k = nm; r = c[nc++].v; break; }
+            if (stem && n == stem + 5 && !strncasecmp(e->d_name, nm, stem) && !strcasecmp(e->d_name + stem, "_Data")) {
+                snprintf(c[nc].v, 256, "%.*s%s", (int)stem, e->d_name, dot ? dot : ""); c[nc].k = nm; r = c[nc++].v; break; } }
+        if (d) closedir(d); }
 out: pthread_mutex_unlock(&lk); return r; }
 const char *w64_mod_realcase(const char *nm) { return mod_realcase(nm); }   /* loader.c: argv[0] */
 K(GetModuleFileNameA, uint32_t, void *h, char *b, uint32_t n) { const char *nm = w64_main ? w64_main->name : "app.exe"; const w64_mod *w64_mod_at(uint64_t), *q = h ? w64_mod_at((uint64_t)h) : 0; if (q) nm = q->name; else if (h && (uint64_t)h > 0x10000) nm = W64_NATNAME(h); nm = mod_realcase(nm); char s[512]; int k = snprintf(s, 512, W64_PATHFMT, w64_exedir(), nm); for (int i = 0; i <= k && i < (int)n; i++) b[i] = s[i]; if (k >= (int)n) { if (n) b[n - 1] = 0; err(122); return n; } return k; }
@@ -619,7 +631,7 @@ K(GetThreadPriority, int, void *t) { return 0; }
 #include <mach/mach.h>
 static obj *cur(void) { if (!g_self) { obj *o = calloc(1, sizeof *o); o->kind = 1; o->t = pthread_self(); pthread_mutex_init(&o->m, 0); pthread_cond_init(&o->c, 0); g_self = o; reg(o); } return g_self; }
 static obj *tobj(obj *o) { return (uint64_t)o == (uint64_t)-2 ? cur() : (uint64_t)o > 0x10000 && (int64_t)o > 0 && o->kind == 1 ? o : 0; }
-K(ResumeThread, uint32_t, obj *h) { obj *o = tobj(h); if (!o) { err(6); return ~0u; } pthread_mutex_lock(&o->m); int s = o->susp; if (s) { o->susp = 0; pthread_cond_broadcast(&o->c); pthread_mutex_unlock(&o->m); return 1; } pthread_mutex_unlock(&o->m); if (o->done) return ~0u; int p = o->nsusp; if (p) { o->nsusp--; thread_resume(pthread_mach_thread_np(o->t)); } return p; }
+K(ResumeThread, uint32_t, obj *h) { obj *o = tobj(h); if (!o) { if (getenv("W64_NTRACE")) fprintf(stderr, "w64: ResumeThread(%p): not a thread handle\n", (void *)h); err(6); return ~0u; } pthread_mutex_lock(&o->m); int s = o->susp; if (s) { o->susp = 0; pthread_cond_broadcast(&o->c); pthread_mutex_unlock(&o->m); return 1; } pthread_mutex_unlock(&o->m); if (o->done) return ~0u; int p = o->nsusp; if (p) { o->nsusp--; thread_resume(pthread_mach_thread_np(o->t)); } return p; }
 K(SuspendThread, uint32_t, obj *h) { obj *o = tobj(h); if (!o || o->done) { err(6); return ~0u; } int p = o->nsusp; if (thread_suspend(pthread_mach_thread_np(o->t))) { err(5); return ~0u; } o->nsusp++; return p; }
 #ifdef __aarch64__
 /* another thread's registers are the program's register file on that thread, not reachable from here yet */
