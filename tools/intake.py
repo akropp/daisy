@@ -8,7 +8,7 @@ intake.py --selftest: synthetic game folders, one named arm per rule.
 Linux programs (an ELF, an AppImage, .deb, .rpm, snap, makeself .run, or a tarball/folder holding ELF programs and no
 Windows one) are unpacked and ranked by elf2mac.py; the JSON then says kind "linux" (docs/LINUX.md section 8)."""
 import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
-import sys, os, re, subprocess, json, glob, struct, shutil, zlib, zipfile
+import sys, os, re, subprocess, json, glob, struct, shutil, zlib, zipfile, io
 # never the game, whatever else says so: removing, repairing or installing Windows parts, crash and cheat services
 HARDEST = {'unins', 'redist', 'vcredist', 'dxsetup', 'prereq', 'dotnet', 'easyanticheat', 'eac_', 'battleye', 'beservice', '_be.exe', 'start_protected_game'}
 SKIP = ('unins', 'crash', 'redist', 'setup', 'vcredist', 'dxsetup', 'prereq', 'dotnet', 'launcher', 'config', 'updater', 'server', 'editor', 'helper', 'touchup', 'start_protected_game', 'easyanticheat', 'eac_', 'battleye', 'beservice', '_be.exe')
@@ -666,6 +666,11 @@ def selftest():
         with zipfile.ZipFile(os.path.join(T, 'JarDrop/Game.jar'), 'w') as z: z.writestr('META-INF/MANIFEST.MF', 'Manifest-Version: 1.0\nMain-Class: a.B\n')
         rc, j, err = run([os.path.join(T, 'JarDrop/Game.jar'), os.path.join(T, 'JarDrop/out')])
         say(rc == 0 and j.get('kind') == 'java' and j.get('jar') == 'Game.jar', 'a dropped jar with a Main-Class takes the Java route', f"rc {rc}, {j}")
+        mk('Wrapped/Wrapped.exe', size=MB // 4); _wz = io.BytesIO()
+        with zipfile.ZipFile(_wz, 'w') as z: z.writestr('META-INF/MANIFEST.MF', 'Manifest-Version: 1.0\nMain-Class: a.B\n')
+        with open(os.path.join(T, 'Wrapped/Wrapped.exe'), 'ab') as h: h.write(_wz.getvalue())
+        rc, j, err = run([os.path.join(T, 'Wrapped'), os.path.join(T, 'Wrapped')])
+        say(rc == 0 and j.get('kind') == 'java' and j.get('jar') == 'Wrapped.exe', 'a Windows exe with a jar appended (launch4j) takes the Java route', f"rc {rc}, {j} {err[-200:]}")
         mk('Drop/GameSetup.exe', bits=32, size=2 * MB)
         rc, j, err = run([os.path.join(T, 'Drop/GameSetup.exe'), os.path.join(T, 'Drop/out')])
         say(rc == 0 and j.get('exe') == 'GameSetup.exe' and 'converting the installer itself' in err, 'an installer no reader unpacks is converted itself, and says so', f"rc {rc}, exe {j.get('exe')}, {err.strip()[-120:]}")
@@ -755,6 +760,18 @@ if os.environ.get('DAISY_EXE', '').strip():   # the user chose the program (DAIS
     g0 = chosen(out, os.environ['DAISY_EXE'].strip()); e = [(0, g0, pe(g0))]
     print(f'intake: converting the chosen program {os.path.relpath(g0, out)}', file=sys.stderr)
 if not e: sys.exit('no Windows program found')
+# a Java program in a Windows wrapper (launch4j, JSmooth, exe4j: an .exe stub with the jar appended): the jar is the
+# program, compiled ahead of time like any Java program (java2mac.py); the stub only starts a Windows Java runtime
+def wrapped_jar(x):
+    try:
+        if not zipfile.is_zipfile(x): return False
+        with zipfile.ZipFile(x) as z: return b'Main-Class:' in z.read('META-INF/MANIFEST.MF')
+    except (KeyError, zipfile.BadZipFile, OSError): return False
+if e and wrapped_jar(e[0][1]):
+    _g = e[0][1]; _f = os.path.dirname(_g)
+    print(json.dumps(dict(kind='java', package='exe-wrapper', folder=_f, jar=os.path.basename(_g), top=_f,
+                          title=os.path.basename(_g)[:-4], candidates=[dict(exe=os.path.basename(_g), score=0, why='a Java program in a Windows wrapper')])))
+    sys.exit(0)
 if '.bind' in sections(e[0][1]): sys.exit("the game's program is locked by Steam's DRM (SteamStub), which DAISY cannot rewrite")
 _, g, b = e[0]; f = os.path.dirname(g); top = f; eng = ''
 def clr(x):   # a .NET assembly: its PE has a CLR runtime header (data directory 14)

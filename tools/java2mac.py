@@ -178,6 +178,9 @@ def main(argv):
     folder = os.path.abspath(a.folder); jar = a.jar if os.path.isabs(a.jar) else os.path.join(folder, a.jar)
     if not os.path.isfile(jar): sys.exit(f'java2mac: no jar {jar}')
     name = a.name or re.sub(r'[^A-Za-z0-9]', '', os.path.basename(jar)[:-4]) or 'game'
+    if not jar.lower().endswith('.jar'):   # a jar inside a Windows wrapper (.exe stub + zip): the classpath wants a .jar
+        os.makedirs(os.path.join(a.out, '.work'), exist_ok=True); j2 = os.path.join(a.out, '.work', name + '.jar')
+        shutil.copyfile(jar, j2); jar = j2
     cp, main_cls = classpath(folder, jar)
     if not main_cls: sys.exit(f'java2mac: {os.path.basename(jar)} names no Main-Class in its manifest')
     mods = lwjgl(cp); nat = [n for n in natives(folder) if 'lwjgl' not in n.lower()]
