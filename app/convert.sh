@@ -19,10 +19,44 @@ R="$(cd "$(dirname "$0")" && pwd)"; K="$HOME/Library/Application Support/DAISY";
 # saves it writes, learned shaders) stay in Application Support, named by Contents/Resources/daisy-root
 APPS="${DAISY_APPS:-/Applications}"; [ -w "$APPS" ] || APPS="$HOME/Applications"
 [ -n "$DAISY_TMP" ] && export TMPDIR="$DAISY_TMP/"   # the compiler's own temporary files go with the build, not to the system disk
+# The converted app is boxed in (docs/SECURITY.md): a program from the internet could be malware, and rewriting it
+# makes it new code no antivirus knows.
+#  - App Sandbox: the program reaches its own DAISY folder (its C:\daisy and learned files), files the user picks,
+#    and game controllers; the network only when the program uses one (NET). A Windows path such as C:\Users\...
+#    lands on the real /Users and the sandbox stops it there.
+#  - Full access (no sandbox) for a game the user marks (<game folder>/full-access, or DAISY_FULL_ACCESS=1 for this
+#    run) and for one converted from a Steam library (the Steam bridge talks to Steam itself).
+#  - The quarantine of what was dropped (SRC_Q) goes onto the app: Gatekeeper and XProtect check it at first launch,
+#    as they check any app from the internet (a locally built app carried none).
+uses_net() {   # uses_net <folder>...: a program or library there names a network library or call
+    find "$@" -type f \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.so' -o -iname '*.so.*' -o -perm -u+x \) -size -400M 2>/dev/null \
+      | head -4000 | tr '\n' '\0' | xargs -0 grep -laiE 'ws2_32\.dll|wsock32\.dll|wininet\.dll|winhttp\.dll|urlmon\.dll|System\.Net\.(Http|Sockets)|getaddrinfo|libcurl|SDL2_net|steam_api' 2>/dev/null | head -1 | grep -q .
+}
 install_app() {   # install_app <title> <work folder>: the .app in $1.app moves to $APPS, signed in place
     printf '%s\n' "$2" > "$1.app/Contents/Resources/daisy-root"
+    local full="" net="${NET:-}" ent="$2/.entitlements.plist"
+    { [ -n "$DAISY_FULL_ACCESS" ] || [ -e "$2/full-access" ]; } && full=1
+    case "$SRC_PATH" in */steamapps/common/*) full=1;; esac
+    [ -z "$net" ] && uses_net "$1.app" "$2" && net=1
     mkdir -p "$APPS"; rm -rf "$APPS/$1.app"; mv "$1.app" "$APPS/$1.app" || { echo "FAILED: could not install $1 in $APPS"; exit 1; }
-    codesign -s - -f --deep "$APPS/$1.app" >/dev/null 2>&1 || codesign -s - -f "$APPS/$1.app" >/dev/null 2>&1
+    if [ -z "$full" ]; then
+        rel="${2#"$HOME"}"   # the game's DAISY folder, home-relative (Application Support/DAISY/Games/<title>)
+        { printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n'
+          printf '<key>com.apple.security.app-sandbox</key><true/>\n'
+          printf '<key>com.apple.security.files.user-selected.read-write</key><true/>\n'
+          printf '<key>com.apple.security.device.usb</key><true/>\n'
+          [ -n "$net" ] && printf '<key>com.apple.security.network.client</key><true/>\n'
+          printf '<key>com.apple.security.temporary-exception.files.home-relative-path.read-write</key><array><string>%s/</string></array>\n' "$rel"
+          printf '</dict></plist>\n'; } > "$ent"
+        codesign -s - -f --deep --entitlements "$ent" "$APPS/$1.app" >/dev/null 2>&1 || codesign -s - -f --entitlements "$ent" "$APPS/$1.app" >/dev/null 2>&1
+        echo "NOTE It runs in a sandbox: its own files${net:+ and the network}, and files you choose. If it needs more, mark it for full access in DAISY."
+    else
+        codesign -s - -f --deep "$APPS/$1.app" >/dev/null 2>&1 || codesign -s - -f "$APPS/$1.app" >/dev/null 2>&1
+    fi
+    if [ -n "$SRC_Q" ]; then
+        xattr -w com.apple.quarantine "$SRC_Q" "$APPS/$1.app" 2>/dev/null \
+          && echo "NOTE It came from the internet: the first time you open it, macOS checks it and asks you to confirm (Privacy & Security, Open Anyway)."
+    fi
     echo "PROGRESS 100"; echo "DONE $APPS/$1.app"
 }
 HOSTARCH=x86_64; [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && HOSTARCH=arm64   # the CPU, not uname -m: a Mac with a changed model identity answers a model name
@@ -45,6 +79,12 @@ check >/dev/null || { echo "FAILED: Apple's developer tools are not installed ye
 echo "STAGE Preparing"; echo "PROGRESS 0"
 mkdir -p "$K"; rsync -a --delete "$R/kit/" "$K/kit/" || { echo "FAILED: could not copy the tools"; exit 1; }
 W="${DAISY_WORK:-$K/work}"; rm -rf "$W"; mkdir -p "$W"   # DAISY_WORK: a separate folder, so two conversions can run at once
+# where the program came from: the dropped item's quarantine (a download; for a folder, the folder's or the first
+# quarantined program in it), carried to the converted app by install_app
+SRC_PATH=$(cd "$(dirname "$1")" 2>/dev/null && pwd -P)/$(basename "$1")
+SRC_Q=$(xattr -p com.apple.quarantine "$1" 2>/dev/null)
+[ -z "$SRC_Q" ] && [ -d "$1" ] && SRC_Q=$(find "$1" -maxdepth 4 -type f \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.jar' -o -perm -u+x \) 2>/dev/null | head -200 \
+    | while IFS= read -r x; do q=$(xattr -p com.apple.quarantine "$x" 2>/dev/null) && { printf '%s' "$q"; break; }; done)
 # ---- plug-ins: old 32-bit Mac VST 2 bundles (.vst) and Windows VST 2 plug-ins (.dll), given alone, in a folder, a
 # zip or a disk image. Each becomes a 64-bit VST 2 in ~/Library/Audio/Plug-Ins/VST and, for an effect or instrument,
 # an Audio Unit in .../Components. A 64-bit host reserves the low 4 GB the rewritten code needs, so the plug-in a host
@@ -279,6 +319,7 @@ if [ $rc = 0 ] && [ -n "$j" ] && [ "$(get kind)" = java ]; then
     D="$OUT/$t"; B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1; trap 'rm -rf "$B"' EXIT
     echo "STAGE Compiling $(basename "$jar") for the Mac"; echo "PROGRESS 15"
     "$PY" -I -B "$K/kit/tools/java2mac.py" "$lf" "$jar" "$B/o" --name "$n" --fetch > "$B/build.log" 2>&1
+    NET=1   # a jar's classes are compressed: its network use cannot be read from its bytes
     [ -x "$B/o/$n" ] || { grep -E "java2mac:|Error|error" "$B/build.log" | tail -8; echo "FAILED: the Java program did not build"; exit 1; }
     echo "PROGRESS 90"; echo "STAGE Finishing"
     A="$B/$n.app/Contents"; mkdir -p "$A/MacOS" "$A/Resources"; mv "$B/o/$n" "$A/MacOS/$n.bin"

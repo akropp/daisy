@@ -121,9 +121,11 @@ static NSString *js(NSString *s) {   // a JSON string literal
 - (void)convert {
     if (!self.src || self.converting) return; self.converting = YES; self.done = nil; __weak App *me = self; __block NSString *fail = nil;
     NSMutableString *all = [NSMutableString new];   // the whole run, kept next to the tools for a failed conversion
+    NSMutableString *notes = [NSMutableString new];
     [self run:@[self.src.path] env:self.exeChoice ? @{@"DAISY_EXE": self.exeChoice} : nil line:^(NSString *l) { if (![l hasPrefix:@"PROGRESS "]) [all appendFormat:@"%@\n", l];
         if ([l hasPrefix:@"DONE "]) me.done = [l substringFromIndex:5];
         else if ([l hasPrefix:@"FAILED: "]) fail = [l substringFromIndex:8];
+        else if ([l hasPrefix:@"NOTE "]) [notes appendFormat:@" %@", [l substringFromIndex:5]];   /* sandbox, quarantine */
         else if ([l hasPrefix:@"STAGE "]) [me call:[NSString stringWithFormat:@"daisy.stage(%@)", js([l substringFromIndex:6])]];
         else if ([l hasPrefix:@"PROGRESS "]) [me call:[NSString stringWithFormat:@"daisy.progress(%d)", [l substringFromIndex:9].intValue]];
     } then:^(int rc) { me.converting = NO;
@@ -136,7 +138,7 @@ static NSString *js(NSString *s) {   // a JSON string literal
             if (open.location != NSNotFound) { int n = [me.done substringFromIndex:open.location + 2].intValue; me.done = [me.done substringToIndex:open.location];
                 plugs = [NSString stringWithFormat:@"Done. %d plug-in%@ installed in %@ as VST and Audio Unit. Open your music app to use %@.", n, n == 1 ? @" is" : @"s are", me.done.stringByAbbreviatingWithTildeInPath, n == 1 ? @"it" : @"them"]; }
         }
-        NSString *msg = plugs ?: me.done ? [NSString stringWithFormat:@"Done. %@ is in %@", me.done.lastPathComponent, me.done.stringByDeletingLastPathComponent.stringByAbbreviatingWithTildeInPath]
+        NSString *msg = plugs ?: me.done ? [NSString stringWithFormat:@"Done. %@ is in %@.%@", me.done.lastPathComponent, me.done.stringByDeletingLastPathComponent.stringByAbbreviatingWithTildeInPath, notes]
                                 : [@"Conversion failed: " stringByAppendingString:fail ?: @"the converter stopped unexpectedly"];
         [me call:[NSString stringWithFormat:@"daisy.finish(%@,%@)", me.done ? @"true" : @"false", js(msg)]];
     }];
