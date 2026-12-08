@@ -328,18 +328,35 @@ static int in_lifted(uint64_t pc) {
 static __thread lx_siginfo fault_si;
 static __attribute__((noreturn)) void fault_enter(cpu_t *c) { lx_siginfo si = fault_si; lx_sync_signal(c, L_SIGSEGV, &si, c->eip); }
 static void on_fault(int m, siginfo_t *si, void *uc_) {
-    ucontext_t *uc = uc_; uint64_t pc = uc->uc_mcontext->__ss.__pc;
+    ucontext_t *uc = uc_;
+#ifdef __x86_64__
+    uint64_t pc = uc->uc_mcontext->__ss.__rip;
+#else
+    uint64_t pc = uc->uc_mcontext->__ss.__pc;
+#endif
     lx_thread *t = lx_self;
     if (t && in_lifted(pc) && lx_has_handler(L_SIGSEGV)) {
         /* Linux reports a fault on a mapped page it may not touch as SIGSEGV (SEGV_ACCERR); macOS says SIGBUS */
+#ifdef __x86_64__
+        int wr = (int)((uc->uc_mcontext->__es.__err >> 1) & 1);   /* page-fault error code bit 1: a write */
+#else
         int wr = (int)((uc->uc_mcontext->__es.__esr >> 6) & 1);   /* ESR WnR: a write */
+#endif
         uint64_t ad = (uint64_t)(uintptr_t)si->si_addr;
         /* the low 4 GB are the Mac's page-zero region (mapped, no access, so SEGV_ACCERR on the Mac); for a Linux
            program nothing is ever mapped there, which Linux reports as SEGV_MAPERR */
         int code = ad < (1ull << 32) ? 1 : (m == SIGBUS || si->si_code == SEGV_ACCERR) ? 2 : 1;
         fault_si = (lx_siginfo){code, 0, ad, 14, 4 | (wr << 1)};
+#ifdef __x86_64__
+        /* entered as if called: below the interrupted code's red zone, 16-byte aligned less the return address slot
+           (fault_enter never returns, so nothing is pushed) */
+        uc->uc_mcontext->__ss.__rdi = (uint64_t)(uintptr_t)t->c;
+        uc->uc_mcontext->__ss.__rsp = ((uc->uc_mcontext->__ss.__rsp - 256) & ~15ull) - 8;
+        uc->uc_mcontext->__ss.__rip = (uint64_t)(uintptr_t)fault_enter;   /* leave the handler, then build the frame */
+#else
         uc->uc_mcontext->__ss.__x[0] = (uint64_t)(uintptr_t)t->c;
         uc->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)fault_enter;   /* leave the handler, then build the frame */
+#endif
         return;
     }
     /* not the program's, or it has no handler: the Mac default (a crash report), as before signals existed */
