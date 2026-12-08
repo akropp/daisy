@@ -205,10 +205,6 @@ int main(int argc, char **argv) {
         if (line[0]) { strcat(line, "/data"); chdir(line); }
         else if (a) { *a = 0; char *s = strrchr(real, '/'); if (s) { strcpy(s, "/data"); chdir(real); } }
     } else if (getenv("M32_ROOT")) chdir(getenv("M32_ROOT"));
-    /* the arguments a store's launch entry starts it with (W64_ARGS, set by the app's LSEnvironment; intake.py winargs) */
-    static char *wav[64]; const char *wx = getenv("W64_ARGS");
-    if (argc <= 1 && wx && *wx) { const char *sep = *wx == 0x1f ? "\x1f" : ","; char *c = strdup(wx), *t; int k = 1; wav[0] = argv[0];
-        for (t = strtok(c, sep); t && k < 63; t = strtok(0, sep)) wav[k++] = t; argc = k; argv = wav; }
     /* its main(argc, argv): argv is an array of 32-bit pointers in low memory */
     uint32_t *av = lo_alloc(4 * (argc + 1), 1);
     for (int i = 0; i < argc; i++) av[i] = A32(lo_strdup(argv[i]));

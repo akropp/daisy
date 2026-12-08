@@ -336,7 +336,7 @@ f=$(get folder); exe=$(get exe); bits=$(get bits); top=$(get top); [ -n "$top" ]
 # A dropped folder is the game's whole folder even when its program sits in a sub-folder (files beside that
 # sub-folder belong to the game too); an unpacked archive or installer likewise.
 whole="$1"; [ -d "$1" ] || whole="$W/game"; whole=$(cd "$whole" 2>/dev/null && pwd -P); ff=$(cd "$f" 2>/dev/null && pwd -P)
-case "$ff/" in "$whole"/*) { [ "$bits" = 64 ] || [ -n "$(get managed)" ]; } && top="$whole";; esac
+case "$ff/" in "$whole"/*) top="$whole";; esac   # every route: 64-bit (--top), .NET (DAISY_NET_SUB), 32-bit (module paths)
 [ -n "$exe" ] || { echo "FAILED: no Windows program found"; exit 1; }
 # a Steam download: the game's app id beside its program (steam_appid.txt), so the Steam bridge can tell Steam for Mac
 # which game this is, as Steam's own SDK has a developer do on Windows
@@ -433,7 +433,9 @@ else   # 32-bit: the program and its libraries are rewritten and linked with the
     # converting the same game again after a DAISY update rewrites only what changed; the 12 newest are kept
     O32="$K/cache/$(printf '%s|%s' "$ff" "$exe" | shasum | cut -c1-16)"; mkdir -p "$O32"; touch "$O32"
     ls -td "$K/cache"/*/ 2>/dev/null | tail -n +13 | while IFS= read -r d; do rm -rf "$d"; done
-    mkdir -p "$B/data"; echo "STAGE Copying game files"; rsync -a "${f%/}/" "$B/data/" || { echo "FAILED: could not copy the program files"; exit 1; }
+    # the whole game folder: a program in a sub-folder (System\Game.exe) reads files above it; build.py finds the
+    # program by name below it and the runtime starts it in its own folder
+    mkdir -p "$B/data"; echo "STAGE Copying game files"; rsync -a "${top%/}/" "$B/data/" || { echo "FAILED: could not copy the program files"; exit 1; }
     # a Clickteam Fusion game's runtime and extensions are packed inside its program: out first, so they are rewritten too
     "$PY" -I -B "$K/kit/tools/clickteam.py" "$B/data/$exe" "$B/data" >> "$B/build.log" 2>&1
     echo "PROGRESS 20"; echo "STAGE Rewriting $exe"
