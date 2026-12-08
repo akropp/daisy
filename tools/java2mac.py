@@ -50,7 +50,12 @@ def kit(cache, get):
     got = hashlib.sha256(open(tgz, 'rb').read()).hexdigest()
     if got != want: os.remove(tgz); sys.exit(f'java2mac: {os.path.basename(tgz)} sha256 {got} != published {want}')
     tmp = home + '.part'; shutil.rmtree(tmp, ignore_errors=True); os.makedirs(tmp)
-    with tarfile.open(tgz) as t: t.extractall(tmp, filter='data')
+    with tarfile.open(tgz) as t:
+        try: t.extractall(tmp, filter='data')
+        except TypeError:   # Python before 3.12: no extraction filters; refuse members that leave the folder by hand
+            bad = [m.name for m in t.getmembers() if m.name.startswith('/') or '..' in m.name.split('/')]
+            if bad: sys.exit(f'java2mac: {os.path.basename(tgz)} has members outside its folder: {bad[:3]}')
+            t.extractall(tmp)
     top = os.path.join(tmp, os.listdir(tmp)[0]); os.replace(top, home); shutil.rmtree(tmp, ignore_errors=True); os.remove(tgz)
     if not os.path.exists(ni): sys.exit(f'java2mac: no native-image in {home}')
     return os.path.join(home, 'Contents/Home')
