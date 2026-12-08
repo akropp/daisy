@@ -351,9 +351,59 @@ def flatpak_runtime(deploy, meta, search=()):
     return None
 
 
-FLATPAK_FILE_WHY = ('a {what} is installed through OSTree, which DAISY does not unpack on a Mac yet: install it with Flatpak on '
-                    'a Linux machine and give DAISY the installed folder (~/.local/share/flatpak or /var/lib/flatpak, with the '
-                    'app under app/{name} and its runtime under runtime/)')
+def _ostree():
+    sys.path.insert(0, os.path.join(H, 'tools'))
+    import ostree
+    return ostree
+
+
+def _elf_needed(path):
+    try:
+        with open(path, 'rb') as h: b = h.read()
+        if b[:4] != b'\x7fELF': return []
+        return Elf(b, path).needed
+    except (OSError, ValueError, struct.error): return []
+
+
+def flatpak_runtime_fetch(repo_url, ref, app_root, dest, get=None):
+    """the libraries an app needs from its runtime, fetched from the runtime's repository by name: the DT_NEEDED of
+    every ELF in the app, then of each library fetched, until none is new (a symbolic link's target comes with it).
+    Only those files are fetched, each checked against its SHA-256; the rest of the runtime (hundreds of MB) is not.
+    Returns (runtime files folder, [names fetched], [names the runtime does not have])"""
+    ost = _ostree()
+    repo = ost.Repo(repo_url, get)
+    refs = repo.refs(ref.split('/')[2] if ref.count('/') >= 2 else None)
+    if ref not in refs: raise ost.Bad(f'the runtime {ref} is not in {repo_url}')
+    ents = ost.walk_commit(repo.store, refs[ref], repo.fetch)
+    libdirs = tuple('files/' + d for d in ('lib/x86_64-linux-gnu', 'lib/aarch64-linux-gnu', 'lib/i386-linux-gnu', 'lib', 'lib64'))
+    byname = {}
+    for path, kind, _, fc in ents:
+        if kind == 'file' and os.path.dirname(path) in libdirs: byname.setdefault(os.path.basename(path), (path, fc))
+    todo, have, missing = [], set(), []
+    for top, _, files in os.walk(app_root):
+        for fn in files: todo += _elf_needed(os.path.join(top, fn))
+    R = _Root(dest)
+    while todo:
+        n = todo.pop()
+        if n in have: continue
+        have.add(n)
+        if n not in byname: missing.append(n); continue
+        path, fc = byname[n]
+        repo.fetch_file(fc)
+        mode, _, _, target, _ = repo.store.files[fc]
+        if (mode & 0o170000) == 0o120000:   # a link: its target too (same folder)
+            t = os.path.basename(target)
+            if t in byname and t not in have: todo.append(t)
+        ost.write_tree(repo.store, [e for e in ents if e[0] == path or (e[1] == 'dir' and path.startswith(e[0] + '/'))], R)
+        f = os.path.join(R.root, path)
+        if os.path.isfile(f) and not os.path.islink(f): todo += _elf_needed(f)
+    R.finish()
+    return os.path.join(R.root, 'files'), sorted(have - set(missing)), sorted(missing)
+
+
+def flatpak_arch():
+    """the Flatpak arch to take when a repository has both: the one this Mac runs natively"""
+    return 'aarch64' if os.uname().machine == 'arm64' else 'x86_64'
 
 
 def identify(path):
@@ -437,11 +487,13 @@ def identify(path):
     if b[:4] == b'hsqs':
         return dict(kind='snap' if name.endswith('.snap') else 'squashfs', path=path, route='unpack squashfs, then meta/snap.yaml apps')
     if name.endswith('.flatpak') or name.endswith('.flatpakref'):
-        # a single-file bundle is an OSTree static delta; a .flatpakref names a remote OSTree repository: neither is
-        # unpacked on a Mac yet (FLATPAK_FILE_WHY); an installed app's folder is (flatpak_app)
-        ref = _keyfile(b[:65536].decode('utf-8', 'replace')).get('Flatpak Ref', {}) if name.endswith('.flatpakref') else {}
-        return dict(kind='flatpak', path=path, flatpak_id=ref.get('Name', ''), url=ref.get('Url', ''),
-                    route='refused: ' + FLATPAK_FILE_WHY.format(what='.flatpakref' if ref else 'Flatpak bundle', name=ref.get('Name', '<id>')))
+        # a single-file bundle is an OSTree static delta, read by tools/ostree.py; a .flatpakref names a remote OSTree
+        # repository the app (and the libraries it needs from its runtime) is fetched from
+        if name.endswith('.flatpakref'):
+            ref = _keyfile(b[:65536].decode('utf-8', 'replace')).get('Flatpak Ref', {})
+            return dict(kind='flatpakref', path=path, flatpak_id=ref.get('Name', ''), url=ref.get('Url', ''), branch=ref.get('Branch', 'stable'),
+                        runtime_repo=ref.get('RuntimeRepo', ''), route='fetch the app from its OSTree repository, then its runtime\'s libraries')
+        return dict(kind='flatpak', path=path, route='the OSTree static delta inline in the bundle, then files/ (the app\'s /app)')
     if b[:2] == b'#!' and (b'makeself' in b[:20000].lower() or name.endswith('.run')):
         return dict(kind='makeself', path=path, route='the archive after the shell header (offset from its script), then tar')
     if b[257:262] == b'ustar' or b[:2] == b'\x1f\x8b' or b[:6] == b'\xfd7zXZ\0' or b[:3] == b'BZh' or b[:4] == b'\x28\xb5\x2f\xfd':
@@ -759,12 +811,47 @@ def unpack(path, out):
                             with z.open(zi) as zs: R.file('game/' + zi.filename[len('data/noarch/'):], zs, (zi.external_attr >> 16) & 0o777 or 0o644)
             elif kind == 'elf':
                 R.file(os.path.basename(path), fh, 0o755)
-            elif kind == 'flatpak':
-                raise SystemExit('elf2mac: ' + info['route'][len('refused: '):])
+            elif kind in ('flatpak', 'flatpakref'):
+                ost = _ostree()
+                try:
+                    if kind == 'flatpak':
+                        binfo, nf, nl = ost.bundle_tree(path, R)
+                        res.update(flatpak_ref=binfo.get('ref', ''), objects=nf + nl)
+                    else:
+                        arch = flatpak_arch()
+                        repo = ost.Repo(info['url'])
+                        refs = repo.refs()     # every arch's (a subsummary each, when the repository is indexed)
+                        ref = next((r for r in (f'app/{info["flatpak_id"]}/{a}/{info["branch"]}' for a in (arch, 'x86_64', 'aarch64')) if r in refs), None)
+                        if not ref: raise ost.Bad(f'app/{info["flatpak_id"]}/<arch>/{info["branch"]} is not in {info["url"]}')
+                        ents = ost.walk_commit(repo.store, refs[ref], repo.fetch)
+                        nf, nl = ost.write_tree(repo.store, ents, R, None, repo.fetch_file)
+                        res.update(flatpak_ref=ref, objects=nf + nl)
+                except ost.Bad as ex:
+                    raise SystemExit(f'elf2mac: {os.path.basename(path)}: {ex}')
             else:
                 raise SystemExit(f'elf2mac: {path}: not a Linux program or package')
         R.finish()
         res.update(files=R.files, skipped=R.skipped, collisions=R.collisions)
+        if kind in ('flatpak', 'flatpakref'):
+            # the app's commit is a deploy folder (metadata, files/, export/): the same as an installed app from here
+            app = unpack(R.root, out)
+            app['kind'], app['path'] = kind, path
+            app['flatpak_ref'], app['objects'] = res.get('flatpak_ref', ''), res.get('objects', 0)
+            app['files'], app['skipped'], app['collisions'] = res['files'], res['skipped'], res['collisions']
+            rt = app.get('runtime')
+            if kind == 'flatpakref' and rt and not app.get('kit'):
+                # the runtime's libraries the app needs, from the runtime's repository (RuntimeRepo names a .flatpakrepo,
+                # whose Url is the repository; else the app's own), fetched by name
+                url = info['url']
+                if info.get('runtime_repo'):
+                    try: url = _keyfile(ost.Repo._urlopen(info['runtime_repo']).decode('utf-8', 'replace')).get('Flatpak Repo', {}).get('Url', url)
+                    except Exception as ex: app['runtime_repo_error'] = str(ex)
+                try:
+                    kit, got, miss = flatpak_runtime_fetch(url, 'runtime/' + rt, app['root'], out.rstrip('/') + '-runtime')
+                    app.update(kit=kit, runtime_found=True, runtime_fetched=got, runtime_missing=miss)
+                except (ost.Bad, OSError) as ex:
+                    app['runtime_error'] = str(ex)
+            return app
     res['name'] = _pkg_name(path, info)
     res.update(rank(res['root'], res['name']))
     return res
@@ -3410,12 +3497,7 @@ def flatpak_arms(arm, d):
     r = unpack(dep, os.path.join(d, 'fp-out2'))
     arm('without its runtime the app still unpacks, and says the runtime was not found (negative control)',
         r.get('kind') == 'flatpak-app' and r.get('kit') is None and r.get('runtime_found') is False, (r.get('kit'), r.get('runtime_found')))
-    for fn, body in (('app.flatpak', b'\0' * 128), ('app.flatpakref', b'[Flatpak Ref]\nName=org.example.Hello\nUrl=https://example.invalid/repo/\n')):
-        pth = os.path.join(d, fn); open(pth, 'wb').write(body)
-        try: unpack(pth, os.path.join(d, 'fp-' + fn)); err = ''
-        except SystemExit as ex: err = str(ex)
-        arm(f'a {fn.split(".")[1]} file is refused by name, saying what to give DAISY instead',
-            'OSTree' in err and 'installed folder' in err and (fn.endswith('.flatpak') or 'org.example.Hello' in err), err[:160])
+    flatpak_ostree_arms(arm, d)
     class _M:
         def __init__(s, n, p, b=False): s.name, s.path, s.bridge = n, p, b
     class _L: pass
@@ -3427,6 +3509,84 @@ def flatpak_arms(arm, d):
     src = lib_sources(L, L.root, os.path.join(d, 'rt'))
     arm('the build log says where each library came from: the package, the Flatpak runtime, a bridge',
         src == {'the package': ['libhello.so.1'], 'the Flatpak runtime': ['libX11.so.6'], 'bridged to the Mac': ['libSDL2-2.0.so.0']}, src)
+
+
+def flatpak_ostree_arms(arm, d):
+    """a .flatpak bundle and a .flatpakref, made here by tests/linux/flatpak/mk.py (ostree.py's own GVariant writer;
+    GLib, when it is there, confirms every object is in GVariant's normal form): the bundle's commit rebuilt from its
+    xz and uncompressed parts, a ref's app fetched from a file:// repository with summary.idx and a gzip subsummary, its
+    runtime's libraries fetched by name; and the refusals: an object whose SHA-256 differs, a part whose SHA-256
+    differs, a delta from another commit, a bspatch operation"""
+    sys.path.insert(0, os.path.join(H, 'tools'))
+    import ostree as O
+    t = os.path.join(H, 'tests', 'linux', 'flatpak'); src = os.path.join(d, 'fpsrc'); fo = os.path.join(d, 'fpout')
+    os.makedirs(os.path.join(src, 'app', 'files', 'bin')); rl = os.path.join(src, 'runtime', 'files', 'lib', 'x86_64-linux-gnu'); os.makedirs(rl)
+    open(os.path.join(src, 'app', 'metadata'), 'w').write('[Application]\nname=org.example.Hello\nruntime=org.example.Platform/x86_64/1\ncommand=hello\n')
+    hp = os.path.join(src, 'app', 'files', 'bin', 'hello')
+    open(hp, 'wb').write(_elf(etype=3, interp='/lib64/ld-linux-x86-64.so.2', needed=['libfoo.so.1'], pie=True, payload=b'P' * 300)); os.chmod(hp, 0o755)
+    open(os.path.join(rl, 'libfoo.so.1.0'), 'wb').write(_elf(etype=3, soname='libfoo.so.1', needed=['libbar.so.2'], payload=b'F' * 100))
+    os.symlink('libfoo.so.1.0', os.path.join(rl, 'libfoo.so.1'))
+    open(os.path.join(rl, 'libbar.so.2'), 'wb').write(_elf(etype=3, soname='libbar.so.2', payload=b'B' * 100))
+    open(os.path.join(rl, 'libunused.so.9'), 'wb').write(b'U' * 5000)
+    r = subprocess.run([sys.executable, '-B', os.path.join(t, 'mk.py'), src, fo], capture_output=True, text=True)
+    if r.returncode: arm('the synthetic Flatpak data is made', False, r.stderr[-300:]); return
+    b = unpack(os.path.join(fo, 'hello.flatpak'), os.path.join(d, 'fpu-b'))
+    hb = os.path.join(b['root'], 'bin', 'hello')
+    arm('a .flatpak bundle: its static delta (an xz part, an uncompressed one, a file written in pieces) rebuilds the app, '
+        'every object checked; files/ the root, the metadata command first',
+        b.get('kind') == 'flatpak' and b.get('flatpak_ref') == 'app/org.example.Hello/x86_64/stable' and os.path.isfile(hb)
+        and open(hb, 'rb').read() == open(hp, 'rb').read() and b['candidates'][0]['path'] == os.path.join('bin', 'hello'),
+        (b.get('kind'), b.get('flatpak_ref'), b.get('root')))
+    rf = unpack(os.path.join(fo, 'hello.flatpakref'), os.path.join(d, 'fpu-r'))
+    kit = rf.get('kit') or ''
+    arm('a .flatpakref: the app fetched from its repository (summary.idx, a gzip subsummary), and from its runtime only the '
+        'libraries it needs, by name (a link and its target, a library\'s own needs), each checked',
+        rf.get('kind') == 'flatpakref' and rf.get('runtime_fetched') == ['libbar.so.2', 'libfoo.so.1', 'libfoo.so.1.0']
+        and os.path.isfile(os.path.join(kit, 'lib', 'x86_64-linux-gnu', 'libbar.so.2'))
+        and not os.path.exists(os.path.join(kit, 'lib', 'x86_64-linux-gnu', 'libunused.so.9')),
+        (rf.get('kind'), kit, rf.get('runtime_fetched'), rf.get('runtime_missing'), rf.get('runtime_error')))
+    # the refusals
+    repo = os.path.join(fo, 'repo')
+    dts = [os.path.join(dp, f) for dp, _, fs in os.walk(os.path.join(repo, 'objects')) for f in fs if f.endswith('.dirtree')]
+    goods = {f: open(f, 'rb').read() for f in dts}
+    for f, g in goods.items(): open(f, 'wb').write(g[:-1] + bytes([g[-1] ^ 1]))     # every dirtree one bit off
+    rp = O.Repo('file://' + repo)
+    try: O.walk_commit(rp.store, rp.refs()['app/org.example.Hello/x86_64/stable'], rp.fetch); err = ''
+    except O.Bad as ex: err = str(ex)
+    for f, g in goods.items(): open(f, 'wb').write(g)
+    arm('an object whose bytes do not match its SHA-256 is refused by name (negative control)', 'SHA-256 differs' in err, err[:160])
+    sb = O.gv_parse(O.T_SUPERBLOCK, open(os.path.join(fo, 'hello.flatpak'), 'rb').read())
+    meta = dict(sb[0])
+    k1 = next(k for k in meta if k.endswith('/1')); pt, (ct, body) = meta[k1]
+    meta[k1] = (pt, (ct, body[:-1] + bytes([body[-1] ^ 1])))
+    try: O.read_bundle(O.gv_build(O.T_SUPERBLOCK, (meta,) + tuple(sb[1:]))); err = ''
+    except O.Bad as ex: err = str(ex)
+    arm('a bundle part whose bytes do not match its SHA-256 is refused by name (negative control)', 'part 1' in err and 'SHA-256' in err, err[:160])
+    try: O.read_bundle(O.gv_build(O.T_SUPERBLOCK, (sb[0], sb[1], b'\1' * 32) + tuple(sb[3:]))); err = ''
+    except O.Bad as ex: err = str(ex)
+    arm('a delta from another commit is refused (a bundle is made from nothing)', 'from another commit' in err, err[:160])
+    try: O.execute_part(O.Store(), b'\1' + b'\0' * 32, ([(0, 0, 0)], [[]], b'', b'B\0\0')); err = ''
+    except O.Bad as ex: err = str(ex)
+    arm('a bspatch operation is refused by name', 'bspatch' in err, err[:160])
+    # GLib's own reading, when GLib is there: every kind of object ostree.py wrote is in GVariant's normal form
+    gv = os.path.join(d, 'gvcheck')
+    pc = subprocess.run(['pkg-config', '--cflags', '--libs', 'glib-2.0'], capture_output=True, text=True)
+    if pc.returncode or subprocess.run(['clang', '-O1', os.path.join(t, 'gvcheck.c'), '-o', gv] + pc.stdout.split(), capture_output=True).returncode:
+        print('UNKNOWN GLib is not here: the GVariant writer was not checked against GLib'); return
+    import lzma as _lz
+    checks = [(os.path.join(fo, 'hello.flatpak'), O.T_SUPERBLOCK), (os.path.join(repo, 'summary'), O.T_SUMMARY),
+              (os.path.join(repo, 'summary.idx'), O.T_SUMMARY_IDX)]
+    for ext, ty in (('.commit', O.T_COMMIT), ('.dirtree', O.T_DIRTREE), ('.dirmeta', O.T_DIRMETA)):
+        checks += [(os.path.join(dp, f), ty) for dp, _, fs in os.walk(os.path.join(repo, 'objects')) for f in fs if f.endswith(ext)]
+    for key, val in dict(sb[0]).items():
+        if not key.startswith('deltas/'): continue
+        ct, body = val[1]
+        pb = os.path.join(d, 'part' + key[-1])
+        open(pb, 'wb').write(_lz.decompress(body) if ct == ord('x') else body); checks.append((pb, O.T_PART))
+    res = [(os.path.basename(f), subprocess.run([gv, f, ty], capture_output=True, text=True).stdout.splitlines()[:1]) for f, ty in checks]
+    bad = [x for x in res if x[1] != ['normal=1']]
+    arm(f'GLib reads every object ostree.py wrote ({len(checks)}: superblock, parts, summary, summary.idx, commit, dirtrees, dirmetas) as normal form',
+        not bad and len(checks) >= 8, bad[:4])
 
 
 def x86_bridge_arms(arm, d):
