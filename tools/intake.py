@@ -251,11 +251,16 @@ def rank(d):
         j = js(p); names.add(norm(str(j.get('name', '')))); t = [x for x in j.get('playTasks') or [] if isinstance(x, dict) and x.get('path')]
         for x in [x for x in t if x.get('isPrimary')] or [x for x in t if x.get('category', 'game') == 'game'][:1]:
             give(x['path'], os.path.dirname(p), 1 << 46, "GOG's launch entry")
+            # its arguments (a DOSBox game's -conf files): the program needs them to start the game at all
+            if x.get('arguments'):
+                for g in match(x['path'], os.path.dirname(p), cands, root): LAUNCH_ARGS[g] = str(x['arguments'])
     # Epic: the launcher's .item (LaunchExecutable) and the game's own .egstore manifest (LaunchExeString)
     for p in F['item']:
         j = js(p)
         if j.get('LaunchExecutable'):
             names.add(norm(str(j.get('DisplayName', '')))); give(j['LaunchExecutable'], os.path.dirname(p), 1 << 46, "Epic's launch entry")
+            if j.get('LaunchCommand'):
+                for g in match(j['LaunchExecutable'], os.path.dirname(p), cands, root): LAUNCH_ARGS[g] = str(j['LaunchCommand'])
     for p in F['egm']:
         x = egmanifest(p)
         if x: give(x, os.path.dirname(os.path.dirname(p)), 1 << 46, "Epic's launch entry")
@@ -320,6 +325,27 @@ def rank(d):
         r.append(dict(g=g, b=b, score=(tier << 48) + bits, tier=tier, soft0=bool(hard) and hard not in HARDEST and hard not in ('setup', 'crash'),
                       why=', '.join(why[:3]) + f', {b}-bit, {s / 1048576:.1f} MB'))
     return sorted(r, key=lambda c: (c['score'], c['g']), reverse=True)
+LAUNCH_ARGS = {}   # program -> the arguments a store's launch entry starts it with (rank fills it)
+def winargs(cmd):
+    """a Windows command line split as CommandLineToArgvW splits it, then joined for W64_ARGS: with commas, or
+    with \\x1f (marked by a leading \\x1f) when an argument holds a comma"""
+    out, cur, q, i, have = [], '', False, 0, False
+    while i < len(cmd):
+        c = cmd[i]
+        if c == '\\':
+            n = 0
+            while i < len(cmd) and cmd[i] == '\\': n += 1; i += 1
+            if i < len(cmd) and cmd[i] == '"': cur += '\\' * (n // 2); have = True
+            else: cur += '\\' * n; have = True
+            if i < len(cmd) and cmd[i] == '"' and n % 2: cur += '"'; i += 1
+            continue
+        if c == '"': q = not q; have = True
+        elif c in ' \t' and not q:
+            if have: out.append(cur); cur, have = '', False
+        else: cur += c; have = True
+        i += 1
+    if have: out.append(cur)
+    return ('\x1f' + '\x1f'.join(out)) if any(',' in t for t in out) else ','.join(out)
 def exes(d):
     """the programs that may be picked on their own, best first: (score, path, bits). When every program looks like a
     helper (a game folder of one launcher-named program), the best windowed one that is never a game's (HARDEST) is
@@ -527,6 +553,14 @@ def selftest():
             {'category': 'game', 'isPrimary': True, 'name': 'Tomb Raider', 'path': 'bin\\tomb_dx9.exe', 'type': 'FileTask'},
             {'category': 'game', 'name': 'Tomb Raider DX11', 'path': 'bin\\tomb_dx11.exe', 'type': 'FileTask'}]}))
         arm("GOG's primary play task wins over a bigger build of the same game", 'Tomb Raider GOTY', 'bin/tomb_dx9.exe', new=True)
+        mk('DosQuest/DOSBOX/dosbox.exe', bits=32, size=3 * MB)
+        put('DosQuest/goggame-1.info', json.dumps({'name': 'DosQuest', 'playTasks': [{'category': 'game', 'isPrimary': True, 'path': 'DOSBOX\\dosbox.exe',
+            'arguments': '-conf "..\\dosboxQuest.conf" -noconsole -c "exit"', 'workingDir': 'DOSBOX'}]}))
+        exes(os.path.join(T, 'DosQuest')); _ga = [v for k, v in LAUNCH_ARGS.items() if k.endswith('dosbox.exe')]
+        say(_ga == ['-conf "..\\dosboxQuest.conf" -noconsole -c "exit"'], "GOG's launch arguments ride with the program (a DOSBox game's -conf)", str(_ga))
+        _w = winargs(_ga[0] if _ga else ''); _w2 = winargs('-c "mount c .,x" "a\\\\" b')
+        say(_w == '-conf,..\\dosboxQuest.conf,-noconsole,-c,exit' and _w2 == '\x1f-c\x1fmount c .,x\x1fa\\\x1fb',
+            'launch arguments are split as Windows splits them (quotes, backslashes; a comma inside one switches the separator)', repr((_w, _w2)))
         # Epic: the launcher's .item names the program; a bigger map tool sits beside it
         mk('HollowEpic/HollowRun.exe', size=3 * MB); mk('HollowEpic/mapper.exe', size=9 * MB)
         put('HollowEpic/7B2A.item', json.dumps({'DisplayName': 'Hollow Run', 'LaunchExecutable': 'HollowRun.exe', 'InstallLocation': 'C:\\Program Files\\Epic Games\\Hollow'}))
@@ -850,4 +884,4 @@ if want and shutil.which('7zz'):
             if d[:-4] in os.path.basename(c).lower() and subprocess.run(['7zz', 'e', '-y', '-ssc-', '-o' + f, c, d], capture_output=True).returncode == 0 \
                     and os.path.exists(os.path.join(f, d)):
                 print(f'intake: {d} taken from the game\'s {os.path.basename(c)}', file=sys.stderr); break
-print(json.dumps(dict(folder=f, exe=os.path.basename(g), bits=b, top=top, engine=eng or ('.NET' if managed else ''), managed=managed, asm=asm, anticheat=anticheat.found(top), offline=bool(anticheat.found(top)), candidates=listed(out, R, g))))
+print(json.dumps(dict(folder=f, exe=os.path.basename(g), bits=b, top=top, engine=eng or ('.NET' if managed else ''), managed=managed, asm=asm, anticheat=anticheat.found(top), offline=bool(anticheat.found(top)), args=winargs(LAUNCH_ARGS.get(g, '')), candidates=listed(out, R, g))))

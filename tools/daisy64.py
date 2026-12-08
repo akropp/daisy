@@ -161,7 +161,10 @@ open(B + '/src/mods.c', 'w').write('#include "w64/w64.h"\n' + 'const char *const
 _t = opt('--top') or folder; _s = os.path.relpath(folder, _t); _s = '' if _s == '.' else _s
 if '--plugin' in sys.argv:   # a VST 2 plug-in DLL: the helper its shim starts (tests/w64/plug_main.c)
     open(B + '/src/exe_main.c', 'w').write(open(H + '/tests/w64/plug_main.c').read())
-else: open(B + '/src/exe_main.c', 'w').write(('#define EXE_FRESH "%s"\n#define EXE_SUB "%s"\n#define EXE_ARGS "%s"\nint w64_offline = %d;\n' % (opt('--fresh'), _s, opt('--args'), offline)) + open(H + '/tests/w64/exe_main.c').read().replace('../../w64/w64.h', 'w64/w64.h'))
+else:
+    # C string literals: a store's launch arguments carry quotes and backslashes (-conf "..\\game.conf")
+    _c = lambda v: (v or '').replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
+    open(B + '/src/exe_main.c', 'w').write(('#define EXE_FRESH "%s"\n#define EXE_SUB "%s"\n#define EXE_ARGS "%s"\nint w64_offline = %d;\n' % (_c(opt('--fresh')), _c(_s), _c(opt('--args')), offline)) + open(H + '/tests/w64/exe_main.c').read().replace('../../w64/w64.h', 'w64/w64.h'))
 flags = ' '.join(open(f'{B}/src/{r}.flags').read().replace('\n', ' ') for r in regs); open(B + '/src/flags', 'w').write(flags)
 shutil.copytree(H + '/w64', B + '/src/w64')
 if UNITY:   # the bridge to the Mac runtime and the scripts' thunks, made from this game's own engine and assemblies

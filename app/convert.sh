@@ -368,6 +368,7 @@ trap 'rm -rf "$B"' EXIT
 [ -n "$(get managed)" ] || echo "STAGE Rewriting $exe"
 # daisy64 prints "@P <stage> <fraction>"; each stage owns a slice of the bar: rewrite 12-50, copy 50-60, compile 60-97
 known=$("$PY" -I -B -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2].lower(), ""))' "$K/kit/tools/known.json" "$exe" 2>/dev/null)   # start-up settings a known program needs
+[ -n "$known" ] || known=$(get args)   # else the arguments the store's launch entry gives it (GOG playTasks, Epic LaunchCommand)
 # libraries in sub-folders (add-ins the program loads by name: "plugins", Qt "platforms"...) are built in too
 plug=""; np=$(find "$top" -mindepth 2 -maxdepth 4 -iname '*.dll' 2>/dev/null | head -400 | wc -l); [ "$np" -gt 0 ] && [ "$np" -lt 400 ] && plug="--plugins"
 # Direct3D 12 and the Direct3D 11 stages that go through it (tessellation, geometry shaders): requests a run of the
@@ -482,6 +483,8 @@ cd "$D" || exit 1
 # App Nap stretched the timers of a program whose window was covered (Audacity sat on its splash screen for
 # minutes, each start-up sleep taking seconds): a converted program keeps its timing in the background, as on Windows
 /usr/libexec/PlistBuddy -c "Add :LSAppNapIsDisabled bool true" "$t.app/Contents/Info.plist" >/dev/null 2>&1
+# a 32-bit program's start-up arguments (a 64-bit one has them built in): the app's environment carries them
+[ "$bits" = 32 ] && [ -n "$known" ] && /usr/libexec/PlistBuddy -c "Add :LSEnvironment dict" -c "Add :LSEnvironment:W64_ARGS string $known" "$t.app/Contents/Info.plist" >/dev/null 2>&1
 # plain http:// is allowed, as it is on Windows and on the Macs these old apps came from (App Transport Security
 # refused TrackMania's master server, http://nations.trackmaniaforever.com, so the game said it was not online)
 /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$t.app/Contents/Info.plist" >/dev/null 2>&1
