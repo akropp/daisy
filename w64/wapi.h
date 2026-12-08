@@ -24,14 +24,7 @@ W64(SHLWAPI, UrlIsW, int, const uint16_t *u, int k) { if (!u) return 0; char b[1
 W64(SHLWAPI, PathCompactPathW, int, void *dc, uint16_t *p, uint32_t px) { return 1; }   /* the path is left whole */
 W64(SHLWAPI, SHAutoComplete, uint32_t, void *w, uint32_t f) { return 0; }
 W64(SHLWAPI, StrFormatByteSizeW, uint16_t *, int64_t v, uint16_t *o, uint32_t n) { char b[64]; static const char *u[] = {"bytes", "KB", "MB", "GB", "TB", "PB"}; if (v < 1024) snprintf(b, 64, "%lld bytes", (long long)v); else { double d = (double)v; int i = 0; while (d >= 1024 && i < 5) { d /= 1024; i++; } snprintf(b, 64, d < 10 ? "%.2f %s" : d < 100 ? "%.1f %s" : "%.0f %s", d, u[i]); } uint32_t i = 0; for (; b[i] && i + 1 < n; i++) o[i] = (uint8_t)b[i]; if (n) o[i] = 0; return o; }
-#ifndef DAISY_W32   /* 32-bit programs: runtime/sys_more.c, over the 32-bit registry */
-/* the old registry forms; there is no registry beyond what RegOpenKeyExW answers */
-W64(advapi32, RegOpenKeyW, int, void *k, const uint16_t *s, void **h) { return w_advapi32_RegOpenKeyExW(k, s, 0, 0x20019, h); }
-W64(advapi32, RegQueryValueW, int, void *k, const uint16_t *s, uint16_t *o, int32_t *n) { void *h = k; int r = s && s[0] ? w_advapi32_RegOpenKeyExW(k, s, 0, 0x20019, &h) : 0; if (r) return r; uint32_t t, sz = n ? (uint32_t)*n : 0; r = w_advapi32_RegQueryValueExW(h, 0, 0, &t, (uint8_t *)o, n ? &sz : 0); if (n) *n = (int32_t)sz; if (h != k) w_advapi32_RegCloseKey(h); return r; }
-W64(advapi32, RegSetValueW, int, void *k, const uint16_t *s, uint32_t t, const uint16_t *d, uint32_t n) { return 5; }   /* ERROR_ACCESS_DENIED, as RegCreateKeyExW */
-W64(advapi32, RegEnumKeyW, int, void *k, uint32_t i, uint16_t *o, uint32_t n) { return 259; }   /* ERROR_NO_MORE_ITEMS */
-W64(advapi32, RegDeleteTreeW, int, void *k, const uint16_t *s) { return 2; }
-#endif
+/* the old registry forms (RegOpenKeyW, RegQueryValueW, RegSetValueW, ...): w64/reg.c */
 /* GDI: one mapping mode, MM_TEXT (one logical unit is one pixel), so the extents are 1 x 1 and stay so */
 static int ext1(int32_t *o) { if (o) { o[0] = 1; o[1] = 1; } return 1; }
 W64(gdi32, GetMapMode, int, void *dc) { return 1; }

@@ -208,6 +208,25 @@ W64(advapi32, RegSetValueExA, int, void *k, const char *n, uint32_t r, uint32_t 
     int e = reg_set(H(k), n, t, (const uint8_t *)w, (uint32_t)(wl * 2)); free(w); return e; }
 W64(advapi32, RegSetKeyValueW, int, void *k, const uint16_t *sub, const uint16_t *n, uint32_t t, const uint8_t *d, uint32_t len) {
     void *h; int e = w_advapi32_RegCreateKeyExW(k, sub, 0, 0, 0, 0, 0, &h, 0); if (e) return e; e = w_advapi32_RegSetValueExW(h, n, 0, t, d, len); w_advapi32_RegCloseKey(h); return e; }
+/* the old forms: a key's "value" is its unnamed value, a string; n counts bytes, terminator included */
+W64(advapi32, RegQueryValueW, int, void *k, const uint16_t *sub, uint16_t *o, int32_t *n) {
+    char *u = wname(sub); uint64_t h = H(k); int e = 0;
+    if (u && *u) { e = reg_open(H(k), u, 0, &h, 0); } free(u); if (e) return e;
+    uint32_t t = 0, sz = n ? (uint32_t)*n : 0; e = reg_query(h, "", &t, (uint8_t *)o, n ? &sz : 0, 0);
+    if (e == 2) { e = 0; sz = 2; if (o && n && *n >= 2) o[0] = 0; else if (o) e = 234; }   /* no value set: an empty string, as Windows answers */
+    if (n) *n = (int32_t)sz; if (h != H(k)) w_advapi32_RegCloseKey((void *)(uintptr_t)h); return e; }
+W64(advapi32, RegQueryValueA, int, void *k, const char *sub, char *o, int32_t *n) {
+    uint64_t h = H(k); int e = 0; if (sub && *sub) e = reg_open(H(k), sub, 0, &h, 0); if (e) return e;
+    uint32_t t = 0, sz = n ? (uint32_t)*n : 0; e = reg_query(h, "", &t, (uint8_t *)o, n ? &sz : 0, 1);
+    if (e == 2) { e = 0; sz = 1; if (o && n && *n >= 1) o[0] = 0; else if (o) e = 234; }
+    if (n) *n = (int32_t)sz; if (h != H(k)) w_advapi32_RegCloseKey((void *)(uintptr_t)h); return e; }
+W64(advapi32, RegSetValueW, int, void *k, const uint16_t *sub, uint32_t t, const uint16_t *d, uint32_t n) {
+    if (t != 1) return 87; char *u = wname(sub); uint64_t h; int e = reg_open(H(k), u ? u : "", 1, &h, 0); free(u); if (e) return e;
+    e = reg_set(h, "", 1, (const uint8_t *)d, (uint32_t)((u16len(d) + 1) * 2)); w_advapi32_RegCloseKey((void *)(uintptr_t)h); return e; }
+W64(advapi32, RegSetValueA, int, void *k, const char *sub, uint32_t t, const char *d, uint32_t n) {
+    if (t != 1) return 87; uint64_t h; int e = reg_open(H(k), sub ? sub : "", 1, &h, 0); if (e) return e;
+    size_t wl; uint16_t *w = u16of(d ? d : "", d ? strlen(d) : 0, &wl); e = reg_set(h, "", 1, (const uint8_t *)w, (uint32_t)((wl + 1) * 2)); free(w);
+    w_advapi32_RegCloseKey((void *)(uintptr_t)h); return e; }
 W64(advapi32, RegQueryValueExW, int, void *k, const uint16_t *n, void *r, uint32_t *t, uint8_t *d, uint32_t *s) {
     char *u = wname(n); int e = reg_query(H(k), u ? u : "", t, d, s, 0); free(u); return e; }
 W64(advapi32, RegQueryValueExA, int, void *k, const char *n, void *r, uint32_t *t, uint8_t *d, uint32_t *s) { return reg_query(H(k), n ? n : "", t, d, s, 1); }
