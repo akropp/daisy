@@ -100,6 +100,8 @@ class Disc:
         self.itshadow = set()               # keys inside an IT block (never a block start)
         self.mapk = [a for a, _ in src.maps]
         self.cands, self.unexplained = set(), []   # computed code addresses; jumps no table explains
+        self.datab = set()                  # halfword addresses known to be data inside code: switch tables, literals
+        self.starts = set()                 # known starts of functions: seeds, exidx starts, call targets, computed
 
     # ---------------------------------------------------------------- memory
     def read(self, a, n):
@@ -149,6 +151,7 @@ class Disc:
             if m is None: self.problems['exidx start that decodes as neither ARM nor Thumb'].append(a); continue
             work.append(key(a, m))
         self.entries.update(work)
+        self.starts.update(work)
         seen = set()
 
         def drain():
@@ -160,11 +163,17 @@ class Disc:
                 if not self.in_code(a) or self.is_data(a): self.entries.discard(k); continue
                 self.walk(a, t, work)
         drain()
-        for _ in range(8):                  # code addresses computed in code just found lead to more code
+        swept = set()
+        for _ in range(16):
+            # code addresses computed in code just found, and every instruction of the code around a jump no table
+            # explains (sweep), lead to more code: walked like any other entry, until nothing new turns up
             new = self.cands - seen
+            self.starts |= self.cands
+            for u in list(self.unexplained):
+                if u in swept: continue
+                swept.add(u); new |= set(self.sweep(*u)) - seen
             if not new: break
-            work.extend(new); self.entries.update(new); drain()
-        self.computed()
+            work.extend(new); self.entries.update(k for k in new if k not in self.itshadow); drain()
         self.entries = {e for e in self.entries if e in self.size and e not in self.itshadow}
         self.stats = dict(seeds=len(self.src.seeds) + len(self.src.loose), computed=len(self.unexplained), candidates=len(self.cands))
 
@@ -212,7 +221,7 @@ class Disc:
         elif nm in ('bl', 'blx'):
             if ops and ops[0].type == A.ARM_OP_IMM:
                 tt = (not t) if nm == 'blx' else t
-                out['targets'].append(key(ops[0].imm, tt))
+                out['targets'].append(key(ops[0].imm, tt)); self.starts.add(key(ops[0].imm, tt))
             out['call'] = True
         elif nm == 'svc':
             out['svc'] = True
@@ -230,6 +239,10 @@ class Disc:
             if not out['targets'] and nm in ('bx', 'mov', 'add', 'ldr') and not self.is_return(i, nm):
                 self.unexplained.append((i.address, t))
         if nm == 'cmp' and len(ops) == 2 and ops[1].type == A.ARM_OP_IMM: lits['cmp'] = (ops[0].reg, ops[1].imm)
+        for o in ops:                           # a literal the code loads (ldr, ldrd, vldr [pc, #d]) is data
+            if o.type == A.ARM_OP_MEM and i.reg_name(o.mem.base) == 'pc' and not o.mem.index:
+                lit = ((self.pcval(i, t) & ~3) + o.mem.disp) & 0xffffffff
+                self.datab.update(range(lit & ~1, lit + 8, 2))
         if ops and ops[0].type == A.ARM_OP_REG and ops[0].reg in lits and nm not in ('add', 'movt', 'ldr', 'mov', 'cmp'):
             lits.pop(ops[0].reg)                    # overwritten: what it held is no longer the literal
         # literal and movw/movt pairs that make a code address (a callback, a static function passed by pointer)
@@ -319,6 +332,8 @@ class Disc:
             tgt = base + 2 * v
             if n is None and tgt < at + sz: break
             out.append(key(tgt, True)); lo = min(lo, tgt)
+        end = base + len(out) * sz
+        self.datab.update(range(base, end + (end & 1), 2))        # the table (with its padding byte) is data
         return out
 
     def pc_table(self, i, t, nm, n=None):
@@ -332,6 +347,7 @@ class Disc:
                 v = self.u32(at)
                 if v is None or not self.in_code(v & ~1): break
                 out.append(key(v, bool(v & 1)) if t else key(v, False)); lo = min(lo, v & ~1)
+                self.datab.update((at, at + 2))
             return out
         if nm == 'add' and not t and len(ops) == 3 and ops[1].type == A.ARM_OP_REG and i.reg_name(ops[1].reg) == 'pc' \
                 and ops[2].type == A.ARM_OP_REG and ops[2].shift.type == A.ARM_SFT_LSL and ops[2].shift.value == 2:
@@ -360,26 +376,36 @@ class Disc:
             if j.cc in (A.ARM_CC_AL, A.ARM_CC_INVALID) and (nm in ('b', 'bx', 'udf') or self.writes_pc(j, nm)): break
         return out
 
-    def computed(self):
-        """a jump no table explains (gcc's computed goto, a tail call through a register): every instruction of the
-        function holding it is an entry, so whatever it reaches has a block; instructions inside an IT block are not
-        (a block starting there would lose its condition)"""
-        for a, t in self.unexplained:
-            f = self.func_of(a)
-            if not f or f[1] - f[0] > 0x10000: continue
-            it_left, pool = 0, set()
-            for i in self.run(f[0], t, f[1]):
+    def sweep(self, a, t):
+        """the keys of every instruction around a jump no table explains (gcc's computed goto, libgcc's division and
+        glibc's memcpy entering a ladder at a computed step, a tail call through a register), so whatever it reaches has a
+        block: its function's range from the symbols or .ARM.exidx; in a stripped object with neither, the range between
+        the known starts around it (every call target, seed and computed address found so far). Words known to be data
+        (switch tables, literals) are skipped; an instruction inside an IT block is not an entry (a block starting there
+        would lose its condition) but is walked for what it reaches."""
+        f = self.func_of(a)
+        if f is None:
+            st = sorted(k & ~1 for k in self.starts)
+            j = bisect.bisect_right(st, a)
+            lo = st[j - 1] if j > 0 and a - st[j - 1] <= 0x8000 else a
+            hi = st[j] if j < len(st) and st[j] - a <= 0x8000 else a + 0x1000
+            f = (lo, hi)
+        if f[1] - f[0] > 0x10000: return []
+        out, seg = [], f[0]
+        while seg < f[1]:
+            while seg < f[1] and seg in self.datab: seg += 2
+            end = seg
+            while end < f[1] and end not in self.datab: end += 2
+            it_left = 0
+            for i in self.run(seg, t, end):
+                if i.insn_name() in self.BOGUS: break                   # data no table named: the rest of this run too
                 k = key(i.address, t)
-                if i.address in pool or i.insn_name() in self.BOGUS: continue      # a literal the function loads is data
                 self.size.setdefault(k, i.size)
                 if it_left: self.itshadow.add(k); it_left -= 1
-                else: self.entries.add(k)
-                nm = i.insn_name(); ops = i.operands
-                if nm == 'it': it_left = len(i.mnemonic) - 1
-                for o in ops:
-                    if o.type == A.ARM_OP_MEM and i.reg_name(o.mem.base) == 'pc' and not o.mem.index:
-                        lit = ((self.pcval(i, t) & ~3) + o.mem.disp) & 0xffffffff
-                        pool.update(range(lit & ~1, lit + 8, 2))
+                out.append(k)
+                if i.insn_name() == 'it': it_left = len(i.mnemonic) - 1
+            seg = end
+        return out
 
     def func_of(self, a):
         k = bisect.bisect_right(self.src.funcs, (a, 0xffffffff)) - 1
@@ -1124,6 +1150,8 @@ SEM = [
     ('ldrd pre-indexed with writeback', 'a', 'd820e0e1', 'ldrd r2, r3, [r0, #8]!', dict(r0=0x2000, m0x2008=0xa, m0x200c=0xb), dict(r0=0x2008, r2=0xa, r3=0xb)),
     ('add pc, pc, r3, lsl #1 enters a ladder of loads and stores at the computed one', 'a', '83f08fe0083011e508300ce5043011e504300ce51eff2fe1',
      'add pc, pc, r3, lsl #1', dict(r3=2, r1=0x2010, r12=0x2110, m0x2008=0x11, m0x200c=0x22), dict(m0x2108=0, m0x210c=0x22)),
+    ('a Thumb ladder entered at a computed step (mov pc) runs the steps from there, each under its IT condition', 't', '01a202ebc3039f46002918bf013000bf002918bf013000bf002918bf013000bf7047',
+     'adr r2, #4', dict(r0=0, r1=1, r3=1), dict(r0=2)),
     ('ldr with a subtracted scaled index', 'a', '020111e7', 'ldr r0, [r1, -r2, lsl #2]', dict(r1=0x2010, r2=2, m0x2008=0x77), dict(r0=0x77)),
     ('ldrsh sign-extends', 'a', 'f200d1e1', 'ldrsh r0, [r1, #2]', dict(r1=0x2000, m0x2000=0x80010000), dict(r0=0xffff8001)),
     ('ldrex then strex stores and reports 0', 'a', '9f3f91e1902f81e1', 'ldrex r3, [r1]', dict(r0=7, r1=0x2000, m0x2000=5), dict(r3=5, r2=0, m0x2000=7)),
@@ -1193,6 +1221,11 @@ def selftest(run=True):
     d, lf, bl = lift(bytes.fromhex('7847c046') + bytes.fromhex('1eff2fe1'), True, at=0xe0001000)   # bx pc; nop | (ARM) bx lr
     arm('Thumb bx pc goes to ARM code at the next word (a linker veneer): a known entry, and the block jumps there',
         key(0xe0001004, False) in d.entries and 'MUSTTAIL return B' + 'e0001004a(c)' in bl[key(0xe0001000, True)], bl[key(0xe0001000, True)][-200:])
+    tl = bytes.fromhex('01a202ebc3039f46002918bf013000bf002918bf013000bf002918bf013000bf7047')
+    d, lf, bl = lift(tl, True, at=0xe0015000)
+    steps = [key(0xe0015008 + 8 * j, True) for j in range(3)]
+    arm('a Thumb jump into a ladder (adr, add.w, mov pc: libgcc\'s division) in code with no function range: every step is an entry, no instruction inside an IT block is',
+        all(k in d.entries for k in steps) and not any(key(0xe001500c + 8 * j, True) in d.entries for j in range(3)), sorted(hex(x) for x in d.entries))
     ladder = bytes.fromhex('83f08fe0' '083011e5' '08300ce5' '043011e5' '04300ce5' '1eff2fe1')
     d, lf, bl = lift(ladder, False, at=0xe0014a5c)
     arm('add pc, pc, r3, lsl #1 (glibc memcpy\'s ladder): every instruction after it to the run\'s end is an entry, the tail too',
