@@ -4913,6 +4913,7 @@ def glift_mipsel_arms(arm, d, host):
         f'in window mode, nothing stops by name', not errs and not inf['unlifted'], (errs[:2], inf['unlifted'][:6]))
 
 def glift_reach_arms(arm, d):
+    global H
     """code a loaded pointer reaches, not a decoded call: a far call (auipc + jalr) names its target an entry; the stub
     sections (riscv64 .plt, ppc64 .glink lazy stubs) are entries; and the negative control: without them, the same
     addresses are not (what the m6 glibc proofs stopped on: no lifted code at a PLT stub and at a .glink stub)"""
@@ -4933,6 +4934,21 @@ def glift_reach_arms(arm, d):
         'the stub sections 0x111a0 is not (negative control)', 0x111a0 in st and 0x111a0 in ent and 0x11158 in ent and 0x111a0 not in ent0,
         (0x111a0 in st, 0x111a0 in ent, 0x111a0 in ent0))
     ppc64.STARTS.clear()
+    # the lift cache: a glift unit's key moves when the front end's sources change (a copy of the tree with one byte
+    # added to core.py gives another fingerprint)
+    I_ = LIFT_ISA[243]; t_ = os.path.join(d, 'fp-tree')
+    for f_ in I_['files']:
+        os.makedirs(os.path.join(t_, os.path.dirname(f_)), exist_ok=True)
+        shutil.copyfile(os.path.join(H, f_), os.path.join(t_, f_))
+    h0 = H
+    try:
+        H = t_; fa = a64_fingerprint(I_)
+        with open(os.path.join(t_, 'tools', 'glift', 'core.py'), 'a') as w_: w_.write('\n')
+        fb = a64_fingerprint(I_)
+    finally:
+        H = h0
+    arm('the glift lift cache key changes when tools/glift/core.py changes (a fingerprint of a tree copy before and after one '
+        'added byte)', fa != fb and fa == a64_fingerprint(I_), (fa[:12], fb[:12]))
     import mips64
     g = os.path.join(H, 'tests', 'linux-glift', 'glibc', 'prebuilt', 'mips64el', 'gprog-static')
     data = open(g, 'rb').read(); e_ = Elf(data, g)

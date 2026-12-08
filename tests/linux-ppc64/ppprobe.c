@@ -114,6 +114,13 @@ void _start(void) {
     double dr[2]; vec_xst(dz, 0, dr); check("vsx-add", bd(dr[0]) ^ bd(dr[1]), bd(2.0) ^ bd(3.0));
     check("vsx-order", bd(dr[1]), bd(3.0));
     vector signed int sp = vec_splats(-3); vec_st(sp, 0, vo); check("vec-splat", (uint64_t)(int64_t)vo[2], (uint64_t)-3);
+    /* vbpermq, as glibc's power8 string functions find a byte: the indices are VRB's bytes (each byte's top bit,
+       from lvsl shifted by 3), the bits VRA's; memory byte 5 (BE element 10 in little-endian) set gives bit 5 */
+    static unsigned char pb[16] __attribute__((aligned(16))); pb[5] = 0xff;
+    uint64_t pbm;
+    __asm__ volatile("li 9, 0\n\tvspltisb 10, 3\n\tlvsl 11, 0, 9\n\tvslb 10, 11, 10\n\tlvx 6, 0, %1\n\tvbpermq 6, 6, 10\n\tmfvsrd %0, 38"
+                     : "=r"(pbm) : "r"(pb) : "r9", "v6", "v10", "v11", "memory");
+    check("vbpermq", pbm, 0x20);
     /* the time base moves */
     uint64_t t0, t1; __asm__ volatile("mftb %0" : "=r"(t0)); for (volatile int k = 0; k < 100000; k++) {} __asm__ volatile("mftb %0" : "=r"(t1));
     check("timebase", t1 > t0, 1);

@@ -230,7 +230,9 @@ void pp_vx(la_cpu *c, int op, int t, int a, int b, int x) {
         break;
     case PPV_vbpermq: {
         uint64_t m = 0;
-        for (int i = 0; i < 16; i++) { int ix = GB(&A, i); int bit = ix < 128 ? (GB(&B, ix >> 3) >> (7 - (ix & 7))) & 1 : 0; m |= (uint64_t)bit << (15 - i); }
+        /* ISA 3.0: the bit indices are VRB's bytes, the bits are VRA's (glibc's power8 strlen and strchr find the
+           first matching byte this way; with the two swapped every index read as "not found") */
+        for (int i = 0; i < 16; i++) { int ix = GB(&B, i); int bit = ix < 128 ? (GB(&A, ix >> 3) >> (7 - (ix & 7))) & 1 : 0; m |= (uint64_t)bit << (15 - i); }
         SD(&R, 0, m); break;
     }
     /* multiplies and sums */

@@ -40,6 +40,7 @@ ok vec-any-ne
 ok vsx-add
 ok vsx-order
 ok vec-splat
+ok vbpermq
 ok timebase
 ok sc-error
 ok signal
