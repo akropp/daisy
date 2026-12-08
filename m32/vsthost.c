@@ -43,6 +43,9 @@ static uint64_t ed_open(void) { return m32_plug_open(ph_sh, (int)ph_sh->ed_w, (i
 int m32_plugin_host(void) {
     if (getenv("M32_SERVE")) ph_log_to_file();
     ph = (ph_platform){call, call_fp, alloc, lo_free, NULL, ed_open, m32_plug_opened, m32_plug_close, m32_plug_input, m32_plug_place, m32_plug_pump};
+#ifdef __aarch64__
+    ph.base = (uint8_t *)P(0);   /* the plug-in's addresses are offsets in the 4 GB window (runtime/arm64/glue.c) */
+#endif
     uint32_t entry = m32_export_addr("_VSTPluginMain"); if (!entry) entry = m32_export_addr("_main_macho");
     if (!entry) { fprintf(stderr, "vst: the bundle has no VSTPluginMain\n"); return 1; }
     uint32_t master = m32_native_addr("_m32_audio_master");

@@ -592,7 +592,11 @@ static uint64_t msg_send(uint32_t *a, int stret, int super_) {
         return 0;
     }
     SEL sel = sel64(s32);
+#ifdef __aarch64__   /* arm64 has no _stret entry points: a large structure comes back through x8 from the plain ones */
+    IMP imp = class_getMethodImplementation(look, sel);
+#else
     IMP imp = stret ? class_getMethodImplementation_stret(look, sel) : class_getMethodImplementation(look, sel);
+#endif
     uint64_t pv;
     if (hget(&g_imps, (uint64_t)(uintptr_t)imp, &pv)) {             /* the program's own method: same arguments, called directly */
         pmeth *pm = (pmeth *)(uintptr_t)pv;
@@ -626,8 +630,12 @@ static uint64_t msg_send(uint32_t *a, int stret, int super_) {
         } else to64(t, (const uint8_t *)w, dst);
         av[i] = dst; w += words32(t);
     }
+#ifdef __aarch64__
+    void *fn = super_ ? (void *)objc_msgSendSuper : (void *)objc_msgSend;   /* libffi passes x8 for a large result */
+#else
     void *fn = super_ ? (g->ret->k == K_ST && g->ret->s64 > 16 ? (void *)objc_msgSendSuper_stret : (void *)objc_msgSendSuper)
                       : (g->ret->k == K_ST && g->ret->s64 > 16 ? (void *)objc_msgSend_stret : (void *)objc_msgSend);
+#endif
     uint8_t rv[64] = {0};
     if (g_trace) fprintf(stderr, "m32 objc: %c[%s %s]\n", class_isMetaClass(look) ? '+' : '-', class_getName(look), sel_getName(sel));
     @try {

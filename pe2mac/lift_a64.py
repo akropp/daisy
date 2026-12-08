@@ -365,7 +365,8 @@ class Lifter:
         if m == 'jmp':
             if ops[0].type == X.X86_OP_IMM:
                 t = ops[0].imm - base
-                if t not in self.rw.insns:
+                # a tail call to an import stub (32-bit Mac code: "leave; jmp stub") is bound like a call to one
+                if t not in self.rw.insns and t not in self.rw.import_targets:
                     return self.trap(rva, 1), True
                 return self.goto(t), True
             if ops[0].type == X.X86_OP_MEM and ops[0].size in (6, 10):

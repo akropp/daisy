@@ -139,7 +139,7 @@ plugins_run() {   # converts and installs everything in PLUGS, then ends the run
             case " $ar " in *" i386 "*) ;; *) echo "SKIP $t: no 32-bit Intel code"; rm -rf "$B"; continue;; esac
             echo "STAGE Rewriting $t"; echo "PROGRESS $((5 + 85 * (k - 1) / total))"
             case "$ar" in i386) cp "$x" "$B/thin";; *) lipo -thin i386 "$x" -o "$B/thin" || { rm -rf "$B"; continue; };; esac
-            if ! MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" --plugin "$B/thin" "$B/o" > "$B/build.log" 2>&1 || [ ! -x "$B/o/program" ]; then
+            if ! MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" --arch "$HOSTARCH" --plugin "$B/thin" "$B/o" > "$B/build.log" 2>&1 || [ ! -x "$B/o/program" ]; then
                 echo "SKIP $t: could not be rewritten ($(grep -m1 -E 'error|not supported' "$B/build.log"))"; rm -rf "$B"; continue
             fi
             HELPER="$B/o/program"; RES="$V/Contents/Resources";;
@@ -315,9 +315,9 @@ if [ -d "$MA/Contents/MacOS" ]; then
             [ "$(od -An -tu4 -j12 -N4 "$thin" | tr -d ' ')" = 2 ] || continue
             echo "STAGE Rewriting $(basename "$x")"; echo "PROGRESS 15"
             if [ $pass = sdl ]; then
-                M32_REQUIRE_SDL=1 MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" "$thin" "$B/o" >> "$B/build.log" 2>&1 && [ -x "$B/o/program" ] && { ok=1; break 2; }
+                M32_REQUIRE_SDL=1 MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" --arch "$HOSTARCH" "$thin" "$B/o" >> "$B/build.log" 2>&1 && [ -x "$B/o/program" ] && { ok=1; break 2; }
             else
-                MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" "$thin" "$B/o" "${libs[@]}" >> "$B/build.log" 2>&1 && [ -x "$B/o/program" ] && { ok=1; kind=app; break 2; }
+                MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" --arch "$HOSTARCH" "$thin" "$B/o" "${libs[@]}" >> "$B/build.log" 2>&1 && [ -x "$B/o/program" ] && { ok=1; kind=app; break 2; }
                 rm -rf "$B/o"; break                  # an app is its bundle's own program, not a helper beside it
             fi
             rm -rf "$B/o"
