@@ -481,6 +481,29 @@ def exec_ranges(data):
     return segs, etype, entry, loads
 
 
+def data_code_words(data):
+    """every pointer-sized word of the file's data (its PT_LOAD segments that are not executable) whose value is the
+    address of one of its executable segments (file addresses): what a GOT, an init array or a table of functions
+    holds, and what a loaded pointer can reach"""
+    w, fmt = (4, '<I') if is32(data) else (8, '<Q')
+    if is32(data):
+        phoff, = struct.unpack_from('<I', data, 28); phentsize, phnum = struct.unpack_from('<HH', data, 42)
+        ph = [struct.unpack_from('<IIIIIIII', data, phoff + kk * phentsize) for kk in range(phnum)]
+        ph = [(t, off, va, fs, fl) for t, off, va, _, fs, _, fl, _ in ph]
+    else:
+        phoff, = struct.unpack_from('<Q', data, 32); phentsize, phnum = struct.unpack_from('<HH', data, 54)
+        ph = [struct.unpack_from('<IIQQQQQQ', data, phoff + kk * phentsize) for kk in range(phnum)]
+        ph = [(t, off, va, fs, fl) for t, fl, off, va, _, fs, _, _ in ph]
+    code = [(va, va + fs) for t, off, va, fs, fl in ph if t == 1 and fl & 1]
+    out = set()
+    for t, off, va, fs, fl in ph:
+        if t != 1 or fl & 1: continue
+        for o in range(off + (-va % w), off + fs - w + 1, w):
+            v, = struct.unpack_from(fmt, data, o)
+            if any(x <= v < y for x, y in code): out.add(v)
+    return out
+
+
 # sections of linker-made stubs that a loaded pointer, not a decoded call, reaches: riscv64's .plt (PLT0 and one
 # 16-byte stub per import, entered through a GOT slot), ppc64's .glink (lazy-binding stubs the .plt slots point at
 # until ld.so resolves them), MIPS's .MIPS.stubs and the x86-style .iplt/.plt.sec

@@ -711,7 +711,10 @@ def disassemble(path, bias):
     data = open(path, 'rb').read()
     segs, etype, entry, loads = core.exec_ranges(data)
     starts = core.fde_starts(data) | {v for v, _ in core.symbol_starts(data)} | {entry}
-    starts |= core.stub_starts(data)
+    # the stub sections, and every word of data that holds a code address: MIPS code reaches a function by loading its
+    # address from the GOT (a local function, as ld.so's _dl_start_final, has no symbol in a stripped file and is
+    # called only that way)
+    starts |= core.stub_starts(data) | core.data_code_words(data)
     STARTS.update(x + bias for x in starts)
     # Absolute addresses in code are not moved: Debian's mips64el code is position-independent (abicalls: addresses
     # come from the GOT, which is data and moves with the image, and $gp from t9); non-PIC code builds an address
@@ -747,6 +750,17 @@ def image(e, data):
     address it finds itself at), so nothing is written: its data's pointers only seed code addresses, moved"""
     bias, lo, size, img, seeds, problems = core.image(e, data, -1, -1)
     problems.pop('RELR relocations (the program applies them itself)', None)
+    if e.type == 2 and bias:
+        # the GOT's page entries (%got_page: an address rounded to 64 KB, the low 16 bits added by the code) can lie past
+        # the program's end or before its start, where core.image's scan (addresses inside the program) leaves them;
+        # every GOT word within 64 KB of the program moves with it
+        hi_ = lo + size
+        for s in e.shdrs:
+            if s.get('name') != '.got' or s['type'] != 1: continue
+            for a in range(s['addr'] - lo, s['addr'] - lo + s['size'] - 7, 8):
+                v = struct.unpack_from('<Q', img, a)[0]
+                if v and lo - 0x10000 <= v < hi_ + 0x10000 and not lo <= v < hi_:
+                    struct.pack_into('<Q', img, a, v + bias)
     if e.type == 3:
         xr = [(p['vaddr'], p['vaddr'] + p['memsz']) for p in e.phdrs if p['type'] == 1 and p['flags'] & 1]
         for p in e.phdrs:

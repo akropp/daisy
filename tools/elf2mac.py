@@ -4436,7 +4436,12 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
             ue = start if start in at else (entry if entry in at else min(seeds or at))
             cdir = None
             if cacheable and fp:
-                key = hashlib.sha256(f'{fp} {a} {" ".join(hashlib.sha256(m.e.b).hexdigest() + hex(m.bias) for m in lmods)}'.encode()).hexdigest()[:32]
+                # what discovery found is part of the key too: the seeds and region starts inside this unit. A change to
+                # how they are found (a new kind of stub, a new code pointer) then misses the cache even where the
+                # sources the fingerprint hashes did not change, instead of serving a unit without the new entries
+                lo_u, hi_u = min(at), max(at)
+                disc = hashlib.sha256(' '.join(map(str, sorted(seeds) + sorted(x for x in getattr(la64, 'STARTS', ()) if lo_u <= x <= hi_u))).encode()).hexdigest()
+                key = hashlib.sha256(f'{fp} {a} {disc} {" ".join(hashlib.sha256(m.e.b).hexdigest() + hex(m.bias) for m in lmods)}'.encode()).hexdigest()[:32]
                 cdir = os.path.join(LIFT_CACHE + I['cache'], key)
                 meta = os.path.join(cdir, 'unit.json')
                 if os.path.isfile(meta):
@@ -4928,6 +4933,27 @@ def glift_reach_arms(arm, d):
         'the stub sections 0x111a0 is not (negative control)', 0x111a0 in st and 0x111a0 in ent and 0x11158 in ent and 0x111a0 not in ent0,
         (0x111a0 in st, 0x111a0 in ent, 0x111a0 in ent0))
     ppc64.STARTS.clear()
+    import mips64
+    g = os.path.join(H, 'tests', 'linux-glift', 'glibc', 'prebuilt', 'mips64el', 'gprog-static')
+    data = open(g, 'rb').read(); e_ = Elf(data, g)
+    got = next(s_ for s_ in e_.shdrs if s_.get('name') == '.got')
+    slot = next(k for k in range(0, got['size'], 8) if struct.unpack_from('<Q', data, got['offset'] + k)[0] == 0xf0000)
+    _, lo_, _, img0, _, _ = gc.image(e_, data, -1, -1)
+    bias, lo_, _, img, _, _ = mips64.image(e_, data)
+    v0 = struct.unpack_from('<Q', img0, got['addr'] - lo_ + slot)[0]; v1 = struct.unpack_from('<Q', img, got['addr'] - lo_ + slot)[0]
+    arm('mips64el, a fixed-address glibc program: a GOT page entry past the program\'s end (0xf0000, for __malloc_initialized '
+        'at 0xeb170) moves with it; the data scan alone leaves it (negative control: the m6 fault at 0xeb170)',
+        v1 == 0xf0000 + bias and v0 == 0xf0000, (hex(v0), hex(v1)))
+    kit = KIT_DIRS['mips64el']
+    ld = next((os.path.join(kit, sub, 'mips64el-linux-gnuabi64', 'ld.so.1') for sub in ('lib', 'usr/lib')
+               if os.path.isfile(os.path.join(kit, sub, 'mips64el-linux-gnuabi64', 'ld.so.1'))), None)
+    if not ld:
+        print(f'UNKNOWN the mips64el ld.so entry arm did not run: no mips64el userland kit in {kit}')
+    else:
+        mips64.STARTS.clear(); dis = mips64.disassemble(ld, 0)
+        arm('mips64el ld.so: the function at 0x1e728 (no symbol, reached only through a GOT word from _dl_start) is a region start',
+            0x1e728 in mips64.STARTS and 0x1e728 in gc.data_code_words(open(ld, 'rb').read()), sorted(mips64.STARTS)[:4])
+        mips64.STARTS.clear()
 
 
 def glift_mips_arms(arm, d, host):
