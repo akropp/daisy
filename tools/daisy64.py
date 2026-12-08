@@ -67,6 +67,21 @@ if _cg.get('luajit'): print(f'LuaJIT {_cg["luajit"].get("version") or "?"} ({_cg
 for _g in _cg.get('generic', []): print(f'run-time code: {_g["module"]}: {_g["generator"]} - {_g["why"]}', flush=True)
 if _cg.get('cef'): print(f'Chromium: {_cg["cef"]["module"]}: {_cg["cef"]["why"]}', flush=True)
 if _lj: skip.add(_lj['dll'].lower())
+# CEF: the Mac's Chromium Embedded Framework of the same major version when one is pinned (tools/cefgen.py, tools/cef.pin):
+# libcef.dll and chrome_elf.dll are answered by the generated bridge and every library that links them is built as
+# usual; otherwise (no pin for the major, a universal build, DAISY_CEF=off, the download refused) the name-and-leave-out
+# route below, with its reason
+_cefb = None
+if _cg.get('cef') and os.environ.get('DAISY_CEF', 'bridge') == 'bridge':
+    import cefgen as _cefgen
+    _cv = (_cg['cef'].get('version') or {})
+    try:
+        if not _cv.get('major'): raise SystemExit('its version was not read from libcef.dll')
+        if ARCH not in ('arm64', 'x86_64'): raise SystemExit(f'--arch {ARCH}: the CEF framework is one architecture per build')
+        _cefgen.pinned(_cv['major'])
+        _cefb = dict(major=_cv['major'], dist=_cefgen.fetch(_cv['major'], ARCH))
+        print(f'Chromium: bridged to the Mac CEF {_cefgen.pinned(_cv["major"])[ARCH]["version"]} (the program\'s: {_cv.get("cef")})', flush=True)
+    except SystemExit as _e: print(f'Chromium: not bridged ({_e}); left out by name', flush=True)
 # Chromium (CEF: libcef.dll with its chrome_elf.dll) makes its JavaScript code while it runs, which DAISY cannot do, and
 # chrome_elf's DllMain reads Windows internals (the registry through ntdll) as soon as it is loaded: OBS stopped there,
 # before its own window. It is left out together with every library that links to it (OBS's browser source plug-in);
@@ -82,7 +97,9 @@ def _uses_cef(f):
 def visit(f):
     if f in seen: return
     seen.add(f)
-    if f in CEF or (f != exe.lower() and _uses_cef(f)):
+    if _cefb and f in CEF:   # answered by the CEF bridge: not built, not copied; its users are built
+        skip.add(f); cef_out.append(os.path.basename(files[f])); return
+    if not _cefb and (f in CEF or (f != exe.lower() and _uses_cef(f))):
         skip.add(f); cef_out.append(os.path.basename(files[f])); print('not built (Chromium, whose code is made while it runs): ' + f + ' - the program runs without it', flush=True); return
     for d in sorted({d for d, _ in pe64.PE64(files[f]).imports()}):
         if d in files and d not in skip and not d.startswith(NATIVE): visit(d)
@@ -189,6 +206,28 @@ else:
     open(B + '/src/exe_main.c', 'w').write(('#define EXE_FRESH "%s"\n#define EXE_SUB "%s"\n#define EXE_ARGS "%s"\nint w64_offline = %d;\n' % (_c(opt('--fresh')), _c(_s), _c(opt('--args')), offline)) + open(H + '/tests/w64/exe_main.c').read().replace('../../w64/w64.h', 'w64/w64.h'))
 flags = ' '.join(open(f'{B}/src/{r}.flags').read().replace('\n', ' ') for r in regs); open(B + '/src/flags', 'w').write(flags)
 shutil.copytree(H + '/w64', B + '/src/w64')
+if _cefb:   # the bridge from the pinned CEF's own headers, with the program's imports and its Windows API hash
+    shutil.copytree(os.path.join(_cefb['dist'], 'include'), B + '/src/include', dirs_exist_ok=True)
+    _imp, _elf, _users = set(), set(), []
+    for _f, _p in files.items():
+        if not _f.endswith(('.dll', '.exe')) or os.path.dirname(_p) == SYS.rstrip('/'): continue
+        try: _ii = pe64.PE64(_p).imports()
+        except Exception: continue
+        for _d, _n in _ii:
+            if _d == 'libcef.dll': _imp.add(_n); _users.append(_p)
+            if _d == 'chrome_elf.dll': _elf.add(_n)
+    _uh = None
+    _hh = os.path.join(_cefb['dist'], 'include', 'cef_api_hash.h')
+    if os.path.isfile(_hh):
+        import re as _re2
+        _m = _re2.search(r'CEF_API_HASH_UNIVERSAL\s+"([0-9a-f]{40})"', open(_hh).read()); _uh = _m.group(1) if _m else None
+    _wh = _cefgen.win_hash_from(sorted(set(_users)), _uh)
+    _M = _cefgen.model(_cefb['dist']); _od = os.getcwd(); os.chdir(_cefb['dist'])
+    try: _csrc, _cstops = _cefgen.gen(_M, sorted(n for n in _imp if isinstance(n, str)), _wh, sorted(n for n in _elf if isinstance(n, str)))
+    finally: os.chdir(_od)
+    open(B + '/src/w64/cef_bridge_gen.c', 'w').write(_csrc)
+    print(f'Chromium bridge: {len(_M["objects"])} types, {len(_M["exports"])} exports; the program\'s API hash {"read" if _wh else "not found (the Mac one is answered)"}'
+          + (f'; stop by name if called: {", ".join(_cstops[:8])}' if _cstops else ''), flush=True)
 if _lj:   # the LuaJIT bridge, made from this DLL's own exports
     _src, _unk = _codegen.bridge_c(_lj['dll'], _codegen.pe_exports_imports(os.path.join(folder, _lj['module']))[1])
     open(B + '/src/w64/luajit_bridge.c', 'w').write(_src)
@@ -282,6 +321,11 @@ if host == 'local':   # build on this Mac: the app and the program's files go to
     if r.returncode: print('\n'.join([l for l in (r.stdout + r.stderr).splitlines() if 'error' in l or 'Undefined' in l or '"_' in l or 'referenced from' in l][:20])); sys.exit('link failed')
     progress('compile', 1, 1); shutil.rmtree('obj', ignore_errors=True)
     subprocess.run(['bash', '-s'], input=f'cd "{L}" && ' + script.split('\n', 1)[1], text=True, check=True)
+    if _cefb:   # the CEF framework and the helper bundles its subprocesses start from
+        _cefgen.helpers(f'{L}/{name}.app', name, ARCH, _cefb['dist'])
+        _c = subprocess.run(['codesign', '-s', '-', '-f', f'{L}/{name}.app'], capture_output=True, text=True)
+        if _c.returncode: sys.exit(f'daisy64: codesign the app: {_c.stderr.strip()}')
+        print('Chromium: the Mac CEF framework and its helpers in the app', flush=True)
     if _lj:   # the Mac LuaJIT (JIT compiled out) into the app's Frameworks, where the bridge opens it
         _fw = f'{L}/{name}.app/Contents/Frameworks'; os.makedirs(_fw, exist_ok=True)
         _d = _codegen.build_luajit(ARCH, _fw)
