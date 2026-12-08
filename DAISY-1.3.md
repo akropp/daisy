@@ -230,3 +230,10 @@ forbidden cross-process/driver calls checked (tools/security_check.py). docs/SEC
 Proved end to end 12-07 in a DAISY.app built on the M4 (55029df): EICAR in a real PE stops with file and rule; 7-Zip MSI
 (quarantined) converts in 40 s, sandboxed without network, quarantine kept, 7zFM draws its window inside the sandbox.
 All bundled selftests pass with the app's own Python 3.12 (zstd through the shipped zstd program).
+
+## Plug-ins (Owner 12-07: better VST and AU on Intel and arm)
+Every converted plug-in is now VST 3 + VST 2 + AU (m32/shim/vst3shim.c, Steinberg VST 3 C API). GClip (Windows VST 2)
+converted end to end: VST 3 validator 47/47 and auval SUCCEEDED on the M4 (arm64 helper) and on the Mac Pro
+(x86_64 helper). Fixed on the way: 32-bit Windows plug-ins on arm64 (plughost addresses), three post-1.2
+regressions in the 32-bit window layer (W64_LINK, menu.h err -> libc err(3) exit, w64_test_list).
+Open: Windows VST 3 plug-ins as input; old Mac .component (i386 AU) input; CLAP output.
