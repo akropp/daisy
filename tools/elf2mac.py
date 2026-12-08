@@ -2479,6 +2479,7 @@ def _is_i386(p):
 def lift_classes32():
     """Disc32 and Lifter32: code discovery for an i386 ELF and the 32-bit lifter with the Linux i386 ABI"""
     sys.path.insert(0, H); sys.path.insert(0, os.path.join(H, 'pe2mac'))
+    import bisect
     from collections import defaultdict
     import capstone
     from capstone import x86_const as X
@@ -2566,15 +2567,29 @@ def lift_classes32():
 
         def discover(self):
             self.fstarts = {f for f, _ in self.funcs} | self.seeds
+            self.fsorted = sorted(self.funcs)
             for f0, f1 in self.funcs:
                 self.entries.add(f0); self.decode(f0, f1)
             for s in sorted(self.seeds):
                 self.entries.add(s); self.decode(s)
+            self.resolved = set()
             for _ in range(4):
                 new = self.jump_tables() - self.entries
                 if not new: break
                 self.entries.update(new)
                 for t in new: self.decode(t)
+            # an indirect jmp through a register that no table explains (gcc's computed goto: glibc's vfprintf keeps a
+            # label address in a stack slot and jumps to it; a tail call through a pointer looks the same): every
+            # instruction of the function holding it starts a block, so whatever label it reaches is in the block map
+            self.computed = 0
+            for a, i in list(self.insns.items()):
+                if a in self.resolved or L.flow_mn(i.mnemonic) != 'jmp' or i.bytes[0] in (0xe9, 0xeb): continue
+                op = i.operands[0]
+                if op.type == X.X86_OP_MEM and not op.mem.index: continue   # jmp [GOT slot]: a PLT entry or a tail call
+                f = self.func_of(a)
+                if f is None: continue
+                self.computed += 1
+                for b in [x for x in self.insns if f[0] <= x < f[1]]: self.entries.add(b)
             # a GOT-relative address of code (lea eax, [ebx + f@GOTOFF]: a callback, ld.so's _dl_runtime_resolve) is an
             # entry when it lands on an instruction start
             for a, i in list(self.insns.items()):
@@ -2584,7 +2599,15 @@ def lift_classes32():
                 g = self.got_of(a)
                 if g is not None and (g + o.mem.disp) & 0xffffffff in self.insns: self.entries.add((g + o.mem.disp) & 0xffffffff)
             self.entries = {e for e in self.entries if e in self.insns}
-            self.stats = dict(seeds=len(self.seeds), functions=len(self.funcs), cases=len(self.cases))
+            self.stats = dict(seeds=len(self.seeds), functions=len(self.funcs), cases=len(self.cases), computed=self.computed)
+
+        def func_of(self, a):
+            """the smallest function range (FDE or sized symbol) holding a, or None"""
+            best = None
+            k = bisect.bisect_right(self.fsorted, (a, 0xffffffff))
+            for f0, f1 in self.fsorted[max(0, k - 64):k]:
+                if f0 <= a < f1 and (best is None or f1 - f0 < best[1] - best[0]): best = (f0, f1)
+            return best
 
         def jump_tables(self):
             """the case targets of every indirect jmp that reads a table:
@@ -2592,23 +2615,40 @@ def lift_classes32():
                  GOT-relative (PIC)  mov rX, [rG + rI*4 + D]; add rX, rG; jmp rX           (rG = the GOT: target = GOT + entry)
                  table-relative      call thunk; add rB, T - .; add rB, [rB + rI*4]; jmp rB  (glibc's i386 string
                                      functions, BRANCH_TO_JMPTBL_ENTRY: target = T + entry)
-            The walk stops at the first entry that leaves the code or lands more than 64 KB from the jump."""
+            Inside a function the exception tables bound (decoded whole, so every case is already an instruction), the walk
+            stops at the first entry that is not an instruction start of that function; elsewhere at the bound of the
+            range check before the jump (cmp rI, N; ja) - a table read past its end gave garbage targets in the middle
+            of instructions (decoded as cli and undecodable bytes in Debian's libc)."""
             out, ins = set(), self.insns
             order = sorted(ins)
+            JA = {'ja': 1, 'jae': 0, 'jbe': 1, 'jb': 0}
 
-            def walk(T, conv, r):
-                for e in range(512):
+            def bound(k):
+                for j in range(k - 1, max(-1, k - 16), -1):
+                    b = ins[order[j]]
+                    if b.mnemonic in JA and j > 0:
+                        c = ins[order[j - 1]]
+                        if c.mnemonic == 'cmp' and c.operands[1].type == X.X86_OP_IMM:
+                            return (c.operands[1].imm & 0xffffffff) + JA[b.mnemonic]
+                return None
+
+            def walk(T, conv, r, k):
+                f, n = self.func_of(r), bound(k)
+                if f is None and n is None: return
+                for e in range(min(n if n is not None else 4096, 4096)):
                     v = self.u32(T + 4 * e)
                     if v is None: break
                     t = conv(v) & 0xffffffff
-                    if not self.in_code(t) or abs(t - r) > 0x10000: break
+                    if f is not None and not (f[0] <= t < f[1] and t in ins): break
+                    if f is None and not self.in_code(t): break
                     out.add(t); self.cases.add(t)
+                self.resolved.add(r)
             for k, r in enumerate(order):
                 i = ins[r]
                 if L.flow_mn(i.mnemonic) != 'jmp': continue
                 op = i.operands[0]
                 if op.type == X.X86_OP_MEM and not op.mem.base and op.mem.index and op.mem.scale == 4:
-                    walk(op.mem.disp & 0xffffffff, lambda v: v, r); continue
+                    walk(op.mem.disp & 0xffffffff, lambda v: v, r, k); continue
                 if op.type != X.X86_OP_REG: continue
                 jr = op.reg
                 back = [ins[order[j]] for j in range(k - 1, max(-1, k - 10), -1)]
@@ -2622,14 +2662,14 @@ def lift_classes32():
                     if g is None or ld is None or ld.operands[1].type != X.X86_OP_MEM: continue
                     mm = ld.operands[1].mem
                     if mm.base == rg and mm.index and mm.scale == 4:
-                        walk((g + mm.disp) & 0xffffffff, lambda v, g=g: g + struct.unpack('<i', struct.pack('<I', v))[0], r)
+                        walk((g + mm.disp) & 0xffffffff, lambda v, g=g: g + struct.unpack('<i', struct.pack('<I', v))[0], r, k)
                 elif o1.type == X.X86_OP_MEM and o1.mem.base == jr and o1.mem.index and o1.mem.scale == 4 and not o1.mem.disp:
                     # add rB, imm right after a call to a pc thunk (mov rB, [esp]; ret): rB = the add's address + imm
                     ai = next((b for b in back[1:] if b.mnemonic == 'add' and b.operands[0].type == X.X86_OP_REG
                                and b.operands[0].reg == jr and b.operands[1].type == X.X86_OP_IMM), None)
                     if ai is None: continue
                     T = (ai.address + ai.operands[1].imm) & 0xffffffff
-                    walk(T, lambda v, T=T: T + struct.unpack('<i', struct.pack('<I', v))[0], r)
+                    walk(T, lambda v, T=T: T + struct.unpack('<i', struct.pack('<I', v))[0], r, k)
             return out
 
     class Lifter32(L.Lifter):
@@ -2670,7 +2710,56 @@ def lift_classes32():
                 return [self.SYNC, f'if (lx32_int80(c, {self.gaddr(rva + i.size)})) {{ MUSTTAIL return a64_go(c); }}', self.RELOAD], False
             if i.mnemonic == 'mov' and i.operands[1].type == X.X86_OP_REG and self.rname(i.operands[1]) == 'gs':
                 return [self.wr(i.operands[0], 'LX32_GS_SEL')], False
+            if i.mnemonic in ('emms', 'femms'):
+                return [], False
+            if any(self.is_mm(op) for op in i.operands):
+                return self.mmx(i, list(i.operands)), False
             return super().insn(rva, i)
+
+        def is_mm(self, op):
+            return op.type == X.X86_OP_REG and self.rname(op).startswith('mm')
+
+        def mmx(self, i, o):
+            """MMX: the 64-bit integer SIMD i386 code still uses (glibc's i386 string and memory functions). An mm register
+            is c->mm[n] (kept apart from x87, as cpu_t says). A move is done here; every other instruction is the SSE2
+            instruction of the same name on a temporary xmm_t holding the 64 bits (lane operations give the same low
+            half), with two layouts fixed up: punpckh* reads the high half of 64 bits (the data goes in q[1] and the
+            result comes from q[1]), and pack* packs the destination then the source (the source goes into the
+            destination's q[1] first). pshufw is pshuflw on the low half."""
+            m = i.mnemonic
+            mm = lambda op: f'c->mm[{self.rname(op)[2:]}]'
+            def v64(op):
+                if self.is_mm(op): return mm(op)
+                if op.type == X.X86_OP_MEM: return f'LD64(M, {self.ea(op)})'
+                return f'{self.xr(op)}.q[0]'                                  # movdq2q
+            if m in ('movq', 'movntq', 'movdq2q', 'movq2dq'):
+                d, s_ = o
+                if self.is_mm(d): return [f'{mm(d)} = {v64(s_)};']
+                if d.type == X.X86_OP_MEM: return [f'ST64(M, {self.ea(d)}, {mm(s_)});']
+                return [f'{{ xmm_t v = {{0}}; v.q[0] = {mm(s_)}; {self.xr(d)} = v; }}']   # movq2dq
+            if m == 'movd':
+                d, s_ = o
+                if self.is_mm(d): return [f'{mm(d)} = (uint32_t){self.rd(s_, 4)};']
+                return [self.wr(d, f'(uint32_t){mm(s_)}')]
+            h = getattr(self, 'i_' + {'pshufw': 'pshuflw'}.get(m, m), None)
+            if h is None: raise L.Unlifted(f'{m}: MMX')
+            q = 1 if m.startswith('punpckh') else 0
+            pre, new = ['{ xmm_t mx0_ = {0}, mx1_ = {0};'], []
+            for k, op in enumerate(o):
+                if self.is_mm(op) or (op.type == X.X86_OP_MEM and op.size == 8):
+                    pre.append(f'mx{k}_.q[{q}] = {v64(op)};'); new.append(L.XV(f'mx{k}_'))
+                else: new.append(op)
+            if m.startswith('pack'):
+                pre.append('mx0_.q[1] = mx1_.q[0];'); new[1] = L.XV('mx0_')
+            body = h(i, new)
+            if body is None: raise L.Unlifted(f'{m}: MMX')
+            return pre + body + ([f'{mm(o[0])} = mx0_.q[{q}];'] if self.is_mm(o[0]) else []) + ['}']
+
+        def i_xsavec(self, i, o):
+            # the compacted form: x87 and SSE (all a64_cpuid offers) sit where the standard form puts them; XCOMP_BV
+            # says compacted (bit 63) with the components saved
+            return self.i_xsave(i, o)[:-1] + [f'ST64(M, fxa + 520, (1ull << 63) | rfbm); ST64(M, fxa + 512, LD64(M, fxa + 512) | rfbm); }}']
+        i_xsaveopt = L.Lifter.i_xsave
 
         def emit(self, prefix, outdir, shard_blocks=4000):
             files = super().emit(prefix, outdir, shard_blocks)
@@ -3332,16 +3421,35 @@ def selftest():
             jb[to + 7:to + 11] = struct.pack('<I', (got - (jt + 5)) & 0xffffffff)
             jb[to + 14:to + 18] = struct.pack('<i', 0)                                # the table at the GOT itself
             do = jd - 0x8048000
-            jb[do:do + 8] = struct.pack('<ii', jt + 0x16 - got, jt + 0x1c - got)
+            jb[do:do + 12] = struct.pack('<iii', jt + 0x16 - got, jt + 0x1c - got, jt + 0x26 - got)   # a third word past the table
             Disc32, Lifter32 = lift_classes32()
             rw = Disc32(ElfImage32(put('j32', bytes(jb)))); rw.discover()
-            arm('Disc32 reads a GOT-relative jump table (the GOT taken from the code\'s pc thunk): both cases are entries',
-                {jt + 0x16, jt + 0x1c} <= rw.cases and {jt + 0x16, jt + 0x1c} <= rw.entries, sorted(map(hex, rw.cases)))
+            arm('Disc32 reads a GOT-relative jump table (the GOT taken from the code\'s pc thunk): both cases are entries, and the word '
+                'after the table (code of another function) is not taken for a case',
+                {jt + 0x16, jt + 0x1c} <= rw.cases and {jt + 0x16, jt + 0x1c} <= rw.entries and jt + 0x26 not in rw.cases, sorted(map(hex, rw.cases)))
             lf = Lifter32(rw); ld_ = os.path.join(d, 'lift32'); lf.emit('lxt', ld_)
             txt = ''.join(open(os.path.join(ld_, f_)).read() for f_ in os.listdir(ld_) if f_.endswith('.c'))
             arm('Lifter32: int 0x80 calls the i386 layer, gs: reads through the thread pointer, reading %gs gives the selector, and the address after int 0x80 starts a block',
                 'lx32_int80(c, ' in txt and 'c->fsbase' in txt and 'LX32_GS_SEL' in txt and f'lxt_B{jt + 0x28:08x}' in txt and not lf.unimpl,
                 (dict(lf.unimpl), 'lx32_int80' in txt, 'c->fsbase' in txt))
+            # MMX (glibc's i386 string functions) and a computed goto (vfprintf: a label kept in a stack slot)
+            mcode = (b'\x0f\xfc\xc1'                 # 00 paddb mm0, mm1
+                     b'\x0f\x68\x03'                 # 03 punpckhbw mm0, [ebx]
+                     b'\x0f\x6b\xc1'                 # 06 packssdw mm0, mm1
+                     b'\x0f\xd7\xc0'                 # 09 pmovmskb eax, mm0
+                     b'\x0f\x7f\x03'                 # 0c movq [ebx], mm0
+                     b'\x0f\x6e\xc8'                 # 0f movd mm1, eax
+                     b'\x0f\x77'                      # 12 emms
+                     b'\x8b\x04\x24\xff\xe0'        # 14 mov eax, [esp]; jmp eax (no table explains it)
+                     b'\x40\x40\xc3')                # 19 inc eax; inc eax; ret
+            mb_, mt, _ = _elf32(code=mcode, syms=[('m', 0, len(mcode), 2)])
+            rw = Disc32(ElfImage32(put('m32', mb_))); rw.discover()
+            lf = Lifter32(rw); ld_ = os.path.join(d, 'lift32m'); lf.emit('lxm', ld_)
+            txt = ''.join(open(os.path.join(ld_, f_)).read() for f_ in os.listdir(ld_) if f_.endswith('.c'))
+            arm('Lifter32 lifts MMX (paddb, punpckhbw from memory, packssdw, pmovmskb, movq/movd, emms) onto c->mm[], nothing left unlifted',
+                not lf.unimpl and 'c->mm[0] = mx0_.q[1]' in txt and 'mx0_.q[1] = mx1_.q[0]' in txt and 'ST64(M, ' in txt, dict(lf.unimpl))
+            arm('a jmp through a register no table explains makes every instruction of its function a block start (computed goto)',
+                rw.stats['computed'] == 1 and {mt + 0x19, mt + 0x1a} <= rw.entries, (rw.stats, sorted(map(hex, rw.entries))))
         # the image adapter on a real layout: a fixed-address and a position-independent program
         e = Elf(static, 'static')
         arm('ElfImage-style facts: entry and loads read back', e.entry == 0x1000 and e.phdrs[0]['type'] == PT_LOAD)
