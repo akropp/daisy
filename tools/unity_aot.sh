@@ -90,8 +90,10 @@ COMMIT=$( [ "$DRY" = 1 ] && echo dry-run || git -C "$SRC" rev-parse HEAD )
 say "fork $BRANCH at $COMMIT"
 # DAISY's changes to the runtime (the Windows-path hook on its file layer, docs/UNITY.md 5) are patch files applied
 # to the clean clone; each is checked before it is applied, and a clone with half a patch is never built
-if [ -n "${UNITY_MONO_PATCHES:-}" ]; then
-    for p in "$UNITY_MONO_PATCHES"/*.patch; do
+# tools/unity_patches holds the ones every build needs (newer macOS SDKs); UNITY_MONO_PATCHES names another folder
+PATCHES="${UNITY_MONO_PATCHES:-$H/tools/unity_patches}"
+if [ -d "$PATCHES" ]; then
+    for p in "$PATCHES"/*.patch; do
         [ -e "$p" ] || continue
         if [ "$DRY" = 1 ] || ! git -C "$SRC" apply --reverse --check "$p" 2>/dev/null; then
             run git -C "$SRC" apply --check "$p" && run git -C "$SRC" apply "$p"
@@ -146,8 +148,8 @@ build() {   # build <kind compiler|runtime> <arch> <prefix>
     fi
     say "$kind $a: configure $flags"
     ( cd "$b" 2>/dev/null || [ "$DRY" = 1 ]
-      runlog "$OUT/logs/configure-$kind-$a.log" env CC="$cc" CXX="${cc/clang/clang++}" CFLAGS="-O2 -g" "$SRC/configure" --prefix="$pre" $flags
-      runlog "$OUT/logs/make-$kind-$a.log" make -j"$JOBS"
+      runlog "$OUT/logs/configure-$kind-$a.log" env CC="$cc" CXX="${cc/clang/clang++}" CFLAGS="-O2 -g" "$SRC/configure" --prefix="$pre" $flags &&
+      runlog "$OUT/logs/make-$kind-$a.log" make -j"$JOBS" &&
       runlog "$OUT/logs/install-$kind-$a.log" make install ) || die "$kind $a failed: see $OUT/logs/*-$kind-$a.log"
     run touch "$pre/.done"
 }

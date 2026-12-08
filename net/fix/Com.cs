@@ -193,9 +193,9 @@ sealed class ComPass
                 }
                 case K.HRef:
                 {
-                    var hr = Local(m, mod.ImportReference(p.t)); Ld(il, m, a); il.Emit(OpCodes.Stloc, hr);
+                    var href = Local(m, mod.ImportReference(p.t)); Ld(il, m, a); il.Emit(OpCodes.Stloc, href);
                     var gh = new MethodReference("get_Handle", IntPtrT, mod.ImportReference(p.t)) { HasThis = true };
-                    pushes.Add(() => { il.Emit(OpCodes.Ldloca, hr); il.Emit(OpCodes.Call, gh); }); break;
+                    pushes.Add(() => { il.Emit(OpCodes.Ldloca, href); il.Emit(OpCodes.Call, gh); }); break;
                 }
                 case K.Safe:
                 {
