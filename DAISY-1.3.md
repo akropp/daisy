@@ -209,3 +209,16 @@ Each stop that was left in the code is a route to build, in this order:
 | Flatpak bundles (elf2mac stops: OSTree) | read the OSTree static delta format directly (documented), no ostree tool |
 | anti-cheat kernels | the anti-cheat's user-mode half answered by DAISY's layer; kernel half has no Mac part to talk to |
 Done = the converted app runs fully on a real Mac (window, input, sound, saves), proved on a real run.
+
+## Closed 12-07 evening (each with its proof)
+- Linux on Intel Macs: lifted C compiled for x86-64, fault handler on x86-64 state; static suite PASS on the Mac Pro.
+- Linux bridge: variadic/va_list calls with a libc meaning go to the program's own libc (SDL_sscanf...); structures by
+  value from clang's layouts (integer, up to 16 bytes; SDL2: none refused now); Vulkan through MoltenVK directly;
+  converted Linux apps carry SDL 2.32.10 and MoltenVK 1.4.2 (were Homebrew-only). Full suite on the M4: all PASS but
+  Vulkan (fixed after, rerun pending).
+- GOG Linux .sh (appended zip), MSI tables (pymsi), UPX (upx -d), launch arguments (GOG/Epic/MSI shortcuts) on
+  both 32- and 64-bit routes, plug-ins whatever their number, .NET and 32-bit programs in a sub-folder of their game.
+- WPF Line Services and PTS (wine-mono PresentationNative, MIT): 31 exports built into managed programs.
+Still open: legacy and 32-bit Unity Mono; Linux i386 and arm64 ELF; Flatpak; SteamStub; programs that generate
+code at run time; float or >16-byte structures by value in the Linux bridge; Java AWT on macOS; real-game proof of
+each route (Greenshot, WPF hello, Mindustry running now).
