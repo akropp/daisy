@@ -13,6 +13,7 @@
    notes as VST 3 note events, the host's transport as the process context, state = component + controller streams,
    the editor as an "HWND" view in the window the helper gives. */
 #pragma once
+#include <math.h>
 #define _WIN32 1
 #define __stdcall WINAPI64
 #include "m32/shim/vst3_c_api.h"
@@ -284,8 +285,11 @@ static uint64_t v3_load(void *getfactory, void *initdll) {
     int32_t *f32 = (int32_t *)V3.ae; f32[0] = 0x56737450;                         /* kEffectMagic 'VstP' */
     *(int32_t *)(V3.ae + 40) = 1; *(int32_t *)(V3.ae + 44) = V3.nparams; *(int32_t *)(V3.ae + 48) = V3.nin; *(int32_t *)(V3.ae + 52) = V3.nout;
     *(int32_t *)(V3.ae + 56) = (V3.has_editor ? 1 : 0) | (1 << 4) | (1 << 5) | (V3.synth ? 1 << 8 : 0);   /* editor, replacing, chunks, synth */
-    uint32_t uid = 0; for (int i = 0; i < 16; i++) uid = uid * 31 + (uint8_t)cid[i];
-    *(int32_t *)(V3.ae + 112) = (int32_t)uid; *(int32_t *)(V3.ae + 116) = 1;
+    /* the VST 2 style id: four letters from the class id (an Audio Unit's subtype must be printable) */
+    uint32_t h = 2166136261u; for (int i = 0; i < 16; i++) h = (h ^ (uint8_t)cid[i]) * 16777619u;
+    static const char L[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"; uint8_t id4[4];
+    for (int i = 0; i < 4; i++) { id4[i] = (uint8_t)L[h % 52]; h /= 52; }
+    *(int32_t *)(V3.ae + 112) = (int32_t)((uint32_t)id4[0] << 24 | (uint32_t)id4[1] << 16 | (uint32_t)id4[2] << 8 | id4[3]); *(int32_t *)(V3.ae + 116) = 1;
     if (v3log()) fprintf(stderr, "vst3: '%s' by '%s': %d params, %d in, %d out, %s controller%s%s\n", V3.name, V3.vendor, V3.nparams, V3.nin, V3.nout,
                          V3.separate ? "separate" : "single", V3.has_editor ? ", editor" : "", V3.synth ? ", instrument" : "");
     return (uint64_t)(uintptr_t)V3.ae;
@@ -336,9 +340,20 @@ static void v3_events(const uint8_t *ev, int n) {
         ev_add(&V3.events, &e);
     }
 }
+static void v3_block(float **in, float **out, int32_t n);
 static void v3_process(float **in, float **out, int32_t n) {
     if (!V3.proc) return;
     if (!V3.active) v3_activate(1);
+    /* never more than the block size the plug-in was set up for (a bigger block may be refused, giving silence) */
+    for (int32_t done = 0; done < n;) {
+        int32_t k = n - done > V3.block ? V3.block : n - done;
+        float *ip[PIPC_MAXCH], *op[PIPC_MAXCH];
+        for (int c = 0; c < V3.nin; c++) ip[c] = in[c] + done;
+        for (int c = 0; c < V3.nout; c++) op[c] = out[c] + done;
+        v3_block(ip, op, k); done += k;
+    }
+}
+static void v3_block(float **in, float **out, int32_t n) {
     struct Steinberg_Vst_AudioBusBuffers bi, bo; memset(&bi, 0, sizeof bi); memset(&bo, 0, sizeof bo);
     bi.numChannels = V3.nin; bi.Steinberg_Vst_AudioBusBuffers_channelBuffers32 = in;
     bo.numChannels = V3.nout; bo.Steinberg_Vst_AudioBusBuffers_channelBuffers32 = out;
@@ -352,7 +367,11 @@ static void v3_process(float **in, float **out, int32_t n) {
     d.processMode = Steinberg_Vst_ProcessModes_kRealtime; d.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32; d.numSamples = n;
     d.numInputs = V3.nin ? 1 : 0; d.numOutputs = V3.nout ? 1 : 0; d.inputs = &bi; d.outputs = &bo;
     d.inputParameterChanges = (struct Steinberg_Vst_IParameterChanges *)&V3.changes; d.inputEvents = (struct Steinberg_Vst_IEventList *)&V3.events; d.processContext = &pc;
-    V3.proc->lpVtbl->process(V3.proc, &d);
+    v3res r = V3.proc->lpVtbl->process(V3.proc, &d);
+    if (v3log()) {   /* the first blocks: what went in and came out */
+        static int shown; if (shown++ < 3) { float pi = 0, po = 0; for (int32_t i = 0; i < n; i++) { if (V3.nin && fabsf(in[0][i]) > pi) pi = fabsf(in[0][i]); if (V3.nout && fabsf(out[0][i]) > po) po = fabsf(out[0][i]); }
+            fprintf(stderr, "vst3: process %d frames -> %d, in peak %.3f, out peak %.3f, active %d\n", (int)n, (int)r, pi, po, V3.active); }
+    }
     V3.changes.n = 0; V3.events.n = 0;
 }
 /* the editor: an "HWND" view in the window the helper made for it */
