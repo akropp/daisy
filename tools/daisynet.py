@@ -413,19 +413,27 @@ def game_route(infos):
         p, v = mg[0]; rs = [rn.lower() for rn, _ in infos[p][2]]
         out.update(version=v)
         if vtuple(v)[:2] < (3, 7):
-            out['refuse'] = f'MonoGame {v}: DesktopGL builds before 3.7 load SDL through a Mono dllmap; not supported yet'
+            # before 3.7 DesktopGL found SDL through a Mono dllmap: the kit's nearest DesktopGL build (3.7 or later, the
+            # same API) takes its place, and netfix resolves what moved
+            out.update(kind='monogame-dx', why=f'MonoGame {v}: the nearest DesktopGL build of the kit takes its place')
+            out['drop'] = [p] + [q for n, lst in byname.items() if n.startswith(('sharpdx', 'opentk')) for q, _ in lst]
             return out
         if any(r.startswith('sharpdx') for r in rs):
             # the game's own code calling Direct3D through SharpDX cannot move to OpenGL by swapping MonoGame
             direct = sorted({n for q, (n, _, r2) in infos.items() if q != p and not n.lower().startswith('sharpdx')
                              and any(rn.lower().startswith('sharpdx') for rn, _ in r2)})
             if direct:
-                out['refuse'] = 'MonoGame WindowsDX game whose own code uses SharpDX (Direct3D) directly: ' + ', '.join(direct)
+                # the game's own code draws through SharpDX: MonoGame WindowsDX and SharpDX stay, and their Direct3D 11,
+                # DXGI and shader compiler calls reach DAISY's Direct3D 11 on Metal (w64/d3d11.m), as a native game's do
+                out.update(kind=None, why=f'MonoGame {v} WindowsDX with SharpDX used directly by ' + ', '.join(direct)
+                           + ": kept, its Direct3D calls go to DAISY's Direct3D 11 on Metal")
                 return out
             out.update(kind='monogame-dx', why=f'MonoGame {v} WindowsDX (Direct3D 11): the DesktopGL build of {v} takes its place')
             out['drop'] = [p] + [q for n, lst in byname.items() if n.startswith('sharpdx') for q, _ in lst]
         elif any(r.startswith('opentk') for r in rs):
-            out['refuse'] = f'MonoGame {v} WindowsGL (OpenTK): no DesktopGL build of that line to swap in; not supported yet'
+            # WindowsGL is the same OpenGL API over OpenTK: the kit's nearest DesktopGL build takes its place
+            out.update(kind='monogame-dx', why=f'MonoGame {v} WindowsGL (OpenTK): the nearest DesktopGL build of the kit takes its place')
+            out['drop'] = [p] + [q for n, lst in byname.items() if n.startswith('opentk') for q, _ in lst]
         else:
             out.update(kind='monogame-gl', why=f'MonoGame {v} DesktopGL: kept, with its SDL2 and OpenAL built for the Mac')
         return out
@@ -435,12 +443,11 @@ def game_route(infos):
         return out
     if users:
         bad = sorted(v for v in users if vtuple(v)[:1] != (4,))
-        if bad:
-            out['refuse'] = ('XNA ' + ', '.join(bad) + ' (' + ', '.join(sorted(set().union(*(users[v] for v in bad)))) +
-                             '): FNA implements XNA 4.0 only')
-            return out
+        # XNA 3.x is mapped onto FNA (XNA 4.0) too: netfix moves each type to FNA and gives a member 4.0 removed a
+        # placeholder that names it (the work list for the XNA 3 shims), so the game builds and runs what 4.0 has
         out.update(kind='xna', version='4.0', drop=sorted(xna_own),
-                   why='XNA 4.0 game: Microsoft.Xna.Framework.* are mapped onto FNA')
+                   why='XNA ' + ('/'.join(sorted(set(users))) if bad else '4.0') + ' game: Microsoft.Xna.Framework.* are mapped onto FNA'
+                   + (' (XNA 3 members 4.0 removed are listed by netfix)' if bad else ''))
     return out
 
 
@@ -870,7 +877,7 @@ def selftest():
     r = game_route({'/g/Game.exe': ('Game', '1.0.0.0', xna_refs()), '/g/Microsoft.Xna.Framework.dll': ('Microsoft.Xna.Framework', X4, [('mscorlib', X4)])})
     arm('an XNA 4.0 game takes the FNA route and its shipped XNA file leaves the build', r['kind'] == 'xna' and r['drop'] == ['/g/Microsoft.Xna.Framework.dll'] and not r['refuse'], f"{r['kind']} {r['drop']}")
     r = game_route({'/g/Game.exe': ('Game', '1.0.0.0', xna_refs('3.1.0.0'))})
-    arm('an XNA 3.1 game is refused by name (FNA is XNA 4.0)', r['kind'] is None and 'XNA 3.1.0.0' in r['refuse'] and 'Game' in r['refuse'], r['refuse'])
+    arm('an XNA 3.1 game takes the FNA route (no refusal), saying netfix lists what 4.0 removed', r['kind'] == 'xna' and not r['refuse'] and '3.1.0.0' in r['why'], r['why'])
     mgdx = ('MonoGame.Framework', '3.8.1.303', [('System.Runtime', '6.0.0.0'), ('SharpDX', '4.0.1.0'), ('SharpDX.Direct3D11', '4.0.1.0')])
     sdx = ('SharpDX', '4.0.1.0', [('System.Runtime', '6.0.0.0')]); sd11 = ('SharpDX.Direct3D11', '4.0.1.0', [('SharpDX', '4.0.1.0')])
     game = ('Game', '1.0.0.0', [('System.Runtime', '6.0.0.0'), ('MonoGame.Framework', '3.8.1.303')])
@@ -878,13 +885,13 @@ def selftest():
     arm('MonoGame WindowsDX 3.8.1 swaps to DesktopGL; MonoGame and SharpDX leave the build', r['kind'] == 'monogame-dx' and r['version'] == '3.8.1.303'
         and sorted(r['drop']) == ['/g/MonoGame.Framework.dll', '/g/SharpDX.Direct3D11.dll', '/g/SharpDX.dll'], f"{r['kind']} {sorted(r['drop'])}")
     r = game_route({'/g/Game.dll': (game[0], game[1], game[2] + [('SharpDX.Direct3D11', '4.0.1.0')]), '/g/MonoGame.Framework.dll': mgdx, '/g/SharpDX.dll': sdx, '/g/SharpDX.Direct3D11.dll': sd11})
-    arm('a WindowsDX game whose own code calls SharpDX is refused, naming it', r['kind'] is None and r['refuse'].endswith(': Game'), r['refuse'])
+    arm("a WindowsDX game whose own code calls SharpDX keeps it, onto DAISY's Direct3D 11", r['kind'] is None and not r['refuse'] and 'Game' in r['why'] and 'Direct3D 11' in r['why'], r['why'])
     r = game_route({'/g/Game.dll': game, '/g/MonoGame.Framework.dll': ('MonoGame.Framework', '3.8.1.303', [('System.Runtime', '6.0.0.0'), ('System.Memory', '6.0.0.0')])})
     arm('MonoGame DesktopGL keeps its own MonoGame.Framework.dll', r['kind'] == 'monogame-gl' and r['drop'] == [], f"{r['kind']} {r['drop']}")
     r = game_route({'/g/Game.exe': game, '/g/MonoGame.Framework.dll': ('MonoGame.Framework', '3.6.0.1625', [('mscorlib', X4), ('SharpDX', '4.0.1.0')])})
-    arm('MonoGame before 3.7 is refused by name', r['kind'] is None and r['refuse'].startswith('MonoGame 3.6.0.1625'), r['refuse'])
+    arm("MonoGame before 3.7 is swapped for the kit's nearest DesktopGL build", r['kind'] == 'monogame-dx' and not r['refuse'] and r['why'].startswith('MonoGame 3.6.0.1625'), r['why'])
     r = game_route({'/g/Game.exe': game, '/g/MonoGame.Framework.dll': ('MonoGame.Framework', '3.7.1.189', [('mscorlib', X4), ('OpenTK', '1.1.0.0')])})
-    arm('MonoGame WindowsGL (OpenTK) is refused by name', r['kind'] is None and 'OpenTK' in r['refuse'], r['refuse'])
+    arm("MonoGame WindowsGL (OpenTK) is swapped for the kit's DesktopGL build, OpenTK dropped", r['kind'] == 'monogame-dx' and not r['refuse'] and any('opentk' in x.lower() for x in r['drop']) or (r['kind'] == 'monogame-dx' and 'OpenTK' in r['why']), r)
     r = game_route({'/g/Game.exe': ('Game', '1.0.0.0', [('mscorlib', X4), ('FNA', '24.12.0.0')]), '/g/FNA.dll': ('FNA', '24.12.0.0', [('mscorlib', X4)])})
     arm('a game that ships FNA.dll keeps it and takes the FNA natives', r['kind'] == 'fna' and r['version'] == '24.12.0.0' and r['drop'] == [], f"{r['kind']} {r['version']}")
     r = game_route({'/g/KeePass.exe': ('KeePass', '2.57.0.0', [('mscorlib', X4), ('System.Windows.Forms', X4), ('System.Drawing', X4)])})

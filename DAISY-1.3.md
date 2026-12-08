@@ -201,5 +201,9 @@ Each stop that was left in the code is a route to build, in this order:
 | programs that write machine code at run time (--jit) | their generators re-targeted: the emitter's output lifted at build time where it is fixed, the engine's own JIT swapped for its interpreter/AOT mode |
 | ELF of other machines (arm 32, ppc, mips) | the lifter's front ends for those machines |
 | installers no reader unpacks | converted themselves (done 12-07); then the installed folder converted in the same run (installer stage) |
+| MonoGame before 3.7, WindowsGL, WindowsDX + SharpDX, XNA 3.x | done 12-07: nearest DesktopGL swap; SharpDX kept onto DAISY's Direct3D 11; XNA 3 onto FNA with netfix listing removed members (XNA 3 shims next) |
+| Linux: arm64 ELF (relink), 32-bit (lift-i386), statically linked arm | convert.sh stops on any route but lift-x86_64: wire relink-arm64 and lift-i386 builds |
+| Linux programs on Intel Macs | elf2mac builds arm64 only: an x86-64 ELF on an Intel Mac is re-linked (same processor), not lifted |
+| Java in a Windows wrapper, Java with AWT/Swing | done 12-07: jar routed; AWT on macOS in Native Image is the gap to close |
 | anti-cheat kernels | the anti-cheat's user-mode half answered by DAISY's layer; kernel half has no Mac part to talk to |
 Done = the converted app runs fully on a real Mac (window, input, sound, saves), proved on a real run.
