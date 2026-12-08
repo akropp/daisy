@@ -50,7 +50,7 @@ NO(KERNEL32, OpenEventW, 2, 0) NO(KERNEL32, OpenFileMappingW, 2, 0) NO(KERNEL32,
 /* security: the Mac decides; there are no Windows privileges to raise */
 NO(advapi32, LookupPrivilegeValueW, 1313, 0) NO(advapi32, AdjustTokenPrivileges, 1300, 0) NO(advapi32, GetFileSecurityW, 5, 0) NO(advapi32, SetFileSecurityW, 5, 0) 
 /* no devices of these kinds */
-NO(winmm, midiOutOpen, 0, 2) NO(winmm, midiStreamOpen, 0, 2) NO(winmm, midiOutGetDevCapsA, 0, 2) NO(winmm, midiOutGetDevCapsW, 0, 2) NO(winmm, waveInOpen, 0, 2) NO(winmm, waveInGetDevCapsW, 0, 2) NO(winmm, timeSetEvent, 0, 0) NO(winmm, timeKillEvent, 0, 97)
+NO(winmm, midiOutOpen, 0, 2) NO(winmm, midiStreamOpen, 0, 2) NO(winmm, midiOutGetDevCapsA, 0, 2) NO(winmm, midiOutGetDevCapsW, 0, 2) NO(winmm, timeSetEvent, 0, 0) NO(winmm, timeKillEvent, 0, 97)
 NO(winmm, midiOutClose, 0, 5) NO(winmm, midiOutReset, 0, 5) NO(winmm, midiOutShortMsg, 0, 5) NO(winmm, midiOutLongMsg, 0, 5) NO(winmm, midiOutPrepareHeader, 0, 5) NO(winmm, midiOutUnprepareHeader, 0, 5) NO(winmm, midiStreamClose, 0, 5) NO(winmm, midiStreamStop, 0, 5)
 NO(imm32, ImmNotifyIME, 0, 0) NO(imm32, ImmSetCompositionWindow, 0, 0) NO(imm32, ImmSetCandidateWindow, 0, 0) NO(imm32, ImmGetCompositionStringW, 0, 0) NO(imm32, ImmSetCompositionStringW, 0, 0) NO(imm32, ImmGetCandidateListW, 0, 0) NO(imm32, ImmGetProperty, 0, 0)
 NO(setupapi, SetupDiGetDeviceRegistryPropertyA, 13, 0) NO(setupapi, SetupDiGetDeviceInterfaceDetailA, 13, 0) NO(user32, GetRawInputDeviceInfoA, 0, 0xffffffff)

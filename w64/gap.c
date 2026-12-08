@@ -171,7 +171,6 @@ W64(ole32, CoTaskMemRealloc, void *, void *p, uint64_t n) { return realloc(p, n)
 W64(ole32, PropVariantCopy, uint32_t, uint8_t *d, const uint8_t *s) { uint16_t t; memcpy(&t, s, 2); memcpy(d, s, 24); if (t == 31) { const uint16_t *p; memcpy(&p, s + 8, 8); int n = wl(p) + 1; uint16_t *q = malloc(n * 2); memcpy(q, p, n * 2); memcpy(d + 8, &q, 8); } return 0; }
 W64(ole32, IIDFromString, uint32_t, const uint16_t *s, uint8_t *o) { H uint32_t (*f)(const uint16_t *, uint8_t *) = w64_native_fn("ole32.dll", "CLSIDFromString"); if (!f) return 0x800401f3; return f(s, o); }
 W64(winmm, waveOutGetDevCapsA, uint32_t, uint32_t i, uint8_t *o, uint32_t n) { memset(o, 0, n); strcpy((char *)o + 8, "Mac speakers"); uint32_t f = 0xfff; memcpy(o + 40, &f, 4); *(uint16_t *)(o + 44) = 2; return 0; }
-W64(winmm, waveInGetDevCapsA, uint32_t, uint32_t i, uint8_t *o, uint32_t n) { return 2; }
 /* ---- console text */
 W64(msvcrt, _cputs, int, const char *s) { fputs(s, stderr); return 0; }
 W64(msvcrt, _cputws, int, const uint16_t *s) { while (*s) fputc((char)*s++, stderr); return 0; }

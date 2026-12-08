@@ -33,6 +33,12 @@ uses_net() {   # uses_net <folder>...: a program or library there names a networ
     find "$@" -type f \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.so' -o -iname '*.so.*' -o -perm -u+x \) -size -400M 2>/dev/null \
       | head -4000 | tr '\n' '\0' | xargs -0 grep -laiE 'ws2_32\.dll|wsock32\.dll|wininet\.dll|winhttp\.dll|urlmon\.dll|System\.Net\.(Http|Sockets)|getaddrinfo|libcurl|SDL2_net|steam_api' 2>/dev/null | head -1 | grep -q .
 }
+uses_mic() {   # uses_mic <folder>...: a program or library there names a sound-capture call (waveIn, WASAPI capture,
+               # DirectSound capture, OpenAL capture, ALSA/Pulse capture on Linux)
+    [ $# -gt 0 ] || return 1
+    find "$@" -type f \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.so' -o -iname '*.so.*' -o -perm -u+x \) -size -400M 2>/dev/null \
+      | head -4000 | tr '\n' '\0' | xargs -0 grep -laE 'waveInOpen|IAudioCaptureClient|DirectSoundCaptureCreate|alcCaptureOpenDevice|SDL_OpenAudioDevice|pa_simple_new|snd_pcm_open' 2>/dev/null | head -1 | grep -q .
+}
 install_app() {   # install_app <title> <work folder>: the .app in $1.app moves to $APPS, signed in place
     printf '%s\n' "$2" > "$1.app/Contents/Resources/daisy-root"
     local full="" net="${NET:-}" ent="$2/.entitlements.plist"
@@ -44,6 +50,10 @@ install_app() {   # install_app <title> <work folder>: the .app in $1.app moves 
     # (its data folder on the Windows routes, the package in the app on the Linux route; build leftovers beside them
     # hold DAISY's own layers too)
     [ -z "$net" ] && uses_net $( [ -d "$2/data" ] && echo "$2/data" ) $( [ -d "$1.app/Contents/Resources/root" ] && echo "$1.app/Contents/Resources/root" ) && net=1
+    # a program that records sound may ask for the microphone: macOS still asks the user the first time (the usage
+    # text below is what it shows); a program with no capture call gets neither the entitlement nor the text
+    local mic=""; uses_mic $( [ -d "$2/data" ] && echo "$2/data" ) $( [ -d "$1.app/Contents/Resources/root" ] && echo "$1.app/Contents/Resources/root" ) && mic=1
+    [ -n "$mic" ] && plutil -replace NSMicrophoneUsageDescription -string "This program records sound, as it does on Windows (a voice chat, a tuner, a recorder)." "$1.app/Contents/Info.plist" 2>/dev/null
     mkdir -p "$APPS"; rm -rf "$APPS/$1.app"; mv "$1.app" "$APPS/$1.app" || { echo "FAILED: could not install $1 in $APPS"; exit 1; }
     if [ -z "$full" ]; then
         # the game's DAISY folder: home-relative under the user's real home (the sandbox resolves it against the account's
@@ -55,6 +65,7 @@ install_app() {   # install_app <title> <work folder>: the .app in $1.app moves 
           printf '<key>com.apple.security.files.user-selected.read-write</key><true/>\n'
           printf '<key>com.apple.security.device.usb</key><true/>\n'
           [ -n "$net" ] && printf '<key>com.apple.security.network.client</key><true/>\n'
+          [ -n "$mic" ] && printf '<key>com.apple.security.device.audio-input</key><true/>\n'
           printf '<key>com.apple.security.temporary-exception.files.%s.read-write</key><array><string>%s/</string></array>\n' "$ek" "$ev"
           printf '</dict></plist>\n'; } > "$ent"
         codesign -s - -f --deep --entitlements "$ent" "$APPS/$1.app" >/dev/null 2>&1 || codesign -s - -f --entitlements "$ent" "$APPS/$1.app" >/dev/null 2>&1

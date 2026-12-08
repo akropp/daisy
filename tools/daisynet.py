@@ -409,6 +409,14 @@ XNB_READERS = ['Microsoft.Xna.Framework.Content.ArrayReader`1', 'Microsoft.Xna.F
                'Microsoft.Xna.Framework.Content.NullableReader`1']
 
 
+def aname(x):
+    """The assembly's own name, which ILC's --root and the other per-assembly options match exactly: a file can be
+    named differently (Greenshot.Plugin.DropBox.dll holds Greenshot.Plugin.Dropbox, so --root by file name kept
+    nothing of it and its plug-in failed to load). The file name serves when the metadata cannot be read."""
+    i = asm_info(x)
+    return i[0] if i and i[0] else os.path.splitext(os.path.basename(x))[0]
+
+
 def asm_info(x):
     """(name, 'a.b.c.d', [(ref name, 'a.b.c.d')]) of an assembly, or None if it cannot be read."""
     try:
@@ -742,7 +750,7 @@ def build(a, arch, out):
         fwparts = [x for x in refs.values() if x.startswith(tuple(winfw[:1]) + (wb,))]
         if os.path.exists(f'{fwork}/DAISY.Missing.dll'): os.remove(f'{fwork}/DAISY.Missing.dll')   # an earlier run's
         # runtime directives for the program's enums (E[], List<E>, ...) its settings code makes by reflection
-        nenv = dict(os.environ, NETFIX_RDXML=f'{fwork}.rd.xml', NETFIX_PROGRAM=';'.join(os.path.splitext(os.path.basename(m))[0] for m in mine))
+        nenv = dict(os.environ, NETFIX_RDXML=f'{fwork}.rd.xml', NETFIX_PROGRAM=';'.join(aname(m) for m in mine))
         r = subprocess.run([f'{nb}/netfix', f'{fwork}.refs', fwork] + mine + fwparts, capture_output=True, text=True, env=nenv)
         print(r.stdout.rstrip())
         if r.returncode: sys.exit('daisynet: netfix failed: ' + r.stderr.strip()[-2000:])
@@ -810,14 +818,14 @@ def build(a, arch, out):
         if n: rsp.append(f'--rdxml:{work}/xnb.rd.xml'); print(f'daisynet: {n} content reader instantiations compiled in ({work}/xnb.rd.xml)')
     # every reflection site in the program's own code the compiler cannot prove (IL2xxx trimming, IL3xxx AOT), one line
     # each instead of one per assembly: the whole list of what may fail at run time, read before running anything
-    rsp += [f'--nosinglewarnassembly:{os.path.splitext(os.path.basename(m))[0]}' for m in mine if not m.endswith(('DAISY.Compat.dll', 'DAISY.Missing.dll'))]
+    rsp += [f'--nosinglewarnassembly:{aname(m)}' for m in mine if not m.endswith(('DAISY.Compat.dll', 'DAISY.Missing.dll'))]
     rsp += [f'--feature:{x}' for x in FEATURES] + [f'--runtimeknob:{x}' for x in FEATURES]
     rsp += [f'--runtimeknob:RUNTIME_IDENTIFIER={RID[arch]}', '--stacktracedata', '--scanreflection', '--resilient',
             '--singlewarn', '--generateunmanagedentrypoints:System.Private.CoreLib']
     # every assembly of the program is kept whole: a Windows program finds its types by reflection (settings,
     # plug-ins, designers), and nothing of it may be trimmed away as unused
     rsp += [f'-r:{x}' for x in list(refs.values()) + [m for m in mine if m != exe]]
-    rsp += [f'--root:{os.path.splitext(os.path.basename(m))[0]}' for m in mine]
+    rsp += [f'--root:{aname(m)}' for m in mine]
     rsp += [f'--initassembly:{x}' for x in cominit]
     if any(os.path.basename(m) == 'DAISY.Compat.dll' for m in mine): rsp.append('--initassembly:DAISY.Compat')   # its module initializer (exception trace) runs at start
     # created only by reflection, so compiled only if rooted: the formatter a .resources file is read with, and the
@@ -831,14 +839,14 @@ def build(a, arch, out):
     for m in mine:
         try: named |= {n.lower() for n, _ in clrmeta.Meta(m).refs()}
         except (ValueError, struct.error, IndexError, KeyError): pass
-    rsp += [f'--root:{os.path.splitext(os.path.basename(refs[n + ".dll"]))[0]}' for n in sorted(named) if n + '.dll' in refs]
+    rsp += [f'--root:{aname(refs[n + ".dll"])}' for n in sorted(named) if n + '.dll' in refs]
     # WPF loads its theme by name when the first window is made (PresentationFramework.<theme>: classic when the
     # system has no visual styles, Aero2 and the rest otherwise); a compiled program has only what was compiled in
     if 'presentationframework' in named or any('presentationframework.dll' == os.path.basename(m).lower() for m in mine):
         # nothing references a theme assembly, so the closure never brings one in: they come from the Windows pack
         themes = sorted(x for n, x in wnames.items() if n.startswith('presentationframework.'))
         rsp += [f'-r:{x}' for x in themes if x not in refs.values()]
-        rsp += [f'--root:{os.path.splitext(os.path.basename(x))[0]}' for x in themes]
+        rsp += [f'--root:{aname(x)}' for x in themes]
         if themes: print('daisynet: WPF themes compiled in: ' + ', '.join(os.path.basename(x)[22:-4] for x in themes))
     open(f'{work}/{name}.{arch}.rsp', 'w').write('\n'.join(rsp) + '\n')
     r = subprocess.run([ilc, f'@{work}/{name}.{arch}.rsp'], capture_output=True, text=True)
@@ -866,7 +874,7 @@ def build(a, arch, out):
     mobj, entries = local_entries(f'{work}/{name}.{arch}.o', work, arch)
     link = ['/usr/bin/clang', '-arch', arch, '-Wl,-no_deduplicate', mobj, '-o', out,
             '-exported_symbols_list', f'{work}/{name}.exports'] + rt + wobjs + entries
-    for f in ('GSS', 'Cocoa', 'Metal', 'QuartzCore', 'IOSurface', 'OpenGL', 'AudioToolbox', 'GameController'): link += ['-framework', f]
+    for f in ('GSS', 'Cocoa', 'Metal', 'QuartzCore', 'IOSurface', 'OpenGL', 'AudioToolbox', 'CoreAudio', 'GameController'): link += ['-framework', f]
     link += ["-Wl,-rpath,@executable_path", '-ldl', '-lobjc', '-lswiftCore', '-lswiftFoundation', '-lz', '-licucore',
              '-lm', '-L/usr/lib/swift', '-framework', 'CoreFoundation', '-framework', 'CryptoKit',
              '-framework', 'Foundation', '-framework', 'Security']
