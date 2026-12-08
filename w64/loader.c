@@ -155,7 +155,10 @@ static uint64_t miss_answer(const char *nm) {
         static const char *hr[] = { "oleacc.dll!", "propsys.dll!", "ole32.dll!StringFromCLSID", "ole32.dll!OleRun",
             "ole32.dll!CreateStreamOnHGlobal", "ole32.dll!CoRevokeClassObject", "ole32.dll!OleTranslateAccelerator",
             "shell32.dll!SHGetDesktopFolder", "shell32.dll!SHCreateShellItem", "shell32.dll!SHGetPropertyStoreFromParsingName",
-            "shell32.dll!SHCreateItemFromParsingName", "shell32.dll!SHGetKnownFolderItem", "oleaut32.dll!CreateErrorInfo", 0 };
+            "shell32.dll!SHCreateItemFromParsingName", "shell32.dll!SHGetKnownFolderItem", "oleaut32.dll!CreateErrorInfo",
+            /* Direct2D and DirectComposition, not in DAISY: with S_OK a JUCE 8 plug-in (Airwindows Consolidated) took the
+               factory it was never given and its editor drew nothing; a failure sends it to its software renderer */
+            "d2d1.dll!", "dcomp.dll!", 0 };
         for (int k = 0; hr[k]; k++) { size_t l = strlen(hr[k]); if (!strncasecmp(nm, hr[k], l) && (hr[k][l - 1] == '!' || !nm[l])) { ans = 0x80004001u; break; } }   /* E_NOTIMPL */
     }
     return ans;
