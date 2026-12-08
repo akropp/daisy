@@ -326,6 +326,31 @@ def awt_jdk_classes(home):
     return split_awt(r.stdout)
 
 
+def awt_bundles(listing):
+    """the resource bundles java.desktop holds (sun.awt.resources.awtosx, the look and feels' basic/metal/aqua/synth,
+    accessibility, printing): a class or .properties file right in a "resources" package, its locale suffix
+    (_de, _zh_CN) taken off. Native Image includes a bundle only when told at build time; AWT looks them up when a
+    window opens (Toolkit.getProperty: "Resource bundle lookup must be loaded during native image generation")."""
+    out, mod = set(), None
+    for l in listing.splitlines():
+        if l.startswith('Module: '): mod = l[8:].strip(); continue
+        n = l.strip()
+        if mod != 'java.desktop' or not n.endswith(('.class', '.properties')): continue
+        d, _, f = n.rpartition('/')
+        if not d.endswith('/resources') or '$' in f: continue
+        base = re.sub(r'(_[a-z]{2,3}(_[A-Z]{2})?)?\.(class|properties)$', '', f)
+        if re.fullmatch(r'[A-Za-z][A-Za-z0-9]*', base): out.add(d.replace('/', '.') + '.' + base)
+    return sorted(out)
+
+
+def awt_bundles_of(home):
+    """awt_bundles of the kit's runtime image, or None when it cannot be listed"""
+    ji, mods = os.path.join(home, 'bin', 'jimage'), os.path.join(home, 'lib', 'modules')
+    if not (os.path.exists(ji) and os.path.exists(mods)): return None
+    r = subprocess.run([ji, 'list', mods], capture_output=True, text=True)
+    return None if r.returncode else awt_bundles(r.stdout)
+
+
 def jni_mangle(s):
     """a name as the JNI specification writes it in a native method's symbol (_1 for _, _2 for ;, _3 for [, _0xxxx for
     any other character outside [A-Za-z0-9], _ for / and .)"""
@@ -600,6 +625,11 @@ def selftest():
         open(os.path.join(T, 'st.c'), 'w').write(stub)
         r = subprocess.run(['/usr/bin/clang', '-fsyntax-only', '-Wall', '-I', jh, os.path.join(T, 'st.c')], capture_output=True, text=True)
         arm('the stubs compile (against a stand-in jni.h here; the kit\'s own at build time)', r.returncode == 0 and not r.stderr.strip(), r.stderr[-400:])
+        lst2 = ('Module: java.base\n    sun/util/resources/x.class\nModule: java.desktop\n    sun/awt/resources/awtosx.class\n    sun/awt/resources/awt_de.class\n'
+                '    sun/awt/resources/awt.class\n    com/apple/laf/resources/aqua_zh_CN.class\n    sun/awt/resources/cursors/cursors.properties\n'
+                '    sun/print/resources/duplex.png\n    sun/print/resources/serviceui.class\n    javax/swing/JButton.class\n')
+        arm('AWT\'s resource bundles are read from java.desktop: base names with the locale taken off, not images, not cursors, not other modules',
+            awt_bundles(lst2) == ['com.apple.laf.resources.aqua', 'sun.awt.resources.awt', 'sun.awt.resources.awtosx', 'sun.print.resources.serviceui'], awt_bundles(lst2))
         jj = jni_jdk_classes([nl], os.path.join(T, 'empty-folder'))
         arm('the JDK classes a native library names are found for JNI; partial and non-JDK names are not', jj == ['java.lang.RuntimeException'], jj)
     finally: shutil.rmtree(T, ignore_errors=True)
@@ -683,6 +713,12 @@ def main(argv):
            # from its own jar): Native Image includes none unless asked
            '-H:IncludeResources=^(?!.*\\.class$).*$', '--initialize-at-run-time=org.lwjgl',
            '-Djava.awt.headless=false', '--enable-url-protocols=http,https']
+    if awt:   # AWT and Swing's resource bundles, read from the kit (awt_bundles)
+        bl = awt_bundles_of(home)
+        if bl is None: print('java2mac: UNKNOWN: the kit\'s runtime image could not be listed: AWT\'s resource bundles are not included (a window may not open)')
+        elif bl:
+            cmd.append('-H:IncludeResourceBundles=' + ','.join(bl))
+            print(f'java2mac: AWT/Swing resource bundles included ({len(bl)}): ' + ', '.join(bl))
     # native-image runs cc itself; a Mac whose developer tools are not the selected ones (SDKROOT names the SDK) needs
     # the SDK said, for its C probes and for the link
     if os.environ.get('SDKROOT'):
