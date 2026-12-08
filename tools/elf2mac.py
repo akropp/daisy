@@ -378,7 +378,7 @@ SEVENZ = shutil.which('7zz') or '/opt/homebrew/bin/7zz'   # 7-Zip, which intake.
 # names of programs a package ships beside the one to run (crash reporters, sandboxes, updaters, launchers' helpers)
 HELPER = ('crash', 'reporter', 'helper', 'sandbox', 'updater', 'update', 'uninstall', 'unins', 'minidump', 'breakpad',
           'crashpad', 'bwrap', 'zsync', 'xdg-', 'desktop-file', 'gdb', 'chrome_crashpad', 'test', 'bench', 'debug',
-          'symbolizer', 'checker', 'diagnostic', 'unpack')
+          'symbolizer', 'checker', 'diagnostic', 'unpack', 'mojosetup', 'xdg-open')
 NOT_NAME = {'x86', '64', 'x86_64', 'amd64', 'x64', 'i386', 'i686', 'linux', 'appimage', 'setup', 'installer', 'run',
             'deb', 'rpm', 'tar', 'gz', 'xz', 'zst', 'bz2', 'tgz', 'snap', 'aarch64', 'arm64', 'release', 'portable', 'bin'}
 
@@ -536,6 +536,13 @@ def _rpm_payload(fh):
         o = (end + 7) & ~7; k += 1
 
 
+def _makeself_size(fh):
+    """the archive's length a makeself script declares (filesizes="N"), or None: a GOG installer has a zip after it"""
+    import re
+    fh.seek(0); m = re.search(rb'filesizes="?(\d+)', fh.read(1 << 18))
+    return int(m.group(1)) if m else None
+
+
 def _makeself_offset(fh):
     """where a makeself installer's archive starts: the script says how many lines it has (skip="N" / head -n N)"""
     import re
@@ -615,9 +622,19 @@ def unpack(path, out):
             elif kind == 'makeself':
                 o = _makeself_offset(fh)
                 if o is None: raise SystemExit('elf2mac: makeself: the archive offset is not in the script')
-                s = _stream(_Slice(fh, o))
+                ms = _makeself_size(fh)
+                s = _stream(_Slice(fh, o, ms) if ms else _Slice(fh, o))
                 if s is None: raise SystemExit('elf2mac: makeself: zstd archive needs Python 3.14')
                 _untar(s, R)
+                # a GOG Linux installer: the makeself part is only the installer (mojosetup); the game is a zip appended
+                # after it, its files under data/noarch/. They are unpacked into game/, which is what the installer
+                # would have installed (start.sh and game/ inside it).
+                import zipfile
+                if zipfile.is_zipfile(path):
+                    with zipfile.ZipFile(path) as z:
+                        for zi in z.infolist():
+                            if zi.is_dir() or not zi.filename.startswith('data/noarch/'): continue
+                            with z.open(zi) as zs: R.file('game/' + zi.filename[len('data/noarch/'):], zs, (zi.external_attr >> 16) & 0o777 or 0o644)
             elif kind == 'elf':
                 R.file(os.path.basename(path), fh, 0o755)
             elif kind == 'flatpak':
@@ -2270,6 +2287,19 @@ def selftest():
         f, o = un('game-setup.run', head_ + payload)
         arm('a makeself .run unpacks from the line count its script gives (skip="5"); the uninstaller is not the program',
             f['kind'] == 'makeself' and f['program'] == 'installer/game' and f['candidates'][-1]['path'] == 'installer/uninstall', json.dumps(f))
+        import io as _io, zipfile as _zf
+        _zb = _io.BytesIO()
+        with _zf.ZipFile(_zb, 'w') as z:
+            zi = _zf.ZipInfo('data/noarch/game/questgame.x86_64'); zi.external_attr = 0o755 << 16; z.writestr(zi, exe_)
+            zi = _zf.ZipInfo('data/noarch/start.sh'); zi.external_attr = 0o755 << 16
+            z.writestr(zi, b'#!/bin/bash\ncd "$(dirname "$0")/game"\nexec ./questgame.x86_64 "$@"\n')
+            z.writestr('scripts/config.lua', b'-- mojosetup')
+        gpay = _tar_pack([('./startmojo.sh', b'#!/bin/sh\nexec ./bin/linux/x86_64/mojosetup "$@"\n', 0o755),
+                          ('./bin/linux/x86_64/mojosetup', big(), 0o755)], 'gz')
+        ghead = head_.replace(b'skip="5"\n', b'skip="6"\nfilesizes="%d"\n' % len(gpay))
+        f, o = un('gog_quest_1.0.sh', ghead + gpay + _zb.getvalue())
+        arm('a GOG Linux .sh: the zip appended after the installer is unpacked into game/ and its program is first, not mojosetup',
+            f['program'] == 'game/game/questgame.x86_64', json.dumps(f['candidates'])[:400])
         arm('unpack refuses a folder that is not empty (never writes over files)', _raises(lambda: unpack(put('again.tar', _tar_pack([('x', exe_, 0o755)])), o)))
         os.makedirs(os.path.join(d, 'folder', 'bin')); open(os.path.join(d, 'folder', 'bin', 'game'), 'wb').write(static)
         os.chmod(os.path.join(d, 'folder', 'bin', 'game'), 0o755)
