@@ -78,10 +78,14 @@ if [ -z "$BRANCH" ]; then
 fi
 [ "$BRANCH" = unity-master ] && say "WARNING: no branch for Unity $VER; unity-master's class library and corlib may not match the game's own mscorlib.dll"
 SRC="$CACHE/src/$BRANCH"
+# Some of the fork's nested submodules still name git://github.com, which GitHub stopped serving: every git call
+# here reads them as https. A clone whose submodules stopped part way is finished rather than started again.
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.https://github.com/.insteadOf GIT_CONFIG_VALUE_0=git://github.com/
 if [ ! -d "$SRC/.git" ]; then
     run mkdir -p "$CACHE/src"
     run git clone --depth 1 --branch "$BRANCH" --recurse-submodules --shallow-submodules "$REPO" "$SRC"
 fi
+[ "$DRY" = 1 ] || run git -C "$SRC" submodule update --init --recursive --depth 1
 COMMIT=$( [ "$DRY" = 1 ] && echo dry-run || git -C "$SRC" rev-parse HEAD )
 say "fork $BRANCH at $COMMIT"
 # DAISY's changes to the runtime (the Windows-path hook on its file layer, docs/UNITY.md 5) are patch files applied
