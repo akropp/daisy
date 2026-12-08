@@ -239,6 +239,12 @@ K(GetFullPathNameA, uint32_t, const char *n, uint32_t c, char *b, char **fp) { c
 K(LCMapStringW, int, uint32_t l, uint32_t f, const uint16_t *s, int n, uint16_t *o, int c) { if (n < 0) { n = 0; while (s[n]) n++; n++; } if (!c) return n; if (c < n) { err(122); return 0; } for (int i = 0; i < n && i < c; i++) o[i] = s[i] < 128 ? (f & 0x100 ? tolower(s[i]) : f & 0x200 ? toupper(s[i]) : s[i]) : s[i]; return n; }
 /* files: C:\daisy is the program's folder (W64_ROOT, default the current directory); handles are 0x100 + descriptor */
 static int hpath(const char *w, char *o, int n) { const char *r = getenv("W64_ROOT"); int k; if (!strncmp(w, "\\\\?\\", 4)) w += 4; if (!strncmp(w, "\\\\.\\", 4)) w += 4;
+    /* "<the game folder or the current folder>/C:/daisy/..." - a Mac folder with a Windows path joined on (the .NET class
+       library put the Mac current folder in front of "C:/daisy/x" it took for relative: Jenga's settings.json): the
+       Windows path from its drive on is what was meant */
+    if (w[0] == '/') { char cwd[1024]; const char *pre[2] = { r, getcwd(cwd, sizeof cwd) ? cwd : 0 };
+        for (int i = 0; i < 2; i++) { size_t m = pre[i] ? strlen(pre[i]) : 0;
+            if (m > 1 && !strncmp(w, pre[i], m) && w[m] == '/' && isalpha((unsigned char)w[m + 1]) && w[m + 2] == ':' && (w[m + 3] == '/' || w[m + 3] == '\\')) { w += m + 1; break; } } }
     /* the NUL device (Luanti opens io.input("NUL") unprotected: a failed open is an uncaught Lua error) */
     if (!strcasecmp(w, "NUL") || !strcasecmp(w, "NUL:")) { if (n < 10) { err(206); return 0; } strcpy(o, "/dev/null"); return 1; }
     if ((!strncasecmp(w, "C:\\daisy", 8) || !strncasecmp(w, "C:/daisy", 8)) && !w[8]) k = snprintf(o, n, "%s", r ? r : "."); else if (!strncasecmp(w, "C:\\daisy\\", 9) || !strncasecmp(w, "C:/daisy/", 9)) k = snprintf(o, n, "%s/%s", r ? r : ".", w + 9); else k = snprintf(o, n, "%s", w[0] && w[1] == ':' ? w + 2 : w); if (k < 0 || k >= n) { err(206); return 0; } for (char *q = o; *q; q++) if (*q == '\\') *q = '/'; return 1; }
