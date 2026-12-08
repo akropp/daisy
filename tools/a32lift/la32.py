@@ -21,6 +21,7 @@ variants."""
 import sys; sys.dont_write_bytecode = True
 import bisect, os, re, struct
 from collections import defaultdict
+from types import SimpleNamespace
 
 import capstone
 from capstone import arm_const as A
@@ -72,6 +73,36 @@ def sets_flags(i):
     base = i.insn_name()
     if base == 'movs': base = 'mov'
     return m.startswith(base + 's')
+
+
+DP = {'and', 'eor', 'sub', 'rsb', 'add', 'adc', 'sbc', 'rsc', 'tst', 'teq', 'cmp', 'cmn', 'orr', 'mov', 'bic', 'mvn'}
+
+
+class _Rot:
+    """an A32 instruction whose modified immediate capstone printed as the encoding's two parts, value and rotation
+    (lld's ARM PLT entries: add ip, pc, #0, #12; add ip, ip, #32, #20, meaning 32 ror 20 = 0x20000): its operands with the
+    two as the one value they mean, everything else the instruction's own. Taking only the first part made every PLT
+    entry load its GOT slot from the wrong address (the glibc proof jumped to 0 from _start's call to
+    __libc_start_main)."""
+
+    def __init__(self, i):
+        self._i = i
+        ops = list(i.operands); v, r = ops[-2].imm & 0xffffffff, ops[-1].imm & 31
+        val = ((v >> r) | (v << (32 - r))) & 0xffffffff if r else v
+        ops[-2:] = [SimpleNamespace(type=A.ARM_OP_IMM, imm=val, subtracted=False, reg=0, vector_index=-1,
+                                    shift=SimpleNamespace(type=0, value=0))]
+        self.operands = ops
+
+    def __getattr__(self, n):
+        return getattr(self._i, n)
+
+
+def norm(i, thumb):
+    """i, or i with a printed rotation folded into its immediate (A32 data processing only: Thumb prints the value)"""
+    if thumb: return i
+    ops = i.operands
+    if len(ops) >= 3 and ops[-1].type == A.ARM_OP_IMM and ops[-2].type == A.ARM_OP_IMM and i.insn_name() in DP: return _Rot(i)
+    return i
 
 
 class Unlifted(Exception):
@@ -191,6 +222,7 @@ class Disc:
     def walk(self, a, t, work):
         it_left, lits, n_ok, last = 0, {}, 0, a
         for i in self.run(a, t):
+            i = norm(i, t)
             k = key(i.address, t)
             if k in self.size and i.address != a: return           # joins code already decoded from here on
             self.size[k] = i.size; n_ok += 1; last = i.address + i.size
@@ -612,6 +644,7 @@ class Lifter:
             b.end = True
             return b.text(0)
         for i in insns:
+            i = norm(i, t)
             b.pc = i.address + (4 if t else 8)
             b.next = key(i.address + i.size, t)
             b.addr = i.address
@@ -1227,6 +1260,8 @@ SEM = [
     ('Thumb-2 adcs.w sets them', 't', '52eb0202', 'adcs.w r2, r2, r2', dict(r2=0x80000000, C=0), dict(r2=0, C=1, Z=1, V=1)),
     ('a relative-table switch takes the case its index names', 't', '022b11d802a151f823301944084700bf0d000000110000001500000001207047022070470320704709207047', 'cmp r3, #2', dict(r3=1, r0=0), dict(r0=2)),
     ('a relative-table switch past its bound takes the default', 't', '022b11d802a151f823301944084700bf0d000000110000001500000001207047022070470320704709207047', 'cmp r3, #2', dict(r3=7, r0=0), dict(r0=9)),
+    ('an immediate capstone prints with its rotation (#16, #30) is the value it encodes (16 ror 30 = 0x40)', 'a', '100f81e2',
+     'add r0, r1, #16, #30', dict(r1=0x100), dict(r0=0x140)),
     ('ldr with a subtracted scaled index', 'a', '020111e7', 'ldr r0, [r1, -r2, lsl #2]', dict(r1=0x2010, r2=2, m0x2008=0x77), dict(r0=0x77)),
     ('ldrsh sign-extends', 'a', 'f200d1e1', 'ldrsh r0, [r1, #2]', dict(r1=0x2000, m0x2000=0x80010000), dict(r0=0xffff8001)),
     ('ldrex then strex stores and reports 0', 'a', '9f3f91e1902f81e1', 'ldrex r3, [r1]', dict(r0=7, r1=0x2000, m0x2000=5), dict(r3=5, r2=0, m0x2000=7)),
@@ -1296,6 +1331,10 @@ def selftest(run=True):
     d, lf, bl = lift(bytes.fromhex('7847c046') + bytes.fromhex('1eff2fe1'), True, at=0xe0001000)   # bx pc; nop | (ARM) bx lr
     arm('Thumb bx pc goes to ARM code at the next word (a linker veneer): a known entry, and the block jumps there',
         key(0xe0001004, False) in d.entries and 'MUSTTAIL return B' + 'e0001004a(c)' in bl[key(0xe0001000, True)], bl[key(0xe0001000, True)][-200:])
+    d, lf, bl = lift(bytes.fromhex('00c68fe2' '20ca8ce2' '98f1bce5'), False, at=0x20940)
+    plt = '\n'.join(bl.values())
+    arm('lld\'s ARM PLT entry (add ip, pc, #0, #12; add ip, ip, #32, #20; ldr pc, [ip, #0x198]!) adds 0x20000, and loads its GOT slot',
+        '0x20948u + 0x0u' in plt and '0x20000u' in plt and '0x198u' in plt and '0x20u' not in plt, plt[-400:])
     ac = bytes.fromhex('014b' '7b44' '7047' '00bf' '0a000000' '00000000' '0500a0e3' '1eff2fe1')
     d, lf, bl = lift(ac, True, at=0xe000a000)
     arm('Thumb code that computes an ARM function\'s address (ldr literal, add pc: how ld.so fills GOT[2]) makes that function an ARM entry',
