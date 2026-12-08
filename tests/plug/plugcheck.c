@@ -52,8 +52,9 @@ static int vst2(const char *bundle) {
     }
     int pr = 0; for (int i = 0; i < e->numParams; i++) { float v = e->getParameter(e, i); if (isfinite(v) && v >= 0 && v <= 1) pr++; }
     printf("vst2: %d params (%d read back in range), %d in / %d out, editor %s\n", e->numParams, pr, e->numInputs, e->numOutputs, (e->flags & 1) ? "yes" : "no");
+    int np = e->numParams;   /* read before effClose: the plug-in frees its AEffect there */
     e->dispatcher(e, 12, 0, 0, NULL, 0); e->dispatcher(e, 1, 0, 0, NULL, 0);
-    return pr != e->numParams;
+    return pr != np;
 }
 
 /* ---- CLAP ---- */
