@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <net/if.h>
+#include <sys/un.h>
 #include <netdb.h>
 #include <poll.h>
 #include <fcntl.h>
@@ -22,7 +23,7 @@ static __thread int g_e;
 static int mape(int e) { static const int t[][2] = {{EWOULDBLOCK, 10035}, {EINPROGRESS, 10035}, {EINTR, 10004}, {EBADF, 10038}, {EACCES, 10013}, {EFAULT, 10014}, {EINVAL, 10022}, {EMFILE, 10024}, {EALREADY, 10037}, {ENOTSOCK, 10038}, {EDESTADDRREQ, 10039}, {EMSGSIZE, 10040}, {EPROTOTYPE, 10041}, {ENOPROTOOPT, 10042}, {EPROTONOSUPPORT, 10043}, {EOPNOTSUPP, 10045}, {EAFNOSUPPORT, 10047}, {EADDRINUSE, 10048}, {EADDRNOTAVAIL, 10049}, {ENETDOWN, 10050}, {ENETUNREACH, 10051}, {ECONNABORTED, 10053}, {ECONNRESET, 10054}, {EPIPE, 10054}, {ENOBUFS, 10055}, {EISCONN, 10056}, {ENOTCONN, 10057}, {ETIMEDOUT, 10060}, {ECONNREFUSED, 10061}, {EHOSTUNREACH, 10065}}; for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (t[i][0] == e) return t[i][1]; return 10022; }
 static int rc(int r) { if (r < 0) g_e = mape(errno); return r; }
 #define FD(s) ((int)(s) - 0x100)
-static int toM(const uint8_t *w, int n, struct sockaddr_storage *o) { memset(o, 0, sizeof *o); if (!w || n < 2 || n > 128) return 0; uint16_t f; memcpy(&f, w, 2); memcpy((uint8_t *)o + 2, w + 2, n - 2); o->ss_family = f == 23 ? AF_INET6 : f; int l = f == 23 ? 28 : 16; o->ss_len = l; return l; }
+static int toM(const uint8_t *w, int n, struct sockaddr_storage *o) { memset(o, 0, sizeof *o); if (!w || n < 2 || n > 128) return 0; uint16_t f; memcpy(&f, w, 2); memcpy((uint8_t *)o + 2, w + 2, n - 2); o->ss_family = f == 23 ? AF_INET6 : f; int l = f == 23 ? 28 : f == AF_UNIX ? (n < (int)sizeof(struct sockaddr_un) ? n : (int)sizeof(struct sockaddr_un)) : 16; o->ss_len = l; return l; }
 static void toW(const struct sockaddr_storage *m, socklen_t l, uint8_t *w, int *n) { if (!w || !n) return; uint16_t f = m->ss_family == AF_INET6 ? 23 : m->ss_family; int k = l; if (k > *n) k = *n; if (k > 2) memcpy(w + 2, (uint8_t *)m + 2, k - 2); if (k >= 2) memcpy(w, &f, 2); *n = l; }
 /* events on sockets: one watcher looks at every socket a program asked about */
 static struct { int fd; uint64_t ev; uint32_t want, armed, got; int conn, lis; uint64_t hw; uint32_t msg; } g_s[256]; static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER;
@@ -40,6 +41,35 @@ static void *watch(void *x) { w64_thread_attach(); WINAPI64 int (*set)(uint64_t)
         /* WSAAsyncSelect: one message per event, posted outside the lock (the window's thread may be in a socket call) */
         for (int q = 0; q < np; q++) post(pq[q].hw, pq[q].msg, pq[q].s, pq[q].lp); np = 0; }
     return 0; }
+/* Windows finishes a loopback TCP connection, and delivers loopback data, before connect and send return. curl 7.80
+   (Unity 2021.3's engine) relies on both for the wake-up pair of its resolver thread: it accepts on a non-blocking
+   listener right after connect and reads its check bytes at once, and a miss is reported as "getaddrinfo() thread
+   failed to start". The Mac completes both a moment later (measured: an immediate accept fails 178 times in 200, an
+   immediate read 499 in 500). Sockets of this program connected over loopback are kept here, so a non-blocking accept
+   or read that would fail while the other end, in this same program, is still in flight waits for it, bounded at
+   one second. Nothing waits when the other end is another program or nothing is on its way. */
+typedef struct { int fd; struct sockaddr_storage me, peer; } lpair;
+static lpair g_lb[64];
+static int isloop(const struct sockaddr_storage *a) { if (a->ss_family == AF_INET) return ntohl(((const struct sockaddr_in *)a)->sin_addr.s_addr) >> 24 == 127;
+    if (a->ss_family == AF_INET6) { const struct in6_addr *i = &((const struct sockaddr_in6 *)a)->sin6_addr; return IN6_IS_ADDR_LOOPBACK(i) || (IN6_IS_ADDR_V4MAPPED(i) && i->s6_addr[12] == 127); } return 0; }
+/* same address; w = a may be the wildcard address (a listener bound to any) */
+static int same(const struct sockaddr_storage *a, const struct sockaddr_storage *b, int w) { if (a->ss_family != b->ss_family) return 0;
+    if (a->ss_family == AF_INET) { const struct sockaddr_in *x = (const void *)a, *y = (const void *)b; return x->sin_port == y->sin_port && (x->sin_addr.s_addr == y->sin_addr.s_addr || (w && !x->sin_addr.s_addr)); }
+    if (a->ss_family == AF_INET6) { const struct sockaddr_in6 *x = (const void *)a, *y = (const void *)b; return x->sin6_port == y->sin6_port && (!memcmp(&x->sin6_addr, &y->sin6_addr, 16) || (w && IN6_IS_ADDR_UNSPECIFIED(&x->sin6_addr))); }
+    return 0; }
+static void lb_add(int fd) { struct sockaddr_storage me, peer; socklen_t l1 = sizeof me, l2 = sizeof peer;
+    if (getsockname(fd, (void *)&me, &l1) || getpeername(fd, (void *)&peer, &l2) || !isloop(&peer)) return;
+    pthread_mutex_lock(&g_m); for (int i = 0; i < 64; i++) if (!g_lb[i].fd || g_lb[i].fd == fd + 1) { g_lb[i].fd = fd + 1; g_lb[i].me = me; g_lb[i].peer = peer; break; } pthread_mutex_unlock(&g_m); }
+static void lb_del(int fd) { pthread_mutex_lock(&g_m); for (int i = 0; i < 64; i++) if (g_lb[i].fd == fd + 1) g_lb[i].fd = 0; pthread_mutex_unlock(&g_m); }
+/* the far end of entry i, when it is a socket of this program; -1 when not */
+static int lb_far(int i) { for (int j = 0; j < 64; j++) if (j != i && g_lb[j].fd && same(&g_lb[j].me, &g_lb[i].peer, 0) && same(&g_lb[j].peer, &g_lb[i].me, 0)) return j; return -1; }
+/* 1: fd's other end is a socket of this program with bytes it has sent and the network has not yet handed over */
+static int lb_inflight_read(int fd) { int r = 0; pthread_mutex_lock(&g_m); for (int i = 0; i < 64; i++) if (g_lb[i].fd == fd + 1) { int j = lb_far(i); if (j >= 0) { int n = 0; socklen_t k = sizeof n; if (!getsockopt(g_lb[j].fd - 1, SOL_SOCKET, SO_NWRITE, &n, &k) && n > 0) r = 1; } break; }
+    pthread_mutex_unlock(&g_m); return r; }
+/* 1: a socket of this program connected to the listener and its accepted end does not exist yet */
+static int lb_inflight_accept(int fd) { struct sockaddr_storage la; socklen_t l = sizeof la; if (getsockname(fd, (void *)&la, &l)) return 0; int r = 0;
+    pthread_mutex_lock(&g_m); for (int i = 0; i < 64 && !r; i++) if (g_lb[i].fd && same(&la, &g_lb[i].peer, 1) && lb_far(i) < 0) r = 1; pthread_mutex_unlock(&g_m); return r; }
+static void lb_wait(int fd) { struct pollfd p = {fd, POLLIN, 0}; int r; do r = poll(&p, 1, 1000); while (r < 0 && errno == EINTR); }
 static void rearm(int fd, uint32_t b) { pthread_mutex_lock(&g_m); int i = slot(fd, 0); if (i >= 0) g_s[i].armed |= b & g_s[i].want; pthread_mutex_unlock(&g_m); }
 #define WS(n, r, ...) W64(wsock32, n, r, __VA_ARGS__)
 WS(WSAStartup, uint32_t, uint16_t v, uint8_t *d) { memset(d, 0, 408); memcpy(d, &v, 2); memcpy(d + 2, &v, 2); return 0; }
@@ -53,14 +83,14 @@ static int away(const uint8_t *a) { if (!w64_offline || !a) return 0; uint16_t f
 WS(socket, uint64_t, int a, int t, int p) { int s = socket(a == 23 ? AF_INET6 : a, t, p); if (s < 0) { g_e = mape(errno); return ~0ull; } int one = 1; setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, 4); return s + 0x100; }
 WS(WSASocketW, uint64_t, int a, int t, int p, void *i, uint32_t g, uint32_t f) { return w_wsock32_socket(a, t, p); }
 WS(WSASocketA, uint64_t, int a, int t, int p, void *i, uint32_t g, uint32_t f) { return w_wsock32_socket(a, t, p); }
-WS(closesocket, int, uint64_t s) { pthread_mutex_lock(&g_m); int i = slot(FD(s), 0); if (i >= 0) g_s[i].fd = 0; pthread_mutex_unlock(&g_m); return rc(close(FD(s))); }
+WS(closesocket, int, uint64_t s) { lb_del(FD(s)); pthread_mutex_lock(&g_m); int i = slot(FD(s), 0); if (i >= 0) g_s[i].fd = 0; pthread_mutex_unlock(&g_m); return rc(close(FD(s))); }
 WS(bind, int, uint64_t s, const uint8_t *a, int n) { struct sockaddr_storage m; int l = toM(a, n, &m); return rc(bind(FD(s), (void *)&m, l)); }
-WS(connect, int, uint64_t s, const uint8_t *a, int n) { if (away(a)) { g_e = 10050; return -1; } struct sockaddr_storage m; int l = toM(a, n, &m); int r = connect(FD(s), (void *)&m, l); if (r < 0) { g_e = mape(errno); pthread_mutex_lock(&g_m); int i = slot(FD(s), 1); if (i >= 0) { g_s[i].conn = 1; g_s[i].armed |= g_s[i].want & 0x10; } pthread_mutex_unlock(&g_m); } return r; }
+WS(connect, int, uint64_t s, const uint8_t *a, int n) { if (away(a)) { g_e = 10050; return -1; } struct sockaddr_storage m; int l = toM(a, n, &m); int r = connect(FD(s), (void *)&m, l); if (!r) lb_add(FD(s)); if (r < 0) { g_e = mape(errno); pthread_mutex_lock(&g_m); int i = slot(FD(s), 1); if (i >= 0) { g_s[i].conn = 1; g_s[i].armed |= g_s[i].want & 0x10; } pthread_mutex_unlock(&g_m); } return r; }
 WS(listen, int, uint64_t s, int n) { pthread_mutex_lock(&g_m); int i = slot(FD(s), 1); if (i >= 0) g_s[i].lis = 1; pthread_mutex_unlock(&g_m); return rc(listen(FD(s), n)); }
-WS(accept, uint64_t, uint64_t s, uint8_t *a, int *n) { struct sockaddr_storage m; socklen_t l = sizeof m; int r = accept(FD(s), (void *)&m, &l); int e = errno; rearm(FD(s), 8); if (r < 0) { g_e = mape(e); return ~0ull; } int one = 1; setsockopt(r, SOL_SOCKET, SO_NOSIGPIPE, &one, 4); toW(&m, l, a, n); return r + 0x100; }
+WS(accept, uint64_t, uint64_t s, uint8_t *a, int *n) { struct sockaddr_storage m; socklen_t l = sizeof m; int r = accept(FD(s), (void *)&m, &l); int e = errno; if (r < 0 && e == EWOULDBLOCK && lb_inflight_accept(FD(s))) { lb_wait(FD(s)); l = sizeof m; r = accept(FD(s), (void *)&m, &l); e = errno; } rearm(FD(s), 8); if (r < 0) { g_e = mape(e); return ~0ull; } lb_add(r); int one = 1; setsockopt(r, SOL_SOCKET, SO_NOSIGPIPE, &one, 4); toW(&m, l, a, n); return r + 0x100; }
 static int fl(int f) { return f & 7 & 0xf; }   /* OOB, PEEK, DONTROUTE have the same values */
 WS(send, int, uint64_t s, const void *p, int n, int f) { int r = rc((int)send(FD(s), p, n, fl(f))); if (r < 0) rearm(FD(s), 2); return r; }
-WS(recv, int, uint64_t s, void *p, int n, int f) { int r = rc((int)recv(FD(s), p, n, fl(f) | (f & 8 ? MSG_WAITALL : 0))); rearm(FD(s), 0x21); return r; }
+WS(recv, int, uint64_t s, void *p, int n, int f) { int r = (int)recv(FD(s), p, n, fl(f) | (f & 8 ? MSG_WAITALL : 0)); if (r < 0 && errno == EWOULDBLOCK && lb_inflight_read(FD(s))) { lb_wait(FD(s)); r = (int)recv(FD(s), p, n, fl(f) | (f & 8 ? MSG_WAITALL : 0)); } rc(r); rearm(FD(s), 0x21); return r; }
 WS(sendto, int, uint64_t s, const void *p, int n, int f, const uint8_t *a, int an) { if (away(a)) { g_e = 10050; return -1; } struct sockaddr_storage m; int l = a ? toM(a, an, &m) : 0; return rc((int)sendto(FD(s), p, n, fl(f), l ? (void *)&m : 0, l)); }
 WS(recvfrom, int, uint64_t s, void *p, int n, int f, uint8_t *a, int *an) { struct sockaddr_storage m; socklen_t l = sizeof m; int r = rc((int)recvfrom(FD(s), p, n, fl(f), (void *)&m, &l)); rearm(FD(s), 0x21); if (r >= 0) toW(&m, l, a, an); return r; }
 typedef struct { uint32_t len; void *p; } wbuf;
