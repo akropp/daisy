@@ -36,7 +36,9 @@ while [ $# -gt 0 ]; do
     esac
 done
 case $ARCH in x86_64) ARCHES="x86_64" ;; arm64) ARCHES="arm64" ;; universal) ARCHES="x86_64 arm64" ;; *) echo "unity_aot: --arch $ARCH: x86_64, arm64 or universal" >&2; exit 2 ;; esac
-HOSTARCH=${UNITY_HOSTARCH:-$(uname -m)}   # settable only to show another machine's plan with --dry-run
+HOSTARCH=x86_64; [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && HOSTARCH=arm64   # the CPU, not uname -m: a Mac whose model
+# was changed (an older Mac on a newer macOS) answers uname -m with its model name, and the build took itself for a cross build
+HOSTARCH=${UNITY_HOSTARCH:-$HOSTARCH}   # settable only to show another machine's plan with --dry-run
 # one job per 2 GB of memory, no more than the cores: a Mono compile unit peaks near 1.5 GB with clang -O2
 if [ -z "$JOBS" ]; then
     MEM=$(sysctl -n hw.memsize 2>/dev/null || echo 8589934592); CPU=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
