@@ -19,6 +19,7 @@ emulated, never translated while it runs. This note is the design and the state 
 | intake hook: Linux drops routed to elf2mac, `kind: linux` | `tools/intake.py` `linux()`, `app/convert.sh` | written with selftest arms (section 8), not yet run |
 | dead loads keep their fault (precise mode) | `pe2mac/lift_a64.py` `Lifter.kept` | written with a test (`tests/linux/sig.c`), not yet run |
 | libraries onto native Mac ones, display, sound | - | designed below, not built |
+| i386 (32-bit x86) programs: static and glibc sets, the i386 layer | `tools/elf2mac.py` `build32`, `ElfImage32`, `Link32`, `Disc32`/`Lifter32`; `linux/lx32*.{h,c}`; `I386_SYSCALLS` -> `linux/lx32_sysnr.h` | written 2026-12-08 (section 8b): selftest arms pass for the ELF32 reading, the layout, the kit, the table and the layer's cases; the lift, the compiled program and its run are not yet run (`tests/linux/build.sh`, `hello32`) |
 
 Proof (`tests/linux/build.sh <work>`, Apple silicon, all PASS 2026-12-07), Linux programs with no C library built by
 clang + ld.lld:
@@ -49,7 +50,7 @@ clang + ld.lld:
 |---|---|---|
 | x86-64 ELF | lifted to arm64 by `pe2mac/lift_a64.py`, the same lifter as Windows 64-bit (B1) | the same lifted C compiled for x86_64 (one lift, `lipo` both); later the code kept as is with system call sites redirected (below) |
 | arm64 ELF | the code kept as is, re-linked into a Mach-O (same CPU, other OS) | lifted arm64 -> x86-64 is not in DAISY; refused by name until it is |
-| i386 ELF | the 1.2 32-bit lifter with the Linux ABI | the same |
+| i386 ELF | the 32-bit lifter (`lift_a64.py`, bits 32: the 32-bit Windows and Mac routes' own) with the Linux i386 ABI, in a 4 GB window (section 8b) | the same lifted C compiled for x86_64 |
 
 **The lift (x86-64).** `ElfImage` lays an ELF out the way `Disc64` reads a PE (image by address, base, entry,
 sections, empty PE directories), so the 64-bit discovery and emission run unchanged. `DiscElf` seeds discovery from
@@ -467,13 +468,72 @@ so what matters is what they ask of the layer:
   `candidates: [{exe, score, why}]` best first. DAISY_EXE picks another ELF inside the package; `--check-exe` accepts
   one; `--list` of a folder with no Windows program lists its ELF programs with `kind: "linux"`.
 - `app/convert.sh`: kind linux runs `elf2mac.py build <folder>/<exe> <out> --name <n> --root <folder>` (routes
-  lift-x86_64 and lift-x86_64-dynamic, Apple silicon only so far), puts the program in `<title>.app/Contents/MacOS`
+  lift-x86_64, lift-x86_64-dynamic and lift-i386, Apple silicon only so far), puts the program in `<title>.app/Contents/MacOS`
   and the package's files in `Contents/Resources/root`, and installs the app like a converted Windows program.
 - Not yet: the app kit (`app/build_app.sh`) does not ship `tools/elf2mac.py`, `linux/` or elf2mac's Python modules,
   so the shipped app refuses Linux drops by name (intake works without elf2mac for every Windows input); a console
   program in an .app has no terminal; the path map of section 5.
 - `elf2mac.identify` now streams .deb, .rpm and tarball members and reads only an AppImage's head (it read whole
   files, gigabytes for a big package).
+
+## 8b. i386 programs (written 2026-12-08, not yet run end to end)
+
+A 32-bit x86 Linux program (ELF class 32, EM_386) becomes a native Mac program the way an x86-64 one does: its code is
+lifted ahead of time to C and compiled for this Mac. Nothing interprets, translates or emulates it at run time.
+
+- **The lifter.** The 32-bit lifter (`pe2mac/lift_a64.py`, bits 32), the one the 32-bit Windows and Mac routes lift
+  with on Apple silicon. Its memory model is the 4 GB window: guest address x is `pe2_mem + x`, so a 32-bit program's
+  pointers stay 32 bits and wrap as they do on Linux. `Lifter32` changes three ABI facts: `int 0x80` is
+  `lx32_int80(c, next)` (registers synced and reloaded; the instruction and the one after it start blocks, for
+  SA_RESTART and for a clone child or a signal return); `gs:` is the thread pointer (`c->fsbase`, where Windows reads
+  `fs:`); reading `%gs` gives the selector set_thread_area handed out (0x63). AVX-512 and `fs:` stop the lift by name.
+- **Discovery** (`Disc32`). Every function the exception tables (`.eh_frame` FDEs: gcc and glibc's assembly describe
+  every i386 function) or sized symbols bound is decoded whole, linearly, which reaches switch cases; then recursive
+  descent from the entry, function symbols, init/fini arrays, landing pads, and relocation targets (REL: the target is
+  the word in place + the bias). Jump tables make their cases block starts: absolute (`jmp [idx*4 + T]`, non-PIC),
+  GOT-relative (`mov r, [ebx + idx*4 + D]; add r, ebx; jmp r`, the GOT from DT_PLTGOT, `_GLOBAL_OFFSET_TABLE_`,
+  `.got.plt`, or read from the code's `call thunk; add ebx, imm`), and table-relative (glibc's i386 string functions,
+  `BRANCH_TO_JMPTBL_ENTRY`). A GOT-relative `lea` of code (callbacks, ld.so's `_dl_runtime_resolve`) is an entry.
+- **Layout.** A fixed-address program (ET_EXEC, usual for i386) sits at its own addresses: nothing in it moves, no
+  pointer guessing. A PIE or static-pie goes to 0x56555000 (where Linux puts one); a static-pie's REL words are left
+  as linked for its own `_dl_relocate_static_pie` (REL keeps the addend in place: applying it here too would add the
+  base twice). The package's libraries from 0x60000000, the i386 kit's in fixed slots from 0xe0000000 (`KIT_SLOTS32`,
+  so each is lifted once into the lift cache), the main stack under 0xfe000000, runtime stubs at 0xffff0000.
+- **glibc** (`Link32`). Only a glibc set is linked for i386: Debian 13's i386 ld.so is lifted with the program and
+  links everything at run time through the layer (`linux/lx32_sys.c` `vcall`, the x86-64 layer's protocol on window
+  addresses). The i386 userland kit is pinned like the x86-64 one (`USERLAND32`: libc6, libgcc-s1, libstdc++6 i386,
+  SHA-256 and SHA-1) and kept in its own folder (`~/Library/Caches/DAISY/linux-kit/debian13-i386`, `DAISY_LINUX_KIT32`).
+  No vDSO is offered (no AT_SYSINFO), so glibc's syscalls go through its `_dl_sysinfo_int80`: `int 0x80`, lifted.
+- **The i386 layer** (`linux/lx32.h`, `lx32_rt.c`, `lx32_sys.c`, `lx32_sig.c`). The window is reserved read-write
+  whole (pages cost nothing until touched); the layer keeps the map of what is in use, so `mmap2` without an address
+  never lands on the image, the stack or the heap, a freed range comes back zeroed, MAP_FIXED_NOREPLACE is honoured,
+  and `mremap` grows in place or moves. System calls by i386 number (`I386_SYSCALLS`, 167 answered), with the i386
+  layouts: stat64 (96 bytes), statx, statfs64, iovec, sysinfo, rusage, the old 32-bit timespec beside every
+  `*_time64` call, 64-bit offsets in two registers (`_llseek`, `pread64`, `ftruncate64`), old_mmap's structure,
+  `ugetrlimit`'s 32-bit RLIM_INFINITY. Threads: `clone` in its i386 argument order (flags, stack, ptid, tls, ctid),
+  CLONE_SETTLS from a `struct user_desc`; `set_thread_area` hands out GDT entry 12; futex WAIT/WAKE/BITSET/REQUEUE/
+  WAKE_OP; fork and wait4 with signal numbers converted. Signals: the i386 frames Linux builds (rt_sigframe for
+  SA_SIGINFO, sigframe otherwise), sigreturn and rt_sigreturn, masks, sigaltstack, SA_RESTART (the `int 0x80` runs
+  again), SA_RESETHAND, SA_NODEFER, rt_sigsuspend; the Mac's signals reach the program once it has a handler.
+- **Walls, named in the code** (each stops with its reason, none is silent):
+  - Libraries the Mac answers for x86-64 programs (SDL2, GL, X11, Vulkan, ALSA, PulseAudio: BRIDGES) are refused for
+    i386 (`BRIDGE32_WHY`): they return host pointers a 32-bit program cannot hold. A bridge for i386 needs every such
+    object copied into, or handled inside, the window first. A package that ships its own i386 copy is lifted with it,
+    and then stops at that copy's own X11/GL needs.
+  - A memory fault inside lifted 32-bit code is not delivered to the program's own SIGSEGV handler (the 32-bit
+    lifter keeps no precise state at each access, `Lifter.precise` is 64-bit only): the process stops with the guest
+    address named, exit 139. Traps (int3, ud2, divide error) are delivered.
+  - Memory protection is not modelled in the window: mprotect changes nothing, a guard page does not fault, a shared
+    writable file mapping is a private copy (named once on stderr).
+  - A dynamic i386 program without glibc's ld.so in its set (musl, or no libc) is refused by name.
+  - Not yet in the table (named once at run time): sockets (`socketcall` and the direct socket calls), SysV IPC,
+    epoll/eventfd/inotify, setitimer, execve, signalfd, memfd.
+- **To run on a build Mac** (none of this can run on a Mac without capstone): `tests/linux/build.sh <work>` builds
+  `hello32.c` fixed-address and static-pie with clang `-target i386-unknown-linux-gnu` + ld.lld, lifts them with
+  `elf2mac.py build`, runs them (exit 42, last line `done`); `python3 tools/elf2mac.py --selftest` with capstone
+  installed runs the two lifter arms the laptop reports UNKNOWN (a GOT-relative jump table read from a pc thunk, and
+  `int 0x80`/`gs:`/`%gs` in the emitted C). The glibc arm needs `DAISY_DEBROOT32`: an unpacked Debian i386 root with
+  libc6-dev:i386 (or the kit plus crt files) to compile `tests/linux/glibc/cprog.c` with `-m32`.
 
 ## 9. What remains, in order
 

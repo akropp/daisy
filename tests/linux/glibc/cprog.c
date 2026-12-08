@@ -1,4 +1,5 @@
-/* A C program built for glibc (Debian's headers and crt files, clang -target x86_64-linux-gnu) and run through ld.so
+/* A C program built for glibc (Debian's headers and crt files, clang -target x86_64-linux-gnu, or i386-linux-gnu for
+   the i386 route: ~0ul is the largest unsigned long either way, so varargs stay in step) and run through ld.so
    lifted with libc (docs/LINUX.md 2a): printf with every common conversion, malloc/free of small and large blocks
    (brk and mmap), pthread_create/join with a mutex, thread-local storage in each thread, and the exit status.
    Prints BAD on a wrong value; the last line is "done" and the status 42 (tests/linux/build.sh checks all three). */
@@ -24,7 +25,7 @@ static void *work(void *arg) {
 
 int main(int argc, char **argv) {
     printf("argc %d, %s\n", argc, argc > 1 ? argv[1] : "-");
-    printf("%d %5.2f %x %s %c %lu %e|%-4s|\n", -42, 3.14159, 0xbeef, "str", 'z', 18446744073709551615ul, 1e-300, "ab");
+    printf("%d %5.2f %x %s %c %lu %e|%-4s|\n", -42, 3.14159, 0xbeef, "str", 'z', ~0ul, 1e-300, "ab");
     char buf[64]; snprintf(buf, sizeof buf, "%08.3f", 2.5);
     if (strcmp(buf, "0002.500")) printf("BAD snprintf %s\n", buf);
 

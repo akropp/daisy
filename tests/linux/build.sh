@@ -6,6 +6,7 @@
 #   xstate  static-pie: fxsave/fxrstor and xsave/xrstor layouts and round trips (glibc's lazy resolver uses them)
 #   sig     static-pie: SIGSEGV retry (a used and a dead load), SIGFPE skip, kill/tgkill, sigprocmask, sigaltstack, alarm, rt_sigreturn
 #   dyn     a dynamic PIE with two shared libraries, linked at build time (versions, init order, TLS, ifunc)
+#   hello32 i386, static fixed-address and static-pie: the 32-bit lifter and the i386 layer (int 0x80, gs:, mmap2, stat64)
 #   glibc   Debian's hello, C, C++, dlopen, SDL2, SDL2+GL, ALSA/PulseAudio, Vulkan, Xlib, GLX and XCB programs, with Debian's ld.so, libc, libm, libstdc++ and libgcc_s lifted
 #           (DAISY_DEBROOT: an unpacked Debian root; without it the section reports UNKNOWN, not PASS)
 # plus negative controls: a check that cannot fail proves nothing.
@@ -178,6 +179,40 @@ else
     set +e; "$PY" -I -B "$D/tools/elf2mac.py" build "$GP/usr/bin/cprog" "$W/mac-glibc-nolibc" --root "$W/glibc/empty" --arch "$HA" > "$W/out-nolibc.txt" 2>&1; st=$?; set -e
     if [ "$st" != 0 ] && grep -q "libc.so.6 (for cprog)" "$W/out-nolibc.txt"; then echo "PASS negative control (no libc.so.6 is named: $(tail -1 "$W/out-nolibc.txt"))"
     else cat "$W/out-nolibc.txt"; echo "FAIL negative control (no libc, exit $st)"; rc=1; fi
+fi
+
+# i386 (docs/LINUX.md 8b): the 32-bit lifter and the i386 layer. hello32 fixed-address (an absolute jump table) and
+# static-pie (R_386_RELATIVE it applies itself, a GOT-relative jump table): int 0x80, brk, mmap2, set_thread_area and
+# gs:, clock_gettime64, x87/SSE, openat/fstat64/_llseek/read, -ENOENT, XDG
+CF32="-target i386-unknown-linux-gnu -O2 -ffreestanding -fno-stack-protector -fno-builtin -nostdlib"
+mk clang $CF32 -fno-pic -c "$D/tests/linux/hello32.c" -o "$W/hello32-exec.o"
+mk "$LLD" -static -o "$W/hello32-exec" "$W/hello32-exec.o"
+mk clang $CF32 -fPIE -c "$D/tests/linux/hello32.c" -o "$W/hello32-pie.o"
+mk "$LLD" -static -pie --no-dynamic-linker -o "$W/hello32-pie" "$W/hello32-pie.o"
+for k in hello32-exec hello32-pie; do
+    "$PY" -I -B "$D/tools/elf2mac.py" identify "$W/$k"; echo
+    "$PY" -I -B "$D/tools/elf2mac.py" build "$W/$k" "$W/mac-$k" --name "$k" --arch "$HA" || { echo "FAIL $k build"; rc=1; continue; }
+    run "$k" "$W/mac-$k/$k" first-arg
+done
+# negative control: an i386 program linked above the window's ceiling is refused by name, not built
+printf 'int x;\nvoid _start(void){for(;;);}\n' > "$W/high32.c"
+mk clang $CF32 -fno-pic -c "$W/high32.c" -o "$W/high32.o"
+mk "$LLD" -static -Ttext=0xf8000000 -o "$W/high32" "$W/high32.o"
+set +e; "$PY" -I -B "$D/tools/elf2mac.py" build "$W/high32" "$W/mac-high32" --arch "$HA" > "$W/out-high32.txt" 2>&1; st=$?; set -e
+if [ "$st" != 0 ] && grep -q "outside the 32-bit window" "$W/out-high32.txt"; then echo "PASS negative control (an i386 program above the window is named)"
+else cat "$W/out-high32.txt"; echo "FAIL negative control (i386 window, exit $st)"; rc=1; fi
+# i386 glibc: Debian's i386 ld.so and libc lifted with a C program. Needs DAISY_DEBROOT32: an unpacked Debian i386 root
+# with libc6:i386 and libc6-dev:i386 (crt files, headers) - without it the section reports UNKNOWN, not PASS
+G32="${DAISY_DEBROOT32:-}"
+if [ -z "$G32" ] || [ ! -e "$G32/usr/lib/i386-linux-gnu/libc.so.6" ]; then
+    echo "UNKNOWN glibc i386: no Debian i386 root (set DAISY_DEBROOT32)"
+else
+    export DAISY_LIFT_CACHE="${DAISY_LIFT_CACHE:-$W/liftcache}"
+    P32="$W/glibc32/pkg"; mkdir -p "$P32/usr/bin"
+    mk clang -target i386-linux-gnu --sysroot="$G32" -fuse-ld=lld -O1 -pthread "$D/tests/linux/glibc/cprog.c" -o "$P32/usr/bin/cprog32"
+    "$PY" -I -B "$D/tools/elf2mac.py" build "$P32/usr/bin/cprog32" "$W/mac-glibc-cprog32" --name cprog32 --root "$P32" --kit "$G32" --arch "$HA" > "$W/build-glibc-cprog32.txt" 2>&1 \
+        || { tail -5 "$W/build-glibc-cprog32.txt"; echo "FAIL glibc i386 cprog build"; rc=1; }
+    run glibc-cprog32 "$W/mac-glibc-cprog32/cprog32" first-arg
 fi
 
 # negative control: a check that cannot fail proves nothing - the same comparison on a changed line must fail
