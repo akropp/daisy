@@ -127,16 +127,42 @@ WS(getsockname, int, uint64_t s, uint8_t *a, int *n) { struct sockaddr_storage m
 WS(getpeername, int, uint64_t s, uint8_t *a, int *n) { struct sockaddr_storage m; socklen_t l = sizeof m; int r = rc(getpeername(FD(s), (void *)&m, &l)); if (!r) toW(&m, l, a, n); return r; }
 typedef struct { uint32_t n; uint64_t s[64]; } wset;
 static int pl(struct pollfd *p, int n, int ms) { int r; do r = poll(p, n, ms); while (r < 0 && errno == EINTR); return r; }
-WS(select, int, int nf, wset *r, wset *w, wset *e, const int32_t *tv) { struct pollfd p[192]; int n = 0, k = 0; wset *S[3] = {r, w, e}; for (int j = 0; j < 3; j++) for (uint32_t i = 0; S[j] && i < S[j]->n && i < 64; i++) { p[n].fd = FD(S[j]->s[i]); p[n].events = j == 0 ? POLLIN : j == 1 ? POLLOUT : POLLPRI; p[n++].revents = 0; }
+/* select and WSAPoll on the Mac's poll, with one pollfd per socket. The Mac's poll is built on kqueue and keys each
+   entry by descriptor and filter: the same socket given twice (curl puts a socket in both the read and the error set)
+   made the second entry replace the first, so a listening socket with a connection waiting never read as ready and
+   curl's resolver wake-up pair waited out its whole timeout (measured: POLLIN alone 1, POLLIN and POLLPRI as two
+   entries 0, one entry with both 1). A socket of this program read while the other end, in this program, is still on
+   its way (lb_*, as accept and recv) is waited for first: on Windows it is ready as soon as connect or send returned. */
+static int pmerge(struct pollfd *p, int *n, int cap, int fd, short ev) {
+    for (int k = 0; k < *n; k++) if (p[k].fd == fd) { p[k].events |= ev; return k; }
+    if (*n >= cap) return -1;
+    p[*n].fd = fd; p[*n].events = ev; p[*n].revents = 0; return (*n)++;
+}
+static void pin_flight(int fd) { if (fd >= 0 && (lb_inflight_accept(fd) || lb_inflight_read(fd))) lb_wait(fd); }
+WS(select, int, int nf, wset *r, wset *w, wset *e, const int32_t *tv) {
+    struct pollfd p[192]; int n = 0, at[3][64]; wset *S[3] = {r, w, e}; static const short want[3] = {POLLIN, POLLOUT, POLLPRI};
+    for (int j = 0; j < 3; j++) for (uint32_t i = 0; S[j] && i < S[j]->n && i < 64; i++) at[j][i] = pmerge(p, &n, 192, FD(S[j]->s[i]), want[j]);
+    for (uint32_t i = 0; r && i < r->n && i < 64; i++) pin_flight(FD(r->s[i]));
     int ms_ = tv ? tv[0] * 1000 + (tv[1] + 999) / 1000 : -1;
-    if (nt2()) { char b[256]; int k2 = 0; for (int i = 0; i < n && k2 < 200; i++) k2 += snprintf(b + k2, sizeof b - k2, " %#x%s", p[i].fd + 0x100, p[i].events == POLLIN ? "r" : p[i].events == POLLOUT ? "w" : "e"); b[k2] = 0; NT("select(%d sockets:%s, %d ms) ...\n", n, b, ms_); }
+    if (nt2()) { char b[256]; int k2 = 0; for (int i = 0; i < n && k2 < 200; i++) k2 += snprintf(b + k2, sizeof b - k2, " %#x%s%s%s", p[i].fd + 0x100, p[i].events & POLLIN ? "r" : "", p[i].events & POLLOUT ? "w" : "", p[i].events & POLLPRI ? "e" : ""); b[k2] = 0; NT("select(%d sockets:%s, %d ms) ...\n", n, b, ms_); }
     int q = pl(p, n, ms_); if (q < 0) return rc(-1);
     if (nt2()) { char b[256]; int k2 = 0; for (int i = 0; i < n && k2 < 200; i++) if (p[i].revents) k2 += snprintf(b + k2, sizeof b - k2, " %#x:%#x", p[i].fd + 0x100, p[i].revents); b[k2] = 0; NT("select = %d ready:%s\n", q, b); }
-    q = 0; for (int j = 0; j < 3; j++) if (S[j]) { uint32_t c = S[j]->n > 64 ? 64 : S[j]->n, o = 0; for (uint32_t i = 0; i < c; i++, k++) { int f = p[k].revents; if (j == 0 ? f & (POLLIN | POLLHUP) : j == 1 ? (f & POLLOUT) && !(f & POLLERR) : f & (POLLERR | POLLPRI)) S[j]->s[o++] = S[j]->s[i]; } S[j]->n = o; q += o; } return q; }
+    q = 0;
+    for (int j = 0; j < 3; j++) if (S[j]) { uint32_t c = S[j]->n > 64 ? 64 : S[j]->n, o = 0;
+        for (uint32_t i = 0; i < c; i++) { int k = at[j][i]; if (k < 0) continue; int f = p[k].revents;
+            if (j == 0 ? f & (POLLIN | POLLHUP) : j == 1 ? (f & POLLOUT) && !(f & POLLERR) : f & (POLLERR | POLLPRI)) S[j]->s[o++] = S[j]->s[i]; }
+        S[j]->n = o; q += o; }
+    return q; }
 WS(__WSAFDIsSet, int, uint64_t s, wset *w) { for (uint32_t i = 0; i < w->n && i < 64; i++) if (w->s[i] == s) return 1; return 0; }
 typedef struct { uint64_t fd; int16_t ev, rev; } wpoll;
-WS(WSAPoll, int, wpoll *f, uint32_t n, int ms) { struct pollfd p[512]; if (n > 512) { g_e = 10022; return -1; } for (uint32_t i = 0; i < n; i++) { p[i].fd = f[i].fd == ~0ull ? -1 : FD(f[i].fd); p[i].events = (f[i].ev & 0x300 ? POLLIN : 0) | (f[i].ev & 0x10 ? POLLOUT : 0); p[i].revents = 0; } if (nt2()) { char b[256]; int k2 = 0; for (uint32_t i = 0; i < n && k2 < 200; i++) k2 += snprintf(b + k2, sizeof b - k2, " %#llx:%#x", (unsigned long long)f[i].fd, f[i].ev & 0xffff); b[k2] = 0; NT("WSAPoll(%u:%s, %d ms) ...\n", n, b, ms); }
-    int r = pl(p, n, ms); if (r < 0) return rc(-1); NT("WSAPoll = %d\n", r); for (uint32_t i = 0; i < n; i++) f[i].rev = (p[i].revents & POLLIN ? 0x100 & f[i].ev : 0) | (p[i].revents & POLLOUT ? 0x10 : 0) | (p[i].revents & POLLERR ? 1 : 0) | (p[i].revents & POLLHUP ? 2 : 0) | (p[i].revents & POLLNVAL ? 4 : 0); return r; }
+WS(WSAPoll, int, wpoll *f, uint32_t n, int ms) { struct pollfd p[512]; int np = 0, at[512]; if (n > 512) { g_e = 10022; return -1; }
+    for (uint32_t i = 0; i < n; i++) at[i] = f[i].fd == ~0ull ? -1 : pmerge(p, &np, 512, FD(f[i].fd), (short)((f[i].ev & 0x300 ? POLLIN : 0) | (f[i].ev & 0x10 ? POLLOUT : 0)));
+    for (uint32_t i = 0; i < n; i++) if (at[i] >= 0 && (f[i].ev & 0x300)) pin_flight(FD(f[i].fd));
+    if (nt2()) { char b[256]; int k2 = 0; for (uint32_t i = 0; i < n && k2 < 200; i++) k2 += snprintf(b + k2, sizeof b - k2, " %#llx:%#x", (unsigned long long)f[i].fd, f[i].ev & 0xffff); b[k2] = 0; NT("WSAPoll(%u:%s, %d ms) ...\n", n, b, ms); }
+    int r = pl(p, np, ms); if (r < 0) return rc(-1); r = 0;
+    for (uint32_t i = 0; i < n; i++) { int k = at[i]; short v = k < 0 ? 0 : p[k].revents;
+        f[i].rev = (v & POLLIN ? 0x100 & f[i].ev : 0) | (v & POLLOUT ? 0x10 & f[i].ev : 0) | (v & POLLERR ? 1 : 0) | (v & POLLHUP ? 2 : 0) | (v & POLLNVAL ? 4 : 0); r += f[i].rev != 0; }
+    NT("WSAPoll = %d\n", r); return r; }
 static uint64_t K1(const char *n, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e) { return ((WINAPI64 uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))w64_native_fn("KERNEL32.dll", n))(a, b, c, d, e); }
 WS(WSACreateEvent, uint64_t, void) { return K1("CreateEventW", 0, 1, 0, 0, 0); }
 WS(WSACloseEvent, int, uint64_t e) { return (int)K1("CloseHandle", e, 0, 0, 0, 0); }

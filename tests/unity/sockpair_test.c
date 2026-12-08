@@ -28,6 +28,30 @@ int w_wsock32_ioctlsocket(uint64_t, uint32_t, uint32_t *); uint64_t w_wsock32_ac
 int w_wsock32_send(uint64_t, const void *, int, int); int w_wsock32_recv(uint64_t, void *, int, int);
 int w_wsock32_WSAGetLastError(void); int w_wsock32_closesocket(uint64_t);
 int w_wsock32_select(int, wset *, wset *, wset *, const int32_t *); int w_wsock32_WSAPoll(wpoll *, uint32_t, int);
+#include <poll.h>
+#include <time.h>
+static long ms_since(struct timespec t0) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000; }
+/* a listener with a connection from this program just made: curl's Curl_poll puts it in the read AND the error set
+   (select) - mode 0 waits up to 10 s, mode 1 asks with 0 ms (Windows: ready as soon as connect returned), mode 2 is
+   WSAPoll with the listener given twice. Returns the milliseconds it took, -1 when it did not read ready. */
+static long listener_ready(int mode) {
+    uint8_t a[16] = {2, 0, 0, 0, 127, 0, 0, 1}; int len = 16; long r = -1; struct timespec t0;
+    uint64_t l = w_wsock32_socket(2, 1, 6); w_wsock32_bind(l, a, 16); w_wsock32_getsockname(l, a, &len); w_wsock32_listen(l, 1);
+    uint64_t c = w_wsock32_socket(2, 1, 0); w_wsock32_connect(c, a, 16); clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (mode < 2) {
+        wset rd = {1, {l}}, ex = {1, {l}}; int32_t tv[2] = {mode ? 0 : 10, 0};
+        int q = w_wsock32_select(0, &rd, 0, &ex, tv); if (q >= 1 && rd.n == 1) r = ms_since(t0);
+    } else {
+        wpoll f[2] = {{l, 0x300, 0}, {l, 0x100, 0}}; int q = w_wsock32_WSAPoll(f, 2, 10000);
+        if (q >= 1 && (f[0].rev & 0x100)) r = ms_since(t0);
+    }
+    w_wsock32_closesocket(c); w_wsock32_closesocket(l); return r; }
+/* the Mac's own poll with the listener twice (POLLIN, POLLPRI): the cause, measured on this machine */
+static int mac_poll_twice(void) {
+    struct sockaddr_in a = {sizeof a, AF_INET, 0, {htonl(0x7f000001)}, {0}}; socklen_t l = sizeof a;
+    int L = socket(AF_INET, SOCK_STREAM, 0); bind(L, (void *)&a, sizeof a); getsockname(L, (void *)&a, &l); listen(L, 1);
+    int c = socket(AF_INET, SOCK_STREAM, 0); connect(c, (void *)&a, sizeof a); usleep(20000);
+    struct pollfd p[2] = {{L, POLLIN, 0}, {L, POLLPRI, 0}}; int r = poll(p, 2, 300); close(c); close(L); return r; }
 #define BAD (~0ull)
 #define FIONBIO_W 0x8004667eu
 static const char *g_why;
@@ -96,6 +120,12 @@ int main(int argc, char **argv) {
         int ok = s != BAD && !b && !gs && g[0] == 1 && !strcmp((char *)g + 2, path) && strlen(path) > 14;
         printf("%s an AF_UNIX path of %zu characters binds and reads back whole (bind %d wsa %d)\n", ok ? "ok  " : "FAIL", strlen(path), b, b ? w_wsock32_WSAGetLastError() : 0);
         failed += !ok; sclose(s); unlink(path); }
+    { long t0 = listener_ready(0), t1 = listener_ready(1), t2 = listener_ready(2);
+      printf("%s select on a listener in the read and error sets after a loopback connect: ready (%ld ms, 10 s allowed)\n", t0 >= 0 && t0 < 1000 ? "ok  " : "FAIL", t0); failed += !(t0 >= 0 && t0 < 1000);
+      printf("%s ... and with 0 ms, as Windows answers right after connect (%ld ms)\n", t1 >= 0 ? "ok  " : "FAIL", t1); failed += t1 < 0;
+      printf("%s WSAPoll with the listener given twice: ready (%ld ms)\n", t2 >= 0 && t2 < 1000 ? "ok  " : "FAIL", t2); failed += !(t2 >= 0 && t2 < 1000);
+      int m = mac_poll_twice();
+      printf("%s negative: the Mac's own poll with the listener twice (POLLIN, POLLPRI) misses it (%d, must be 0)\n", m == 0 ? "ok  " : "FAIL", m); failed += m != 0; }
     { int miss = 0; for (int i = 0; i < rounds; i++) miss += sp780_mac() != 0;
       printf("%s negative: the 7.80 sequence on the Mac's own calls misses %d of %d (must be > 0)\n", miss ? "ok  " : "FAIL", miss, rounds); failed += !miss; }
     printf("%d failed\n", failed); return failed != 0; }
