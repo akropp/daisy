@@ -33,7 +33,8 @@ import os, io, re, json, hashlib, time, struct, stat, subprocess, tarfile, gzip,
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # ================================================================ ELF
-EM = {3: 'i386', 62: 'x86_64', 183: 'arm64', 40: 'arm', 243: 'riscv64', 8: 'mips', 21: 'ppc64', 2: 'sparc'}
+# EM 21 is 64-bit POWER; Elf reads only little-endian files, so a 64-bit EM 21 here is ppc64le (ELFv2)
+EM = {3: 'i386', 62: 'x86_64', 183: 'arm64', 40: 'arm', 243: 'riscv64', 8: 'mips', 21: 'ppc64le', 2: 'sparc'}
 OSABI = {0: 'sysv', 3: 'linux', 6: 'solaris', 9: 'freebsd', 12: 'openbsd'}
 PT_LOAD, PT_DYNAMIC, PT_INTERP, PT_NOTE, PT_PHDR, PT_TLS = 1, 2, 3, 4, 6, 7
 DT_NEEDED, DT_RELA, DT_RELASZ, DT_RELAENT, DT_STRTAB, DT_SONAME, DT_RPATH, DT_RUNPATH, DT_FLAGS_1 = 1, 7, 8, 9, 5, 14, 15, 29, 0x6ffffffb
@@ -212,6 +213,10 @@ def route(f):
         # the code is rewritten for the Mac (tools/a64lift/la64.py); a dynamic one is linked at build time first
         if f['type'] in ('static', 'static-pie'): return 'lift-arm64'
         return 'lift-arm64-dynamic'
+    if f['cls'] == 64 and f['machine'] in ('riscv64', 'ppc64le'):
+        # lifted the same way, by tools/glift (rv64.py, ppc64.py): decoded here, never run as it was
+        if f['type'] in ('static', 'static-pie'): return 'lift-' + f['machine']
+        return 'lift-' + f['machine'] + '-dynamic'
     if f['cls'] == 32 and f['machine'] == 'i386': return 'lift-i386'                # the 1.2 32-bit lifter, Linux ABI
     if f['cls'] == 32 and f['machine'] == 'arm': return 'lift-arm'                  # A32/Thumb-2 lifted to C (la32)
     return 'refused: ' + f['machine'] + ' ' + str(f['cls']) + '-bit has no route'
@@ -1071,7 +1076,7 @@ def rank(root, name=''):
         # the 64-bit build of a pair (game.x86 and game.x86_64 beside each other)
         if mach in ('x86_64', 'arm64'): pts += 200
         if fn == 'apprun': pts -= 500; why.insert(0, "the AppImage's launcher (it runs the .desktop program)")
-        if mach not in ('x86_64', 'arm64', 'i386', 'arm'): pts -= 2000; why.insert(0, f'{mach}: no route')
+        if mach not in ('x86_64', 'arm64', 'i386', 'arm', 'riscv64', 'ppc64le'): pts -= 2000; why.insert(0, f'{mach}: no route')
         sz = os.path.getsize(rp); pts += min(60, sz.bit_length() * 2)
         why.append(f'{mach} {kind}, {sz / 1048576:.1f} MB')
         out.append(dict(path=rel, score=pts, why=', '.join(why), machine=mach, type=kind))
@@ -1119,6 +1124,25 @@ SYSCALLS = [
     ('timerfd_create', 283, 85, E, 1), ('timerfd_settime', 286, 86, E, 1), ('timerfd_gettime', 287, 87, E, 1),
     ('rt_sigtimedwait', 128, 137, E, 1),
 ]
+# the ppc64 numbers of the same calls (arch/powerpc/kernel/syscalls/syscall.tbl, as Debian 13's linux-libc-dev
+# asm/unistd_64.h for powerpc64le lists them); riscv64 uses the generic numbering, the arm64 column above
+PPC64_NR = {'read': 3, 'write': 4, 'open': 5, 'close': 6, 'stat': 106, 'fstat': 108, 'lstat': 107, 'poll': 167, 'lseek': 19, 'mmap': 90,
+            'mprotect': 125, 'munmap': 91, 'brk': 45, 'rt_sigaction': 173, 'rt_sigprocmask': 174, 'rt_sigreturn': 172, 'ioctl': 54,
+            'pread64': 179, 'pwrite64': 180, 'readv': 145, 'writev': 146, 'access': 33, 'pipe': 42, 'select': 82, 'sched_yield': 158,
+            'mremap': 163, 'msync': 144, 'madvise': 205, 'shmget': 395, 'shmat': 397, 'shmctl': 396, 'shmdt': 398, 'pselect6': 280,
+            'pause': 29, 'alarm': 27, 'dup': 41, 'dup2': 63, 'nanosleep': 162, 'getpid': 20, 'socket': 326, 'connect': 328, 'clone': 120,
+            'fork': 2, 'vfork': 189, 'execve': 11, 'exit': 1, 'wait4': 114, 'kill': 37, 'uname': 122, 'fcntl': 55, 'fsync': 118,
+            'getcwd': 182, 'chdir': 12, 'rename': 38, 'mkdir': 39, 'rmdir': 40, 'unlink': 10, 'readlink': 85, 'umask': 60,
+            'gettimeofday': 78, 'getrlimit': 76, 'sysinfo': 116, 'getuid': 24, 'getgid': 47, 'geteuid': 49, 'getegid': 50,
+            'getppid': 64, 'sigaltstack': 185, 'prctl': 171, 'gettid': 207, 'time': 13, 'futex': 221, 'sched_getaffinity': 223,
+            'getdents64': 202, 'set_tid_address': 232, 'clock_gettime': 246, 'clock_getres': 247, 'clock_nanosleep': 248,
+            'exit_group': 234, 'tgkill': 250, 'openat': 286, 'mkdirat': 287, 'newfstatat': 291, 'unlinkat': 292, 'renameat': 293,
+            'readlinkat': 296, 'faccessat': 298, 'ppoll': 281, 'set_robust_list': 300, 'epoll_create1': 315, 'dup3': 316, 'pipe2': 317,
+            'eventfd2': 314, 'prlimit64': 325, 'getrandom': 359, 'memfd_create': 360, 'statx': 383, 'rseq': 387, 'clone3': 435,
+            'faccessat2': 439, 'socketpair': 333, 'bind': 327, 'listen': 329, 'accept': 330, 'accept4': 344, 'getsockname': 331,
+            'getpeername': 332, 'sendto': 335, 'recvfrom': 337, 'setsockopt': 339, 'getsockopt': 340, 'shutdown': 338, 'sendmsg': 341,
+            'recvmsg': 342, 'timer_create': 240, 'timer_settime': 241, 'timer_gettime': 242, 'timer_getoverrun': 243,
+            'timer_delete': 244, 'timerfd_create': 306, 'timerfd_settime': 311, 'timerfd_gettime': 312, 'rt_sigtimedwait': 176}
 # what a program that only prints and exits needs, and what a static glibc asks for before main
 CORE = ['read', 'write', 'openat', 'close', 'fstat', 'lseek', 'mmap', 'munmap', 'mprotect', 'brk', 'exit', 'exit_group',
         'arch_prctl', 'set_tid_address', 'set_robust_list', 'rseq', 'prlimit64', 'uname', 'readlinkat', 'getrandom',
@@ -1134,15 +1158,20 @@ def gen_header():
     ar = ['-1'] * amax
     for n, _, a, _, _ in SYSCALLS:
         if a is not None: ar[a] = f'LX_{n}'
+    pmax = max(PPC64_NR.values()) + 1
+    pr = ['-1'] * pmax
+    for n, v in PPC64_NR.items(): pr[v] = f'LX_{n}'
     rows = lambda v: ''.join(('\n    ' if k % 8 == 0 else ' ') + s + ',' for k, s in enumerate(v))
     return ('/* generated by tools/elf2mac.py gen-header from its SYSCALLS table - do not edit */\n#pragma once\n'
             'enum {' + ''.join(f'\n    LX_{n} = {k},' for k, (n, *_) in enumerate(SYSCALLS)) + f'\n    LX_COUNT = {len(SYSCALLS)}\n}};\n'
-            f'#define LX_X64_COUNT {xmax}\n#define LX_A64_COUNT {amax}\n'
+            f'#define LX_X64_COUNT {xmax}\n#define LX_A64_COUNT {amax}\n#define LX_PPC_COUNT {pmax}\n'
             'static const char *const lx_names[LX_COUNT] = {' + ''.join(f'\n    "{n}",' for n, *_ in SYSCALLS) + '\n};\n'
             '/* x86-64 system call number -> id (-1: not in the table) */\n'
             f'static const short lx_x64_ids[LX_X64_COUNT] = {{{rows(xs)}\n}};\n'
             '/* arm64 (the generic Linux numbering) -> id */\n'
-            f'static const short lx_a64_ids[LX_A64_COUNT] __attribute__((unused)) = {{{rows(ar)}\n}};\n')
+            f'static const short lx_a64_ids[LX_A64_COUNT] __attribute__((unused)) = {{{rows(ar)}\n}};\n'
+            '/* ppc64 -> id */\n'
+            f'static const short lx_ppc_ids[LX_PPC_COUNT] __attribute__((unused)) = {{{rows(pr)}\n}};\n')
 
 
 # The i386 numbers (arch/x86/entry/syscalls/syscall_32.tbl) the i386 layer knows, by name: 1 = answered in
@@ -1344,6 +1373,22 @@ MACH = {
                   rel=dict(NONE=0, ABS64=257, COPY=1024, GLOB_DAT=1025, JUMP_SLOT=1026, RELATIVE=1027, DTPMOD=1028, DTPOFF=1029,
                            TPOFF=1030, TLSDESC=1031, IRELATIVE=1032)),
 }
+KIT_SLOTS_RV64 = (('ld-linux-riscv64-lp64d.so.1', 4), ('libc.so.6', 8), ('libm.so.6', 4), ('libgcc_s.so.1', 2),
+                  ('libstdc++.so.6', 8), ('libpthread.so.0', 2), ('libdl.so.2', 2), ('librt.so.1', 2), ('libresolv.so.2', 2),
+                  ('libutil.so.1', 2), ('libanl.so.1', 2), ('libnss_files.so.2', 2), ('libnss_dns.so.2', 2))
+KIT_SLOTS_PPC64 = (('ld64.so.2', 4), ('libc.so.6', 8), ('libm.so.6', 4), ('libgcc_s.so.1', 2), ('libstdc++.so.6', 8),
+                   ('libpthread.so.0', 2), ('libdl.so.2', 2), ('librt.so.1', 2), ('libresolv.so.2', 2), ('libutil.so.1', 2),
+                   ('libanl.so.1', 2), ('libnss_files.so.2', 2), ('libnss_dns.so.2', 2))
+# riscv64 and ppc64le (tools/glift): glibc relocates them itself at run time (ld.so lifted with the rest); the
+# relocation numbers are for reading a program's dynamic section, as for the others. TLS variant I on both.
+MACH['riscv64'] = dict(em=243, target='riscv64-linux-gnu', slots=KIT_SLOTS_RV64, tls='I',
+                       libdirs=('lib/riscv64-linux-gnu', 'usr/lib/riscv64-linux-gnu', 'lib64', 'usr/lib64', 'lib', 'usr/lib', 'usr/local/lib'),
+                       rel=dict(NONE=0, ABS64=2, COPY=4, GLOB_DAT=2, JUMP_SLOT=5, RELATIVE=3, DTPMOD=7, DTPOFF=9, TPOFF=11,
+                                TLSDESC=12, IRELATIVE=58))
+MACH['ppc64le'] = dict(em=21, target='powerpc64le-linux-gnu', slots=KIT_SLOTS_PPC64, tls='I',
+                       libdirs=('lib/powerpc64le-linux-gnu', 'usr/lib/powerpc64le-linux-gnu', 'lib64', 'usr/lib64', 'lib', 'usr/lib', 'usr/local/lib'),
+                       rel=dict(NONE=0, ABS64=38, COPY=19, GLOB_DAT=20, JUMP_SLOT=21, RELATIVE=22, DTPMOD=68, DTPOFF=78, TPOFF=73,
+                                TLSDESC=-1, IRELATIVE=248))
 MACH_OF = {v['em']: k for k, v in MACH.items()}
 # libraries answered by the Mac's own (docs/LINUX.md 6): the program's calls go to a generated stub library of the same
 # soname whose every function is `mov eax, LX_BRIDGE_NR + id; syscall; ret`; linux/lx_bridge.c calls the Mac
@@ -1833,8 +1878,8 @@ class Module:
     def __init__(self, path, data):
         self.path, self.e = path, Elf(data, path)
         e = self.e
-        if (e.cls, e.machine) not in ((64, 62), (64, 183), (32, 3), (32, 40)):
-            raise SystemExit(f'{path}: not x86-64, arm64, i386 or 32-bit ARM ({EM.get(e.machine, e.machine)}, {e.cls}-bit)')
+        if (e.cls, e.machine) not in ((64, 62), (64, 183), (32, 3), (32, 40), (64, 243), (64, 21)):
+            raise SystemExit(f'{path}: not x86-64, arm64, riscv64, ppc64le, i386 or 32-bit ARM ({EM.get(e.machine, e.machine)}, {e.cls}-bit)')
         # the 64-bit machines' relocation numbers by meaning (MACH); an i386 module's are read by rel32 and Link32
         self.mach = MACH_OF.get(e.machine, 'i386'); self.R = MACH[self.mach]['rel'] if self.mach in MACH else {}
         loads = [p for p in e.phdrs if p['type'] == PT_LOAD]
@@ -1948,6 +1993,10 @@ class Link:
         k = 0
 
         def add(n, by, dl=False):
+            if (bridges and n in BRIDGES or n in ABSENT_LIBS) and self.mach in ('riscv64', 'ppc64le'):
+                # the Mac library bridges and the absent stand-ins are built for x86-64 and arm64 programs; a riscv64 or
+                # ppc64le program that needs one stops here by name (docs/LINUX.md 1b)
+                raise SystemExit(f'elf2mac: {n}: the {self.mach} route has no Mac bridge or stand-in for this library yet')
             if bridges and n in BRIDGES:
                 # answered by the Mac's own library: a stub of the same soname, never the package's file (its code
                 # would need X11, ALSA, PulseAudio, a GPU driver: the things the Mac has its own of)
@@ -2018,7 +2067,7 @@ class Link:
         # like the others and does its own work at run time: the image keeps the files' bytes, and the relocations
         # are read only to find code. libc's private interface to ld.so (_rtld_global and the rest) is then glibc's
         # own, for whatever version the package ships.
-        self.ldso = next((m for m in self.mods if m.name.startswith('ld-linux')), None)
+        self.ldso = next((m for m in self.mods if m.name.startswith(('ld-linux', 'ld64.so'))), None)
         if self.ldso is self.exe: raise SystemExit(f'{exe}: this is ld.so itself, not a program')
         # layout: the program at LX_BASE, each library after it on a 2 MB boundary (16 KB Mac pages inside). A glibc
         # set's kit libraries go to their fixed slots and the program after them (KIT_SLOTS, the lift cache)
@@ -2563,7 +2612,19 @@ USERLAND_A64 = (
     ('libgcc-s1_14.2.0-19_arm64.deb', 'pool/main/g/gcc-14/', '1108bc87879833d6d9a145f22a4a15cddb34e065b4b5f4b97bee586adbac2851', '8f3629cf95590aa5492ea87bbfd3ae785c99ebf3'),
     ('libstdc++6_14.2.0-19_arm64.deb', 'pool/main/g/gcc-14/', '6669b0c52a2e7c6af9adfdabce3ff6e286065cdfbc7b85280862b5f799daebee', '4582e5523e677deab65d98eae40f56372f6dc456'),
 )
-USERLAND = {'x86_64': USERLAND_X64, 'arm64': USERLAND_A64}
+# riscv64 and ppc64el: the same versions from the same Debian 13 archive, pinned the same way (SHA-256 as each
+# machine's Packages index lists them, checked against the files; SHA-1 for snapshot.debian.org)
+USERLAND_RV64 = (
+    ('libc6_2.41-12+deb13u5_riscv64.deb', 'pool/main/g/glibc/', '107a6b5d327f81122549b1c5bfa9cfdea2532c4fddd9e0211a915bdfdf22d7f5', '55d9f581b0510fd601b0771854e7ac4fdf58dd80'),
+    ('libgcc-s1_14.2.0-19_riscv64.deb', 'pool/main/g/gcc-14/', '16d3f9f534028615413d23f649e5d246baef48fe7db739ad564ef8b9a6e5587c', '4b19506525a0361f268e1399a50bf435191d16f6'),
+    ('libstdc++6_14.2.0-19_riscv64.deb', 'pool/main/g/gcc-14/', 'f285313f34e0d8f65463c669fac8eb29760a3f3fd6459005dd3110cdd2b10fd7', '4018fa0ed0068da47f2c9427a0062f7948b497f9'),
+)
+USERLAND_PPC64 = (
+    ('libc6_2.41-12+deb13u5_ppc64el.deb', 'pool/main/g/glibc/', '10f859561e413cd750d2027f7f2e6603ed507d4166494358027b372461c76d15', 'e048924685a8bdadeedf967c59ee7c8b9fe91475'),
+    ('libgcc-s1_14.2.0-19_ppc64el.deb', 'pool/main/g/gcc-14/', '9fef01c88bc508ff05ff9ce5d0cc05de36798591e060b07749c3835616ed5696', '52bb552f44c5793b9294c82b817a69acec28e12a'),
+    ('libstdc++6_14.2.0-19_ppc64el.deb', 'pool/main/g/gcc-14/', 'ee601ab87b7c7ac01f3d7be0fe2423f0ddc3a51b46d3331b4e9dff4110e6a8b9', '7a36d24fee10bbf726f8ad831d9275199cf7b57a'),
+)
+USERLAND = {'x86_64': USERLAND_X64, 'arm64': USERLAND_A64, 'riscv64': USERLAND_RV64, 'ppc64le': USERLAND_PPC64}
 # the headers, start files and libgcc a test program for arm64 Linux is compiled against (tests/linux-a64/glibc, the
 # proof): pinned the same way, never part of a converted program
 A64_DEV = (
@@ -2571,6 +2632,15 @@ A64_DEV = (
     ('libgcc-14-dev_14.2.0-19_arm64.deb', 'pool/main/g/gcc-14/', '64b8ebc7182a69aa9525df6eab5e7eb849b947e350d821549f8a8a3e9b19e5ba', '281cc6541ccd92caca0dfc9c5532620d3adf4af9'),
     ('linux-libc-dev_6.12.117-1_all.deb', 'pool/main/l/linux/', '8b4848725a2705e5b1612f2135c44300716690ba762368ab87df127e9a5ed416', '70a24f2faafa6d008249156b7ec085e6a5740c49'),
 )
+# the proofs' headers, start files and static libc for riscv64 and ppc64el (tests/linux-rv64, tests/linux-ppc64)
+RV64_DEV = (
+    ('libc6-dev_2.41-12+deb13u5_riscv64.deb', 'pool/main/g/glibc/', '2dc323eca5898a6792e6e41779f50d317f0e919da1856c5d9b306142b53fe3e7', 'f28dc028eaa33c1f630e522d4d8e7655b25f8014'),
+    ('libgcc-14-dev_14.2.0-19_riscv64.deb', 'pool/main/g/gcc-14/', 'd7811e6b1984251d786b2ca938ae7f21fdf9d0d8364f0bd85b1d87bf17e82db5', '1ea57ca90106073dbdba073604199bbb8a426be2'),
+) + A64_DEV[2:]
+PPC64_DEV = (
+    ('libc6-dev_2.41-12+deb13u5_ppc64el.deb', 'pool/main/g/glibc/', '7dd33f1557fe7f88b2a8bdd03cdec44935b640835e0c97cf293f890704b1f50d', '9447f1a83c9f535232f30bdd90215de6da68a9df'),
+    ('libgcc-14-dev_14.2.0-19_ppc64el.deb', 'pool/main/g/gcc-14/', '8e47abc40fe731fa380d3226fbdfda100274035d7295cf94fd86ea729e4edaea', '8a53e02f59256e0e0b917ebcef9c05480c523f01'),
+) + A64_DEV[2:]
 A64_SYSROOT = os.environ.get('DAISY_A64_SYSROOT') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian13-arm64-dev')
 
 
@@ -2580,8 +2650,19 @@ def a64_sysroot(where=None, fetch=None):
     where = userland_kit(where or A64_SYSROOT, fetch, 'arm64', USERLAND_A64 + A64_DEV)
     if not os.path.lexists(os.path.join(where, 'lib')): os.symlink('usr/lib', os.path.join(where, 'lib'))
     return where
+def glift_sysroot(mach, where=None, fetch=None):
+    """a riscv64 or ppc64le Linux sysroot for building the glibc proof's programs: the userland kit plus the machine's
+    development packages, with Debian's merged /lib -> usr/lib (and /lib64 -> usr/lib64, where ppc64el keeps ld64.so.2)"""
+    dev = {'riscv64': RV64_DEV, 'ppc64le': PPC64_DEV}[mach]
+    where = userland_kit(where or os.path.expanduser(f'~/Library/Caches/DAISY/linux-kit/debian13-{mach}-dev'), fetch, mach, USERLAND[mach] + dev)
+    for ln, to in (('lib', 'usr/lib'), ('lib64', 'usr/lib64')):
+        if not os.path.lexists(os.path.join(where, ln)): os.symlink(to, os.path.join(where, ln))
+    return where
 KIT_DIR = os.environ.get('DAISY_LINUX_KIT') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian13')
 KIT_DIR_A64 = os.environ.get('DAISY_LINUX_KIT_A64') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian13-arm64')
+KIT_DIRS = {'arm64': KIT_DIR_A64,
+            'riscv64': os.environ.get('DAISY_LINUX_KIT_RV64') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian13-riscv64'),
+            'ppc64le': os.environ.get('DAISY_LINUX_KIT_PPC64') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian13-ppc64el')}
 
 
 def userland_kit(where=None, fetch=None, mach='x86_64', pkgs=None):
@@ -2590,7 +2671,7 @@ def userland_kit(where=None, fetch=None, mach='x86_64', pkgs=None):
     (USERLAND32, or the arm64 proof's headers)"""
     import urllib.request
     pkgs = pkgs or USERLAND[mach]
-    where = where or (KIT_DIR32 if pkgs is USERLAND32 else KIT_DIR_A64 if mach == 'arm64' else KIT_DIR); done = os.path.join(where, '.daisy-kit')
+    where = where or (KIT_DIR32 if pkgs is USERLAND32 else KIT_DIRS.get(mach, KIT_DIR)); done = os.path.join(where, '.daisy-kit')
     want = '\n'.join(f for f, _, _, _ in pkgs)
     if os.path.exists(done) and open(done).read() == want: return where
     def get(url):
@@ -2648,8 +2729,8 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
     # Intel Mac the same C is compiled for x86-64 (the Linux system calls and libraries are still rewritten onto the
     # Mac's, nothing runs the Linux code as it was)
     with open(elf, 'rb') as h: hd0 = h.read(20)
-    if hd0[:4] == b'\x7fELF' and len(hd0) >= 20 and struct.unpack_from('<H', hd0, 18)[0] == 183:
-        return build_a64(elf, out, name, arch, root, kit, dlopen, cache)
+    if hd0[:4] == b'\x7fELF' and len(hd0) >= 20 and hd0[4] == 2 and struct.unpack_from('<H', hd0, 18)[0] in LIFT_ISA:
+        return build_a64(elf, out, name, arch, root, kit, dlopen, cache)   # arm64, riscv64, ppc64le: lifted per slice
     if arch not in ('arm64', 'x86_64'):
         raise SystemExit(f'elf2mac: --arch {arch}: arm64 or x86_64')
     with open(elf, 'rb') as h: h0 = h.read(20)
@@ -2969,7 +3050,7 @@ class Link32(Link):
             kit_ = [n for n, _ in self.missing if n.startswith(self.GLIBC_SET)]
             raise SystemExit('elf2mac: libraries not found in the package: ' + ', '.join(f'{n} (for {w})' for n, w in self.missing)
                              + ('; ' + ', '.join(kit_) + ' come from the Linux userland kit (docs/LINUX.md D2 step 3)' if kit_ else ''))
-        self.ldso = next((m for m in self.mods if m.name.startswith('ld-linux')), None)
+        self.ldso = next((m for m in self.mods if m.name.startswith(('ld-linux', 'ld64.so'))), None)
         if self.ldso is self.exe: raise SystemExit(f'{exe}: this is ld.so itself, not a program')
         if self.ldso is None:
             raise SystemExit(f'{exe}: an {self.ARCH} program whose libraries do not include glibc\'s ld.so: only a glibc set is '
@@ -3676,14 +3757,37 @@ def a64_check(e, path):
     return None
 
 
-def a64_fingerprint():
+# the lifted routes: the arm64 one (tools/a64lift, vendored semantics) and the two tools/glift front ends. mod: the
+# lifter module; rt: the runtime's C (linux/la_rt.c built with define for the machine); hdr: the register file
+LIFT_ISA = {
+    183: dict(mod='la64', dir='a64lift', mach='arm64', define=[], hdr='la_cpu.h', cache='-a64',
+              rt=('la_rt.c', 'la_neon.c', 'lx_sys.c', 'lx_common.c'),
+              files=('tools/a64lift/la64.py', 'tools/a64lift/a64sem.py', 'linux/la_cpu.h')),
+    243: dict(mod='rv64', dir='glift', mach='riscv64', define=['-DLA_ISA_RV64'], hdr='rv_cpu.h', cache='-rv64',
+              rt=('la_rt.c', 'rv_fp.c', 'lx_sys.c', 'lx_common.c'),
+              files=('tools/glift/core.py', 'tools/glift/rv64.py', 'linux/rv_cpu.h')),
+    21: dict(mod='ppc64', dir='glift', mach='ppc64le', define=['-DLA_ISA_PPC64'], hdr='pp_cpu.h', cache='-ppc64',
+             rt=('la_rt.c', 'pp_vec.c', 'lx_sys.c', 'lx_common.c'),
+             files=('tools/glift/core.py', 'tools/glift/ppc64.py', 'linux/pp_cpu.h', 'linux/pp_vec_ops.h')),
+}
+
+
+def glift_check(e, path, I):
+    """why a riscv64 or ppc64le ELF cannot be built, or None"""
+    if e.type not in (2, 3): return f'{path}: ELF type {e.type} is not a program'
+    if e.interp and e.type != 3: return f'{path}: a dynamic {I["mach"]} program linked at a fixed address (not PIE): not in this step'
+    if e.machine == 21 and (struct.unpack_from('<I', e.b, 48)[0] & 3) not in (0, 2): return f'{path}: a ppc64 ELFv1 program (only ELFv2, little-endian, is lifted)'
+    return None
+
+
+def a64_fingerprint(I=None):
     """what a cached arm64 unit's compiled code depends on besides the library's bytes and slot: the lifter, and the
     code here that finds the unit's entry points (Elf, Module and Link read the seeds; build_a64 adds the code pointers).
     Without the second, a change to how seeds are found kept serving units lifted with the old seeds, missing the
     entries the new code finds (a computed jump then reaches no lifted code)."""
     import inspect
     h = hashlib.sha256()
-    for f in ('tools/a64lift/la64.py', 'tools/a64lift/a64sem.py', 'linux/la_cpu.h'):
+    for f in (I or LIFT_ISA[183])['files']:
         h.update(open(os.path.join(H, f), 'rb').read())
     for f in (Elf, Module, Link, eh_scan, build_a64):
         h.update(inspect.getsource(f).encode())
@@ -3699,13 +3803,15 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
     (the package folder) and then kit (the arm64 userland kit, fetched and checked when glibc is needed): a glibc set is
     placed for ld.so to relocate at run time, each kit library in its slot is its own unit (lifted once, cached), the
     program and the package's libraries are one more; without glibc everything is relocated here."""
-    sys.path.insert(0, os.path.join(H, 'tools', 'a64lift'))
-    import la64
     from concurrent.futures import ThreadPoolExecutor
+    import importlib
     if arch not in ('arm64', 'x86_64', 'universal'): raise SystemExit(f'elf2mac: --arch {arch}: arm64, x86_64 or universal')
     data = open(elf, 'rb').read(); e = Elf(data, elf)
-    why = a64_check(e, elf)
+    I = LIFT_ISA.get(e.machine) if e.cls == 64 else None
+    why = a64_check(e, elf) if e.machine == 183 or I is None else glift_check(e, elf, I)
     if why: raise SystemExit('elf2mac: ' + why)
+    sys.path.insert(0, os.path.join(H, 'tools', I['dir']))
+    la64 = importlib.import_module(I['mod'])
     name = name or os.path.basename(elf)
     out = os.path.abspath(out); src = os.path.join(out, 'src'); shutil.rmtree(src, ignore_errors=True); os.makedirs(src)
     t0 = time.time(); link = None
@@ -3713,8 +3819,11 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
         try: link = Link(elf, root, kit, dlopen, work=os.path.join(src, 'work'))
         except SystemExit as ex:
             if kit or 'come from the Linux userland kit' not in str(ex): raise
-            kit = userland_kit(mach='arm64'); print(f'elf2mac: glibc from the arm64 userland kit ({kit})')
+            kit = userland_kit(mach=I['mach']); print(f'elf2mac: glibc from the {I["mach"]} userland kit ({kit})')
             link = Link(elf, root, kit, dlopen, work=os.path.join(src, 'work'))
+        if e.machine != 183 and not link.ldso:
+            raise SystemExit(f'elf2mac: {elf}: a {I["mach"]} program with libraries but without glibc is not in this route yet '
+                             '(its relocations would be applied here; glibc programs relocate themselves through the lifted ld.so)')
         print(f'linked: {", ".join(f"{m.name} at {m.bias + m.lo:#x}" for m in link.mods)}; init order {link.init_order}; '
               f'{len(link.inits)} start-up functions, {len(link.irel)} IRELATIVE, TLS {link.tls_size} bytes in {len(link.tls)} modules'
               + ('; ld.so does the relocations' if link.ldso else ''))
@@ -3750,7 +3859,7 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
     pm = [f'-ffile-prefix-map={out}=.', f'-ffile-prefix-map={H}=daisy']
     inc = ['-I', os.path.join(H, 'runtime', 'arm64'), '-I', os.path.join(H, 'linux')]
     jobs = max(1, int(os.environ.get('DAISY_JOBS', '0') or 0) or min(4, os.cpu_count() or 1))
-    fp = a64_fingerprint() if cache else None
+    fp = a64_fingerprint(I) if cache else None
     disasm = {}
     slices = ['arm64', 'x86_64'] if arch == 'universal' else [arch]
     exes = []
@@ -3776,7 +3885,7 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
             cdir = None
             if cacheable and fp:
                 key = hashlib.sha256(f'{fp} {a} {" ".join(hashlib.sha256(m.e.b).hexdigest() + hex(m.bias) for m in lmods)}'.encode()).hexdigest()[:32]
-                cdir = os.path.join(LIFT_CACHE + '-a64', key)
+                cdir = os.path.join(LIFT_CACHE + I['cache'], key)
                 meta = os.path.join(cdir, 'unit.json')
                 if os.path.isfile(meta):
                     info = json.load(open(meta))
@@ -3804,7 +3913,7 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
                 shutil.rmtree(cdir, ignore_errors=True); os.makedirs(os.path.dirname(cdir), exist_ok=True); os.replace(tmp, cdir)
             objs += uo; spans.append((pfx, *info['span']))
         with open(os.path.join(sd, 'la_image.c'), 'w') as f:
-            f.write('/* generated by tools/elf2mac.py - do not edit */\n#include "lx.h"\n#include "la_cpu.h"\n' + (link.c_tables() if link else '') +
+            f.write(f'/* generated by tools/elf2mac.py - do not edit */\n#include "lx.h"\n#include "{I["hdr"]}"\n' + (link.c_tables() if link else '') +
                     ''.join(f'extern const uint8_t lx_chunk_{k}[];\n' for k in range(len(chunks))) +
                     'static const lx_chunk lx_chunks[] = {' + ', '.join(f'{{{o:#x}ull, {n:#x}ull, lx_chunk_{k}}}' for k, (o, n) in enumerate(chunks)) + '};\n' +
                     f'const lx_image lx_img_desc = {{{LX_BASE:#x}ull, {size:#x}ull, {entry:#x}ull, {phdr_:#x}ull, {e.phnum}, {e.phentsize}, '
@@ -3812,12 +3921,13 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
                     ''.join(f'extern const la_entry la_entries_{p}[]; extern const uint64_t la_entries_{p}_n;\n' for p, _, _ in spans) +
                     'const la_unit la_units[] = {' + ', '.join(f'{{{lo_:#x}ull, {hi_:#x}ull, la_entries_{p}, &la_entries_{p}_n}}' for p, lo_, hi_ in spans) + '};\n' +
                     f'const uint32_t la_nunits = {len(spans)};\n'
-                    f'const uint64_t la_hwcap = {la64.HWCAP:#x}ull, la_hwcap2 = {la64.HWCAP2:#x}ull;\n')
-        objs.append(cc(os.path.join(sd, 'la_image.c'), ['-O1'] + inc))
-        rt = ['la_rt.c', 'la_neon.c', 'lx_sys.c', 'lx_common.c'] + (['lx_bridge.c', 'lx_audio.c'] if link else [])
-        for n in rt: objs.append(cc(os.path.join(H, 'linux', n), ['-O1'] + inc))
+                    f'const uint64_t la_hwcap = {la64.HWCAP:#x}ull, la_hwcap2 = {la64.HWCAP2:#x}ull;\n' +
+                    (f'const uint64_t rv_hwprobe_ext = {la64.RV_HWPROBE_EXT:#x}ull;\n' if hasattr(la64, 'RV_HWPROBE_EXT') else ''))
+        objs.append(cc(os.path.join(sd, 'la_image.c'), ['-O1'] + inc + I['define']))
+        rt = list(I['rt']) + (['lx_bridge.c', 'lx_audio.c'] if link and e.machine == 183 else [])
+        for n in rt: objs.append(cc(os.path.join(H, 'linux', n), ['-O1'] + inc + I['define']))
         fw = []
-        if link:
+        if link and e.machine == 183:
             # the X11 layer, as the x86-64 route builds it: its Xlib half with the kit's own X11 and GL headers
             xinc = os.path.join(src, 'x11inc')
             for r in (link.roots[1:] + link.roots[:1]):
@@ -3875,6 +3985,180 @@ def hostile_package_arms(arm, d):
         r1 == ('https://app/', 'APPKEY', r1[2]) and r1[2] and r2 == ('https://evil.example.invalid/repo', 'APPKEY', None)
         and r3 == ('https://rt/repo', 'RTKEY', None), (r1, r2, r3))
 
+
+def glift_arms(arm, d):
+    """the riscv64 and ppc64le routes (tools/glift): register files, decoders against encodings llvm-mc made, the
+    frame on tiny instruction lists (and its two switches turned off as negative controls), the lui move of a
+    fixed-address riscv64 program, the probes lifted and run here (and a planted wrong semantics caught), the system
+    call numbers, the routes, and one lift of every instruction shape in Debian's libraries when the kit is here"""
+    import contextlib, importlib
+    sys.path.insert(0, os.path.join(H, 'tools', 'glift'))
+    import core as gc, rv64, ppc64
+    host = 'arm64' if os.uname().machine == 'arm64' else 'x86_64'
+    rh, ph = open(os.path.join(H, 'linux', 'rv_cpu.h')).read(), open(os.path.join(H, 'linux', 'pp_cpu.h')).read()
+    arm('rv_cpu.h and pp_cpu.h assert the offsets the IR uses',
+        all(w in rh for w in (f'offsetof(la_cpu, pc) == {rv64.OFF_PC}', f'offsetof(la_cpu, f) == {rv64.OFF_F}', f'offsetof(la_cpu, res_addr) == {rv64.OFF_RES}', f'sizeof(la_cpu) == {rv64.CPU_SIZE}'))
+        and all(w in ph for w in (f'offsetof(la_cpu, lr) == {ppc64.OFF_LR}', f'offsetof(la_cpu, cr) == {ppc64.OFF_CR}', f'offsetof(la_cpu, so) == {ppc64.OFF_SO}',
+                                  f'offsetof(la_cpu, fpscr) == {ppc64.OFF_FPSCR}', f'offsetof(la_cpu, res_addr) == {ppc64.OFF_RES}', f'offsetof(la_cpu, vsr) == {ppc64.OFF_VSR}',
+                                  f'sizeof(la_cpu) == {ppc64.CPU_SIZE}')), '')
+    # encodings from llvm-mc (--mattr=+c,+d,+a,+zba,+zbb,+zbs,+zicond; --mcpu=pwr8), with the name and kind each decodes to
+    rvk = [('0808', 'addi', 'seq'), ('33c5c520', 'sh2add', 'seq'), ('13d57528', 'orc.b', 'seq'), ('2fa50514', 'lr.w', 'seq'),
+           ('531505c2', 'fcvt.w.d', 'seq'), ('33f5c50e', 'czero.nez', 'seq'), ('8280', 'jalr', 'ret'), ('8297', 'jalr', 'icall'),
+           ('0000', 'unimp', 'trap'), ('43f5c56a', 'fmadd.d', 'seq'), ('2f35b6e0', 'amomaxu.d', 'seq'), ('2265', 'ld', 'seq'),
+           ('13d5856b', 'rev8', 'seq'), ('1b953508', 'slli.uw', 'seq')]
+    got = [(h, (lambda i: (i.name, i.kind) if i else None)(rv64.decode(bytes.fromhex(h), 0, 0x1000))) for h, _, _ in rvk]
+    arm('riscv64: compressed, Zba, Zbb, Zicond, A, F/D words decode to their instructions and control kinds',
+        all(g == (n, k) for (h, g), (_, n, k) in zip(got, rvk)), [g for g in got])
+    ins = rv64.decode(bytes.fromhex('0808'), 0, 0x1000)
+    arm('c.addi4spn a0, sp, 16 is addi a0 (x10), sp, 16 at two bytes', (ins.size, ins.f) == (2, dict(rd=10, rs1=2, imm=16)), (ins.size, ins.f))
+    arm('a word that is no riscv64 instruction decodes to nothing (negative control)', rv64.decode(bytes.fromhex('7f000000'), 0, 0) is None, '')
+    ppk = [('2000804e', 'bclr', 'ret'), ('2104804e', 'bcctr', 'icall'), ('2000824d', 'bclr', 'cret'), ('9e28647c', 'isel', 'seq'),
+           ('08006484', 'lwzu', 'seq'), ('ad29647c', 'stdcx.', 'seq'), ('2c448378', 'rldimi', 'seq'), ('501a22f0', 'xxpermdi', 'seq'),
+           ('2b192210', 'vperm', 'seq'), ('9826237c', 'lxvd2x', 'seq'), ('6600237c', 'mfvsrd', 'seq'), ('1e1020fc', 'fctiwz', 'seq'),
+           ('02000044', 'sc', 'sys'), ('a603697c', 'mtspr', 'seq'), ('2600607c', 'mfcr', 'seq')]
+    got = [(lambda i: (i.name, i.kind) if i else None)(ppc64.decode(bytes.fromhex(h), 0, 0x1000)) for h, _, _ in ppk]
+    arm('ppc64le: branch forms, fixed point, larx/stcx., VMX, VSX, FP and sc decode to their instructions and kinds',
+        got == [(n, k) for _, n, k in ppk], got)
+    ins = ppc64.decode(bytes.fromhex('2c448378'), 0, 0)
+    arm('rldimi 3, 4, 8, 48: the MD form\'s split 6-bit fields read back (sh 8, mb 48)', (ins.f['sh'], ins.f['m']) == (8, 48), ins.f)
+    arm('the vector and VSX operation numbers are linux/pp_vec_ops.h as tools/elf2mac.py gen-header makes it',
+        open(os.path.join(H, 'linux', 'pp_vec_ops.h')).read() == ppc64.ops_header(), '')
+
+    # the frame on a tiny riscv64 program: a call, ecall, a load, a CSR it does not carry, a computed jump, a loop
+    def rv(addr, hx): return rv64.decode(bytes.fromhex(hx), 0, addr)
+    enc = __import__('struct')
+    def jal(addr, rd, tgt):
+        o = tgt - addr; w = ((o >> 20) & 1) << 31 | ((o >> 1) & 0x3ff) << 21 | ((o >> 11) & 1) << 20 | ((o >> 12) & 0xff) << 12 | rd << 7 | 0x6f
+        return rv64.decode(enc.pack('<I', w), 0, addr)
+    prog = [jal(0x1000, 1, 0x2000), rv(0x1004, '73000000'), rv(0x1008, '83b50500'), rv(0x100c, '7325007c'),
+            rv(0x1010, '67800000'), rv(0x2000, '13051500'), rv(0x2004, '67800700'), rv(0x2008, '67800000')]
+    tri = [(i.addr, i.name, i) for i in prog]
+    mods, info = rv64.lift(tri, {0x2000}, 0x1000, 'arm64')
+    ir = '\n'.join(t for _, t in mods)
+    r1 = ir[ir.index('define void @R_1000'):ir.index('define void @R_2000')]
+    arm('a jal sets ra and leaves by a guaranteed tail call into the callee\'s region; its return address is an entry',
+        'store i64 4100, ptr %r_x1' in r1 and 'musttail call void @R_2000(ptr %cpu)' in r1 and 'i64 4100, label %L1004' in r1, '')
+    arm('ecall is the Linux layer with every register in la_cpu (la_svc)', 'call i32 @la_svc(ptr %cpu, i64 4104)' in r1, '')
+    arm('before a load the registers written since the last such point and its pc go to la_cpu (precise faults)',
+        'store i64 4104, ptr %pp' in r1, '')
+    arm('a CSR Linux code may not use stops there by name, and the rest still lifts',
+        [a for a, _ in info['unlifted']] == [0x100c] and '@la_unlifted(ptr %cpu, i64 4108' in r1 and 'define void @R_2000' in ir, info['unlifted'])
+    tab = mods[-1][1]
+    arm('a region with a computed jump (jr a5) makes each of its instructions an entry point',
+        all(f'i64 {a}, ptr @R_2000' in tab for a in (0x2000, 0x2004, 0x2008)), '')
+    loop = [rv(0x3000, '1305f5ff'), rv(0x3004, 'e31e05fe')]            # addi a0, a0, -1; bnez a0, 0x3000
+    lm, _ = rv64.lift([(i.addr, i.name, i) for i in loop], {0x3000}, 0x3000, 'arm64')
+    arm('a loop\'s back edge tests lx_sig_flag (a signal is taken inside a long loop)', 'load volatile i32, ptr @lx_sig_flag' in lm[0][1], '')
+    gc.BACKEDGE = False
+    try: lm2, _ = rv64.lift([(i.addr, i.name, i) for i in loop], {0x3000}, 0x3000, 'arm64')
+    finally: gc.BACKEDGE = True
+    arm('negative control: with BACKEDGE off the same loop has no check', 'load volatile i32, ptr @lx_sig_flag' not in lm2[0][1], '')
+    gc.PRECISE = False
+    try: pm, _ = rv64.lift(tri, {0x2000}, 0x1000, 'arm64')
+    finally: gc.PRECISE = True
+    arm('negative control: with PRECISE off no pc is stored before the load', 'store i64 4104, ptr %pp' not in pm[0][1], '')
+    # lui in a fixed-address program: inside the program's span (widened by the low 12 bits' reach) it moves
+    li = rv64.decode(bytes.fromhex('37350100'), 0, 0x1000)               # lui a0, 0x13
+    li.f['move'] = (0x10000 - 0x800, 0x13000 + 0x800, 0x10000000000 - 0x10000)
+    lo_ = rv64.decode(bytes.fromhex('37050500'), 0, 0x1004)              # lui a0, 0x50: outside
+    lo_.f['move'] = li.f['move']
+    mm, _ = rv64.lift([(0x1000, 'lui', li), (0x1004, 'lui', lo_)], {0x1000}, 0x1000, 'arm64')
+    arm('a fixed-address riscv64 program\'s lui of an address in it moves with it; one outside it does not (negative control)',
+        f'store i64 {0x10000000000 - 0x10000 + 0x13000}, ptr %r_x10' in mm[0][1] and 'store i64 327680, ptr %r_x10' in mm[0][1], '')
+    # ppc64le frame: sc, the get-pc idiom, bdnz, blr
+    def pp(addr, hx): return ppc64.decode(bytes.fromhex(hx), 0, addr)
+    pprog = [pp(0x1000, '05009f42'), pp(0x1004, '02000044'), pp(0x1008, 'f8ff0042'), pp(0x100c, '2000804e')]
+    pmods, pinfo = ppc64.lift([(i.addr, i.name, i) for i in pprog], set(), 0x1000, 'arm64')
+    pir = pmods[0][1]
+    arm('ppc64le: bcl 20,31,$+4 only writes LR (no call); sc is la_svc; bdnz decrements CTR and loops; blr leaves through la_go',
+        [i.kind for i in pprog] == ['seq', 'sys', 'cond', 'ret'] and 'call i32 @la_svc(ptr %cpu, i64 4104)' in pir and
+        'sub i64' in pir and 'musttail call void @la_go' in pir, [i.kind for i in pprog])
+    ok, errs = True, []
+    for a in ('arm64', 'x86_64'):
+        for n, t in rv64.lift(tri, {0x2000}, 0x1000, a)[0] + ppc64.lift([(i.addr, i.name, i) for i in pprog], set(), 0x1000, a)[0]:
+            pth = os.path.join(d, f'g-{a}-{n}'); open(pth, 'w').write(t)
+            r = subprocess.run(['clang', '-target', f'{a}-apple-macos14.4', '-O1', '-c', '-x', 'ir', pth, '-o', pth + '.o', '-Wno-override-module'],
+                               capture_output=True, text=True)
+            if r.returncode: ok = False; errs.append(f'{a} {n}: {r.stderr[-300:]}')
+    arm('the lifted riscv64 and ppc64le modules compile for arm64 and for x86_64', ok, errs)
+
+    # system calls and routes
+    arm('the ppc64 numbers the probe uses map to the layer\'s names, and riscv64 uses the generic (arm64) column',
+        (PPC64_NR['write'], PPC64_NR['exit_group'], PPC64_NR['clone'], PPC64_NR['rt_sigaction'], PPC64_NR['openat'], PPC64_NR['mmap']) == (4, 234, 120, 173, 286, 90)
+        and 'lx_ppc_ids[LX_PPC_COUNT]' in open(os.path.join(H, 'linux', 'lx_sysnr.h')).read(), '')
+    rd_ = os.path.join(d, 'gr'); os.makedirs(rd_)
+    def put(n, b): pth = os.path.join(rd_, n); open(pth, 'wb').write(b); return pth
+    f1 = identify(put('rvs', _elf(machine=243, etype=2, payload=b'\x13\x00\x00\x00' * 8)))
+    f2 = identify(put('ppd', _elf(machine=21, etype=3, interp='/lib64/ld64.so.2', needed=['libc.so.6'], pie=True)))
+    arm('a static riscv64 ELF takes the riscv64 lift route; a dynamic ppc64le one the ppc64le dynamic route',
+        f1['machine'] == 'riscv64' and f1['route'] == 'lift-riscv64' and f2['machine'] == 'ppc64le' and f2['route'] == 'lift-ppc64le-dynamic',
+        (f1['route'], f2['route']))
+    v1 = bytearray(_elf(machine=21, etype=2, payload=b'\x00' * 16)); struct.pack_into('<I', v1, 48, 1)
+    e1 = Elf(bytes(v1), 'v1')
+    arm('a ppc64 ELFv1 program is refused by name (only ELFv2 is lifted)', 'ELFv1' in (glift_check(e1, 'v1', LIFT_ISA[21]) or ''), '')
+
+    # the probes: lifted for this Mac, run, compared line by line; the Intel slice under Rosetta; a planted wrong
+    # semantics must turn a check BAD (a probe that cannot fail proves nothing)
+    for sub, prog_, isa_mod, plant in (('linux-rv64', 'rvprobe', rv64, 'canon'), ('linux-ppc64', 'ppprobe', ppc64, 'cmpb')):
+        t = os.path.join(H, 'tests', sub); pd = os.path.join(d, sub); os.makedirs(pd, exist_ok=True)
+        r = subprocess.run(['sh', os.path.join(t, 'build.sh'), pd], capture_output=True, text=True)
+        src = pd if r.returncode == 0 else os.path.join(t, 'prebuilt')
+        if r.returncode: print(f'note: {prog_} from tests/{sub}/prebuilt (no cross compiler here: {(r.stderr.strip().splitlines() or ["?"])[-1][:120]})')
+        want = open(os.path.join(t, prog_ + '.expect')).read()
+        for f in (prog_, prog_ + '-pie'):
+            with contextlib.redirect_stdout(io.StringIO()):
+                exe = build_a64(os.path.join(src, f), os.path.join(pd, 'o-' + f), 'probe', host, cache=False)
+            r = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+            arm(f'the {isa_mod.NAME} probe ({f}) lifted for {host} passes every check and exits 7',
+                r.stdout == want and r.returncode == 7, f'rc={r.returncode} {r.stderr[-200:]} ' + ' | '.join(x for x in r.stdout.splitlines() if x.startswith('BAD'))[:300])
+        if host == 'arm64' and subprocess.run(['arch', '-x86_64', '/usr/bin/true'], capture_output=True).returncode == 0:
+            with contextlib.redirect_stdout(io.StringIO()):
+                exe = build_a64(os.path.join(src, prog_), os.path.join(pd, 'o-x86'), 'probe', 'x86_64', cache=False)
+            r = subprocess.run(['arch', '-x86_64', exe], capture_output=True, text=True, timeout=60)
+            arm(f'the same {isa_mod.NAME} probe lifted for x86_64 (run under Rosetta here) passes and exits 7',
+                r.stdout == want and r.returncode == 7, f'rc={r.returncode} {r.stderr[-200:]}')
+        else:
+            print(f'UNKNOWN the x86_64 slice of the {isa_mod.NAME} probe did not run here (no Rosetta); run the selftest on an Intel Mac')
+        if plant == 'canon': saved = isa_mod.CANON_D; isa_mod.CANON_D = 0x7ff0000000000000
+        else:   # cmpb lifted as a plain xor
+            saved = isa_mod.SEM['cmpb']
+            isa_mod.SEM['cmpb'] = lambda c, ins, f: isa_mod.W(c, f['ra'], c.v(f"xor i64 {isa_mod.R(c, f['rs'])}, {isa_mod.R(c, f['rb'])}"))
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                exe = build_a64(os.path.join(src, prog_), os.path.join(pd, 'o-plant'), 'probe', host, cache=False)
+            r = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+        finally:
+            if plant == 'canon': isa_mod.CANON_D = saved
+            else: isa_mod.SEM['cmpb'] = saved
+        badw = 'BAD canonical-nan' if plant == 'canon' else 'BAD cmpb'
+        arm(f'negative control: a planted wrong {isa_mod.NAME} semantics ({plant}) turns its check BAD and the probe fails',
+            badw in r.stdout and r.returncode == 1, f'rc={r.returncode} ' + r.stdout[-200:])
+
+    # one lift of every instruction shape in Debian's libraries (the kit, when this Mac has fetched it): each must
+    # compile, and what stops by name must be only what the program is never told it has (POWER9 and later, TM)
+    for mach, isa_mod in (('riscv64', rv64), ('ppc64le', ppc64)):
+        kit = KIT_DIRS[mach]
+        sub = 'riscv64-linux-gnu' if mach == 'riscv64' else 'powerpc64le-linux-gnu'
+        libs = [os.path.join(kit, 'usr', 'lib', sub, n) for n in ('libc.so.6', 'libm.so.6', 'libstdc++.so.6')]
+        if not all(os.path.isfile(x) for x in libs):
+            print(f'UNKNOWN the {mach} shape census did not run: no {mach} userland kit in {kit} (tools/elf2mac.py userland_kit fetches it)')
+            continue
+        samples = {}
+        for k_, f in enumerate(libs):
+            for a, n, i in isa_mod.disassemble(f, k_ << 32):
+                if n in gc.DATA: continue
+                key = (n, i.kind, i.f.get('bo'), i.f.get('lk'), i.f.get('csr'), i.f.get('rd') == 0, i.f.get('rm'), i.f.get('oe'), i.f.get('rc'), i.f.get('spr'))
+                samples.setdefault(key, i)
+        ins = sorted(samples.values(), key=lambda i: i.addr)
+        ms, inf = isa_mod.lift([(i.addr, i.name, i) for i in ins], {i.addr for i in ins}, ins[0].addr, host)
+        errs = []
+        for n, t in ms:
+            pth = os.path.join(d, f'census-{mach}-{n}'); open(pth, 'w').write(t)
+            r = subprocess.run(['clang', '-target', f'{host}-apple-macos14.4', '-O0', '-c', '-x', 'ir', pth, '-o', pth + '.o', '-Wno-override-module'], capture_output=True, text=True)
+            if r.returncode: errs.append(r.stderr[-300:])
+        stray = [w for _, w in inf['unlifted'] if 'POWER9' not in w and 'scv' not in w and 'mfspr 131' not in w]
+        arm(f'every instruction shape in Debian\'s {mach} libc, libm and libstdc++ ({len(ins)} shapes) lifts and compiles; '
+            f'only POWER9-and-later and transactional-memory ones stop by name', not errs and not stray, (errs[:2], stray[:6]))
 
 def absent_arms(arm, d):
     """Wayland and the kernel's GPU libraries are absent on the Mac: a program that links them gets a library of the
@@ -5108,6 +5392,7 @@ def selftest():
         arm('ElfImage-style facts: entry and loads read back', e.entry == 0x1000 and e.phdrs[0]['type'] == PT_LOAD)
         a64_arms(arm, d)
         arm32_arms(arm, d)
+        glift_arms(arm, d)
         mmx_layout_arm(arm, d)
         mmx_lifted_arm(arm, d)
         x86_bridge_arms(arm, d)
@@ -5125,7 +5410,9 @@ def main():
     if not a or a[0] in ('-h', '--help'): print(__doc__); return 0
     if a[0] == '--selftest': return selftest()
     if a[0] == 'gen-header':
-        open(os.path.join(H, 'linux', 'lx_sysnr.h'), 'w').write(gen_header()); print('wrote linux/lx_sysnr.h'); return 0
+        open(os.path.join(H, 'linux', 'lx_sysnr.h'), 'w').write(gen_header()); print('wrote linux/lx_sysnr.h')
+        sys.path.insert(0, os.path.join(H, 'tools', 'glift')); import ppc64 as _pp
+        open(os.path.join(H, 'linux', 'pp_vec_ops.h'), 'w').write(_pp.ops_header()); print('wrote linux/pp_vec_ops.h'); return 0
     if a[0] == 'gen-header32':
         open(os.path.join(H, 'linux', 'lx32_sysnr.h'), 'w').write(gen_header32()); print('wrote linux/lx32_sysnr.h'); return 0
     if a[0] == 'gen-header-arm':

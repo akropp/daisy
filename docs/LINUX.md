@@ -24,6 +24,8 @@ emulated, never translated while it runs. This note is the design and the state 
 | dead loads keep their fault (precise mode) | `pe2mac/lift_a64.py` `Lifter.kept` | written with a test (`tests/linux/sig.c`), not yet run |
 | libraries onto native Mac ones, display, sound | - | designed below, not built |
 | 32-bit ARM programs (armhf, armel): static and glibc sets, A32 and Thumb-2 with VFPv3 | `tools/a32lift/la32.py`, `tools/elf2mac.py` `build_arm`, `ArmImage`, `LinkArm`, `ARM_SYSCALLS` -> `linux/lr32_sysnr.h`; `linux/lr32_*.{h,c}` with the i386 layer built `LX32_ARM` | written 2026-12-08 (section 8d): the static probe runs, Thumb-2 and A32, both slices, output equal to the Mac's own; the glibc set lifts (ld.so, libc, libm) and is not yet compiled and run (`tests/linux-arm32/proof.sh`) |
+| lift: riscv64 and ppc64le ELF, static and glibc (routes `lift-riscv64`, `lift-ppc64le`, each `-dynamic`) | `tools/glift/{core,rv64,ppc64}.py`, `tools/elf2mac.py build_a64` (`LIFT_ISA`), `linux/la_rt.c` built with `LA_ISA_RV64` / `LA_ISA_PPC64`, `linux/{rv_cpu.h,rv_fp.c,pp_cpu.h,pp_vec.c}` | static: works end to end on the probes (section 1b), both slices; glibc static and dynamic: written, proof scripts ready, not yet run (no heavy lifts here) |
+| riscv64 and ppc64el userland kits (Debian 13 libc6, libgcc-s1, libstdc++6, pinned) | `tools/elf2mac.py` `USERLAND_RV64`, `USERLAND_PPC64`, `RV64_DEV`, `PPC64_DEV`, `glift_sysroot` | pinned and checked (SHA-256 from each machine's Packages index, checked against the files; SHA-1 for the snapshot) |
 | i386 (32-bit x86) programs: static and glibc sets, the i386 layer | `tools/elf2mac.py` `build32`, `ElfImage32`, `Link32`, `Disc32`/`Lifter32`; `linux/lx32*.{h,c}`; `I386_SYSCALLS` -> `linux/lx32_sysnr.h` | works (section 8b): a dynamic glibc program (libc, libm, pthreads, TLS) lifted and run, PASS on Apple silicon 2026-12-08 (`tests/linux/dyn32/proof.sh`); MMX is the shared 32-bit lifter's (`tests/arm64/mmxdiff.py`) |
 
 Proof (`tests/linux/build.sh <work>`, Apple silicon, all PASS 2026-12-07), Linux programs with no C library built by
@@ -57,7 +59,8 @@ clang + ld.lld:
 | arm64 ELF | lifted arm64 -> LLVM IR -> arm64 (`tools/a64lift/la64.py`); never re-linked, below | the same lift compiled for x86_64 (one lift per slice, `lipo` both) | runs: static, static-pie and dynamic; a glibc program PASS on Apple silicon |
 | i386 ELF | the 32-bit lifter (`lift_a64.py`, bits 32: the 32-bit Windows and Mac routes' own) with the Linux i386 ABI, in a 4 GB window (section 8b) | the same lifted C compiled for x86_64 | runs: a glibc program (libc, libm, pthreads, TLS) PASS on Apple silicon |
 | 32-bit ARM ELF (armhf, armel) | A32 and Thumb-2 with VFPv3 lifted to C (`tools/a32lift/la32.py`, section 8d) in a 4 GB window, the i386 layer built for ARM | the same lifted C compiled for x86_64 | the static probe runs on both, equal to the Mac's own; the glibc set lifts, its run waits for a build Mac; NEON stops by name |
-| riscv64, ppc64le ELF | - | - | in progress |
+| riscv64 ELF (RV64GC + Zba, Zbb, Zbs, Zicond) | decoded and lifted to LLVM IR here (`tools/glift/rv64.py`), section 1b | the same lift compiled for x86_64 | runs: no-libc probes, fixed and static-pie, both slices; glibc static and dynamic written, proof not yet run |
+| ppc64le ELF (ELFv2, POWER8: VMX and VSX) | decoded and lifted to LLVM IR here (`tools/glift/ppc64.py`), section 1b | the same lift compiled for x86_64 | runs: no-libc probes, fixed and static-pie, both slices; glibc static and dynamic written, proof not yet run |
 | mips, sparc ELF | - | - | not started: identified and named |
 | Flatpak (installed app, `.flatpak` bundle, `.flatpakref`) | the app's ELF by its machine's route above, its runtime's libraries beside it (`tools/ostree.py`, signatures by `tools/openpgp.py`) | the same | read and checked in the selftests (GLib reads the test data as GVariant normal form); a real Flathub app not yet converted |
 
@@ -208,6 +211,81 @@ function-pointer table in data, a switch, unsigned `char`, x18 written and read,
 arithmetic, a jump table of label addresses (`br`), a SIGUSR1 handler through `rt_sigaction` + `kill`, a `clone`
 thread joined through the CLEARTID futex, exit_group(7). Every line equals `tests/linux-a64/a64probe.expect`, on the
 arm64 slice and on the x86_64 slice (under Rosetta here).
+
+## 1b. riscv64 and ppc64le (written 2026-12-08)
+
+The arm64 route's design with front ends of our own (no vendored semantics exist for these): `tools/glift/core.py`
+is the frame both share, `rv64.py` and `ppc64.py` decode machine words into instructions and write each one's IR over
+a register file in memory (`linux/rv_cpu.h`, `linux/pp_cpu.h`). Native only: everything is decoded, lifted and
+compiled at build time; an address with no lifted code stops by name (`la_nocode`), an instruction without semantics
+stops at itself by name (`la_unlifted`), and nothing runs the Linux code as it was.
+
+**The frame (`core.py`).** A region is one LLVM function from a start (entry, symbol, FDE, call target, code pointer
+found in data or computed in the code) to the next; it enters through a switch on `pc` over its entry points (its
+start, cross-region branch targets, return addresses, every instruction of a region with a computed jump, and for
+precise signals every instruction that can fault and the one after it). Integer registers (and POWER's CR fields,
+XER bits, LR, CTR) are SSA values inside a region; floating-point and vector registers stay in `la_cpu`. A dirty-flow
+analysis writes back, before each instruction that can fault, the registers written since the last such point and
+the pc (`PRECISE`); loop back-edges test `lx_sig_flag` (`BACKEDGE`); every exit is a guaranteed tail call into the
+target region or `la_go`. The code is read from the executable sections (the first PT_LOAD of these files also holds
+headers and read-only data), decoded linearly from each section start, restarting at every FDE and symbol start.
+
+**riscv64 (`rv64.py`).** RV64GC: I, M (division by zero and the overflowing division as the specification defines,
+never a host trap), A (lr/sc as a compare-and-swap on the address and value lr read, AMOs as LLVM atomics), F and D
+(the canonical NaN for every NaN result, NaN-boxed singles with an unboxed one read as the canonical NaN, fmin/fmax
+preferring the number and ordering -0 below +0, conversions rounded by `rm` then saturated with NaN to the largest
+value; a static rounding mode other than the dynamic one computes in `linux/rv_fp.c` with the host's mode set for that
+one operation), C (each compressed form decoded as the instruction it stands for), Zicsr (fflags, frm and fcsr on the
+host's flags and rounding; cycle, time and instret on one 24 MHz clock), Zifencei; and Zba, Zbb, Zbs, Zicond.
+AT_HWCAP has IMAFDC; the Z extensions are answered by `riscv_hwprobe` (`linux/la_rt.c`), which also says misaligned
+access is fast. A fixed-address program moves to the route's base; its absolute addresses built with `lui` (the medlow
+code model) move with it when the `lui` falls inside the program's span widened by the low 12 bits' reach. Checked:
+the decoder agrees with llvm-objdump on every instruction of Debian's riscv64 libc, libm, libstdc++ and ld.so
+(722,000 instructions, names and lengths; `fence.tso` reads as `fence`).
+
+**ppc64le (`ppc64.py`, `linux/pp_vec.c`).** ISA 2.07 user mode, the level Debian's ppc64el is built for: fixed point
+with CR, XER (SO, OV, CA) and every record and overflow form, the branch unit with every BO form, loads and stores in
+every width, update, indexed and byte-reversed form, `lmw`/`stmw`, `larx`/`stcx.` (byte to doubleword, a
+compare-and-swap like riscv64's), `dcbz` on the 128-byte line AT_DCACHEBSIZE names, the FPU (FPSCR's rounding mode on
+the host's, its sticky bits from the host's flags), AltiVec and VSX through `linux/pp_vec.c` (384 operations, the
+table read back from llvm-mc's encodings). The program is told exactly that (AT_HWCAP: 64-bit, FPU, AltiVec, VSX,
+ISA 2.05/2.06; AT_HWCAP2: ISA 2.07, isel; AT_PLATFORM power8), never POWER9 or later, DFP, transactional memory or
+vector crypto, so glibc's ifuncs pick POWER8/POWER7 code: the POWER9-and-later and TM instructions in Debian's
+libraries are decoded and stop by name, and are never reached. `sc` answers errors as POWER does (r3 the errno,
+CR0.SO set). The thread pointer is r13 (glibc puts it 0x7000 past the TCB). Signal frames are the kernel's layout
+(`ucontext` with `gp_regs`, `fp_regs`, `v_regs` and the VSX low halves; a 512-byte gap below the stack pointer for the
+ABI's red zone; the handler's r12 its entry). The Linux layer converts what POWER numbers differently: open flags,
+`MAP_NORESERVE`, the SOL_SOCKET options RCVLOWAT to PEERCRED, and the terminal ioctls (POWER's termios has other
+bits, another `c_cc` order and the speeds). Checked: decoding Debian's ppc64el libc, libm, libstdc++ and ld.so
+(1,160,000 instructions) leaves only POWER9/10 float128, paired vector, prefixed and TM instructions undecoded.
+
+**Runtime.** `linux/la_rt.c` is one file for the three lifted routes: the registers it touches are named through
+`LA_SP`, `LA_TP`, `LA_LR`, `LA_A`, `LA_SYSNR` (each register file defines them), and what differs is in `#if` blocks
+(system call numbering: riscv64 the generic table with arm64, ppc64 `lx_ppc_ids` from `PPC64_NR`; the struct
+sigaction, which has no restorer on riscv64; each kernel's signal frame; the auxiliary vector). The arm64 build of it
+compiles to the same code as before but for its "not in the layer yet" message.
+
+**glibc.** A dynamic program goes through `Link` with Debian's ld.so lifted and relocating at run time (section 2a),
+from the pinned riscv64 and ppc64el kits (`USERLAND_RV64`, `USERLAND_PPC64`). Not in this route yet, each stopping by
+name: a program linked without glibc but with libraries (the build-time relocation the arm64 route has), the Mac
+library bridges (SDL2, GL, X11) and the absent stand-ins (Wayland, GBM, DRM), which are built for x86-64 and arm64.
+
+Proof (`tools/elf2mac.py --selftest`, Apple silicon, 2026-12-08): `tests/linux-rv64/rvprobe.c` and
+`tests/linux-ppc64/ppprobe.c`, programs with no C library (clang `--target=riscv64-linux-gnu` and
+`powerpc64le-linux-gnu` + ld.lld; `build.sh` beside each, `prebuilt/` for a Mac without those targets), fixed-address
+and static-pie, lifted and run here: recursion, varargs, a pointer table in data, a jump table, CRC-32, the
+specification's edge cases (riscv64: division by zero and overflow, mulh*, Zba/Zbb/Zbs/Zicond, lr/sc and AMOs, NaN
+canonicalisation and boxing, saturating conversions, fmin/fmax on zeros and NaN, fflags, frm; ppc64le: carries,
+`srawi` with CA, `rlwinm` with a wrapping mask, `rldimi`, `cntlzw` of 0, `popcntb`, `cmpb`, `bpermd`, `isel`, CR
+logic, `lbarx`, `fctiwz` of NaN, `fsel`, `fcmpu` unordered, VMX add/perm/compare with CR6, VSX loads in
+little-endian element order, the time base, `sc`'s error convention), a SIGUSR1 handler, exit 7. Every line equals
+the `.expect` beside the source, on the arm64 slice and on the x86_64 slice (under Rosetta here); negative controls:
+a planted wrong semantics (riscv64's canonical NaN, ppc64le's `cmpb`) turns that check BAD and the probe fails. With
+the kits in the cache, one instance of every instruction shape in Debian's libc, libm and libstdc++ is lifted and
+compiled (195 riscv64 shapes, 359 ppc64le shapes, all compile; only POWER9-and-later and TM stop by name).
+Not run here (no heavy lifts): `tests/linux-glift/glibc/proof.sh <riscv64|ppc64le> <static|dynamic>`, the same
+glibc program as the arm64 proof (printf, malloc, libm, two pthreads with TLS and a mutex, dlopen) static and on the
+lifted ld.so, prebuilt for both machines.
 
 ## 2a. glibc: ld.so is lifted, not replaced (decided 2026-12-07)
 
@@ -797,5 +875,9 @@ D3 code: (1) a real gcc `-static` glibc program and a Go program through `build`
 build them on an Intel Mac or take distro binaries); (2) jump tables of absolute 8-byte entries in fixed-address code;
 (3) Intel: guard the arm-only builtins in `runtime/arm64/x86cpu.h` (`__builtin_arm_yield`, crc32c) and build
 universal from one lift; (4) run the arm64 glibc proof (section 1) and an arm64 Debian package end to end.
+D3b riscv64 and ppc64le (section 1b): (1) run `tests/linux-glift/glibc/proof.sh` for both machines, static then
+dynamic, on a build Mac (and the x86_64 slice on the Mac Pro); (2) threads in the probes (`clone` with a TLS register
+the program sets itself); (3) the bridges and absent stand-ins for these machines; (4) the vector extension (RVV) and
+POWER9 (ISA 3.0) if a real program needs them, each told to the program only once it is lifted.
 D4: corpus of Linux-only programs (static busybox, a Go tool, SDL2 games' Linux builds, AppImages, .debs), one round
 on an Intel Mac (x86_64) and an Apple-silicon Mac (arm64), results in DAISY-1.3.md.

@@ -17,6 +17,19 @@ typedef struct la_cpu {
 _Static_assert(offsetof(la_cpu, sp) == 248 && offsetof(la_cpu, pc) == 256 && offsetof(la_cpu, nzcv) == 264 &&
                offsetof(la_cpu, tp) == 272 && offsetof(la_cpu, v) == 288 && sizeof(la_cpu) == 800, "la_cpu layout");
 
+/* the names linux/la_rt.c uses for this machine's registers (linux/rv_cpu.h and pp_cpu.h give the same names
+   theirs: the runtime is one file for the three lifted routes) */
+#define LA_ISA_A64 1
+#define LA_ISA_NAME "aarch64"
+#define LA_SP(c) ((c)->sp)
+#define LA_TP(c) ((c)->tp)
+#define LA_LR(c) ((c)->x[30])
+#define LA_A(c, k) ((c)->x[k])
+#define LA_SYSNR(c) ((c)->x[8])
+#define LA_TP_BIAS 0
+#define LA_MINSIGSTKSZ 5120
+#define LA_REDZONE 0
+
 /* one lifted region (a function of la<k>.ll): enters at c->pc, leaves by a guaranteed tail call */
 typedef void la_fn(la_cpu *c);
 typedef struct la_entry { uint64_t addr; la_fn *fn; } la_entry;

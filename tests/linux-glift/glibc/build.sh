@@ -1,0 +1,17 @@
+#!/bin/sh
+# tests/linux-glift/glibc/build.sh <riscv64|ppc64le> <sysroot> <out>: gprog (dynamic), libgplug.so and gprog-static
+# for that machine against the sysroot given (Debian 13's libc6-dev, libgcc-14-dev, linux-libc-dev and the userland
+# kit unpacked: tools/elf2mac.py glift_sysroot), into <out>/usr/bin and <out>/usr/lib. Needs a clang with the
+# machine's target and ld.lld (DAISY_LLVM: its folder; default Homebrew's llvm).
+set -e
+here=$(cd "$(dirname "$0")" && pwd); mach=$1; root=$2; out=$3; mkdir -p "$out/usr/bin" "$out/usr/lib"
+llvm=${DAISY_LLVM:-/opt/homebrew/opt/llvm}
+case "$mach" in
+    riscv64) tgt="--target=riscv64-linux-gnu -march=rv64gc";;
+    ppc64le) tgt="--target=powerpc64le-linux-gnu -mcpu=power8";;
+    *) echo "build.sh: riscv64 or ppc64le" >&2; exit 2;;
+esac
+cc="$llvm/bin/clang $tgt --sysroot=$root -fuse-ld=lld -O2"
+$cc -fPIC -shared -Wl,-soname,libgplug.so "$here/gplug.c" -o "$out/usr/lib/libgplug.so"
+$cc -pthread "$here/gprog.c" -lm -ldl -o "$out/usr/bin/gprog"
+$cc -static -DGLIFT_STATIC -pthread "$here/gprog.c" "$here/gplug.c" -lm -o "$out/usr/bin/gprog-static"

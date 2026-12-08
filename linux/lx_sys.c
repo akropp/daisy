@@ -5,7 +5,9 @@
    clock ids, resource numbers) and errno numbers. A call with no case answers -ENOSYS and is named once on stderr, so
    a program that needs it says so instead of failing somewhere later. Structures are the x86-64 layouts unless
    lx_abi_a64 is set (a lifted arm64 program, linux/la_rt.c): then the arm64 ones where they differ (open flags,
-   struct stat, uname's machine). */
+   struct stat, uname's machine). lx_abi_rv (riscv64): the generic struct stat with the x86-64 open flags. lx_abi_ppc
+   (ppc64le): the x86-64 struct stat with POWER's own open flags, mmap flags, socket option numbers and terminal ioctls
+   (its termios has other bits, another c_cc order and the speeds). */
 #include "lx.h"
 #include "lx_sysnr.h"
 #include "lx_common.h"
@@ -62,6 +64,7 @@ static inline void w32(uint8_t *o, uint32_t v) { memcpy(o, &v, 4); }
 
 /* ---------------------------------------------------------------- flags */
 int lx_abi_a64;   /* the program is arm64 Linux (linux/la_rt.c sets it before the first call) */
+int lx_abi_rv, lx_abi_ppc;   /* riscv64, ppc64le (the same runtime, built for that machine) */
 static int dfd(uint64_t v) { return (int)v == LX_AT_FDCWD ? AT_FDCWD : (int)v; }
 /* arm64 Linux numbers four open flags differently: O_DIRECTORY 040000, O_NOFOLLOW 0100000, O_DIRECT 0200000,
    O_LARGEFILE 0400000 (x86-64: 0200000, 0400000, 040000, 0100000); moved to the x86-64 bits, the rest is equal */
@@ -70,8 +73,15 @@ static uint64_t a64_oflags(uint64_t l) {
     if (l & 0x4000) r |= 0x10000; if (l & 0x8000) r |= 0x20000; if (l & 0x10000) r |= 0x4000; if (l & 0x20000) r |= 0x8000;
     return r;
 }
+/* ppc64: O_DIRECTORY 040000, O_NOFOLLOW 0100000, O_LARGEFILE 0200000, O_DIRECT 0400000 */
+static uint64_t ppc_oflags(uint64_t l) {
+    uint64_t r = l & ~(uint64_t)0x3c000;
+    if (l & 0x4000) r |= 0x10000; if (l & 0x8000) r |= 0x20000; if (l & 0x10000) r |= 0x8000; if (l & 0x20000) r |= 0x4000;
+    return r;
+}
 static int open_flags(uint64_t l) {
     if (lx_abi_a64) l = a64_oflags(l);
+    else if (lx_abi_ppc) l = ppc_oflags(l);
     int f = (int)(l & 3);
     if (l & 0x40) f |= O_CREAT;      if (l & 0x80) f |= O_EXCL;      if (l & 0x100) f |= O_NOCTTY;
     if (l & 0x200) f |= O_TRUNC;     if (l & 0x400) f |= O_APPEND;   if (l & 0x800) f |= O_NONBLOCK;
@@ -91,6 +101,96 @@ static int at_flags(uint64_t l) {
 }
 static int prot(uint64_t p) { return (int)(p & (PROT_READ | PROT_WRITE)); }   /* PROT_EXEC: the program never runs code from its memory */
 
+/* ---------------------------------------------------------------- POWER's own numbers */
+/* SOL_SOCKET options POWER numbers differently (asm/socket.h): RCVLOWAT 16, SNDLOWAT 17, RCVTIMEO 18, SNDTIMEO 19,
+   PASSCRED 20, PEERCRED 21 (generic: 18, 19, 20, 21, 16, 17) */
+static int ppc_sockopt(int level, int opt) {
+    if (!lx_abi_ppc || level != 1) return opt;
+    switch (opt) { case 16: return 18; case 17: return 19; case 18: return 20; case 19: return 21; case 20: return 16; case 21: return 17; }
+    return opt;
+}
+/* the terminal on POWER (asm/termbits.h, asm/ioctls.h): its termios is iflag, oflag, cflag, lflag, c_cc[19], c_line,
+   c_ispeed, c_ospeed (44 bytes); bits and c_cc slots differ from the generic layout lx_common.c converts, so a
+   request is moved to the generic one and back, bit by bit */
+typedef struct { uint32_t p, g; } bitmap_;
+static const bitmap_ ppc_if[] = {{0x200, 0x400}, {0x400, 0x1000}, {0x1000, 0x200}};
+static const bitmap_ ppc_of[] = {{0x2, 0x4}, {0x4, 0x2}, {0x100, 0x100}, {0xc00, 0x1800}, {0x1000, 0x200}, {0x2000, 0x400},
+                                 {0x4000, 0x8000}, {0x8000, 0x2000}, {0x10000, 0x4000}};
+static const bitmap_ ppc_cf[] = {{0x100, 0x10}, {0x200, 0x20}, {0x400, 0x40}, {0x800, 0x80}, {0x1000, 0x100}, {0x2000, 0x200},
+                                 {0x4000, 0x400}, {0x8000, 0x800}};
+static const bitmap_ ppc_lf[] = {{0x80, 0x1}, {0x100, 0x2}, {0x4000, 0x4}, {0x8, 0x8}, {0x2, 0x10}, {0x4, 0x20}, {0x10, 0x40},
+                                 {0x80000000u, 0x80}, {0x400000, 0x100}, {0x40, 0x200}, {0x20, 0x400}, {0x1, 0x800}, {0x800000, 0x1000},
+                                 {0x20000000, 0x4000}, {0x400, 0x8000}, {0x10000000, 0x10000}};
+/* c_cc: the generic slot of each POWER slot (VINTR VQUIT VERASE VKILL VEOF VMIN VEOL VTIME VEOL2 VSWTC VWERASE VREPRINT
+   VSUSP VSTART VSTOP VLNEXT VDISCARD) */
+static const uint8_t ppc_cc[17] = {0, 1, 2, 3, 4, 6, 11, 5, 16, 7, 14, 12, 10, 8, 9, 15, 13};
+static uint32_t mapbits(uint32_t v, const bitmap_ *m, int n, uint32_t keep, int to_generic) {
+    uint32_t out = v & keep;
+    for (int k = 0; k < n; k++) {
+        uint32_t from = to_generic ? m[k].p : m[k].g, to = to_generic ? m[k].g : m[k].p;
+        /* a multi-bit field (TABDLY, CSIZE, ...) moves as a field: shift it by the distance of the low bits */
+        if (v & from) { int sf = __builtin_ctz(from), st = __builtin_ctz(to); out |= ((v & from) >> sf) << st; }
+    }
+    return out;
+}
+static void ppc_to_generic(const uint8_t *p, uint8_t *g) {
+    uint32_t w[4]; memcpy(w, p, 16);
+    uint32_t iw = mapbits(w[0], ppc_if, 3, w[0] & ~(0x200u | 0x400 | 0x1000), 1);
+    uint32_t ow = mapbits(w[1], ppc_of, 9, w[1] & (0x1 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80), 1);
+    uint32_t spd = w[2] & 0xff;                            /* B0-B38400 are 0-15 on both; above, generic sets CBAUDEX */
+    uint32_t cw = mapbits(w[2] & ~0xffu, ppc_cf, 8, 0, 1) | (spd < 16 ? spd : 0x1000 | (spd - 0x10 + 1));
+    uint32_t lw = mapbits(w[3], ppc_lf, 16, 0, 1);
+    memcpy(g, (uint32_t[]){iw, ow, cw, lw}, 16);
+    g[16] = p[35];                                         /* c_line */
+    memset(g + 17, 0, 19);
+    for (int k = 0; k < 17; k++) g[17 + ppc_cc[k]] = p[16 + k];
+}
+static void generic_to_ppc(const uint8_t *g, uint8_t *p) {
+    uint32_t w[4]; memcpy(w, g, 16);
+    uint32_t iw = mapbits(w[0], ppc_if, 3, w[0] & ~(0x200u | 0x400 | 0x1000), 0);
+    uint32_t ow = mapbits(w[1], ppc_of, 9, w[1] & (0x1 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80), 0);
+    uint32_t sp = (w[2] & 0x1000) ? 0x10 + (w[2] & 0xf) - 1 : (w[2] & 0xf);
+    uint32_t cw = mapbits(w[2] & ~0x100fu, ppc_cf, 8, 0, 0) | sp;
+    uint32_t lw = mapbits(w[3], ppc_lf, 16, 0, 0);
+    memcpy(p, (uint32_t[]){iw, ow, cw, lw}, 16);
+    memset(p + 16, 0, 28);
+    for (int k = 0; k < 17; k++) p[16 + k] = g[17 + ppc_cc[k]];
+    p[35] = g[16];
+    static const uint32_t baud[] = {0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400};
+    uint32_t b = sp < 16 ? baud[sp] : 38400; memcpy(p + 36, &b, 4); memcpy(p + 40, &b, 4);
+}
+static int64_t ppc_tty_ioctl(int fd, uint32_t req, void *arg) {
+    uint32_t g;
+    switch (req) {
+    case 0x402c7413: g = 0x5401; break;  /* TCGETS */
+    case 0x802c7414: g = 0x5402; break;  /* TCSETS */
+    case 0x802c7415: g = 0x5403; break;  /* TCSETSW */
+    case 0x802c7416: g = 0x5404; break;  /* TCSETSF */
+    case 0x2000741d: g = 0x5409; break;  /* TCSBRK */
+    case 0x2000741e: g = 0x540a; break;  /* TCXONC */
+    case 0x2000741f: g = 0x540b; break;  /* TCFLSH */
+    case 0x80087467: g = 0x5414; break;  /* TIOCSWINSZ */
+    case 0x40087468: g = 0x5413; break;  /* TIOCGWINSZ */
+    case 0x40047473: g = 0x5411; break;  /* TIOCOUTQ */
+    case 0x80047476: g = 0x5410; break;  /* TIOCSPGRP */
+    case 0x40047477: g = 0x540f; break;  /* TIOCGPGRP */
+    case 0x4004667f: g = 0x541b; break;  /* FIONREAD */
+    case 0x8004667e: g = 0x5421; break;  /* FIONBIO */
+    case 0x540e: case 0x5422: g = req; break;   /* TIOCSCTTY, TIOCNOTTY: the generic numbers */
+    default: return -LX_ENOTTY;
+    }
+    int h; int64_t r;
+    if (g == 0x5401) {
+        uint8_t gt[LXC_TERMIOS_SIZE];
+        r = lxc_tty_ioctl(fd, g, gt, &h);
+        if (h && r == 0 && arg) generic_to_ppc(gt, arg);
+    } else if (g >= 0x5402 && g <= 0x5404) {
+        uint8_t gt[LXC_TERMIOS_SIZE]; ppc_to_generic(arg, gt);
+        r = lxc_tty_ioctl(fd, g, gt, &h);
+    } else r = lxc_tty_ioctl(fd, g, arg, &h);
+    return h ? r : -LX_ENOTTY;
+}
+
 /* ---------------------------------------------------------------- structures */
 static void put_stat_a64(uint8_t *o, const struct stat *s) {   /* struct stat, arm64 (the generic layout): 128 bytes */
     memset(o, 0, 128);
@@ -102,7 +202,7 @@ static void put_stat_a64(uint8_t *o, const struct stat *s) {   /* struct stat, a
     w64(o + 104, (uint64_t)s->st_ctimespec.tv_sec); w64(o + 112, (uint64_t)s->st_ctimespec.tv_nsec);
 }
 static void put_stat(uint8_t *o, const struct stat *s) {   /* struct stat, x86-64: 144 bytes */
-    if (lx_abi_a64) { put_stat_a64(o, s); return; }
+    if (lx_abi_a64 || lx_abi_rv) { put_stat_a64(o, s); return; }
     memset(o, 0, 144);
     w64(o + 0, (uint64_t)s->st_dev); w64(o + 8, s->st_ino); w64(o + 16, s->st_nlink);
     w32(o + 24, s->st_mode); w32(o + 28, s->st_uid); w32(o + 32, s->st_gid);   /* S_IFMT and permission bits are equal */
@@ -402,6 +502,7 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
         default: return -LX_EINVAL;   /* record locks (5-7, 36-38): the flock layout differs, not converted yet */
         }
     case LX_ioctl:
+        if (lx_abi_ppc) return ppc_tty_ioctl(I(0), (uint32_t)a[1], P(2));
         switch (a[1]) {
         default: {   /* the terminal ioctls, every termios field converted both ways (linux/lx_common.c) */
             int h; int64_t r = lxc_tty_ioctl(I(0), (uint32_t)a[1], P(2), &h);
@@ -467,6 +568,7 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
     case LX_mmap: {
         uint64_t lf = a[3]; int f = 0;
         if (lf & 1) f |= MAP_SHARED; if (lf & 2) f |= MAP_PRIVATE; if (lf & 0x10) f |= MAP_FIXED;
+        if (lx_abi_ppc) lf = (lf & ~(uint64_t)0xc0) | ((lf & 0x40) ? 0x4000 : 0);   /* POWER's MAP_NORESERVE is 0x40 */
         if (lf & 0x20) f |= MAP_ANON; if (lf & 0x4000) f |= MAP_NORESERVE;
         int fd = (lf & 0x20) ? -1 : I(4);
         void *hint = P(0);
@@ -553,8 +655,8 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
     case LX_recvfrom: return lxc_recvfrom(I(0), P(1), a[2], I(3), P(4), P(5));
     case LX_sendmsg: case LX_recvmsg: return msg64(I(0), P(1), I(2), id == LX_sendmsg);
     case LX_shutdown: return lxc_shutdown(I(0), I(1));
-    case LX_setsockopt: return lxc_setsockopt(I(0), I(1), I(2), P(3), (uint32_t)a[4], 0);
-    case LX_getsockopt: return lxc_getsockopt(I(0), I(1), I(2), P(3), P(4), 0);
+    case LX_setsockopt: return lxc_setsockopt(I(0), I(1), ppc_sockopt(I(1), I(2)), P(3), (uint32_t)a[4], 0);
+    case LX_getsockopt: return lxc_getsockopt(I(0), I(1), ppc_sockopt(I(1), I(2)), P(3), P(4), 0);
 
     /* another program: its converted twin or the Mac's own, never Linux code as it is (linux/lx_common.c) */
     case LX_execve: return lxc_execve(S(0), P(1), P(2), lx_exe);
@@ -618,7 +720,7 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
     /* the system */
     case LX_uname: {   /* six fields of 65 bytes; a Linux program asks which kernel it is on, so it is told Linux */
         char *o = P(0); memset(o, 0, 6 * 65);
-        strcpy(o, "Linux"); gethostname(o + 65, 64); strcpy(o + 130, "6.8.0"); strcpy(o + 195, "#1 SMP"); strcpy(o + 260, lx_abi_a64 ? "aarch64" : "x86_64");
+        strcpy(o, "Linux"); gethostname(o + 65, 64); strcpy(o + 130, "6.8.0"); strcpy(o + 195, "#1 SMP"); strcpy(o + 260, lx_abi_a64 ? "aarch64" : lx_abi_rv ? "riscv64" : lx_abi_ppc ? "ppc64le" : "x86_64");
         return 0;
     }
     case LX_sysinfo: {

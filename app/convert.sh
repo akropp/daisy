@@ -469,12 +469,12 @@ fi
 # the libraries the package holds linked in at build time (--root), and the package's files ride in the app
 if [ $rc = 0 ] && [ -n "$j" ] && [ "$(get kind)" = linux ]; then
     lf=$(get folder); lexe=$(get exe); lroute=$(get route)
-    # x86-64, i386 and 32-bit ARM: one lift for this Mac's processor (elf2mac's build picks the i386 and ARM routes from the file, and
-    # stops by name on what it does not carry yet, docs/LINUX.md 8b); arm64: one lift per slice, both when universal
-    # (docs/LINUX.md 1)
+    # x86-64, i386 and 32-bit ARM: one lift for this Mac's processor (elf2mac's build picks the i386 and ARM routes from
+    # the file, and stops by name on what it does not carry yet, docs/LINUX.md 8b); arm64, riscv64 and ppc64le: one lift
+    # per slice, both when universal (docs/LINUX.md 1, 1b)
     case "$lroute" in
         lift-x86_64|lift-x86_64-dynamic|lift-i386|lift-arm) larch=$([ "$PARCH" = universal ] && echo "$HOSTARCH" || echo "$PARCH");;
-        lift-arm64|lift-arm64-dynamic) larch="$PARCH";;
+        lift-arm64|lift-arm64-dynamic|lift-riscv64|lift-riscv64-dynamic|lift-ppc64le|lift-ppc64le-dynamic) larch="$PARCH";;
         *) echo "FAILED: $lexe is a Linux program DAISY cannot convert yet (${lroute:-unknown kind})"; exit 1;;
     esac
     t="${DAISY_TITLE:-$(get title)}"; [ -n "$t" ] || t=$(basename "$lexe"); t=$(printf '%s' "$t" | tr -d '/:')
