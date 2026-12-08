@@ -193,7 +193,9 @@ static void *dl_load(const char *name, int flags, char **err, void *ud) {
     if (!name) return 0;
     const char *b = strrchr(name, '/'); b = b ? b + 1 : name; { const char *c = strrchr(b, '\\'); if (c) b = c + 1; }
     if (!strcmp(b, "__Internal")) b = "UnityPlayer.dll";   /* on Windows the engine itself */
-    void *h = w64_module(b); if (!h) return 0;
+    void *h = w64_module(b);
+    if (logging()) fprintf(stderr, "mono_bridge: dl_load %s -> %s\n", name, h ? "module" : "none");
+    if (!h) return 0;
     dlh *d = calloc(1, sizeof *d); if (!d) return 0;
     snprintf(d->mod, sizeof d->mod, "%s", b); d->h = h; return d;
 }
@@ -203,7 +205,7 @@ static void *dl_sym(void *handle, const char *name, char **err, void *ud) {
     const void *t = w64_proc(d->h, name); char w[300];
     if (!t) { snprintf(w, sizeof w, "%sW", name); t = w64_proc(d->h, w); }   /* CharSet.Unicode / Auto: the W export */
     if (!t) { snprintf(w, sizeof w, "%sA", name); t = w64_proc(d->h, w); }
-    if (!t) return 0;
+    if (!t) { if (logging()) fprintf(stderr, "mono_bridge: dl_sym %s!%s: no such export\n", d->mod, name); return 0; }
     const void *th = unity_pinvoke_bind(d->mod, name, t);
     if (!th) fprintf(stderr, "mono_bridge: P/Invoke %s!%s has no thunk (its signature was not in the build's census)\n", d->mod, name);
     return (void *)th;
