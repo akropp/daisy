@@ -59,7 +59,11 @@ static int same(const struct sockaddr_storage *a, const struct sockaddr_storage 
     return 0; }
 static void lb_add(int fd) { struct sockaddr_storage me, peer; socklen_t l1 = sizeof me, l2 = sizeof peer;
     if (getsockname(fd, (void *)&me, &l1) || getpeername(fd, (void *)&peer, &l2) || !isloop(&peer)) return;
-    pthread_mutex_lock(&g_m); for (int i = 0; i < 64; i++) if (!g_lb[i].fd || g_lb[i].fd == fd + 1) { g_lb[i].fd = fd + 1; g_lb[i].me = me; g_lb[i].peer = peer; break; } pthread_mutex_unlock(&g_m); }
+    /* the socket's own slot first (a number reused after a close that did not pass closesocket keeps no stale twin
+       that lb_far would match first), else the first free one */
+    pthread_mutex_lock(&g_m); int k = -1; for (int i = 0; i < 64; i++) if (g_lb[i].fd == fd + 1) { k = i; break; }
+    if (k < 0) for (int i = 0; i < 64; i++) if (!g_lb[i].fd) { k = i; break; }
+    if (k >= 0) { g_lb[k].fd = fd + 1; g_lb[k].me = me; g_lb[k].peer = peer; } pthread_mutex_unlock(&g_m); }
 static void lb_del(int fd) { pthread_mutex_lock(&g_m); for (int i = 0; i < 64; i++) if (g_lb[i].fd == fd + 1) g_lb[i].fd = 0; pthread_mutex_unlock(&g_m); }
 /* the far end of entry i, when it is a socket of this program; -1 when not */
 static int lb_far(int i) { for (int j = 0; j < 64; j++) if (j != i && g_lb[j].fd && same(&g_lb[j].me, &g_lb[i].peer, 0) && same(&g_lb[j].peer, &g_lb[i].me, 0)) return j; return -1; }
