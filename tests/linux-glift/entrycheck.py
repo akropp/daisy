@@ -4,6 +4,8 @@ a region start, a seed, and an entry. Run from the repository's top:
 
   python3 -B tests/linux-glift/entrycheck.py <program> <package root> <kit> <address>...
 
+ENTRYCHECK_EMIT=1 also generates the unit's IR the way the build does (no compile) and looks in its entry table.
+
 <program> and the folders are what tools/elf2mac.py build was given (--root, --kit); addresses as printed (moved).
 For a 32-bit MIPS program the units are LinkMips's / MipsImage's. Prints the interpreter and the modules it used."""
 import os
@@ -50,6 +52,12 @@ def main(a):
             if min(at) <= w <= max(at):
                 print(f'{pfx} {[os.path.basename(f) for f, _ in files]} {w:#x}: decoded {w in at}, region start {w in L.STARTS}, '
                       f'code pointer {w in cp}, seed {w in seeds}, entry {w in entries}')
+        if os.environ.get('ENTRYCHECK_EMIT'):
+            # the build's own IR generation for this unit (no compile): is the address in the table it writes?
+            out, info = L.lift(insns, seeds, min(seeds or at), 'arm64', tab=f'la_entries_{pfx}')
+            tab = out[-1][1]
+            for w in want:
+                if min(at) <= w <= max(at): print(f'{pfx} {w:#x}: in the emitted table {f"i64 {w}," in tab} ({info["entries"]} entries)')
     return 0
 
 
