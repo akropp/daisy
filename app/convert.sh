@@ -95,7 +95,7 @@ SRC_PATH=$(cd "$(dirname "$1")" 2>/dev/null && pwd -P)/$(basename "$1")
 SRC_Q=$(xattr -p com.apple.quarantine "$1" 2>/dev/null)
 [ -z "$SRC_Q" ] && [ -d "$1" ] && SRC_Q=$(find "$1" -maxdepth 4 -type f \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.jar' -o -perm -u+x \) 2>/dev/null | head -200 \
     | while IFS= read -r x; do q=$(xattr -p com.apple.quarantine "$x" 2>/dev/null) && { printf '%s' "$q"; break; }; done)
-# ---- plug-ins (each becomes a VST 3, a VST 2 and an Audio Unit): old 32-bit Mac VST 2 bundles (.vst) and Windows VST 2 plug-ins (.dll), given alone, in a folder, a
+# ---- plug-ins (each becomes a VST 3, a CLAP, a VST 2 and an Audio Unit): old 32-bit Mac VST 2 bundles (.vst) and Windows VST 2 plug-ins (.dll), given alone, in a folder, a
 # zip or a disk image. Each becomes a 64-bit VST 2 in ~/Library/Audio/Plug-Ins/VST and, for an effect or instrument,
 # an Audio Unit in .../Components. A 64-bit host reserves the low 4 GB the rewritten code needs, so the plug-in a host
 # loads is a small shim (kit/m32/shim) and the rewritten plug-in runs beside it as Contents/Helpers/<Name>-host (a
@@ -213,6 +213,20 @@ PLIST
             codesign -s - -f --deep "$B/$n.vst3" >/dev/null 2>&1
             mkdir -p "$PLUG/VST3"; rm -rf "$PLUG/VST3/$n.vst3"; mv "$B/$n.vst3" "$PLUG/VST3/$n.vst3" && made="$made $n.vst3"
         else echo "NOTE $t: the VST 3 version did not build (the VST 2 and Audio Unit ones did)"; fi
+        # CLAP (m32/shim/clapshim.c): the same helper behind a CLAP front (Bitwig, REAPER, FL Studio)
+        CB="$B/$n.clap/Contents"; mkdir -p "$CB/MacOS" "$CB/Helpers" "$CB/Resources"
+        [ -n "$RES" ] && cp -R "$RES/." "$CB/Resources/" 2>/dev/null
+        clid="systems.nullmoth.daisy.$(printf '%s' "$n" | tr -cd 'A-Za-z0-9').$(printf '%s' "$id" | LC_ALL=C tr -cd 'A-Za-z0-9')"
+        clsynth=0; [ $(( 0x${flags:-0} & 0x100 )) != 0 ] && clsynth=1
+        printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>BNDL</string><key>CFBundleVersion</key><string>1.0</string></dict></plist>\n' "$n" "$clid" "$n" > "$CB/Info.plist"
+        printf 'BNDL????' > "$CB/PkgInfo"; helper_in "$CB"
+        if clang -bundle -O2 -arch x86_64 -arch arm64 -mmacosx-version-min=11.0 "${VIEW[@]}" -DCL_NAME="\"$v3name\"" -DCL_VENDOR="\"$v3vendor\"" -DCL_ID="\"$clid\"" -DCL_SYNTH=$clsynth \
+               "$K/kit/m32/shim/clapshim.c" "$K/kit/m32/shim/editview.m" -framework Cocoa -o "$CB/MacOS/$n" >> "$B/build.log" 2>&1 \
+           || clang -bundle -O2 -mmacosx-version-min=11.0 "${VIEW[@]}" -DCL_NAME="\"$v3name\"" -DCL_VENDOR="\"$v3vendor\"" -DCL_ID="\"$clid\"" -DCL_SYNTH=$clsynth \
+               "$K/kit/m32/shim/clapshim.c" "$K/kit/m32/shim/editview.m" -framework Cocoa -o "$CB/MacOS/$n" >> "$B/build.log" 2>&1; then
+            codesign -s - -f --deep "$B/$n.clap" >/dev/null 2>&1
+            mkdir -p "$PLUG/CLAP"; rm -rf "$PLUG/CLAP/$n.clap"; mv "$B/$n.clap" "$PLUG/CLAP/$n.clap" && made="$made $n.clap"
+        else echo "NOTE $t: the CLAP version did not build"; fi
         # Audio Unit: an effect ('aufx') or, for a synth (effFlagsIsSynth), an instrument ('aumu') played by MIDI
         autype=""; [ $(( 0x${flags:-0} & 0x100 )) != 0 ] && autype=aumu; [ -z "$autype" ] && [ "${nin:-0}" -gt 0 ] && autype=aufx
         if [ -n "$autype" ]; then
