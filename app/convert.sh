@@ -366,8 +366,8 @@ if [ -n "$managed" ]; then
     echo "PROGRESS 97"
 elif [ "$bits" = 64 ]; then
 # A Unity Mono game: its IL is compiled ahead of time with Unity's own Mono of the game's version (tools/unity_aot.sh,
-# docs/UNITY.md), cached per Unity version; a Unity game no route covers stops with Unity's own reason (it failed at
-# run time when its runtime tried to JIT). IL2CPP and non-Unity programs go on as before.
+# docs/UNITY.md), cached per Unity version. IL2CPP, non-Unity programs and the Mono kinds still on the work list
+# (legacy runtime, 32-bit) go on as native programs.
 ua=""; uj=$("$PY" -I -B "$K/kit/tools/unity.py" detect "$f" --json 2>/dev/null)
 uroute=$(printf '%s' "$uj" | "$PY" -I -c 'import json,sys
 try: print(json.load(sys.stdin).get("route", ""))
@@ -378,9 +378,7 @@ if [ "$uroute" = aot ]; then
     bash "$K/kit/tools/unity_aot.sh" "$f" "$UC" "$B/unity" --arch "$A64" > "$B/unity.log" 2>&1 \
         || { tail -6 "$B/unity.log"; echo "FAILED: the Unity game's C# code did not compile"; exit 1; }
     ua="--unity-aot $B/unity"
-elif [ "$uroute" = refuse ]; then
-    printf '%s' "$uj" | "$PY" -I -c 'import json,sys; print("FAILED: " + json.load(sys.stdin).get("why", "a Unity game DAISY cannot build yet"))'; exit 1
-fi
+fi   # any other Unity route (IL2CPP, and the Mono kinds unity.py lists as work) goes on as a native program
 MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0} DAISY_HOST=local DAISY_OUT="$B" DAISY_SYS="$K/kit/sys" "$PY" -I -B "$K/kit/tools/daisy64.py" "$f" "$exe" "$n" --top "$top" --arch "$A64" ${known:+--args "$known"} $plug $sc $ua 2>&1 \
   | /usr/bin/awk -v lf="$B/build.log" 'BEGIN { lo["rewrite"]=12; hi["rewrite"]=50; lo["data"]=50; hi["data"]=60; lo["compile"]=60; hi["compile"]=97
           name["data"]="Copying game files"; name["compile"]="Building the Mac app" }

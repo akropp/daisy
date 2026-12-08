@@ -406,7 +406,10 @@ def linux(src, out, sniff, need=True, res=None):
         C = [dict(c or dict(path=rel, score=0, why='', machine='', type=''), why='chosen by you' + (', ' + c['why'] if c and c['why'] else ''))] + [x for x in C if x['path'] != rel]
         print(f'intake: converting the chosen program {rel}', file=sys.stderr)
     if res.get('java') and not os.environ.get('DAISY_EXE', '').strip():
-        sys.exit(f"a Java program ({res['java'][0]}): DAISY has no Java route yet, only the bundled Java runtime would be converted")
+        # a Java program: the jar is compiled ahead of time into a Mac program (tools/java2mac.py), never its bundled
+        # Linux java lifted
+        return dict(kind='java', package=res['kind'], folder=root, jar=res['java'][0], title=res.get('name', ''), top=root,
+                    candidates=[dict(exe=res['java'][0], score=1000, why='the .desktop entry runs it with java -jar')])
     if not C:
         if need: sys.exit('no Linux program found in ' + os.path.basename(src.rstrip('/')))
         return None
@@ -661,7 +664,7 @@ def selftest():
         say(rc == 0 and j.get('kind') is None and j.get('exe') == 'mixed.exe', 'Linux: a folder with a Windows and a Linux build stays Windows', f"rc {rc}, kind {j.get('kind')}, exe {j.get('exe')}")
         mk('Drop/GameSetup.exe', bits=32, size=2 * MB)
         rc, j, err = run([os.path.join(T, 'Drop/GameSetup.exe'), os.path.join(T, 'Drop/out')])
-        say(rc != 0 and 'installer DAISY could not unpack' in err, 'an installer that cannot be unpacked stops with why (it was converted as the game)', f"rc {rc}, {err.strip()[-120:]}")
+        say(rc == 0 and j.get('exe') == 'GameSetup.exe' and 'converting the installer itself' in err, 'an installer no reader unpacks is converted itself, and says so', f"rc {rc}, exe {j.get('exe')}, {err.strip()[-120:]}")
         rc, j, err = run([os.path.join(T, 'Mixed'), os.path.join(T, 'Mixed')], 'mixed')
         say(rc == 0 and j.get('kind') == 'linux' and j.get('exe') == 'mixed', 'Linux: choosing the Linux build of a mixed folder takes the Linux route', f"rc {rc}, kind {j.get('kind')}, exe {j.get('exe')} {err[-160:] if rc else ''}")
         loose = putb('Loose/lprog', X._elf(etype=3, interp='/lib64/ld-linux-x86-64.so.2', needed=['libfoo.so.1'], pie=True)); putb('Loose/libfoo.so.1', lib)
@@ -710,9 +713,11 @@ else:
         except OSError: return False
         return bool(re.search(r'setup|install', os.path.basename(x), re.I)) or inno_head(x) or any(
             m in head for m in (b'Nullsoft', b'NullsoftInst', b'InstallShield', b'Wise Installation', b'WixBundle', b'.wixburn', b'Setup Factory', b'Clickteam'))
+    # an installer no reader unpacks (InstallShield, Wise, Setup Factory) is converted like any program: the Mac build
+    # of the installer installs the game, and the installed folder is then converted (DAISY-1.3 "installer stage")
     if not exes(out) and pe(src) and installer(src):
-        sys.exit(f'{os.path.basename(src)} is an installer DAISY could not unpack' + (f' ({unpack_err})' if unpack_err else '')
-                 + ': install it on Windows (or with its own tool) and drop the installed folder')
+        print(f'intake: {os.path.basename(src)} is an installer no reader unpacks' + (f' ({unpack_err})' if unpack_err else '')
+              + ': converting the installer itself', file=sys.stderr)
     if not exes(out) and pe(src):   # a game's own program dropped by itself (not an installer or archive): its folder is the game
         f0 = os.path.dirname(os.path.abspath(src)); home = os.path.expanduser('~')
         if f0 in ('/', home) or f0 in [os.path.join(home, x) for x in ('Downloads', 'Desktop', 'Documents')]:
