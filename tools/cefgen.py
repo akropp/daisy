@@ -12,8 +12,9 @@ same major version (DAISY-1.3.md "Run-time code generators": CEF's V8 is the bro
 
 The pin (tools/cef.pin) is CEF's own build index: for each major, the newest stable minimal distribution for macOS arm64
 and x86_64, by file name, SHA-1 and size as CEF publishes them. A distribution is checked against both when it is
-fetched, and its SHA-256 is recorded beside it in the cache then; a later use of the cached copy is checked against
-that SHA-256. (The index publishes no SHA-256; fetching every pinned distribution to make one would be 14 GB.)
+fetched, and its SHA-256 is recorded beside the unpacked copy in the cache then (a record of what was checked: the
+unpacked copy itself is not hashed again on later use). (The index publishes no SHA-256; fetching every pinned
+distribution to make one would be 14 GB.) Unpacking refuses members and links that leave the distribution's folder.
 
 The bridge (tools/cef_bridge.c is its fixed half): every refcounted CEF type gets two faces - a proxy (a Mac object
 handed to the program: Windows-convention functions that call the Mac's) and a wrapper (a program object handed to
@@ -40,6 +41,19 @@ def pinned(major):
     return p
 
 
+def _safe_extract(tf, where):
+    """a distribution's members into where: none may leave it, by its name or by a link (the framework's own version
+    links, Versions/Current -> A, stay inside and pass); Python's data filter as well where it has one"""
+    for m in tf.getmembers():
+        if m.name.startswith('/') or '..' in m.name.split('/'): raise SystemExit(f'cefgen: unexpected member {m.name}')
+        if m.issym() or m.islnk():
+            tgt = os.path.normpath(os.path.join(os.path.dirname(m.name), m.linkname) if m.issym() else m.linkname)
+            if m.linkname.startswith('/') or tgt == '..' or tgt.startswith('../'):
+                raise SystemExit(f'cefgen: a link that leaves the distribution: {m.name} -> {m.linkname}')
+    try: tf.extractall(where, filter='data')
+    except TypeError: tf.extractall(where)            # Python before 3.12: the checks above are the guard
+
+
 def fetch(major, arch, get=None):
     """the pinned distribution's folder (unpacked, checked); get(url) -> bytes is for the selftest"""
     import urllib.request, urllib.parse, tarfile, io
@@ -55,12 +69,7 @@ def fetch(major, arch, get=None):
         raise SystemExit(f'cefgen: {url} is not the pinned distribution (size or SHA-1 differs)')
     t = tempfile.mkdtemp(prefix='daisy-cef.')
     try:
-        with tarfile.open(fileobj=io.BytesIO(data)) as tf:
-            for m in tf.getmembers():
-                if m.name.startswith('/') or '..' in m.name.split('/'): raise SystemExit(f'cefgen: unexpected member {m.name}')
-                if (m.issym() or m.islnk()) and (m.linkname.startswith('/') or '..' in m.linkname.split('/')[:-1] and not m.name.startswith(m.name.split('/')[0] + '/Release/')):
-                    pass   # the framework's own version links stay inside it
-            tf.extractall(t)
+        with tarfile.open(fileobj=io.BytesIO(data)) as tf: _safe_extract(tf, t)
         top = os.path.join(t, os.listdir(t)[0])
         shutil.rmtree(d, ignore_errors=True); os.makedirs(CACHE, exist_ok=True); shutil.move(top, d)
         open(ok, 'w').write(hashlib.sha256(data).hexdigest() + '\n')
@@ -221,7 +230,7 @@ def wtype(t, c):
 HOOKS = {('cef_life_span_handler_t', 'on_after_created'): 'cef_after_created(a1);'}
 # Windows-only exports a program may import: answered as Windows does when the feature is off
 WIN_ONLY = {'cef_enable_highdpi_support': 'void', 'cef_set_osmodal_loop': 'void', 'cef_get_current_platform_thread_handle': 'ptr'}
-SPECIAL_EXPORTS = {'cef_initialize', 'cef_execute_process', 'cef_api_hash', 'cef_string_utf16_clear', 'cef_string_utf16_set',
+SPECIAL_EXPORTS = {'cef_initialize', 'cef_execute_process', 'cef_api_hash', 'cef_shutdown', 'cef_string_utf16_clear', 'cef_string_utf16_set',
                    'cef_string_utf8_clear', 'cef_string_utf8_set'}
 
 
@@ -549,6 +558,10 @@ static WINAPI64 int w_cef_cef_initialize(const void *args, const cef_settings_t 
     if (r && pump) cef_start_pump();   /* the program expected CEF to run its own loop: the Mac's main loop drives it */
     return r;
 }
+static WINAPI64 void w_cef_cef_shutdown(void) {
+    cef_stop_pump();                   /* no message loop work after shutdown */
+    ((void (*)(void))cfn("cef_shutdown"))();
+}
 ''' + api + '''
 static WINAPI64 void w_cef_cef_string_utf16_clear(cef_s16 *s) { s16_clear(s); }
 static WINAPI64 int w_cef_cef_string_utf16_set(const uint16_t *src, size_t n, cef_s16 *out, int copy) {
@@ -707,6 +720,30 @@ CEF_EXPORT const char* cef_api_hash(int entry);
 '''}
 
 
+# the fixed half's harness (selftest): cef_bridge.c included with stubs for what the program's runtime gives it
+FACES_HARNESS = r"""#include "w64.h"
+#include <stdio.h>
+void w64_thread_attach(void) {}
+uint64_t a64_call64(uint64_t f, int n, const uint64_t *v) { (void)f; (void)n; (void)v; return 0; }
+void *w64_view(void *h) { return h; }
+int w64_hpath(const char *w, char *o, int n) { (void)w; (void)o; (void)n; return 0; }
+#include "@BRIDGE@"
+static void fill_a(void *t) { (void)t; }
+static void fill_b(void *t) { (void)t; }
+int main(void) {
+    char *m = malloc(64), *g = malloc(64);
+    void *p1 = to_app(m, 64, fill_a), *p1b = to_app(m, 64, fill_a), *p2 = to_app(m, 64, fill_b);
+    printf("px_same=%d px_new=%d\n", p1 == p1b, p2 != p1 && CEF_HDR(p2)->other == m && CEF_HDR(p2)->fill == fill_b && to_app(m, 64, fill_b) == p2);
+    void *w1 = to_mac(g, 64, fill_a), *w1b = to_mac(g, 64, fill_a), *w2 = to_mac(g, 64, fill_b);
+    printf("wr_same=%d wr_new=%d\n", w1 == w1b, w2 != w1 && CEF_HDR(w2)->other == g && CEF_HDR(w2)->fill == fill_b);
+    for (int i = 0; i < 200000; i++) { void *x = to_app((void *)(uintptr_t)(0x100000 + 64 * (uint64_t)i), 64, fill_a); cef_drop(x); }
+    int tomb = 0; for (int k = 0; k < MAPN; k++) if (!cef_map[k].k && cef_map[k].kind) tomb++;
+    printf("tombstones=%d\n", tomb);
+    return 0;
+}
+"""
+
+
 def selftest():
     fails = []
     def arm(name, ok, got=''):
@@ -765,6 +802,18 @@ def selftest():
             r = subprocess.run(['clang', '-arch', arch, '-fsyntax-only', '-Wno-everything', '-Werror=implicit-function-declaration', '-Werror=incompatible-pointer-types',
                                 '-I', os.path.join(H, 'w64'), '-I', d] + extra + [bd], capture_output=True, text=True)
             arm(f'the generated bridge compiles against the w64 headers for {arch}', r.returncode == 0, r.stderr[-900:])
+        # the fixed half itself, built with stubs and run: faces across address reuse, the map's tombstones
+        hh = os.path.join(d, 'faces.c'); open(hh, 'w').write(FACES_HARNESS.replace('@BRIDGE@', os.path.join(H, 'tools', 'cef_bridge.c')))
+        he = os.path.join(d, 'faces'); arch_ = os.uname().machine
+        r = subprocess.run(['clang', '-arch', arch_, '-O1', '-w', '-I', os.path.join(H, 'w64'), '-I', os.path.join(H, 'runtime', 'arm64'), hh,
+                            '-framework', 'CoreFoundation', '-lobjc', '-o', he], capture_output=True, text=True)
+        if r.returncode: arm('the bridge\'s fixed half builds with stubs', False, r.stderr[-700:])
+        else:
+            got = dict(x.split('=', 1) for x in subprocess.run([he], capture_output=True, text=True, timeout=120).stdout.split() if '=' in x)
+            arm('an object crossing again keeps its one face (same type, same address)', got.get('px_same') == '1' and got.get('wr_same') == '1', got)
+            arm('an address reused for an object of another type gets a new face with that type\'s table, never the stale one',
+                got.get('px_new') == '1' and got.get('wr_new') == '1', got)
+            arm('200,000 objects made and released leave the map\'s tombstones bounded (lookups stay short)', int(got.get('tombstones', '99999')) < 1000, got)
         b = b'xx' + b'1' * 40 + b'\0\0' + b'3' * 40 + b'\0' + b'a' * 40
         hp = os.path.join(d, 'app.exe'); open(hp, 'wb').write(b'MZ' + b'\0' * 100 + b)
         arm('the Windows API hash is read from the program: the 40-hex string beside the universal one', win_hash_from([hp], '1' * 40) == '3' * 40, win_hash_from([hp], '1' * 40))
@@ -781,6 +830,20 @@ def selftest():
         except SystemExit as ex: err = str(ex)
         CACHE = oc
         arm('a download that is not the pinned distribution is refused', 'size or SHA-1 differs' in err and asked and asked[0].startswith(CDN), err)
+        import tarfile as _tf, io as _io
+        def tarball(links):
+            b = _io.BytesIO()
+            with _tf.open(fileobj=b, mode='w') as w:
+                for name, target in links:
+                    ti = _tf.TarInfo(name); ti.type = _tf.SYMTYPE; ti.linkname = target; w.addfile(ti)
+            b.seek(0); return _tf.open(fileobj=b)
+        bad_ = []
+        for name, target in (('cef/Release/x', '/etc/passwd'), ('cef/Release/y', '../../../../home'), ('cef/z', '../..')):
+            try: _safe_extract(tarball([(name, target)]), os.path.join(d, 'x1')); bad_.append(target)
+            except SystemExit: pass
+        try: _safe_extract(tarball([('cef/F.framework/Versions/Current', 'A')]), os.path.join(d, 'x2')); inside = True
+        except SystemExit: inside = False
+        arm('a distribution whose links leave its folder is refused; the framework\'s own Versions/Current link is kept', not bad_ and inside, bad_ or inside)
     finally:
         shutil.rmtree(d, ignore_errors=True)
     print(f'{"PASS" if not fails else "FAIL"}: {len(fails)} failed')

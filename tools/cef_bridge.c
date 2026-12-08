@@ -63,7 +63,11 @@ static inline uint64_t bits_d(double d) { uint64_t u; memcpy(&u, &d, 8); return 
 static inline uint64_t bits_f(float f) { uint64_t u = 0; memcpy(&u, &f, 4); return u; }
 
 /* ---------------------------------------------------------------- the two faces of an object */
-typedef struct { void *other; uint32_t kind; uint32_t magic; } cef_hdr;     /* 16 bytes before a proxy's or wrapper's table */
+typedef void (*cef_fill)(void *table);
+/* before a proxy's or wrapper's table: the other side's pointer, which face it is, and the fill that made its table
+   (the face's type: an address freed on one side and reused for an object of another type must not get the old
+   table back) */
+typedef struct { void *other; uint32_t kind; uint32_t magic; cef_fill fill; } cef_hdr;
 #define CEF_HDR(p) ((cef_hdr *)((char *)(p) - sizeof(cef_hdr)))
 enum { K_PX = 1, K_WR = 2 };
 /* the maps: (pointer, kind) -> pointer. Kinds: 1 proxy -> its Mac object, 2 Mac object -> its proxy, 3 wrapper -> its
@@ -87,13 +91,20 @@ static void mput(void *k, uint32_t kind, void *v) {
 static void mdel(void *k, uint32_t kind) {
     for (uint32_t i = mslot(k, kind), n = 0; n < MAPN; i = (i + 1) & (MAPN - 1), n++) {
         if (!cef_map[i].k && !cef_map[i].kind) return;
-        if (cef_map[i].k == k && cef_map[i].kind == kind) { cef_map[i].k = 0; cef_map[i].v = 0; return; }   /* kind stays: a tombstone */
+        if (cef_map[i].k == k && cef_map[i].kind == kind) {
+            cef_map[i].k = 0; cef_map[i].v = 0;              /* kind stays: a tombstone, so later probes go past it */
+            /* a tombstone with an empty slot after it ends no probe: it and the tombstones before it become empty.
+               Without this, a long-running browser (every callback hands over new objects) fills the table with
+               tombstones and every lookup of a new object walks all 65,536 slots under the lock */
+            if (!cef_map[(i + 1) & (MAPN - 1)].k && !cef_map[(i + 1) & (MAPN - 1)].kind)
+                for (uint32_t j = i; !cef_map[j].k && cef_map[j].kind; j = (j - 1) & (MAPN - 1)) cef_map[j].kind = 0;
+            return;
+        }
     }
 }
-typedef void (*cef_fill)(void *table);
 static void *cef_face(size_t size, void *other, uint32_t kind, cef_fill fill) {
     char *m = calloc(1, sizeof(cef_hdr) + size); if (!m) cef_stop("no memory", "a CEF object");
-    cef_hdr *h = (cef_hdr *)m; h->other = other; h->kind = kind; h->magic = 0x43454642;
+    cef_hdr *h = (cef_hdr *)m; h->other = other; h->kind = kind; h->magic = 0x43454642; h->fill = fill;
     void *t = m + sizeof(cef_hdr);
     *(size_t *)t = size;                                  /* base.size: every CEF table starts with it */
     fill(t);
@@ -105,7 +116,12 @@ static void *to_mac(void *p, size_t size, cef_fill fill) {
     if (!p) return 0;
     pthread_mutex_lock(&cef_mu);
     void *r = mget(p, 1);
-    if (!r) r = mget(p, 4);
+    if (!r) {
+        r = mget(p, 4);
+        /* a wrapper whose table is another type: the program object it was made for went without CEF releasing it
+           through the wrapper, and another took its address. A new wrapper; the old face is left (CEF may still hold it) */
+        if (r && CEF_HDR(r)->fill != fill) { mdel(r, 3); r = 0; }
+    }
     if (!r) { r = cef_face(size, p, K_WR, fill); mput(p, 4, r); mput(r, 3, p); }
     pthread_mutex_unlock(&cef_mu);
     return r;
@@ -115,7 +131,13 @@ static void *to_app(void *m, size_t size, cef_fill fill) {
     if (!m) return 0;
     pthread_mutex_lock(&cef_mu);
     void *r = mget(m, 3);
-    if (!r) r = mget(m, 2);
+    if (!r) {
+        r = mget(m, 2);
+        /* a proxy whose table is another type: the Mac object it was made for went when CEF dropped its last reference
+           (the program had released its own, which returned 0), and an object of another type took its address. A new
+           proxy; the old face is left (the program may still hold the stale pointer) */
+        if (r && CEF_HDR(r)->fill != fill) { mdel(r, 1); r = 0; }
+    }
     if (!r) { r = cef_face(size, m, K_PX, fill); mput(m, 2, r); mput(r, 1, m); }
     pthread_mutex_unlock(&cef_mu);
     return r;
@@ -217,11 +239,25 @@ static void cef_mac_app(void) {
     const char *protos[] = {"CrAppProtocol", "CrAppControlProtocol", "CefAppProtocol"};
     for (int k = 0; k < 3; k++) { Protocol *p = objc_getProtocol(protos[k]); if (p) class_addProtocol(c, p); }
 }
-static void cef_pump(CFRunLoopTimerRef t, void *i) { (void)t; (void)i; ((void (*)(void))cfn("cef_do_message_loop_work"))(); }
+/* The external pump: CEF's work done from the Mac's main run loop. cef_do_message_loop_work must not run inside itself
+   (the timer fires in every common mode, so a modal loop a CEF callback opens - a message box, a file dialog - would
+   enter it again from inside the callback), and never after cef_shutdown (the program's own window teardown still
+   turns the run loop). */
+static CFRunLoopTimerRef cef_pump_timer;
+static int cef_in_pump;
+static void cef_pump(CFRunLoopTimerRef t, void *i) {
+    (void)t; (void)i;
+    if (cef_in_pump) return;
+    cef_in_pump = 1; ((void (*)(void))cfn("cef_do_message_loop_work"))(); cef_in_pump = 0;
+}
 static void cef_start_pump(void) {
-    static int done; if (done++) return;
-    CFRunLoopTimerRef t = CFRunLoopTimerCreate(0, CFAbsoluteTimeGetCurrent() + 0.01, 1.0 / 60, 0, 0, cef_pump, 0);
-    CFRunLoopAddTimer(CFRunLoopGetMain(), t, kCFRunLoopCommonModes);
+    if (cef_pump_timer) return;
+    cef_pump_timer = CFRunLoopTimerCreate(0, CFAbsoluteTimeGetCurrent() + 0.01, 1.0 / 60, 0, 0, cef_pump, 0);
+    CFRunLoopAddTimer(CFRunLoopGetMain(), cef_pump_timer, kCFRunLoopCommonModes);
+}
+static void cef_stop_pump(void) {
+    if (!cef_pump_timer) return;
+    CFRunLoopTimerInvalidate(cef_pump_timer); CFRelease(cef_pump_timer); cef_pump_timer = 0;
 }
 void *w64_view(void *hwnd);   /* the NSView of a window of the program (w64/win.h) */
 static void cef_view_follow(void *view) {   /* the browser's view takes its parent's size from now on */

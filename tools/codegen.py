@@ -32,8 +32,11 @@ import os, re, json, struct, hashlib, shutil, subprocess, tempfile
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # ---------------------------------------------------------------- generators by their bytes
-# (name, patterns, falls back to an interpreter when refused code memory). The patterns are strings each generator's
-# own code carries; one hit names it. Kept specific: a library that only mentions a name is not counted twice.
+# (name, patterns, goes on when refused code memory). The patterns are strings each generator's own code carries; one
+# hit names it. Kept specific: a library that only mentions a name is not counted twice. A hooking library goes on too:
+# MinHook and Detours report a failed trampoline allocation and the program runs without that hook (a crash reporter,
+# an overlay, an input or frame limiter); in a lifted program a hook could not take effect anyway, since the bytes it
+# patches are not what runs.
 GENERATORS = [
     ('LuaJIT', (b'LuaJIT 2.',), True),
     ('PCRE2 JIT', (b'pcre2_jit_compile', b'PCRE2 JIT'), True),
@@ -49,7 +52,7 @@ GENERATORS = [
     ('CoreCLR JIT', (b'clrjit.dll', b'coreclr_initialize'), False),
     ('Java HotSpot', (b'Java HotSpot', b'JVM_CreateJavaVM'), False),
     ('emulator dynarec', (b'dynarec', b'Dynarec', b'recompiler'), False),
-    ('function hooking (MinHook, Detours)', (b'MH_CreateHook', b'DetourAttach', b'DetourTransactionBegin'), False),
+    ('function hooking (MinHook, Detours)', (b'MH_CreateHook', b'DetourAttach', b'DetourTransactionBegin'), True),
 ]
 
 
@@ -208,7 +211,8 @@ def decide(folder):
             if g and g[0] not in ('LuaJIT', 'Chromium Embedded Framework'):
                 out['generic'].append(dict(module=os.path.relpath(p, folder), generator=g[0], calls=makes,
                                            route='lift' if g[1] else 'stop',
-                                           why=(f'{g[0]} falls back to its interpreter when it gets no code memory' if g[1] else
+                                           why=(f'{g[0]} goes on without its hooks when it gets no code memory' if g[0].startswith('function hooking') else
+                                                f'{g[0]} falls back to its interpreter when it gets no code memory' if g[1] else
                                                 f'{g[0]} writes machine code while the program runs; it stops by name when it asks for executable memory')))
     lj = out['luajit']
     if lj:
@@ -411,7 +415,7 @@ def bridge_c(dll, exports):
             args = ', '.join(f'{CT[t]} a{k}' for k, t in enumerate(ps)) or 'void'
             call = ', '.join(f'a{k}' for k in range(len(ps)))
             mt = f'{CT[ret]} (*)({", ".join(CT[t] for t in ps) or "void"})'
-            body = (f'return (({mt})mac({q(nm)}))({call});' if ret != 'void' else f'(({mt})mac({q(nm)}))({call});')
+            body = (f'return (({mt})LJ_ONCE({q(nm)}))({call});' if ret != 'void' else f'(({mt})LJ_ONCE({q(nm)}))({call});')
             out.append(f'static WINAPI64 {CT[ret]} w_lj_{nm}({args}) {{ {body} }}\n')
             regs.append((nm, f'w_lj_{nm}'))
         elif nm.startswith('luaJIT_version_'):
@@ -426,6 +430,43 @@ def bridge_c(dll, exports):
 
 
 # ---------------------------------------------------------------- selftest
+# w64/codegen.c's harness (selftest): four libraries by the strings they carry, each asking for writable code outside
+# every library; a child per case, so a stop (exit 77) is seen as one
+CODEGEN_HARNESS = r"""#include "w64.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int w64_codegen(uint64_t addr, uint64_t n, uint32_t prot, const char *call, uint64_t ret);
+static w64_mod *mods[4];
+static w64_mod *mk(const char *name, const char *carries) {
+    w64_mod *m = calloc(1, sizeof *m + 32); char *img = calloc(1, 4096); strcpy(img + 100, carries);
+    m->base = (uint64_t)(uintptr_t)img; m->size = 4096; strcpy(m->name, name); return m;
+}
+const w64_mod *w64_mod_at(uint64_t a) { for (int k = 0; k < 4; k++) if (mods[k] && a - mods[k]->base < mods[k]->size) return mods[k]; return 0; }
+#if W64_LIFTED
+cpu_t *a64_cpu(void) { return 0; }
+#endif
+static const char *run(uint64_t addr, uint32_t prot, uint64_t ret) {
+    pid_t p = fork();
+    if (p == 0) _exit(w64_codegen(addr, 4096, prot, "VirtualAlloc", ret));
+    int st = 0; waitpid(p, &st, 0);
+    int c = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    return c == 77 ? "stopped" : c == 1 ? "refused" : c == 0 ? "passed" : "other";
+}
+int main(void) {
+    mods[0] = mk("hook.dll", "MH_CreateHook"); mods[1] = mk("plain.dll", "nothing to see");
+    mods[2] = mk("lua51.dll", "LuaJIT 2.1.1700000000"); mods[3] = mk("v8.dll", "v8::internal::Isolate");
+    uint64_t heap = 0x7000000000ull;
+    printf("hook=%s plain=%s luajit=%s v8=%s inside=%s noexec=%s\n", run(heap, 0x40, mods[0]->base + 8), run(heap, 0x40, mods[1]->base + 8),
+           run(heap, 0x40, mods[2]->base + 8), run(heap, 0x40, mods[3]->base + 8), run(mods[1]->base, 0x40, mods[3]->base + 8),
+           run(heap, 0x04, mods[3]->base + 8));
+    return 0;
+}
+"""
+
+
 def _raises(fn):
     try: fn()
     except SystemExit: return True
@@ -505,6 +546,12 @@ def selftest():
             'system("x")' not in hsrc.split('/* ---------------- generated')[1] and f'refused: {bad!r}' in hunk and 'w_lj_lua_pushnumber' in hsrc
             and _raises(lambda: bridge_c('lua51.dll"); system("x', [])), hunk)
         arm('an export the bridge does not know stops by name when called, never guessed', unknown == ['lua_strange'] and 'lj_stop("the bridge does not carry this LuaJIT export", "lua_strange")' in src, unknown)
+        fixed = src.split('/* ---------------- generated')[0]
+        run_ = fixed[fixed.index('static int cf_run('):fixed.index('#define CF(k)')]
+        arm('a C closure keeps its upvalues: the stand-in\'s own are pushed for the game\'s function, and copied back after it',
+            'cf_nup(L)' in run_ and 'lua_pushvalue, void *, int)(L, LJ_UPVALUE(i))' in run_ and 'lua_pushcclosure, void *, void *, int)(L, (void *)cf_tramp, nup)' in run_
+            and 'lua_getupvalue, void *, int, int)(L, 1, i)' in run_ and 'lua_replace, void *, int)(L, LJ_UPVALUE(i))' in run_ and 'LJ_UPVALUE(1)' not in fixed[fixed.index('static int cf_tramp('):fixed.index('static int cf_nup(')], '')
+        arm('every Mac function is looked up once per call site, not on each call', 'mac(#name))' not in fixed and 'LJ_ONCE("lua_pushnumber")' in src.split('/* ---------------- generated')[1], '')
         arm('every entry of the API table parses and names only types the bridge knows', all(t in CT for r_, ps in api_table().values() for t in [r_] + ps), '')
         arm('no special function is also a plain forwarder (one definition each)', not (SPECIAL & set(api_table())), SPECIAL & set(api_table()))
         bdir = os.path.join(d, 'bridge'); os.makedirs(bdir)
@@ -514,6 +561,21 @@ def selftest():
         r = subprocess.run(['clang', '-arch', 'arm64', '-fsyntax-only', '-Wall', '-Wno-unused-function', '-I', os.path.join(H, 'w64'), '-I', os.path.join(H, 'runtime', 'arm64'),
                             os.path.join(bdir, 'b.c')], capture_output=True, text=True)
         arm('the generated bridge compiles for the lifted arm64 build too', r.returncode == 0, r.stderr[-600:])
+        # w64/codegen.c itself, compiled with a stub module table and called: which requests stop the program
+        hd = os.path.join(d, 'cg'); os.makedirs(hd)
+        open(os.path.join(hd, 'h.c'), 'w').write(CODEGEN_HARNESS)
+        exe_ = os.path.join(hd, 'h'); arch_ = os.uname().machine
+        r = subprocess.run(['clang', '-arch', arch_, '-O0', '-w', '-I', os.path.join(H, 'w64'), '-I', os.path.join(H, 'runtime', 'arm64'),
+                            os.path.join(hd, 'h.c'), os.path.join(H, 'w64', 'codegen.c'), '-o', exe_], capture_output=True, text=True)
+        if r.returncode: arm('w64/codegen.c builds with a stub module table', False, r.stderr[-600:])
+        else:
+            r = subprocess.run([exe_], capture_output=True, text=True, timeout=60, env=dict(os.environ, W64_NOALERT='1'))
+            got = dict(ln.split('=', 1) for ln in r.stdout.split() if '=' in ln)
+            arm('a hooking library (MinHook) asking for writable code is refused and goes on, never stopped', got.get('hook') == 'refused', got)
+            arm('a request no generator explains is refused and goes on (as before the check), never stopped', got.get('plain') == 'refused', got)
+            arm('LuaJIT is refused its code memory (its interpreter runs)', got.get('luajit') == 'refused', got)
+            arm('V8 asking for writable code still stops by name (positive control)', got.get('v8') == 'stopped', got)
+            arm('memory inside a library and memory without execute pass through untouched', got.get('inside') == 'passed' and got.get('noexec') == 'passed', got)
         asked = []
         os.environ['DAISY_LUAJIT_CACHE'] = os.path.join(d, 'ljcache')
         global LUAJIT_CACHE, LUAJIT_COMMIT, LUAJIT_SHA256

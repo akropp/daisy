@@ -58,7 +58,11 @@ static void *mac(const char *name) {
     if (!f) lj_stop("the Mac LuaJIT has no function of this name", name);
     return f;
 }
-#define M(ret, name, ...) ((ret (*)(__VA_ARGS__))mac(#name))
+/* the Mac function, looked up once per call site (a Lua game makes millions of these calls; dlsym each time cost a hash
+   lookup per call) */
+#define LJ_ONCE(name) ({ static void *f_; void *g_ = __atomic_load_n(&f_, __ATOMIC_RELAXED); \
+                         if (!g_) { g_ = mac(name); __atomic_store_n(&f_, g_, __ATOMIC_RELAXED); } g_; })
+#define M(ret, name, ...) ((ret (*)(__VA_ARGS__))LJ_ONCE(#name))
 #define LJ_UPVALUE(i) (-10002 - (i))           /* lua_upvalueindex in Lua 5.1 / LuaJIT */
 #define LJ_MULTRET (-1)
 
@@ -79,20 +83,41 @@ static const void *cf_guest[CF_N];
 static int cf_used;
 static pthread_mutex_t cf_mu = PTHREAD_MUTEX_INITIALIZER;
 static __thread int t_yield = -1;               /* lua_yield asked for by the game's function: its result count */
+static __thread int t_cfk = -1;                 /* the pool entry cf_run hands to the closure it calls */
 static int cf_tramp(void *L) {
-    int k = (int)M(int64_t, lua_tointeger, void *, int)(L, LJ_UPVALUE(1));
+    int k = t_cfk; t_cfk = -1;                  /* read before anything can call another stand-in */
+    if (k < 0) lj_stop("a C function stand-in ran without its entry", "cf_tramp");
     w64_thread_attach();
     return (int)GCALL(int, (g_cfn)cf_guest[k], 1, L);
 }
+/* the upvalues of the running C closure: an upvalue index past the last one reads as LUA_TNONE (-1) */
+static int cf_nup(void *L) {
+    int n = 0;
+    while (n < 255 && M(int, lua_type, void *, int)(L, LJ_UPVALUE(n + 1)) != -1) n++;
+    return n;
+}
 static int cf_run(int k, void *L) {
-    /* the game's function under a protected call: an error it raises (through a bridged call) lands in this pcall */
+    /* the game's function under a protected call: an error it raises (through a bridged call) lands in this pcall.
+       It runs as a closure with this stand-in's own upvalues, in order, so lua_upvalueindex(i) reads what the game
+       put there (lua_pushcclosure with n, luaL_openlib with nup); what it writes to them (lua_replace on an upvalue
+       index) is copied back afterwards, so the stand-in keeps it for the next call. */
 #if W64_LIFTED
     void *mark = a64_level_mark(); cpu_t save = *a64_cpu();
 #endif
-    M(void, lua_pushinteger, void *, int64_t)(L, k);
-    M(void, lua_pushcclosure, void *, void *, int)(L, (void *)cf_tramp, 1);
-    M(void, lua_insert, void *, int)(L, 1);
-    int st = M(int, lua_pcall, void *, int, int, int)(L, M(int, lua_gettop, void *)(L) - 1, LJ_MULTRET, 0);
+    int nup = cf_nup(L);
+    for (int i = 1; i <= nup; i++) M(void, lua_pushvalue, void *, int)(L, LJ_UPVALUE(i));
+    M(void, lua_pushcclosure, void *, void *, int)(L, (void *)cf_tramp, nup);
+    M(void, lua_pushvalue, void *, int)(L, -1);
+    M(void, lua_insert, void *, int)(L, 1);    /* [closure kept] [arguments...] [closure] */
+    M(void, lua_insert, void *, int)(L, 2);    /* [closure kept] [closure to call] [arguments...] */
+    t_cfk = k;
+    int st = M(int, lua_pcall, void *, int, int, int)(L, M(int, lua_gettop, void *)(L) - 2, LJ_MULTRET, 0);
+    t_cfk = -1;
+    for (int i = 1; i <= nup; i++) {
+        if (!M(const char *, lua_getupvalue, void *, int, int)(L, 1, i)) break;
+        M(void, lua_replace, void *, int)(L, LJ_UPVALUE(i));
+    }
+    M(void, lua_remove, void *, int)(L, 1);
     if (st) {
 #if W64_LIFTED
         a64_level_restore(mark, &save);         /* the levels the error jumped over are gone */

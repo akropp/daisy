@@ -1,10 +1,15 @@
 /* Run-time code generators (DAISY-1.3.md "Run-time code generators", tools/codegen.py): a program that asks for memory
    it can write machine code into and then run. DAISY runs only code it rewrote ahead of time, so such a request is
    answered here, by the library that made it:
-   - a generator that falls back to an interpreter when it gets no code memory (LuaJIT, PCRE2's JIT, SLJIT): the
-     request fails, as on a system that refuses executable memory, and the library goes on without its JIT;
-   - any other: the program stops at once, naming the library and the generator, on screen and in its log, instead of
-     failing later on a jump into memory nothing rewrote.
+   - a generator that goes on when it gets no code memory (LuaJIT, PCRE2's JIT, SLJIT fall back to their interpreters;
+     MinHook and Detours report the failed hook and the program runs without it): the request fails, as on a system that
+     refuses executable memory;
+   - a named generator that cannot go on without its code (V8, Mono's JIT, CoreCLR, HotSpot, an emulator's dynarec):
+     the program stops at once, naming the library and the generator, on screen and in its log, instead of failing later
+     on a jump into memory nothing rewrote;
+   - a request no generator's strings explain (a hooking library built into the program, a thunk allocator, code that
+     never runs what it asks for): refused as well, named in the log, as before this check existed. Stopping it would
+     end programs that handle the refusal and never needed the memory.
    Memory inside a library's own image is not run-time code (a program that makes its import table or a hook in its own
    pages writable and executable again): it passes as before. The table below is tools/codegen.py's GENERATORS (its
    selftest holds the two to each other). */
@@ -32,7 +37,7 @@ static const struct { const char *name; const char *pat[3]; int fallback; } GEN[
     {"CoreCLR JIT", {"clrjit.dll", "coreclr_initialize"}, 0},
     {"Java HotSpot", {"Java HotSpot", "JVM_CreateJavaVM"}, 0},
     {"emulator dynarec", {"dynarec", "Dynarec", "recompiler"}, 0},
-    {"function hooking (MinHook, Detours)", {"MH_CreateHook", "DetourAttach", "DetourTransactionBegin"}, 0},
+    {"function hooking (MinHook, Detours)", {"MH_CreateHook", "DetourAttach", "DetourTransactionBegin"}, 1},
 };
 #define NGEN (sizeof GEN / sizeof *GEN)
 
@@ -72,8 +77,9 @@ int w64_codegen(uint64_t addr, uint64_t n, uint32_t prot, const char *call, uint
     if (addr && w64_mod_at(addr) && w64_mod_at(addr + (n ? n - 1 : 0)) == w64_mod_at(addr)) return 0;
     const w64_mod *m = w64_mod_at(ret);
     int g = gen_of(m);
-    if (g >= 0 && GEN[g].fallback) {
-        static int told; if (!told++) fprintf(stderr, "w64: %s (%s) gets no code memory: it runs without its JIT\n", GEN[g].name, m ? m->name : "?");
+    if (g < 0 || GEN[g].fallback) {
+        static int told; if (told++ < 4) fprintf(stderr, "w64: %s (%s) asked for %s memory outside every library with %s: refused, it goes on without it\n",
+                                                 g >= 0 ? GEN[g].name : "code no generator explains", m ? m->name : "?", (prot & 0xcc) ? "writable executable" : "executable", call);
         return 1;
     }
     char b[500];

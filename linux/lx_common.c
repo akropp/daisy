@@ -615,7 +615,7 @@ static const struct { const char *name; const char *pat[3]; int fallback; } GEN[
     {"CoreCLR JIT", {"clrjit.dll", "coreclr_initialize"}, 0},
     {"Java HotSpot", {"Java HotSpot", "JVM_CreateJavaVM"}, 0},
     {"emulator dynarec", {"dynarec", "Dynarec", "recompiler"}, 0},
-    {"function hooking (MinHook, Detours)", {"MH_CreateHook", "DetourAttach", "DetourTransactionBegin"}, 0},
+    {"function hooking (MinHook, Detours)", {"MH_CreateHook", "DetourAttach", "DetourTransactionBegin"}, 1},
 };
 const char *lxc_generator(const void *p, size_t n, int *fallback) {
     for (size_t k = 0; p && k < N(GEN); k++)
