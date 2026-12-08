@@ -226,3 +226,7 @@ each route (Greenshot, WPF hello, Mindustry running now).
 ## Malware guard (Owner 12-07): built
 Scan before converting (tools/malscan.py), quarantine carried, App Sandbox by default with a Full access checkbox,
 forbidden cross-process/driver calls checked (tools/security_check.py). docs/SECURITY.md. Proof in a rebuilt DAISY.app pending.
+
+Proved end to end 12-07 in a DAISY.app built on the M4 (55029df): EICAR in a real PE stops with file and rule; 7-Zip MSI
+(quarantined) converts in 40 s, sandboxed without network, quarantine kept, 7zFM draws its window inside the sandbox.
+All bundled selftests pass with the app's own Python 3.12 (zstd through the shipped zstd program).
