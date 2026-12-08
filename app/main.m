@@ -122,7 +122,10 @@ static NSString *js(NSString *s) {   // a JSON string literal
     if (!self.src || self.converting) return; self.converting = YES; self.done = nil; __weak App *me = self; __block NSString *fail = nil;
     NSMutableString *all = [NSMutableString new];   // the whole run, kept next to the tools for a failed conversion
     NSMutableString *notes = [NSMutableString new];
-    [self run:@[self.src.path] env:self.exeChoice ? @{@"DAISY_EXE": self.exeChoice} : nil line:^(NSString *l) { if (![l hasPrefix:@"PROGRESS "]) [all appendFormat:@"%@\n", l];
+    /* Option-click: convert even what the malware check flagged (the user's explicit choice, this conversion only) */
+    NSMutableDictionary *env = [NSMutableDictionary new]; if (self.exeChoice) env[@"DAISY_EXE"] = self.exeChoice;
+    if (NSEvent.modifierFlags & NSEventModifierFlagOption) env[@"DAISY_ALLOW_FLAGGED"] = @"1";
+    [self run:@[self.src.path] env:env.count ? env : nil line:^(NSString *l) { if (![l hasPrefix:@"PROGRESS "]) [all appendFormat:@"%@\n", l];
         if ([l hasPrefix:@"DONE "]) me.done = [l substringFromIndex:5];
         else if ([l hasPrefix:@"FAILED: "]) fail = [l substringFromIndex:8];
         else if ([l hasPrefix:@"NOTE "]) [notes appendFormat:@" %@", [l substringFromIndex:5]];   /* sandbox, quarantine */

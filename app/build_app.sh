@@ -11,7 +11,7 @@ cp "$H/app/convert.sh" "$H/app/ui.html" "$H/assets/daisy.icns" "$C/Resources/"
 rsync -aL --exclude __pycache__ --exclude '*.pyc' --exclude '.DS_Store' "$H/pe2mac" "$H/runtime" "$H/w64" "$H/m32" "$H/linux" "$C/Resources/kit/"
 # only the tools a conversion uses (convert.sh and what they import); the developer's scripts stay in the repository
 mkdir -p "$C/Resources/kit/tools"
-for t in a64thunks.py apiargs.json.gz anticheat.py build.py build_dx11lib.py build_m32.py build_shaderlib.py clickteam.py steam_appid.py steam_sdk.py gen_steam.py daisy64.py dxone.py exeicon.py gsmerge.py inno.py intake.py daisynet.py clrmeta.py known.json sendlogs.py shtool.c stagemerge.py winplug.py elf2mac.py unity.py unity_gen.py unity_aot.sh java2mac.py msi.py; do
+for t in a64thunks.py apiargs.json.gz anticheat.py build.py build_dx11lib.py build_m32.py build_shaderlib.py clickteam.py steam_appid.py steam_sdk.py gen_steam.py daisy64.py dxone.py exeicon.py gsmerge.py inno.py intake.py daisynet.py clrmeta.py known.json sendlogs.py shtool.c stagemerge.py winplug.py elf2mac.py unity.py unity_gen.py unity_aot.sh java2mac.py msi.py malscan.py; do
     cp "$H/tools/$t" "$C/Resources/kit/tools/" || { echo "missing tools/$t" >&2; exit 1; }
 done
 # MSI reading (msi.py): pymsi (MIT) and olefile (BSD), with their licences
@@ -36,7 +36,7 @@ for a in x86_64:x86_64 arm64:aarch64; do   # only what the tools import (pyslim.
     unzip -qo "$w" -d "$T/cs-${a%%:*}"
     # an Intel Mac cannot run the arm64 Python: there the x86_64 one makes the list and the arm64 files are copied
     run="$p"; tgt=""; if [ "${a%%:*}" = arm64 ] && [ "$(uname -m)" = x86_64 ]; then run="$X/inst/cpython-3.12.14-macos-x86_64-none"; tgt="$p"; fi
-    PYSLIM_TARGET="$tgt" PYTHONPATH="$T/cs-${a%%:*}" arch -$( [ -n "$tgt" ] && echo x86_64 || echo ${a%%:*}) "$run/bin/python3" -B "$H/app/pyslim.py" "$run" "$d" "$T/stub.py" "$H/tools/intake.py" "$H/tools/gsmerge.py" "$H/pe2mac/dxbc.py" "$H/tools/build_m32.py" "$H/pe2mac/macho32.py" "$H/tools/dxone.py" "$H/tools/inno.py" "$H/tools/build.py" "$H/pe2mac/rewrite.py" "$H/tools/daisy64.py" "$H/tools/build_dx11lib.py" "$H/tools/build_shaderlib.py" "$H/tools/anticheat.py" "$H/tools/sendlogs.py" "$H/tools/clickteam.py" "$H/tools/daisynet.py" "$H/tools/clrmeta.py" "$H/tools/elf2mac.py" "$H/tools/unity.py" "$H/tools/unity_gen.py" "$H/tools/java2mac.py" "$H/tools/msi.py" >/dev/null
+    PYSLIM_TARGET="$tgt" PYTHONPATH="$T/cs-${a%%:*}" arch -$( [ -n "$tgt" ] && echo x86_64 || echo ${a%%:*}) "$run/bin/python3" -B "$H/app/pyslim.py" "$run" "$d" "$T/stub.py" "$H/tools/intake.py" "$H/tools/gsmerge.py" "$H/pe2mac/dxbc.py" "$H/tools/build_m32.py" "$H/pe2mac/macho32.py" "$H/tools/dxone.py" "$H/tools/inno.py" "$H/tools/build.py" "$H/pe2mac/rewrite.py" "$H/tools/daisy64.py" "$H/tools/build_dx11lib.py" "$H/tools/build_shaderlib.py" "$H/tools/anticheat.py" "$H/tools/sendlogs.py" "$H/tools/clickteam.py" "$H/tools/daisynet.py" "$H/tools/clrmeta.py" "$H/tools/elf2mac.py" "$H/tools/unity.py" "$H/tools/unity_gen.py" "$H/tools/java2mac.py" "$H/tools/msi.py" "$H/tools/malscan.py" >/dev/null
     rm -rf "$d/lib/python3.12/site-packages"; mkdir -p "$d/lib/python3.12/site-packages"; cp -R "$T/cs-${a%%:*}/capstone" "$d/lib/python3.12/site-packages/"
 done
 rm -rf "$T"
@@ -50,6 +50,10 @@ mkdir -p "$C/Resources/bin"; cp "$X/7z/7zz" "$C/Resources/bin/"; cp "$X/7z/Licen
 mkdir -p "$C/Frameworks"; cp "$X/moltenvk/libMoltenVK.dylib" "$C/Frameworks/"; cp "$X/moltenvk/LICENSE" "$C/Frameworks/MoltenVK-LICENSE"
 # SDL 2.32.10 (zlib licence), the official universal build: the Mac's SDL2 for converted Linux programs
 cp "$X/sdl2/libSDL2-2.0.0.dylib" "$C/Frameworks/"; cp "$X/sdl2/LICENSE.txt" "$C/Frameworks/SDL2-LICENSE.txt"
+# the malware check (tools/malscan.py, docs/SECURITY.md): YARA-X 1.25.0's yr (BSD-3) and the compiled rules
+# (ReversingLabs, MIT, + DAISY's EICAR test rule; tools/rules/build.sh makes them with this same yr)
+cp "$X/yarax/yr" "$C/Resources/bin/"; cp "$X/yarax/LICENSE" "$C/Resources/bin/yr-LICENSE"
+mkdir -p "$C/Resources/kit/rules"; cp "$X/yararules/daisy.yarc" "$C/Resources/kit/rules/"; cp "$X/yararules/LICENSE" "$C/Resources/kit/rules/ReversingLabs-LICENSE"
 # UPX 4.2.4 (GPL-2.0+ with the UPX exception, a separate program run at build time): unpacks UPX-packed programs
 cp "$X/upx/upx" "$C/Resources/bin/"; cp "$X/upx/LICENSE" "$C/Resources/bin/upx-LICENSE"; cp "$X/upx/COPYING" "$C/Resources/bin/upx-COPYING"
 # the HLSL compiler a converted program uses for D3DCompile (vkd3d-shader 1.19, LGPL; convert.sh copies it into the app)
@@ -70,7 +74,7 @@ P
 # unsigned or whose signature no longer matches (Rosetta lets an x86_64 one run): the interpreters were edited above,
 # 7zz comes unsigned, and capstone's library is copied from a wheel
 strip -x "$C/MacOS/DAISY" "$C/Resources/bin/hlslc"   # no local symbol names in what ships (as release builds do)
-for f in "$C"/Resources/py/*/bin/python3.12 "$C"/Resources/py/*/lib/python3.12/site-packages/capstone/lib/libcapstone.dylib "$C/Resources/bin/7zz" "$C/Resources/bin/upx" "$C/Resources/bin/hlslc"; do
+for f in "$C"/Resources/py/*/bin/python3.12 "$C"/Resources/py/*/lib/python3.12/site-packages/capstone/lib/libcapstone.dylib "$C/Resources/bin/7zz" "$C/Resources/bin/upx" "$C/Resources/bin/yr" "$C/Resources/bin/hlslc"; do
     codesign -s - -f "$f" || { echo "could not sign $f" >&2; exit 1; }
 done
 codesign -s - -f --deep "$O" 2>/dev/null
