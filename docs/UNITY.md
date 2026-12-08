@@ -286,31 +286,46 @@ unity_aot.sh output: `<out>/runtime/` (the runtime and MonoPosixHelper, universa
 `<out>/managed/` (the assemblies and their `.dll.dylib` images), `<out>/manifest.txt` (branch, commit, flags,
 sha256 of every image), `<out>/skipped.txt` (the methods not compiled), `<out>/logs/`.
 
-## 9. Not done yet
+## 9. State (end of 2026-12-08)
 
-Done offline (syntax-checked for x86_64 and arm64, not yet run): detection and census (`unity.py`), the build
-driver (`unity_aot.sh`, dry-run plan), the bridge and the thunk generator (`unity_gen.py`: for the 2021.3 corpus game
-286 bridge entries, 8,446 internal-call thunks in 123 shapes, 12 game P/Invokes, nothing undecidable, no conflicts),
-and daisy64.py's `--unity-aot <unity_aot.sh output>` mode (skips the Windows runtime and the IL assemblies, adds the
-generated C, builds the game's native plug-ins, puts the runtime in `Contents/Frameworks` and each image beside its
-assembly, stops naming any assembly without an image).
+**MonoBleedingEdge route (Unity 2020.2 and later; 2017.1-2020.1 on Intel): on.** `tools/unity.py detect` routes it,
+`app/convert.sh` compiles the scripts with `unity_aot.sh` and builds with `daisy64.py --unity-aot`; intake no longer
+refuses it. Jenga (Unity 2021.3) converted through DAISY.app and ran on Apple silicon: 140 of 140 images, Direct3D 11,
+PlayerPrefs kept in the persistent registry. That run still let full AOT leave methods to the interpreter; the
+interpreter has since been removed from the runtime (no `mono_interp_*` symbol is allowed in it, the images are
+`--aot=full`, the bridge sets `MONO_AOT_MODE_FULL`), and the run on that runtime is the next proof. Intel: the x86_64
+runtime and all 140 images built from the fork.
 
-1. Run unity_aot.sh on the PC; expect flag changes for the fork's configure (GC option name, the arm64 cross
-   runtime's cache variables, the offsets tool). The x86-64 half on the Intel PC needs none of the cross parts.
-2. `unity_gen.py check-headers` against the clone: settles the `UNSURE` callback positions and proves the bridge's
-   integer-only premise.
-3. The first app: `daisy64.py <game> <exe> <name> --arch x86_64 --unity-aot <out>`, then the oracle arms of section 6.
-4. unitytls: done offline (tests/unity/tls_bridge_test.sh against a Windows-convention fake engine,
-   tests/unity/cert_test.sh for crypt32); the oracle is an HTTPS request from a script (UnityWebRequest and
-   System.Net.WebClient) in the corpus game.
-5. `Marshal.GetFunctionPointerForDelegate` / `GetDelegateForFunctionPointer`: done offline (patches 09 and 10, the
-   bridge's hooks; tests/unity/ftnptr_test.sh). The patches are checked to apply on the pinned fork commit, not yet
-   compiled; the oracle is a plug-in callback set through an `IntPtr` and a Burst function pointer in the corpus game.
-6. The fork patch for paths (4.7) and the arm64 root-scanning accessor in a64glue (4.8).
-7. intake.py: route Unity Mono to this instead of refusing (it refuses by name today, which stays correct until 1-3
-   pass the oracle); the legacy and 32-bit routes (section 7) after their own first oracle.
-8. Legacy runtime: the first build on the Intel PC (expect configure and clang-16 fixes for Mono 2.6), a legacy
-   corpus game, and the ftnptr hooks (patch 09) ported to its marshal.c if a script needs them.
-9. 32-bit engines: the mingw runtime and cross compiler on the build Mac, and the 32-bit layer's calls Mono makes that
-   it lacks (build.py lists them). All the program's modules must fit below 0x1f000000 (build.py): a large game's
-   images may not.
+The fork patches (`tools/unity_patches`, applied in order on the pinned fork commit; a changed set comes off the
+clone before the new one goes on, and a patch that does not apply stops the build):
+
+| patch | what it does |
+|---|---|
+| 01 objc-super-class | the Mac thread helper's `objc_super` set through `super_class` (current SDKs) |
+| 02 icall-bool | the internal-call signature table's `_Bool` type with newer SDKs (`bool` expands to `_Bool`) |
+| 03 aot-skip-ref-shared-valuetype | no reference-shared instance of a method constrained to value types (no call reaches it; its body is valid only for the constraint) |
+| 04 conv-of-object-unverified | a conversion of an object or a struct is unverified IL, not IR with an unset source register |
+| 05 no-kernel32-to-monosupportw | kernel32/user32 P/Invokes go to DAISY's Windows functions, not MonoSupportW |
+| 06 windows-paths-to-mac | Mono's file layer maps `C:\daisy` and other drives to the game's Mac folders |
+| 07 runtime-without-il-generator | the runtime links with no IL generator (no JIT, no interpreter) |
+| 08 windows-paths-after-getfullpath | `<cwd>/C:/...` from `Path.GetFullPath` is a Windows path too |
+| 09 ftnptr-hooks-for-windows-code | `Marshal` function pointers cross to and from Windows code |
+| 10 aot-wrappers-for-static-delegate-targets | AOT wrappers for static delegate targets that reach native code |
+| 11 daisy-traces | `DAISY_AOT_TRACE` and `DAISY_PATH_TRACE` say which image and file a lookup missed |
+| 12 aot-lookup-reasons | an AOT lookup that fails says why |
+
+The legacy runtime has its own set (`tools/unity_patches_legacy`, 01: Windows paths in `mono/io-layer`).
+
+**Legacy runtime and 32-bit engines: written, not yet built** (section 7). Both need a first build of their Mono on
+the Intel build Mac (Mono 2.6 builds only on Intel; the 32-bit runtime needs the mingw cross compiler and the fork's
+offsets tool), which is waiting for the owner's go. What they need from DAISY itself is done: the converter routes
+them (a legacy game is refused by name on Apple silicon, a 32-bit legacy game everywhere), the 32-bit layer stops
+threads for the collector by handshake with exact registers on both arches, and exception records reach the program
+on arm64 (`tests/m32smoke/run.sh`'s thr32 runs both on each slice).
+
+**Not yet proved in a game:** unitytls (offline: `tests/unity/tls_bridge_test.sh`, `tests/unity/cert_test.sh`; the
+oracle is an HTTPS request from a script), `Marshal` function pointers (offline: `tests/unity/ftnptr_test.sh`; the
+oracle is a plug-in callback set through an `IntPtr`), and a Burst function pointer.
+
+**No route:** MonoBleedingEdge 2017.1-2020.1 on Apple silicon (the fork has no arm64 macOS port before 2020.2; the
+Intel build covers those games on Intel Macs).
