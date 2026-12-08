@@ -3603,7 +3603,7 @@ class Link32(Link):
         self.base, self.is64 = 0, False
         self.chunks = [(m.lo + m.bias, _mod_bytes(m.e, m.loads, m.lo, m.hi)) for m in self.mods]
         self.code, self.seeds, self.funcs, self.got = [], set(), [], []
-        self.loose, self.maps = set(), []      # ARM: .ARM.exidx starts (no mode) and mapping symbols
+        self.loose, self.maps, self.ptrs = set(), [], set()   # ARM: exidx starts (no mode), mapping symbols, data words into code
         for m, (_, b) in zip(self.mods, self.chunks):
             mc = _code_ranges(m.e, m.loads, m.bias)
             def lookup(si, m=m):
@@ -3616,6 +3616,7 @@ class Link32(Link):
             got_ = self.seeds_of(m, b, mc, lookup)
             s_, f_ = got_[:2]
             if len(got_) > 2: self.loose |= got_[2]; self.maps += got_[3]
+            if len(got_) > 4: self.ptrs |= got_[4]
             self.code += mc; self.seeds |= s_; self.funcs += f_
             g = _got32(m.e)
             self.got.append((m.lo + m.bias, m.hi + m.bias, g + m.bias if g is not None else None))
@@ -4117,6 +4118,17 @@ def _seeds_arm(e, b, lo, bias, code, lookup=None):
     for t in (DT_INIT, DT_FINI):
         if t in e.dyn: seeds.add(e.dyn[t][0] + bias)
     if e.entry: seeds.add(e.entry + bias)
+    # a program linked at a fixed address carries no relocations to say which data words are code pointers (a
+    # function table, a callback in a structure): every aligned word of its data segments that points into its code is
+    # a candidate, an entry only where it decodes as code (la32 Disc.cand). A PIC module's pointers have their
+    # RELATIVE/ABS32 relocations, read below.
+    ptrs = set()
+    if e.type == 2:
+        for p in e.phdrs:
+            if p['type'] != PT_LOAD or p['flags'] & 1: continue
+            for va in range(p['vaddr'] + (-p['vaddr'] & 3), p['vaddr'] + p['filesz'] - 3, 4):
+                v = word(va)
+                if v and inside(v): ptrs.add(v)
     m = Module.__new__(Module); m.e = e
     for off, t, si, _ in Module.rel32(m):
         # RELR comes back as R_386_RELATIVE (8): no ARM dynamic relocation has that number
@@ -4126,7 +4138,7 @@ def _seeds_arm(e, b, lo, bias, code, lookup=None):
         elif t in (R_ARM_ABS32, R_ARM_GLOB_DAT) and si and lookup:
             hit = lookup(si)
             if hit: seeds.add(hit)
-    return {s for s in seeds if inside(s)}, [(a, z) for a, z in funcs if inside(a)], {s for s in loose if inside(s)}, maps
+    return {s for s in seeds if inside(s)}, [(a, z) for a, z in funcs if inside(a)], {s for s in loose if inside(s)}, maps, ptrs
 
 
 class ArmImage:
@@ -4144,7 +4156,7 @@ class ArmImage:
             raise SystemExit(f'{path}: its segments ({lo + self.bias:#x}-{hi + self.bias:#x}) are outside the 32-bit window the runtime gives a program')
         self.chunks = [(lo + self.bias, _mod_bytes(e, loads, lo, hi))]
         self.code = _code_ranges(e, loads, self.bias)
-        self.seeds, self.funcs, self.loose, self.maps = _seeds_arm(e, self.chunks[0][1], lo, self.bias, self.code)
+        self.seeds, self.funcs, self.loose, self.maps, self.ptrs = _seeds_arm(e, self.chunks[0][1], lo, self.bias, self.code)
         self.entry = self.start = e.entry + self.bias
         ph = next((p for p in e.phdrs if p['type'] == PT_PHDR), None)
         self.phdr = ph['vaddr'] + self.bias if ph else (e.phoff + loads[0]['vaddr'] - loads[0]['offset'] + self.bias
@@ -4229,7 +4241,7 @@ def build_arm(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
         only = [(m.lo + m.bias, m.hi + m.bias) for m in mods] if mods else None
         mine = (lambda a: any(x <= (a & ~1) < y for x, y in only)) if only else (lambda a: True)
         srcu = la32.Src(img.chunks, [c for c in img.code if mine(c[0])], {k for k in img.seeds if mine(k)},
-                        {a for a in img.loose if mine(a)}, [m_ for m_ in img.maps if mine(m_[0])], [f for f in img.funcs if mine(f[0])])
+                        {a for a in img.loose if mine(a)}, [m_ for m_ in img.maps if mine(m_[0])], [f for f in img.funcs if mine(f[0])], {v for v in img.ptrs if mine(v)})
         rw = la32.Disc(srcu); rw.discover()
         lf = la32.Lifter(rw)
         files = lf.emit(prefix, udir)
@@ -5755,7 +5767,7 @@ def arm32_arms(arm, d):
         p_ = os.path.join(pre, nm)
         if not os.path.exists(p_): arm(f'tests/linux-arm32/prebuilt/{nm} is there', False); continue
         img = ArmImage(p_)
-        rw = la32.Disc(la32.Src(img.chunks, img.code, img.seeds, img.loose, img.maps, img.funcs)); rw.discover()
+        rw = la32.Disc(la32.Src(img.chunks, img.code, img.seeds, img.loose, img.maps, img.funcs, img.ptrs)); rw.discover()
         lf = la32.Lifter(rw); od = os.path.join(d, nm + '.lift'); os.makedirs(od, exist_ok=True)
         files = lf.emit('lra', od)
         errs = []

@@ -122,9 +122,9 @@ class Src:
     """what the lifter reads: chunks [(guest address, bytes)], code ranges [(lo, hi)], seeds {key}, unknown-mode seeds
     {address} (an .ARM.exidx start), mapping symbols [(address, 'a'|'t'|'d')] and function ranges [(lo, hi)]"""
 
-    def __init__(self, chunks, code, seeds, loose=(), maps=(), funcs=()):
+    def __init__(self, chunks, code, seeds, loose=(), maps=(), funcs=(), ptrs=()):
         self.chunks = sorted(chunks); self.code = sorted(code); self.seeds = set(seeds); self.loose = set(loose)
-        self.maps = sorted(maps); self.funcs = sorted(funcs)
+        self.maps = sorted(maps); self.funcs = sorted(funcs); self.ptrs = set(ptrs)   # ptrs: data words into code
 
 
 class Disc:
@@ -194,6 +194,7 @@ class Disc:
             work.append(key(a, m))
         self.entries.update(work)
         self.starts.update(work)
+        for v in self.src.ptrs: self.cand(v, False)   # data words that point into code: entries when they decode as code
         seen = set()
 
         def drain():
@@ -288,7 +289,11 @@ class Disc:
         for o in ops:                           # a literal the code loads (ldr, ldrd, vldr [pc, #d]) is data
             if o.type == A.ARM_OP_MEM and i.reg_name(o.mem.base) == 'pc' and not o.mem.index:
                 lit = ((self.pcval(i, t) & ~3) + o.mem.disp) & 0xffffffff
-                self.datab.update(range(lit & ~1, lit + 8, 2))
+                # its own size: a word load marks 4 bytes (8 swallowed the first instruction after a pool: ld.so's
+                # _dl_fini starts right after one); ldrd and a d-register vldr 8; byte and halfword loads 2
+                n = 8 if nm == 'ldrd' or (nm.startswith('vldr') and i.reg_name(ops[0].reg).startswith('d')) else 4 if nm in ('ldr', 'vldr') else 2
+                self.datab.update(range(lit & ~1, lit + n, 2))
+        self.track_vals(i, t, nm, ops, lits, out)
         if ops and ops[0].type == A.ARM_OP_REG and ops[0].reg in lits and nm not in ('add', 'movt', 'ldr', 'mov', 'cmp'):
             lits.pop(ops[0].reg)                    # overwritten: what it held is no longer the literal
         # literal and movw/movt pairs that make a code address (a callback, a static function passed by pointer)
@@ -310,6 +315,45 @@ class Disc:
                 and ops[2].type == A.ARM_OP_IMM:
             self.cand((self.pcval(i, t) + ops[2].imm) & 0xffffffff, t)        # ARM's adr
         return out
+
+    def track_vals(self, i, t, nm, ops, lits, out):
+        """registers whose value the code makes from constants (a literal, adr, add rX, pc, movw/movt, and mov/add/sub of
+        known values), ('v', reg) in lits; every value made that lands in code is a candidate. That finds addresses made
+        relative to a GOT the code computed first (ld.so's ARM _start: ldr sl, [pc]; add r6, pc, #d; add sl, sl, r6;
+        ldr r0, [pc]; add r0, sl, r0 is _dl_fini, handed to the program as rtld_fini and called at exit). A call drops the
+        registers it may change (r0-r3, ip, lr); any other write drops the register written."""
+        R = lambda o: o.reg if o.type == A.ARM_OP_REG else None
+        def val(o):
+            if o.type == A.ARM_OP_IMM: return o.imm & 0xffffffff
+            if o.type == A.ARM_OP_REG and not (o.shift.type not in (A.ARM_SFT_INVALID, 0) and o.shift.value):
+                if i.reg_name(o.reg) == 'pc': return self.pcval(i, t) & 0xffffffff
+                return lits.get(('v', o.reg))
+            return None
+        d = R(ops[0]) if ops else None
+        v = None
+        if nm == 'ldr' and len(ops) == 2 and ops[1].type == A.ARM_OP_MEM and i.reg_name(ops[1].mem.base) == 'pc' and not ops[1].mem.index:
+            v = self.u32(((self.pcval(i, t) & ~3) + ops[1].mem.disp) & 0xffffffff)
+        elif nm == 'adr' and len(ops) == 2 and ops[1].type == A.ARM_OP_IMM:
+            v = ((self.pcval(i, t) & ~3) + (-ops[1].imm if ops[1].subtracted else ops[1].imm)) & 0xffffffff
+        elif nm == 'mov' and len(ops) == 2 and i.mnemonic.startswith('movw') and ops[1].type == A.ARM_OP_IMM:
+            v = ops[1].imm & 0xffff
+        elif nm == 'movt' and ('v', d) in lits:
+            v = (lits[('v', d)] & 0xffff) | (ops[1].imm & 0xffff) << 16
+        elif nm == 'mov' and len(ops) == 2 and ops[1].type == A.ARM_OP_REG:
+            v = val(ops[1])
+        elif nm in ('add', 'sub') and d is not None and i.reg_name(d) != 'pc':
+            xs = [val(o) for o in ops[1:]] if len(ops) == 3 else [val(ops[0]), val(ops[1])] if len(ops) == 2 else [None]
+            if all(x is not None for x in xs) and len(xs) == 2:
+                v = (xs[0] + xs[1] if nm == 'add' else xs[0] - xs[1]) & 0xffffffff
+                if t and nm == 'add' and any(o.type == A.ARM_OP_REG and i.reg_name(o.reg) == 'pc' for o in ops[1:]) and len(ops) == 3 \
+                        and ops[2].type == A.ARM_OP_IMM:
+                    v = ((self.pcval(i, t) & ~3) + ops[2].imm) & 0xffffffff          # Thumb add rX, pc, #imm: Align(pc, 4)
+        if out.get('call'):
+            for r in [k for k in lits if isinstance(k, tuple) and k[0] == 'v' and i.reg_name(k[1]) in ('r0', 'r1', 'r2', 'r3', 'ip', 'lr')]: lits.pop(r)
+        if d is not None and nm not in ('cmp', 'cmn', 'tst', 'teq', 'str', 'strb', 'strh', 'strd', 'push', 'stm', 'stmdb', 'stmib', 'stmda'):
+            if v is None: lits.pop(('v', d), None)
+            else:
+                lits[('v', d)] = v; self.cand(v, t)
 
     def cand(self, v, t):
         """a computed address: an entry when it is code (bit 0: Thumb; even: ARM only where ARM code is known) and
@@ -1335,6 +1379,13 @@ def selftest(run=True):
     plt = '\n'.join(bl.values())
     arm('lld\'s ARM PLT entry (add ip, pc, #0, #12; add ip, ip, #32, #20; ldr pc, [ip, #0x198]!) adds 0x20000, and loads its GOT slot',
         '0x20948u + 0x0u' in plt and '0x20000u' in plt and '0x198u' in plt and '0x20u' not in plt, plt[-400:])
+    got = bytes.fromhex('10a09fe5' '00608fe2' '06a08ae0' '0c009fe5' '00008ae0' '1eff2fe1' '00010000' '00000000' '19ffffff' '01207047')
+    d, lf, bl = lift(got, False, at=0xe0001000)
+    arm('an address made relative to a GOT the code computed first (ld.so\'s _start making _dl_fini: ldr sl; add r6, pc; add sl, sl, r6; '
+        'ldr r0; add r0, sl, r0) is an entry, in the mode its bit 0 says', key(0xe0001024, True) in d.entries, sorted(hex(x) for x in d.entries))
+    src = Src([(0xe0002000, bytes.fromhex('7047' '00bf' '01207047'))], [(0xe0002000, 0xe0002008)], {key(0xe0002000, True)}, ptrs={0xe0002005})
+    d = Disc(src); d.discover()
+    arm('a data word pointing into code (a fixed-address program\'s function table) makes an entry there', key(0xe0002004, True) in d.entries, sorted(hex(x) for x in d.entries))
     ac = bytes.fromhex('014b' '7b44' '7047' '00bf' '0a000000' '00000000' '0500a0e3' '1eff2fe1')
     d, lf, bl = lift(ac, True, at=0xe000a000)
     arm('Thumb code that computes an ARM function\'s address (ldr literal, add pc: how ld.so fills GOT[2]) makes that function an ARM entry',
