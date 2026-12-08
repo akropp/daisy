@@ -215,9 +215,35 @@ static cpu_t *cpu_get(void) {
     return t_cpu;
 }
 
+/* each thread's register file by its TEB, for GetThreadContext on another thread (k32_core.c: a Mono runtime's
+   collector reads every thread it stopped). A thread's TEB and cpu_t live as long as the thread. */
+static struct { const void *teb; cpu_t *c; } g_cpus[2048]; static int g_ncpu; static pthread_mutex_t g_cpum = PTHREAD_MUTEX_INITIALIZER;
+static void cpu_register(const void *teb, cpu_t *c) {
+    pthread_mutex_lock(&g_cpum); int i = 0;
+    while (i < g_ncpu && g_cpus[i].teb != teb) i++;
+    if (i < g_ncpu) g_cpus[i].c = c; else if (g_ncpu < 2048) { g_cpus[g_ncpu].teb = teb; g_cpus[g_ncpu++].c = c; }
+    pthread_mutex_unlock(&g_cpum);
+}
+/* the program's registers of a stopped thread: eax ecx edx ebx esp ebp esi edi, then eip. Lifted code keeps the
+   registers in host registers inside a basic block and stores them at every exit, so a thread stopped mid-block shows
+   the block's entry state here: its esp is lowered by 256 bytes, so a scan from it also covers what the block pushed
+   (the area below esp is never live data on Windows x86, which has no red zone). 0 when the thread has no lifted
+   code state. */
+int pe2_guest_regs(const void *teb, uint32_t out[9]) {
+    cpu_t *c = 0; pthread_mutex_lock(&g_cpum);
+    for (int i = 0; i < g_ncpu && !c; i++) if (g_cpus[i].teb == teb) c = g_cpus[i].c;
+    pthread_mutex_unlock(&g_cpum);
+    if (!c) return 0;
+    for (int k = 0; k < 8; k++) out[k] = (uint32_t)c->r[k];
+    out[ESP] = out[ESP] > 0x10000 + 256 ? out[ESP] - 256 : out[ESP];
+    out[8] = (uint32_t)c->eip;
+    return 1;
+}
+
 static void run(cpu_t *c, uint32_t target, const uint32_t *args, uint32_t n, uint32_t sp, uint32_t ecx, uint64_t teb) {
     uint8_t *M = pe2_mem;
     pthread_once(&g_once, map_init);
+    cpu_register((const void *)(uintptr_t)teb, c);
     c->fsbase = A32((void *)(uintptr_t)teb);
     for (uint32_t i = n; i-- > 0;) { sp -= 4; ST32(M, sp, args[i]); }
     sp -= 4; ST32(M, sp, SENTINEL);

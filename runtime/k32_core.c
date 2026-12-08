@@ -379,8 +379,7 @@ static wobj *thread_obj(uint32_t h) {
    thread is really stopped (mach thread_suspend; rewritten code runs on the thread's own registers, so where it
    stops is an instruction boundary of the program) and GetThreadContext reads its registers. It is stopped while
    g_wl is held, so it never holds g_wl itself and ResumeThread cannot wait on it. Without a Mono runtime the counting
-   above stays as it was. On arm64 (lifted code: the registers live in the thread's cpu_t, partly in host registers)
-   it is not done yet. */
+   above stays as it was. On arm64 the registers are the lifted code's (runtime/arm64/glue.c pe2_guest_regs). */
 static int real_suspend(void) {
     static int on; if (on) return 1;
     static const char *const rt[] = {"mono-2.0-bdwgc.dll", "mono-2.0-sgen.dll", "mono.dll"};
@@ -391,9 +390,7 @@ static mach_port_t thread_port(const wobj *o) { return o->teb ? ((const uint32_t
 NATIVE(kernel32, ResumeThread, 1) {
     wobj *o = thread_obj(a[0]); if (!o) return 0xffffffff;
     pthread_mutex_lock(&g_wl); uint32_t prev = o->suspended; if (prev) o->suspended--;
-#if defined(__x86_64__)
     if (o->hard && !--o->hard) thread_resume(thread_port(o));
-#endif
     if (!o->suspended) wake(); pthread_mutex_unlock(&g_wl);
     return prev;
 }
@@ -402,18 +399,15 @@ NATIVE(kernel32, SuspendThread, 1) {
     int real = o->teb != pe2_teb && real_suspend();
     pthread_mutex_lock(&g_wl); uint32_t prev = o->suspended++;
     if (o->teb == pe2_teb) while (o->suspended) pthread_cond_wait(&g_wc, &g_wl);
-#if defined(__x86_64__)
     else if (real && !o->hard++ && thread_suspend(thread_port(o)) != KERN_SUCCESS) o->hard = 0;
-#else
-    (void)real;
-#endif
     pthread_mutex_unlock(&g_wl);
     return prev;
 }
 /* CONTEXT (x86): ContextFlags 0x00, Dr0-7, FloatSave, segments 0x8c-0x98, Edi 0x9c Esi 0xa0 Ebx 0xa4 Edx 0xa8 Ecx 0xac
    Eax 0xb0 Ebp 0xb4 Eip 0xb8 SegCs 0xbc EFlags 0xc0 Esp 0xc4 SegSs 0xc8, 716 bytes. The registers of a thread this
-   runtime really stopped (above); zeros for any other, as before. The low 32 bits of each 64-bit register are the
-   program's register (rewrite.py keeps eax..edi in rax..rdi and the stack below 4 GB). */
+   runtime really stopped (above); zeros for any other, as before. x86-64: the low 32 bits of each 64-bit register are
+   the program's register (rewrite.py keeps eax..edi in rax..rdi and the stack below 4 GB). arm64: the lifted code's
+   register file (pe2_guest_regs). */
 NATIVE(kernel32, GetThreadContext, 2) {
     uint8_t *c = P(a[1]); memset(c + 4, 0, 712);
 #if defined(__x86_64__)
@@ -425,6 +419,15 @@ NATIVE(kernel32, GetThreadContext, 2) {
                 {0xb4, s.__rbp}, {0xb8, s.__rip}, {0xc0, s.__rflags}, {0xc4, s.__rsp}, {0xbc, 0x23}, {0xc8, 0x2b}, {0x8c, 0x2b}, {0x90, 0x53}, {0x94, 0x2b}, {0x98, 0x2b}};
             for (unsigned i = 0; i < sizeof r / sizeof *r; i++) { uint32_t v = (uint32_t)r[i].v; memcpy(c + r[i].off, &v, 4); }
         }
+    }
+#elif defined(__aarch64__)
+    wobj *o = thread_obj(a[0]); uint32_t g[9];
+    int pe2_guest_regs(const void *teb, uint32_t out[9]);
+    if (o && o->hard && o->teb != pe2_teb && pe2_guest_regs(o->teb, g)) {
+        static const int off[9] = {0xb0, 0xac, 0xa8, 0xa4, 0xc4, 0xb4, 0xa0, 0x9c, 0xb8};   /* eax ecx edx ebx esp ebp esi edi eip */
+        for (int k = 0; k < 9; k++) memcpy(c + off[k], &g[k], 4);
+        const struct { int off; uint32_t v; } s[] = {{0xc0, 0x202}, {0xbc, 0x23}, {0xc8, 0x2b}, {0x8c, 0x2b}, {0x90, 0x53}, {0x94, 0x2b}, {0x98, 0x2b}};
+        for (unsigned i = 0; i < sizeof s / sizeof *s; i++) memcpy(c + s[i].off, &s[i].v, 4);
     }
 #endif
     return 1;
