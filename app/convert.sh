@@ -36,8 +36,14 @@ uses_net() {   # uses_net <folder>...: a program or library there names a networ
 uses_mic() {   # uses_mic <folder>...: a program or library there names a sound-capture call (waveIn, WASAPI capture,
                # DirectSound capture, OpenAL capture, ALSA/Pulse capture on Linux)
     [ $# -gt 0 ] || return 1
-    find "$@" -type f \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.so' -o -iname '*.so.*' -o -perm -u+x \) -size -400M 2>/dev/null \
-      | head -4000 | tr '\n' '\0' | xargs -0 grep -laE 'waveInOpen|IAudioCaptureClient|DirectSoundCaptureCreate|alcCaptureOpenDevice|SDL_OpenAudioDevice|pa_simple_new|snd_pcm_open' 2>/dev/null | head -1 | grep -q .
+    # WASAPI capture is found by IID_IAudioCaptureClient's 16 bytes (C8ADBD64-E71E-48A0-A4DE-185C395CD317): a program
+    # asks for the interface by its IID, and its name is in no binary that does not log it
+    local pf r=1; pf=$(mktemp) || return 1
+    printf '%s\n' waveInOpen IAudioCaptureClient DirectSoundCaptureCreate alcCaptureOpenDevice SDL_OpenAudioDevice pa_simple_new snd_pcm_open > "$pf"
+    printf '\x64\xbd\xad\xc8\x1e\xe7\xa0\x48\xa4\xde\x18\x5c\x39\x5c\xd3\x17\n' >> "$pf"
+    if find "$@" -type f \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.so' -o -iname '*.so.*' -o -perm -u+x \) -size -400M 2>/dev/null \
+      | head -4000 | tr '\n' '\0' | LC_ALL=C xargs -0 grep -laF -f "$pf" 2>/dev/null | head -1 | grep -q .; then r=0; fi
+    rm -f "$pf"; return $r
 }
 install_app() {   # install_app <title> <work folder>: the .app in $1.app moves to $APPS, signed in place
     printf '%s\n' "$2" > "$1.app/Contents/Resources/daisy-root"
@@ -53,7 +59,10 @@ install_app() {   # install_app <title> <work folder>: the .app in $1.app moves 
     # a program that records sound may ask for the microphone: macOS still asks the user the first time (the usage
     # text below is what it shows); a program with no capture call gets neither the entitlement nor the text
     local mic=""; uses_mic $( [ -d "$2/data" ] && echo "$2/data" ) $( [ -d "$1.app/Contents/Resources/root" ] && echo "$1.app/Contents/Resources/root" ) && mic=1
-    [ -n "$mic" ] && plutil -replace NSMicrophoneUsageDescription -string "This program records sound, as it does on Windows (a voice chat, a tuner, a recorder)." "$1.app/Contents/Info.plist" 2>/dev/null
+    # the usage text goes into every app: macOS ends a process that opens the microphone without one, and a capture
+    # call the scan above cannot see (a name built at run time, a library loaded later) must not end the program. The
+    # text is only shown when a program records; the sandbox entitlement below stays with the programs found.
+    plutil -replace NSMicrophoneUsageDescription -string "This program records sound, as it does on Windows (a voice chat, a tuner, a recorder)." "$1.app/Contents/Info.plist" 2>/dev/null
     mkdir -p "$APPS"; rm -rf "$APPS/$1.app"; mv "$1.app" "$APPS/$1.app" || { echo "FAILED: could not install $1 in $APPS"; exit 1; }
     if [ -z "$full" ]; then
         # the game's DAISY folder: home-relative under the user's real home (the sandbox resolves it against the account's
