@@ -48,7 +48,7 @@ NO(KERNEL32, Module32First, 18, 0) NO(KERNEL32, Module32Next, 18, 0)
 NO(KERNEL32, OpenEventW, 2, 0) NO(KERNEL32, OpenFileMappingW, 2, 0) NO(KERNEL32, FindFirstStreamW, 38, ~0ull) NO(KERNEL32, FindNextStreamW, 38, 0) NO(KERNEL32, GetOverlappedResult, 6, 0)
   NO(KERNEL32, CreateSymbolicLinkW, 1314, 0)  NO(KERNEL32, GetCommState, 6, 0) NO(KERNEL32, SetCommState, 6, 0)
 /* security: the Mac decides; there are no Windows privileges to raise */
-NO(advapi32, LookupPrivilegeValueW, 1313, 0) NO(advapi32, AdjustTokenPrivileges, 1300, 0) NO(advapi32, GetFileSecurityW, 5, 0) NO(advapi32, SetFileSecurityW, 5, 0) NO(advapi32, RegSetValueExW, 5, 5)
+NO(advapi32, LookupPrivilegeValueW, 1313, 0) NO(advapi32, AdjustTokenPrivileges, 1300, 0) NO(advapi32, GetFileSecurityW, 5, 0) NO(advapi32, SetFileSecurityW, 5, 0) 
 /* no devices of these kinds */
 NO(winmm, midiOutOpen, 0, 2) NO(winmm, midiStreamOpen, 0, 2) NO(winmm, midiOutGetDevCapsA, 0, 2) NO(winmm, midiOutGetDevCapsW, 0, 2) NO(winmm, waveInOpen, 0, 2) NO(winmm, waveInGetDevCapsW, 0, 2) NO(winmm, timeSetEvent, 0, 0) NO(winmm, timeKillEvent, 0, 97)
 NO(winmm, midiOutClose, 0, 5) NO(winmm, midiOutReset, 0, 5) NO(winmm, midiOutShortMsg, 0, 5) NO(winmm, midiOutLongMsg, 0, 5) NO(winmm, midiOutPrepareHeader, 0, 5) NO(winmm, midiOutUnprepareHeader, 0, 5) NO(winmm, midiStreamClose, 0, 5) NO(winmm, midiStreamStop, 0, 5)

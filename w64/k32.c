@@ -188,37 +188,7 @@ K(GetEnvironmentVariableA, uint32_t, const char *n, char *b, uint32_t c) { const
 K(OutputDebugStringA, void, const char *s) { fprintf(stderr, "%s", s); }
 K(GetVersion, uint32_t, void) { return 0x4a61000a; }
 K(lstrcmpiA, int, const char *a, const char *b) { return strcasecmp(a, b); }
-/* There is no registry, except the values Steam sets on Windows, which the Steam bridge (steam64.m) gives when a
-   game has it; these weak definitions answer "missing" for every other program. */
-__attribute__((weak)) int w64_steam_regkey(const char *k) { return 0; }
-__attribute__((weak)) int w64_steam_regval(int key, const char *name, uint32_t *type, uint8_t *buf, uint32_t *len) { return 2; }
-#define ST_KEY0 0x5700   /* handles: ST_KEY0 + 1 = Software\Valve\Steam, + 2 = its ActiveProcess */
-static int reg_open(void *k, const char *s, void **h) {
-    char p[300]; uintptr_t kk = (uintptr_t)k;
-    if (kk == ST_KEY0 + 1) snprintf(p, sizeof p, "software\\valve\\steam\\%s", s ? s : ""); else snprintf(p, sizeof p, "%s", s ? s : "");
-    size_t n = strlen(p); while (n && p[n - 1] == '\\') p[--n] = 0;
-    int r = (kk == ST_KEY0 + 1 && (!s || !*s)) ? 1 : w64_steam_regkey(p);
-    if (!r) return 2;
-    if (h) *h = (void *)(uintptr_t)(ST_KEY0 + r); return 0;
-}
-W64(advapi32, RegOpenKeyExA, int, void *k, const char *s, uint32_t o, uint32_t a, void **h) { return reg_open(k, s, h); }
-W64(advapi32, RegOpenKeyExW, int, void *k, const uint16_t *s, uint32_t o, uint32_t a, void **h) { char b[300]; int i = 0; for (; s && s[i] && i < 299; i++) b[i] = (char)s[i]; b[i] = 0; return reg_open(k, b, h); }
-W64(advapi32, RegOpenKeyA, int, void *k, const char *s, void **h) { return reg_open(k, s, h); }
-W64(advapi32, RegCloseKey, int, void *k) { return 0; }
-W64(advapi32, RegQueryValueExA, int, void *k, const char *n, void *r, uint32_t *t, uint8_t *d, uint32_t *s) {
-    uintptr_t kk = (uintptr_t)k; if (kk != ST_KEY0 + 1 && kk != ST_KEY0 + 2) return 2;
-    return w64_steam_regval((int)(kk - ST_KEY0), n, t, d, s);
-}
-W64(advapi32, RegQueryValueExW, int, void *k, const uint16_t *n, void *r, uint32_t *t, uint8_t *d, uint32_t *s) {
-    uintptr_t kk = (uintptr_t)k; if (kk != ST_KEY0 + 1 && kk != ST_KEY0 + 2) return 2;
-    char nb[64]; int i = 0; for (; n && n[i] && i < 63; i++) nb[i] = (char)n[i]; nb[i] = 0;
-    uint8_t v[600]; uint32_t ty = 0, len = sizeof v; int e = w64_steam_regval((int)(kk - ST_KEY0), nb, &ty, v, &len); if (e) return e;
-    uint32_t need = ty == 1 ? 2 * len : len;            /* REG_SZ is given back in UTF-16 */
-    if (t) *t = ty; if (!s) return 0;
-    if (d && *s < need) { *s = need; return 234; }
-    if (d) { if (ty == 1) for (uint32_t j = 0; j < len; j++) ((uint16_t *)d)[j] = v[j]; else memcpy(d, v, len); }
-    *s = need; return 0;
-}
+/* the registry: w64/reg.c */
 K(GetFullPathNameA, uint32_t, const char *n, uint32_t c, char *b, char **fp) { char t[1100]; int k = w64_fullpath(n, t, 1100); if (!b || c <= (uint32_t)k) return k + 1; strcpy(b, t); if (fp) { char *r = strrchr(b, '\\'); *fp = r ? r + 1 : b; } return k; }
 K(LCMapStringW, int, uint32_t l, uint32_t f, const uint16_t *s, int n, uint16_t *o, int c) { if (n < 0) { n = 0; while (s[n]) n++; n++; } if (!c) return n; if (c < n) { err(122); return 0; } for (int i = 0; i < n && i < c; i++) o[i] = s[i] < 128 ? (f & 0x100 ? tolower(s[i]) : f & 0x200 ? toupper(s[i]) : s[i]) : s[i]; return n; }
 /* files: C:\daisy is the program's folder (W64_ROOT, default the current directory); handles are 0x100 + descriptor */
@@ -535,7 +505,25 @@ void w64_timer_close(void *h) { if ((uint64_t)h > 0x10000) { pthread_mutex_lock(
 K(CancelWaitableTimer, int, void *h) { pthread_mutex_lock(&g_wtm); wtstop(h); pthread_mutex_unlock(&g_wtm); return 1; }
 K(SetWaitableTimerEx, int, void *h, const int64_t *d, int p, void *f, void *a, void *c, uint32_t tol) { return w_KERNEL32_SetWaitableTimer(h, d, p, f, a, 0); }
 K(CreateIoCompletionPort, uint64_t, uint64_t f, uint64_t p, uint64_t k, uint32_t n) { return p ? p : mkev(0, 0); }
-K(PostQueuedCompletionStatus, int, sobj *o, uint32_t n, uint64_t k, void *v) { return w_KERNEL32_SetEvent(o); }
+/* completion ports: a port is an auto-reset event (CreateIoCompletionPort above) with a queue of completions behind
+   it; GetQueuedCompletionStatus takes the oldest one for its port, waiting on the event as long as the caller asked */
+static struct { void *port; uint32_t n; uint64_t k; void *ov; } g_cq[1024]; static int g_ncq; static pthread_mutex_t g_cqm = PTHREAD_MUTEX_INITIALIZER;
+K(PostQueuedCompletionStatus, int, sobj *o, uint32_t n, uint64_t k, void *v) {
+    pthread_mutex_lock(&g_cqm); if (g_ncq == 1024) { pthread_mutex_unlock(&g_cqm); err(1450); return 0; }
+    g_cq[g_ncq].port = o; g_cq[g_ncq].n = n; g_cq[g_ncq].k = k; g_cq[g_ncq].ov = v; g_ncq++; pthread_mutex_unlock(&g_cqm);
+    return w_KERNEL32_SetEvent(o); }
+K(GetQueuedCompletionStatus, int, void *o, uint32_t *n, uint64_t *k, void **ov, uint32_t ms) {
+    for (;;) {
+        pthread_mutex_lock(&g_cqm); int more = 0, got = -1;
+        for (int i = 0; i < g_ncq; i++) if (g_cq[i].port == o) { if (got < 0) got = i; else more = 1; }
+        if (got >= 0) {
+            if (n) *n = g_cq[got].n; if (k) *k = g_cq[got].k; if (ov) *ov = g_cq[got].ov;
+            memmove(&g_cq[got], &g_cq[got + 1], sizeof g_cq[0] * (size_t)(g_ncq - got - 1)); g_ncq--;
+            pthread_mutex_unlock(&g_cqm); if (more) w_KERNEL32_SetEvent(o); return 1; }
+        pthread_mutex_unlock(&g_cqm);
+        if (w64_wait1(o, ms) == 258) { if (ov) *ov = 0; err(258); return 0; }   /* WAIT_TIMEOUT */
+    } }
+K(UnregisterWait, int, void *h) { return 1; }   /* RegisterWaitForSingleObject registers nothing (it fails), so nothing is waiting */
 K(CompareStringA, int, uint32_t l, uint32_t f, const char *a, int n, const char *b, int m) { int la = n < 0 ? (int)strlen(a) : n, lb = m < 0 ? (int)strlen(b) : m, k = la < lb ? la : lb, r = f & 1 ? strncasecmp(a, b, k) : strncmp(a, b, k); if (!r) r = la - lb; return r < 0 ? 1 : r > 0 ? 3 : 2; }
 
 /* ---- third group */
@@ -738,10 +726,7 @@ K(OpenProcess, void *, uint32_t a, int i, uint32_t p) { if (p == (uint32_t)getpi
 K(ReadConsoleW, int, void *h, uint16_t *o, uint32_t n, uint32_t *r, void *c) { char b[512]; if (!fgets(b, n < 512 ? n : 512, stdin)) { *r = 0; return 1; } int k = 0; for (; b[k]; k++) o[k] = (uint8_t)b[k]; *r = k; return 1; }
 
 /* SHGetValue (SumatraPDF) = open the key, read the value, close */
-W64(SHLWAPI, SHGetValueW, int, void *k, const uint16_t *sub, const uint16_t *v, uint32_t *t, uint8_t *d, uint32_t *s) {
-    void *h = 0; int r = w_advapi32_RegOpenKeyExW(k, sub, 0, 0x20019, &h); if (r) return r;
-    r = w_advapi32_RegQueryValueExW(h, v, 0, t, d, s); w_advapi32_RegCloseKey(h); return r;
-}
+/* SHGetValueW: w64/reg.c */
 
 /* ---------------- version.dll: the RT_VERSION resource of a loaded module or of a PE file on disk. A system DLL the
    program names (luanti reads kernel32.dll's, and uses the answer without checking it) gets a plain one saying 10.0 */

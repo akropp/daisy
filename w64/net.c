@@ -116,6 +116,36 @@ WS(gethostname, int, char *o, int n) { if (!o || n < 4) { g_e = 10014; return -1
 typedef struct { char *name, **al; int16_t ty, len; char **ad; } whost;
 static whost *hst(struct hostent *h) { static __thread whost w; if (!h) { g_e = 11001; return 0; } w.name = h->h_name; w.al = h->h_aliases; w.ty = h->h_addrtype == AF_INET6 ? 23 : h->h_addrtype; w.len = h->h_length; w.ad = h->h_addr_list; return &w; }
 WS(gethostbyname, whost *, const char *n) { if (w64_offline && n && strcmp(n, "localhost")) { g_e = 11001; return 0; } return hst(gethostbyname(n)); }
+/* protocols by name and number (the three every program asks for, plus IP and IPv6 themselves) */
+typedef struct { char *name, **al; int16_t proto; } wproto;
+static wproto *proto_of(const char *n, int num) {
+    static const struct { const char *n; int p; } t[] = {{"ip", 0}, {"icmp", 1}, {"tcp", 6}, {"udp", 17}, {"ipv6", 41}, {"icmpv6", 58}};
+    static __thread wproto w; static char *none[1];
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (n ? !strcasecmp(n, t[i].n) : num == t[i].p) { w.name = (char *)t[i].n; w.al = none; w.proto = (int16_t)t[i].p; return &w; }
+    g_e = 11001; return 0; }
+WS(getprotobyname, wproto *, const char *n) { return n ? proto_of(n, 0) : (g_e = 10014, (wproto *)0); }
+WS(getprotobynumber, wproto *, int n) { return proto_of(0, n); }
+WS(WSASendDisconnect, int, uint64_t s, void *data) { return rc(shutdown(FD(s), SHUT_WR)); }
+/* WSAAsyncGetHostByName: resolved now; the answer is laid out in the caller's buffer as a Windows hostent (its pointers
+   into the same buffer) and the window gets its message with the request's handle, error in the high word */
+static uint64_t g_async = 1;
+WS(WSAAsyncGetHostByName, uint64_t, uint64_t hwnd, uint32_t msg, const char *n, char *buf, int len) {
+    whost *h = (w64_offline && n && strcmp(n, "localhost")) ? 0 : hst(n ? gethostbyname(n) : 0);
+    int err = 0;
+    if (!h) err = 11001;
+    else {
+        int na = 0; while (h->ad[na]) na++;
+        size_t nl = strlen(h->name) + 1, need = sizeof(whost) + sizeof(char *) + (size_t)(na + 1) * sizeof(char *) + (size_t)na * (size_t)h->len + nl;
+        if (!buf || (size_t)len < need) err = 10055;   /* WSAENOBUFS */
+        else {
+            whost *o = (whost *)buf; char **al = (char **)(buf + sizeof(whost)), **ad = al + 1; char *p = (char *)(ad + na + 1);
+            *al = 0; for (int i = 0; i < na; i++) { memcpy(p, h->ad[i], (size_t)h->len); ad[i] = p; p += h->len; } ad[na] = 0;
+            memcpy(p, h->name, nl); o->name = p; o->al = al; o->ty = h->ty; o->len = h->len; o->ad = ad; } }
+    uint64_t id = __atomic_fetch_add(&g_async, 1, __ATOMIC_RELAXED);
+    WINAPI64 int (*post)(uint64_t, uint32_t, uint64_t, int64_t) = w64_native_fn("user32.dll", "PostMessageW");
+    if (post) post(hwnd, msg, id, (int64_t)((uint32_t)err << 16)); else { g_e = 10022; return 0; }
+    return id; }
+WS(WSACancelAsyncRequest, int, uint64_t id) { g_e = 10037; return -1; }   /* WSAEALREADY: every request is answered at once */
 WS(gethostbyaddr, whost *, const void *a, int n, int t) { if (w64_offline) { g_e = 11001; return 0; } return hst(gethostbyaddr(a, n, t == 23 ? AF_INET6 : t)); }
 typedef struct wai { int fl, fam, ty, pr; uint64_t len; char *cn; uint8_t *ad; struct wai *next; } wai;
 static int eai(int r) { return !r ? 0 : r == EAI_AGAIN ? 11002 : r == EAI_FAMILY ? 10047 : r == EAI_SERVICE ? 10109 : r == EAI_BADFLAGS ? 10022 : 11001; }
@@ -128,5 +158,5 @@ W64(iphlpapi, if_nametoindex, uint32_t, const char *n) { return if_nametoindex(n
 W64(iphlpapi, GetAdaptersInfo, uint32_t, void *o, uint32_t *n) { return 232; }
 W64(iphlpapi, GetAdaptersAddresses, uint32_t, uint32_t f, uint32_t g, void *r, void *o, uint32_t *n) { return 232; }
 /* the old numbered names */
-const char *w64_ws_ord(int n) { static const struct { int n; const char *s; } t[] = {{1, "accept"}, {2, "bind"}, {3, "closesocket"}, {4, "connect"}, {5, "getpeername"}, {6, "getsockname"}, {7, "getsockopt"}, {8, "htonl"}, {9, "htons"}, {10, "ioctlsocket"}, {11, "inet_addr"}, {12, "inet_ntoa"}, {13, "listen"}, {14, "ntohl"}, {15, "ntohs"}, {16, "recv"}, {17, "recvfrom"}, {18, "select"}, {19, "send"}, {20, "sendto"}, {21, "setsockopt"}, {22, "shutdown"}, {23, "socket"}, {51, "gethostbyaddr"}, {101, "WSAAsyncSelect"}, {52, "gethostbyname"}, {55, "getservbyname"}, {57, "gethostname"}, {111, "WSAGetLastError"}, {112, "WSASetLastError"}, {113, "WSACancelBlockingCall"}, {115, "WSAStartup"}, {116, "WSACleanup"}, {151, "__WSAFDIsSet"}}; for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (t[i].n == n) return t[i].s; return 0; }
+const char *w64_ws_ord(int n) { static const struct { int n; const char *s; } t[] = {{1, "accept"}, {2, "bind"}, {3, "closesocket"}, {4, "connect"}, {5, "getpeername"}, {6, "getsockname"}, {7, "getsockopt"}, {8, "htonl"}, {9, "htons"}, {10, "ioctlsocket"}, {11, "inet_addr"}, {12, "inet_ntoa"}, {13, "listen"}, {14, "ntohl"}, {15, "ntohs"}, {16, "recv"}, {17, "recvfrom"}, {18, "select"}, {19, "send"}, {20, "sendto"}, {21, "setsockopt"}, {22, "shutdown"}, {23, "socket"}, {51, "gethostbyaddr"}, {101, "WSAAsyncSelect"}, {52, "gethostbyname"}, {53, "getprotobyname"}, {54, "getprotobynumber"}, {103, "WSAAsyncGetHostByName"}, {108, "WSACancelAsyncRequest"}, {55, "getservbyname"}, {57, "gethostname"}, {111, "WSAGetLastError"}, {112, "WSASetLastError"}, {113, "WSACancelBlockingCall"}, {115, "WSAStartup"}, {116, "WSACleanup"}, {151, "__WSAFDIsSet"}}; for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (t[i].n == n) return t[i].s; return 0; }
 const char *w64_ole_ord(int n) { switch (n) { case 2: return "SysAllocString"; case 4: return "SysAllocStringLen"; case 6: return "SysFreeString"; case 7: return "SysStringLen"; case 8: return "VariantInit"; case 9: return "VariantClear"; case 10: return "VariantCopy"; case 149: return "SysStringByteLen"; case 150: return "SysAllocStringByteLen"; case 3: return "SysReAllocString"; case 5: return "SysReAllocStringLen"; case 11: return "VariantCopyInd"; case 12: return "VariantChangeType"; case 15: return "SafeArrayCreate"; case 16: return "SafeArrayDestroy"; case 17: return "SafeArrayGetDim"; case 18: return "SafeArrayGetElemsize"; case 19: return "SafeArrayGetUBound"; case 20: return "SafeArrayGetLBound"; case 21: return "SafeArrayLock"; case 22: return "SafeArrayUnlock"; case 23: return "SafeArrayAccessData"; case 24: return "SafeArrayUnaccessData"; case 25: return "SafeArrayGetElement"; case 26: return "SafeArrayPutElement"; case 40: return "SafeArrayRedim"; case 94: return "VarDateFromStr"; case 148: return "SafeArrayPtrOfIndex"; case 161: return "LoadTypeLib"; case 162: return "LoadRegTypeLib"; case 163: return "RegisterTypeLib"; case 184: return "SystemTimeToVariantTime"; case 185: return "VariantTimeToSystemTime"; case 186: return "UnRegisterTypeLib"; case 200: return "GetErrorInfo"; case 201: return "SetErrorInfo"; case 202: return "CreateErrorInfo"; case 277: return "VarUI4FromStr"; } return 0; }   /* numbers from the Windows oleaut32 export table */

@@ -13,13 +13,13 @@
 const char *w64_cmdline(void); int w64_hpath(const char *, char *, int); int w64_wide(const uint16_t *, char *, int);
 static void n2w(const char *s, uint16_t *o, int n) { int i = 0; for (; s[i] && i < n - 1; i++) o[i] = (uint8_t)s[i]; o[i] = 0; }
 /* ---- waveOut on Core Audio */
-typedef struct { AudioQueueRef q; uint64_t cb, inst; uint32_t mode; } wout;
+typedef struct { AudioQueueRef q; uint64_t cb, inst; uint32_t mode, rate, al; } wout;
 static void wdone(void *u, AudioQueueRef q, AudioQueueBufferRef b) { wout *o = u; w64_thread_attach(); uint8_t *h = b->mUserData; AudioQueueFreeBuffer(q, b); uint32_t f; memcpy(&f, h + 24, 4); f = (f & ~0x10u) | 1; memcpy(h + 24, &f, 4);
     if (o->mode == 0x30000) ((WINAPI64 void (*)(void *, uint32_t, uint64_t, uint64_t, uint64_t))A64_FN(o->cb))(o, 0x3bd, o->inst, (uint64_t)h, 0); else if (o->mode == 0x50000) { void *w64_proc_or_missing(const char *, const char *); ((WINAPI64 int (*)(uint64_t))w64_proc_or_missing("KERNEL32.dll", "SetEvent"))(o->cb); } }
 #define WM(n, r, ...) W64(winmm, n, r, __VA_ARGS__)
 WM(waveOutOpen, uint32_t, wout **o, uint32_t dev, const uint16_t *f, uint64_t cb, uint64_t inst, uint32_t fl) {
     uint32_t tag = f[0], ch = f[1], rate = *(uint32_t *)(f + 2), al = f[6], bits = f[7]; if (tag == 0xfffe) tag = f[12]; if (tag != 1 && tag != 3) return 32; AudioStreamBasicDescription d = {rate, kAudioFormatLinearPCM, (tag == 3 ? kAudioFormatFlagIsFloat : bits > 8 ? kAudioFormatFlagIsSignedInteger : 0) | kAudioFormatFlagIsPacked, al, 1, al, ch, bits, 0}; if (fl & 1) return 0;
-    wout *w = calloc(1, sizeof *w); w->cb = cb; w->inst = inst; w->mode = fl & 0x70000; if (AudioQueueNewOutput(&d, wdone, w, NULL, NULL, 0, &w->q)) { free(w); return 32; } AudioQueueStart(w->q, NULL); *o = w; fprintf(stderr, "winmm: sound out %u Hz, %u channels, %u bits\n", rate, ch, bits); if (w->mode == 0x30000) ((WINAPI64 void (*)(void *, uint32_t, uint64_t, uint64_t, uint64_t))A64_FN(cb))(w, 0x3bb, inst, 0, 0); return 0; }
+    wout *w = calloc(1, sizeof *w); w->cb = cb; w->inst = inst; w->mode = fl & 0x70000; w->rate = rate; w->al = al; if (AudioQueueNewOutput(&d, wdone, w, NULL, NULL, 0, &w->q)) { free(w); return 32; } AudioQueueStart(w->q, NULL); *o = w; fprintf(stderr, "winmm: sound out %u Hz, %u channels, %u bits\n", rate, ch, bits); if (w->mode == 0x30000) ((WINAPI64 void (*)(void *, uint32_t, uint64_t, uint64_t, uint64_t))A64_FN(cb))(w, 0x3bb, inst, 0, 0); return 0; }
 WM(waveOutPrepareHeader, uint32_t, void *o, uint8_t *h, uint32_t n) { h[24] |= 2; return 0; }
 WM(waveOutUnprepareHeader, uint32_t, void *o, uint8_t *h, uint32_t n) { if (h[24] & 0x10) return 33; h[24] &= ~2; return 0; }
 static uint64_t g_sound; static int g_loud;
@@ -30,6 +30,22 @@ WM(waveOutGetNumDevs, uint32_t, void) { return 1; }
 WM(waveOutGetDevCapsW, uint32_t, uint64_t d, uint8_t *o, uint32_t n) { uint8_t c[132] = {0}; n2w("Mac sound", (uint16_t *)(c + 8), 32); uint32_t f = 0xfffff; memcpy(c + 72, &f, 4); c[76] = 2; memcpy(o, c, n < 132 ? n : 132); return 0; }
 WM(waveOutGetErrorTextW, uint32_t, uint32_t e, uint16_t *o, uint32_t n) { n2w("sound error", o, n); return 0; }
 WM(waveInGetNumDevs, uint32_t, void) { return 0; }
+/* no input devices (above), so no waveIn handle can exist: every call on one answers MMSYSERR_INVALHANDLE */
+WM(waveInClose, uint32_t, void *h) { return 5; }
+WM(waveInPrepareHeader, uint32_t, void *h, void *w, uint32_t n) { return 5; }
+WM(waveInUnprepareHeader, uint32_t, void *h, void *w, uint32_t n) { return 5; }
+WM(waveInAddBuffer, uint32_t, void *h, void *w, uint32_t n) { return 5; }
+WM(waveInStart, uint32_t, void *h) { return 5; }
+WM(waveInReset, uint32_t, void *h) { return 5; }
+/* the frames the queue has played (its own clock), in the unit asked: TIME_MS 1, TIME_SAMPLES 2, TIME_BYTES 4 (any
+   other is answered in bytes, as Windows answers a unit it does not keep) */
+WM(waveOutGetPosition, uint32_t, wout *o, uint8_t *t, uint32_t n) {
+    if (!o) return 5; if (!t || n < 8) return 11;
+    AudioTimeStamp ts = {0}; double fr = 0;
+    if (!AudioQueueGetCurrentTime(o->q, NULL, &ts, NULL) && (ts.mFlags & kAudioTimeStampSampleTimeValid) && ts.mSampleTime > 0) fr = ts.mSampleTime;
+    uint32_t ty, v; memcpy(&ty, t, 4);
+    if (ty == 2) v = (uint32_t)fr; else if (ty == 1 && o->rate) v = (uint32_t)(fr * 1000.0 / o->rate); else { ty = 4; v = (uint32_t)(fr * o->al); }
+    memcpy(t, &ty, 4); memcpy(t + 4, &v, 4); return 0; }
 WM(waveOutMessage, uint32_t, uint64_t d, uint32_t m, uint64_t a, uint64_t b) { return 8; }   /* MMSYSERR_NOTSUPPORTED */
 WM(waveInMessage, uint32_t, uint64_t d, uint32_t m, uint64_t a, uint64_t b) { return 8; }
 WM(timeBeginPeriod, uint32_t, uint32_t p) { return 0; }
@@ -91,7 +107,6 @@ static int user_short(void *o, uint32_t *n) { if (o && n && *n >= 7) return 0; i
 W64(advapi32, GetUserNameA, int, char *o, uint32_t *n) { if (user_short(o, n)) return 0; strcpy(o, "Player"); *n = 7; return 1; }
 W64(advapi32, GetUserNameW, int, uint16_t *o, uint32_t *n) { if (user_short(o, n)) return 0; n2w("Player", o, 7); *n = 7; return 1; }
 W64(advapi32, OpenProcessToken, int, void *p, uint32_t a, void **t) { *t = (void *)1; return 1; }
-W64(advapi32, RegCreateKeyExW, int, void *k, void *n, uint32_t r, void *c, uint32_t o, uint32_t s, void *a, void **h, void *d) { return 5; }
 W64(dbghelp, SymInitializeW, int, void *p, void *s, int i) { return 0; }
 W64(dbghelp, SymSetOptions, uint32_t, uint32_t o) { return o; }
 W64(winmm, timeGetDevCaps, uint32_t, uint32_t *o, uint32_t n) { o[0] = 1; o[1] = 1000000; return 0; }

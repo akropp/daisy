@@ -233,7 +233,6 @@ W64(USER32, EnumDisplaySettingsA, int, const char *d, uint32_t i, uint8_t *m) { 
 W64(USER32, GetKeyNameTextA, int, int32_t l, char *o, int n) { uint16_t w[256]; H int (*g)(int32_t, uint16_t *, int) = w64_native_fn("USER32.dll", "GetKeyNameTextW"); int k = g(l, w, 256), i = 0; for (; i < k && i + 1 < n; i++) o[i] = (char)w[i]; if (n > 0) o[i] = 0; return i; }
 W64(USER32, GetPriorityClipboardFormat, int, uint32_t *f, int n) { return 0; }   /* the clipboard holds none of them */
 W64(GDI32, ExtEscape, int, void *d, int e, int ni, const void *in, int no, void *out) { return 0; }   /* escape not implemented by this device */
-W64(ADVAPI32, RegCreateKeyExA, int32_t, void *k, const char *s, uint32_t r, char *c, uint32_t o, uint32_t sam, void *sa, void **out, uint32_t *d) { if (out) *out = 0; return 5; }
 W64(ADVAPI32, BuildExplicitAccessWithNameA, void, uint8_t *e, char *n, uint32_t p, uint32_t m, uint32_t i) { if (e) memset(e, 0, 48); }
 W64(ADVAPI32, SetEntriesInAclA, uint32_t, uint32_t c, void *l, void *o, void **n) { if (n) *n = 0; return 50; }
 W64(ole32, CoFreeUnusedLibraries, void, void) {}
@@ -377,7 +376,6 @@ W64(SHLWAPI, StrIsIntlEqualW, int, int cs, const uint16_t *a, const uint16_t *b,
 /* a definite answer, each as Windows gives it when the thing is not there */
 FAIL(advapi32, LookupAccountNameW, 1332)          /* ERROR_NONE_MAPPED: no such account (Flameshot) */
 FAIL(advapi32, OpenSCManagerW, 5)                 /* access denied: no service manager to open (OBS) */
-W64(advapi32, RegOpenCurrentUser, int, uint32_t a, uint64_t *h) { if (!h) return 87; *h = 0x80000001; return 0; }   /* HKEY_CURRENT_USER */
 K(IsValidLanguageGroup, int, uint32_t g, uint32_t f) { return g >= 1 && g <= 17; }
 W64(secur32, AcquireCredentialsHandleW, uint32_t, void *a, void *b, uint32_t c, void *d, void *e, void *f, void *g, void *h, void *i) { return 0x80090305; }   /* SEC_E_SECPKG_NOT_FOUND */
 W64(secur32, AcquireCredentialsHandleA, uint32_t, void *a, void *b, uint32_t c, void *d, void *e, void *f, void *g, void *h, void *i) { return 0x80090305; }
