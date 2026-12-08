@@ -238,21 +238,84 @@ def jni_jdk_classes(cp, folder):
 #     the macOS natives call back into sun.lwawt.macosx, sun.java2d, sun.font and java.awt through JNI. Those
 #     packages are read from the kit's own runtime image (bin/jimage) and registered, so the list matches the kit.
 AWT_REFLECT = ('javax/swing/plaf/basic/', 'javax/swing/plaf/metal/', 'com/apple/laf/', 'sun/swing/', 'javax/swing/border/',
-               'javax/swing/plaf/', 'sun/lwawt/', 'sun/java2d/', 'sun/font/', 'sun/awt/', 'apple/laf/', 'com/apple/eawt/')
+               'javax/swing/plaf/', 'sun/lwawt/', 'sun/java2d/', 'sun/font/', 'sun/awt/', 'apple/laf/', 'com/apple/eawt/',
+               'java/awt/datatransfer/', 'sun/datatransfer/')
+# the clipboard's flavors name their representation classes by text ("class=java.lang.String") and DataFlavor finds
+# them with Class.forName: the java.base ones the system flavor map uses, registered with the AWT classes
+FLAVOR_CLASSES = ('java.lang.String', 'java.io.Reader', 'java.io.InputStream', 'java.nio.CharBuffer', 'java.nio.ByteBuffer', '[C', '[B',
+                  'java.util.List', 'java.io.File', 'java.net.URL', 'java.net.URI')
 AWT_JNI = ('sun/lwawt/', 'sun/java2d/', 'sun/font/', 'sun/awt/', 'java/awt/', 'apple/laf/', 'com/apple/laf/', 'com/apple/eawt/')
 
 LAUNCH_C = r"""/* first-thread helper for a native-image AWT program (what libjli does for java on macOS) */
 #include <jni.h>
 #include <pthread.h>
-#include <CoreFoundation/CoreFoundation.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <objc/runtime.h>
+#import <AppKit/AppKit.h>
 JNIEXPORT jboolean JNICALL Java_daisy_Launch_onFirstThread(JNIEnv *e, jclass c) { (void)e; (void)c; return pthread_main_np() == 1; }
 static void idle(CFRunLoopTimerRef t, void *i) { (void)t; (void)i; }
+/* Test drive, only when DAISY_TEST_DRIVE names a folder (tests/java/swingapp.sh sets it; a user's launch never does):
+   it answers the system's file panels the way a user would, from the first thread, in every run loop mode (a panel
+   runs modal): a save panel saves panel-save.txt in that folder, an open panel is cancelled, a panel still up 4 s
+   after its answer is cancelled and said. When the program creates daisy-drive-quit in its home (the container's,
+   sandboxed) it is sent the Quit command, [NSApp terminate:], the path Cmd-Q and the app menu's Quit take. */
+static const char *drive_dir;
+static void *drive_panel; static double drive_seen, drive_answered; static int drive_n, drive_quit;
+/* a system file panel, in-process or the sandbox's remote one (its class name says which kind) */
+static int drive_is_panel(NSWindow *w) {
+    const char *n = object_getClassName(w);
+    return [w isKindOfClass:[NSSavePanel class]] || strstr(n, "SavePanel") || strstr(n, "OpenPanel");
+}
+static int drive_is_open(NSWindow *w) { return [w isKindOfClass:[NSOpenPanel class]] || strstr(object_getClassName(w), "OpenPanel") != NULL; }
+static void drive(CFRunLoopTimerRef t, void *i) {
+    (void)t; (void)i;
+    @autoreleasepool {
+        double now = CFAbsoluteTimeGetCurrent();
+        NSWindow *w = [NSApp modalWindow];
+        if (w && (void *)w != drive_panel) {
+            drive_panel = (void *)w; drive_seen = now; drive_answered = 0; drive_n++;
+            fprintf(stderr, "daisy-drive: modal %d %s %s\n", drive_n, object_getClassName(w),
+                    drive_is_panel(w) ? "(a system file panel)" : "(not a file panel, left alone)");
+        } else if (w && drive_is_panel(w) && !drive_answered && now - drive_seen > 1.0) {
+            NSSavePanel *p = (NSSavePanel *)w; drive_answered = now;
+            if (drive_is_open(w)) {
+                fprintf(stderr, "daisy-drive: open panel cancelled\n");
+                if ([w respondsToSelector:@selector(cancel:)]) [p cancel:nil]; else [NSApp abortModal];
+            }
+            else if (![w respondsToSelector:@selector(setNameFieldStringValue:)] || ![w respondsToSelector:@selector(ok:)]) {
+                fprintf(stderr, "daisy-drive: save panel %s cannot be answered, cancelled\n", object_getClassName(w));
+                if ([w respondsToSelector:@selector(cancel:)]) [p cancel:nil]; else [NSApp abortModal];
+            } else {
+                if ([w respondsToSelector:@selector(setDirectoryURL:)])
+                    [p setDirectoryURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:drive_dir] isDirectory:YES]];
+                [p setNameFieldStringValue:@"panel-save.txt"];
+                fprintf(stderr, "daisy-drive: save panel answered panel-save.txt\n"); [p ok:nil];
+            }
+        } else if (w && drive_answered && now - drive_answered > 4.0) {
+            fprintf(stderr, "daisy-drive: panel %s did not close on its answer, cancelled\n", object_getClassName(w));
+            drive_answered = now; if ([w respondsToSelector:@selector(cancel:)]) [(NSSavePanel *)w cancel:nil]; else [NSApp abortModal];
+        }
+        const char *h = getenv("HOME"); char q[1024];
+        if (!drive_quit && h && snprintf(q, sizeof q, "%s/daisy-drive-quit", h) < (int)sizeof q && access(q, F_OK) == 0) {
+            drive_quit = 1; unlink(q); fprintf(stderr, "daisy-drive: Quit sent ([NSApp terminate:])\n"); [NSApp terminate:nil];
+        }
+    }
+}
 /* a run loop with nothing in it returns at once; a far-off timer keeps it running, as libjli's ParkEventLoop does.
    AWT's request to start [NSApp run] arrives here and NSApp's loop then owns this thread. */
 JNIEXPORT void JNICALL Java_daisy_Launch_park(JNIEnv *e, jclass c) {
     (void)e; (void)c;
     CFRunLoopTimerRef t = CFRunLoopTimerCreate(NULL, 1.0e20, 0.0, 0, 0, idle, NULL);
     CFRunLoopAddTimer(CFRunLoopGetCurrent(), t, kCFRunLoopDefaultMode); CFRelease(t);
+    drive_dir = getenv("DAISY_TEST_DRIVE");
+    if (drive_dir && *drive_dir) {
+        CFRunLoopTimerRef d = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 0.25, 0.25, 0, 0, drive, NULL);
+        CFRunLoopAddTimer(CFRunLoopGetCurrent(), d, kCFRunLoopCommonModes); CFRelease(d);
+        fprintf(stderr, "daisy-drive: on (%s)\n", drive_dir);
+    }
     for (;;) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0e20, false);
 }
 """
@@ -298,7 +361,10 @@ def launch_java(main_cls, awt):
               '      if (w == null) return;\n'
               '      try { w.join(); } catch (InterruptedException x) { return; }\n    }\n  }\n')
     s += ('  public static void main(String[] a) throws Throwable {\n'
-          '    if (System.getProperty("java.home") == null) System.setProperty("java.home", dir());\n')
+          '    if (System.getProperty("java.home") == null) System.setProperty("java.home", dir());\n'
+          # in the App Sandbox (DAISY's default) the account's real home is closed: a program keeping its settings under
+          # user.home (~/.program) gets the container's home instead, which HOME names there, as a Mac app's would
+          '    if (System.getenv("APP_SANDBOX_CONTAINER_ID") != null && System.getenv("HOME") != null) System.setProperty("user.home", System.getenv("HOME"));\n')
     if awt:
         s += ('    boolean park = false;\n'
               '    try { System.load(new java.io.File(dir(), "libdaisylaunch.dylib").getPath()); park = onFirstThread(); }\n'
@@ -503,18 +569,130 @@ def split_awt(listing):
     for l in listing.splitlines():
         if l.startswith('Module: '): mod = l[8:].strip(); continue
         n = l.strip()
-        if mod != 'java.desktop' or not n.endswith('.class') or n.endswith(('module-info.class', 'package-info.class')): continue
+        if mod not in ('java.desktop', 'java.datatransfer') or not n.endswith('.class') or n.endswith(('module-info.class', 'package-info.class')): continue
         c = n[:-6].replace('/', '.')
         if n.startswith(AWT_REFLECT): refl.append(c)
         if n.startswith(AWT_JNI): jni.append(c)
     return refl, jni
 
 
+# JFileChooser on the system's own open and save panels (AWT programs). Swing draws its chooser itself and lists folders
+# through java.io, which the App Sandbox (DAISY's default) closes outside the app's container, and only the system's
+# panels hand a sandboxed app the file the user picks. A native-image substitution of JFileChooser.showDialog shows
+# java.awt.FileDialog (NSOpenPanel, NSSavePanel) instead: open or save, folders (apple.awt.fileDialogForDirectories),
+# several files, the chooser's filter for opening, its current folder and file; the answer goes back into the
+# chooser (setSelectedFile(s), setCurrentDirectory) as Swing's own would. A chooser's accessory panel is not shown.
+NATIVE_CHOOSER = r"""package daisy;
+import java.awt.*;
+import java.io.File;
+import javax.swing.*;
+public final class NativeChooser {
+  public static int show(JFileChooser fc, Component parent, String approve) {
+    Window w = parent == null ? null : parent instanceof Window ? (Window) parent : SwingUtilities.getWindowAncestor(parent);
+    boolean save = fc.getDialogType() == JFileChooser.SAVE_DIALOG;
+    String title = fc.getDialogTitle();
+    if (title == null) title = approve != null ? approve : save ? UIManager.getString("FileChooser.saveDialogTitleText") : UIManager.getString("FileChooser.openDialogTitleText");
+    int mode = save ? FileDialog.SAVE : FileDialog.LOAD;
+    FileDialog d = w instanceof Dialog ? new FileDialog((Dialog) w, title, mode) : new FileDialog(w instanceof Frame ? (Frame) w : (Frame) null, title, mode);
+    boolean dirs = fc.getFileSelectionMode() == JFileChooser.DIRECTORIES_ONLY;
+    String prev = System.getProperty("apple.awt.fileDialogForDirectories");
+    if (dirs) System.setProperty("apple.awt.fileDialogForDirectories", "true");
+    try {
+      File cur = fc.getCurrentDirectory();
+      if (cur != null) d.setDirectory(cur.getPath());
+      File sel = fc.getSelectedFile();
+      if (sel != null) { if (sel.getParent() != null) d.setDirectory(sel.getParent()); d.setFile(sel.getName()); }
+      d.setMultipleMode(fc.isMultiSelectionEnabled() && !save);
+      final javax.swing.filechooser.FileFilter ff = fc.getFileFilter();
+      if (!save && ff != null && ff != fc.getAcceptAllFileFilter()) d.setFilenameFilter((dir, name) -> ff.accept(new File(dir, name)));
+      d.setVisible(true);
+      File[] files = d.getFiles();
+      if (files == null || files.length == 0) return JFileChooser.CANCEL_OPTION;
+      if (fc.isMultiSelectionEnabled()) fc.setSelectedFiles(files);
+      fc.setSelectedFile(files[0]);
+      if (files[0].getParentFile() != null) fc.setCurrentDirectory(files[0].getParentFile());
+      return JFileChooser.APPROVE_OPTION;
+    } finally {
+      if (dirs) { if (prev == null) System.clearProperty("apple.awt.fileDialogForDirectories"); else System.setProperty("apple.awt.fileDialogForDirectories", prev); }
+      d.dispose();
+    }
+  }
+}
+"""
+NATIVE_CHOOSER_SUB = r"""package daisy;
+import com.oracle.svm.core.annotate.Substitute;
+import com.oracle.svm.core.annotate.TargetClass;
+import java.awt.Component;
+import javax.swing.JFileChooser;
+@TargetClass(className = "javax.swing.JFileChooser")
+final class Target_javax_swing_JFileChooser {
+  @Substitute
+  public int showDialog(Component parent, String approveButtonText) {
+    return NativeChooser.show((JFileChooser) (Object) this, parent, approveButtonText);
+  }
+}
+"""
+
+
+def native_chooser(home, work):
+    """the jar of NATIVE_CHOOSER and its substitution, compiled against the kit's svm.jar; None (said) when it cannot be"""
+    svm = os.path.join(home, 'lib', 'svm', 'builder', 'svm.jar')
+    d = os.path.join(work, 'chooser'); shutil.rmtree(d, ignore_errors=True); os.makedirs(os.path.join(d, 'src', 'daisy'))
+    open(os.path.join(d, 'src', 'daisy', 'NativeChooser.java'), 'w').write(NATIVE_CHOOSER)
+    open(os.path.join(d, 'src', 'daisy', 'Target_javax_swing_JFileChooser.java'), 'w').write(NATIVE_CHOOSER_SUB)
+    if not os.path.exists(svm): print(f'java2mac: UNKNOWN: no {svm}: JFileChooser keeps Swing\'s own (it lists nothing outside the sandbox)'); return None
+    r = subprocess.run([os.path.join(home, 'bin/javac'), '-nowarn', '-cp', svm, '-d', os.path.join(d, 'cls'),
+                        os.path.join(d, 'src', 'daisy', 'NativeChooser.java'), os.path.join(d, 'src', 'daisy', 'Target_javax_swing_JFileChooser.java')],
+                       capture_output=True, text=True)
+    if r.returncode: print('java2mac: the native file chooser did not compile (JFileChooser keeps Swing\'s own): ' + r.stderr.strip()[-400:]); return None
+    j = os.path.join(d, 'daisy-chooser.jar')
+    subprocess.run([os.path.join(home, 'bin/jar'), 'cf', j, '-C', os.path.join(d, 'cls'), '.'], check=True)
+    return j
+
+
+# A converted Java program is its app's own executable: the App Sandbox (DAISY's default) starts only a bundle's main
+# executable, and the shell script that used to run the program from MacOS/ after a cd had the sandbox stop it at
+# launch (libsystem_secinit trap, measured on a sandboxed test bundle: script main + program beside it = SIGTRAP; the
+# program as CFBundleExecutable = runs, container named by the bundle id). The program instead moves itself to the
+# folder its files are in, Contents/Resources/root, before Java starts (a constructor linked into the image), as a
+# program's own folder is its working folder on Windows and Linux. Outside an app bundle, or with no such folder,
+# nothing changes.
+CWD_C = r"""#include <limits.h>
+#include <mach-o/dyld.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+__attribute__((constructor, used)) static void daisy_app_cwd(void) {
+    char p[PATH_MAX], r[PATH_MAX]; uint32_t n = sizeof p;
+    const char *m = "/Contents/MacOS", *root = "/Resources/root";
+    if (_NSGetExecutablePath(p, &n) != 0 || !realpath(p, r)) return;
+    char *s = strrchr(r, '/'); if (!s) return; *s = 0;
+    size_t l = strlen(r), ml = strlen(m);
+    if (l < ml || strcmp(r + l - ml, m) != 0) return;
+    r[l - strlen("/MacOS")] = 0;
+    if (strlen(r) + strlen(root) + 1 > sizeof r) return;
+    strcat(r, root);
+    if (chdir(r) != 0) return;
+}
+"""
+
+
+def cwd_obj(work):
+    """CWD_C compiled for this Mac, the object's path; None (said) when it does not compile"""
+    src, o = os.path.join(work, 'daisycwd.c'), os.path.join(work, 'daisycwd.o')
+    open(src, 'w').write(CWD_C)
+    cmd = ['/usr/bin/clang', '-c', '-O2', src, '-o', o]
+    if os.environ.get('SDKROOT'): cmd[1:1] = ['-isysroot', os.environ['SDKROOT']]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode: print('java2mac: the working-folder step did not compile (in an app the program starts in /): ' + r.stderr.strip()[-300:]); return None
+    return o
+
+
 def launch_lib(home, work, out):
     """libdaisylaunch.dylib (LAUNCH_C) beside the program, built with the Mac's clang against the kit's jni.h"""
-    src = os.path.join(work, 'daisylaunch.c'); open(src, 'w').write(LAUNCH_C)
+    src = os.path.join(work, 'daisylaunch.m'); open(src, 'w').write(LAUNCH_C)
     inc = os.path.join(home, 'include')
-    cmd = ['/usr/bin/clang', '-dynamiclib', '-O2', '-I', inc, '-I', os.path.join(inc, 'darwin'), src, '-framework', 'CoreFoundation',
+    cmd = ['/usr/bin/clang', '-dynamiclib', '-O2', '-I', inc, '-I', os.path.join(inc, 'darwin'), src, '-framework', 'CoreFoundation', '-framework', 'AppKit',
            '-install_name', '@loader_path/libdaisylaunch.dylib', '-o', os.path.join(out, 'libdaisylaunch.dylib')]
     if os.environ.get('SDKROOT'): cmd[1:1] = ['-isysroot', os.environ['SDKROOT']]
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -562,10 +740,15 @@ def selftest():
         with zipfile.ZipFile(gm, 'a') as z: z.writestr('game/Main.class', b'\xca\xfe\xba\xbe java/awt/Toolkit ')
         arm('a game that ships SDL stays on GraalVM even when a class names AWT (its window needs the first thread)', not uses_awt([gm]), uses_awt([gm]))
         lst = ('jimage: x\n\nModule: java.base\n    java/awt/Fake.class\nModule: java.desktop\n    javax/swing/plaf/metal/MetalButtonUI.class\n'
-               '    sun/lwawt/macosx/CPlatformWindow.class\n    java/awt/Window.class\n    javax/swing/JButton.class\n    java/awt/package-info.class\n')
+               '    sun/lwawt/macosx/CPlatformWindow.class\n    java/awt/Window.class\n    javax/swing/JButton.class\n    java/awt/package-info.class\n'
+               'Module: java.datatransfer\n    java/awt/datatransfer/DataFlavor.class\n    sun/datatransfer/DataFlavorUtil.class\n')
         rf, jn = split_awt(lst)
-        arm("Swing's look-and-feel delegates are registered for reflection, the macOS window natives for JNI, other modules not",
-            rf == ['javax.swing.plaf.metal.MetalButtonUI', 'sun.lwawt.macosx.CPlatformWindow'] and jn == ['sun.lwawt.macosx.CPlatformWindow', 'java.awt.Window'], (rf, jn))
+        arm("Swing's look-and-feel delegates and the clipboard's flavor classes are registered for reflection, the macOS window natives for JNI, other modules not",
+            rf == ['javax.swing.plaf.metal.MetalButtonUI', 'sun.lwawt.macosx.CPlatformWindow', 'java.awt.datatransfer.DataFlavor', 'sun.datatransfer.DataFlavorUtil']
+            and jn == ['sun.lwawt.macosx.CPlatformWindow', 'java.awt.Window', 'java.awt.datatransfer.DataFlavor'], (rf, jn))
+        arm('the test drive in the first-thread helper is off unless DAISY_TEST_DRIVE is set, answers save and open panels, and quits through [NSApp terminate:]',
+            'getenv("DAISY_TEST_DRIVE")' in LAUNCH_C and 'if (drive_dir && *drive_dir)' in LAUNCH_C and '[p ok:nil]' in LAUNCH_C and '[p cancel:nil]' in LAUNCH_C
+            and '[NSApp terminate:nil]' in LAUNCH_C and 'kCFRunLoopCommonModes' in LAUNCH_C, '')
         la, lg = launch_java('app.Main', True), launch_java('app.Main', False)
         arm('an AWT program: main runs on a second thread named main while the first thread parks in the run loop',
             'new Thread(' in la and '"main"' in la and 'park();' in la and 'onFirstThread()' in la and 'runMain(a)' in la, la[-300:])
@@ -630,6 +813,15 @@ def selftest():
                 '    sun/print/resources/duplex.png\n    sun/print/resources/serviceui.class\n    javax/swing/JButton.class\n')
         arm('AWT\'s resource bundles are read from java.desktop: base names with the locale taken off, not images, not cursors, not other modules',
             awt_bundles(lst2) == ['com.apple.laf.resources.aqua', 'sun.awt.resources.awt', 'sun.awt.resources.awtosx', 'sun.print.resources.serviceui'], awt_bundles(lst2))
+        co = cwd_obj(T)
+        arm('the working-folder step compiles and moves an app\'s program into Contents/Resources/root, nothing outside an app',
+            co is not None and os.path.getsize(co) > 0 and 'constructor' in CWD_C and '"/Contents/MacOS"' in CWD_C and '"/Resources/root"' in CWD_C, co)
+        arm('the launcher gives a sandboxed program the container\'s home as user.home',
+            'APP_SANDBOX_CONTAINER_ID' in launch_java('Hello', True) and 'System.setProperty("user.home", System.getenv("HOME"))' in launch_java('Hello', False), '')
+        arm('JFileChooser.showDialog is substituted by the system panel (open, save, folders, several files, the filter), its answer put back',
+            '@TargetClass(className = "javax.swing.JFileChooser")' in NATIVE_CHOOSER_SUB and '@Substitute' in NATIVE_CHOOSER_SUB
+            and all(x in NATIVE_CHOOSER for x in ('FileDialog.SAVE', 'apple.awt.fileDialogForDirectories', 'setMultipleMode', 'setFilenameFilter',
+                                                    'fc.setSelectedFile(files[0])', 'JFileChooser.CANCEL_OPTION')), '')
         jj = jni_jdk_classes([nl], os.path.join(T, 'empty-folder'))
         arm('the JDK classes a native library names are found for JNI; partial and non-JDK names are not', jj == ['java.lang.RuntimeException'], jj)
     finally: shutil.rmtree(T, ignore_errors=True)
@@ -690,6 +882,7 @@ def main(argv):
             jc += [dict(name=c, allDeclaredConstructors=True, allDeclaredMethods=True, allDeclaredFields=True) for c in jn if c not in have]
             rc0 = json.load(open(os.path.join(work, 'reflect-config.json'))); have = {e['name'] for e in rc0}
             rc0 += [dict(name=c, allDeclaredConstructors=True, allDeclaredMethods=True, allDeclaredFields=True) for c in rf if c not in have]
+            have = {e['name'] for e in rc0}; rc0 += [dict(name=c, allPublicConstructors=True, allPublicMethods=True) for c in FLAVOR_CLASSES if c not in have]
             json.dump(rc0, open(os.path.join(work, 'reflect-config.json'), 'w'))
             print(f'java2mac: AWT/Swing classes of the kit: {len(rf)} for reflection, {len(jn)} for JNI')
     json.dump(jc, open(os.path.join(work, 'jni-config.json'), 'w'))
@@ -706,6 +899,10 @@ def main(argv):
     if rl.returncode == 0: cp = cp + [os.path.join(ld, 'cls')]; entry = 'daisy.Launch'
     elif awt: sys.stderr.write(rl.stderr[-2000:]); sys.exit('java2mac: the AWT launcher did not compile; without it no window opens')
     else: print('java2mac: no launcher (java.home stays unset): ' + rl.stderr.strip()[-300:])
+    nc = None
+    if awt:
+        nc = native_chooser(home, work)
+        if nc: cp = cp + [nc]; print('java2mac: JFileChooser shows the system\'s open and save panels (the sandbox opens only files picked there)')
     cmd = [os.path.join(home, 'bin/native-image'), '-cp', ':'.join(cp), entry, '-o', os.path.join(a.out, name),
            '--no-fallback', '-H:+UnlockExperimentalVMOptions', '-H:+ReportExceptionStackTraces',
            f'-H:ReflectionConfigurationFiles={work}/reflect-config.json', f'-H:JNIConfigurationFiles={work}/jni-config.json',
@@ -713,6 +910,8 @@ def main(argv):
            # from its own jar): Native Image includes none unless asked
            '-H:IncludeResources=^(?!.*\\.class$).*$', '--initialize-at-run-time=org.lwjgl',
            '-Djava.awt.headless=false', '--enable-url-protocols=http,https']
+    co = cwd_obj(work)
+    if co: cmd.append(f'-H:NativeLinkerOption={co}')
     if awt:   # AWT and Swing's resource bundles, read from the kit (awt_bundles)
         bl = awt_bundles_of(home)
         if bl is None: print('java2mac: UNKNOWN: the kit\'s runtime image could not be listed: AWT\'s resource bundles are not included (a window may not open)')
@@ -772,6 +971,11 @@ def main(argv):
     for attempt in range(6):
         r = subprocess.run(cmd, cwd=work, capture_output=True, text=True); sys.stdout.write(r.stdout[-6000:]); sys.stdout.flush()
         if r.returncode == 0: break
+        if awt and nc and nc in cmd[2] and ('Target_javax_swing_JFileChooser' in r.stdout + r.stderr or 'NativeChooser' in r.stdout + r.stderr):
+            # the substitution itself is refused by this kit: the program still builds, with Swing's own chooser
+            cmd[2] = ':'.join(x for x in cmd[2].split(':') if x != nc)
+            print('java2mac: the native file chooser was refused by native-image, JFileChooser keeps Swing\'s own: '
+                  + ' '.join(l for l in (r.stdout + r.stderr).splitlines() if 'JFileChooser' in l or 'NativeChooser' in l)[-400:]); continue
         und = [x for x in undefined_jni(r.stdout + r.stderr) if x not in stubbed]
         if und:
             # JDK natives the kit's own AWT support reaches but does not link: stubs for exactly those, linked in
