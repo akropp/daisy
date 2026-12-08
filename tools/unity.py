@@ -213,15 +213,18 @@ def detect(path):
     v = parse_version(ver)
     if not asm:
         r.update(route='refuse', why=f'no IL assemblies in {r["managed"]}'); return r
+    if r['bits'] == 32 and r['flavour'] == 'legacy':
+        r.update(route='refuse', why='a 32-bit Unity game on the legacy Mono runtime (Unity 5 to 2018): Mono 2.6 cannot compile for 32-bit x86 from a 64-bit Mac (it has no offsets tool for a cross compiler), and its own JIT cannot run under DAISY')
+        return r
     if r['bits'] == 32:
         # a 32-bit engine keeps runtime pointers in 32-bit fields and reads managed objects with the 32-bit layout
         # (an 8-byte object header, array data at 16): no 64-bit runtime can sit under it. The runtime is the same
         # fork built as a 32-bit Windows DLL (mingw, its JIT and interpreter compiled out) with every image a 32-bit
         # Windows DLL, all rewritten ahead of time with the engine by DAISY's 32-bit route (tools/build.py): one
-        # pointer width and one calling convention throughout, no bridge. Intel Macs first: the 32-bit layer stops
-        # threads for the collector on x86-64 only (runtime/k32_core.c SuspendThread).
-        r.update(route='aot', target='win32', arches=['x86_64'],
-                 why='Unity Mono, 32-bit: the fork is built as a 32-bit Windows runtime and its images as 32-bit Windows DLLs (full ahead-of-time, no JIT, no interpreter), rewritten with the engine by the 32-bit route; Intel Macs only until the 32-bit layer stops lifted threads on arm64')
+        # pointer width and one calling convention throughout, no bridge. The 32-bit layer stops threads for the
+        # collector and reads their registers on both arches (runtime/k32_core.c, runtime/arm64/glue.c pe2_guest_regs).
+        r.update(route='aot', target='win32', arches=['x86_64', 'arm64'],
+                 why='Unity Mono, 32-bit: the fork is built as a 32-bit Windows runtime and its images as 32-bit Windows DLLs (full ahead-of-time, no JIT, no interpreter), rewritten with the engine by the 32-bit route')
         return r
     r['target'] = 'mac'
     if r['flavour'] == 'legacy':
@@ -568,7 +571,9 @@ def selftest():
             (r['route'], r['flavour'], r['version'], r.get('target'), r.get('arches'), r['branches'][0]) == ('aot', 'legacy', '5.6.7f1', 'mac', ['x86_64'], 'unity-5.6') and len(set(r['branches'])) == len(r['branches']), r)
         # 6. 32-bit MonoBleedingEdge: the fork built as a 32-bit Windows runtime, rewritten with the engine
         g = os.path.join(T, 'ThirtyTwo'); pe(g + '/ThirtyTwo.exe', machine=0x14c); pe(g + '/UnityPlayer.dll', machine=0x14c, ver='2019.4.1f1_x'); pe(g + '/MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll', machine=0x14c); touch(g + '/ThirtyTwo_Data/Managed/a.dll', b'MZ')
-        r = detect(g); arm('32-bit Unity Mono takes the 32-bit Windows runtime route (target win32), Intel first', (r['route'], r['bits'], r.get('target'), r.get('arches')) == ('aot', 32, 'win32', ['x86_64']), r)
+        r = detect(g); arm('32-bit Unity Mono takes the 32-bit Windows runtime route (target win32), both Mac arches', (r['route'], r['bits'], r.get('target'), r.get('arches')) == ('aot', 32, 'win32', ['x86_64', 'arm64']), r)
+        g = os.path.join(T, 'OldThirtyTwo'); pe(g + '/Old32.exe', machine=0x14c); touch(g + '/Old32_Data/Mono/mono.dll', b'MZ'); touch(g + '/Old32_Data/Managed/a.dll', b'MZ')
+        r = detect(g); arm('a 32-bit game on the legacy runtime is refused by name', r['route'] == 'refuse' and r['bits'] == 32 and 'legacy' in r['why'], r)
         # 7. version from globalgamemanagers when the engine binary carries none
         g = os.path.join(T, 'Ggm'); pe(g + '/Ggm.exe'); pe(g + '/UnityPlayer.dll'); pe(g + '/MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll'); touch(g + '/Ggm_Data/Managed/a.dll', b'MZ')
         touch(g + '/Ggm_Data/globalgamemanagers', b'\0' * 48 + b'2020.3.48f1\0' + b'\0' * 16)

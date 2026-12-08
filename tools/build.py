@@ -251,9 +251,13 @@ def main():
     archs = ['x86_64', 'arm64'] if arch == 'universal' else [arch]
     gamedir, outdir, exe, dlls = argv[1], argv[2], argv[3], [a for a in argv[4:] if a != '--plugin']
     os.makedirs(outdir, exist_ok=True); optional = set()
-    if dlls == ['--auto']:
+    if dlls[:1] == ['--auto']:
+        # names after --auto are modules no scan can find, needed as well: a 32-bit Unity game's Mono runtime and its
+        # ahead-of-time images (<assembly>.dll.dll), whose names Mono makes while it runs (docs/UNITY.md 7)
+        extra = [d.lower() for d in dlls[1:]]
         vc = add_vc32(gamedir)
-        need, opt = auto_modules(gamedir, exe); need += [d for d in vc if d not in need and d not in opt]; dlls = need + opt; optional = {prefix(d) for d in opt}
+        need, opt = auto_modules(gamedir, exe); need += [d for d in vc if d not in need and d not in opt]
+        need += [d for d in extra if d not in need and d not in opt]; dlls = need + opt; optional = {prefix(d) for d in opt}
         print('modules:', ' '.join(dlls))
     jobs, regs, base = [], [], 0x01000000
     for name in [exe] + dlls:

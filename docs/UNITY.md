@@ -246,10 +246,16 @@ The oracle is the corpus game, run once on the candidate, with arms that must fa
   the engine are then rewritten together by DAISY's 32-bit route (`tools/build.py`): one pointer width, one calling
   convention, no bridge, no thunks; the engine loads the runtime as on Windows. What the 32-bit layer had to learn:
   Boehm on Windows stops each thread with SuspendThread and reads it with GetThreadContext, which only counted and
-  answered zeros; with a Mono runtime loaded they now stop the thread and read its registers (`runtime/k32_core.c`,
-  x86-64 rewrite only). **Intel Macs first**: on arm64 the lifted code's registers are partly in host registers, not
-  done yet. A 32-bit game on the legacy runtime is refused: Mono 2.6 cannot cross-compile to 32-bit x86 from a 64-bit
-  Mac.
+  answered zeros; with a Mono runtime loaded they now stop the thread and read its registers (`runtime/k32_core.c`;
+  on arm64 the lifted code's register file, `runtime/arm64/glue.c` pe2_guest_regs: a thread stopped inside a basic
+  block shows the block's entry state, its esp lowered by 256 bytes so the scan covers what the block pushed). Both
+  Mac arches. A 32-bit game on the legacy runtime is refused by name: Mono 2.6 cannot cross-compile to 32-bit x86 from
+  a 64-bit Mac.
+- **In the converter** (`app/convert.sh`): a legacy-runtime game is compiled by unity_aot.sh and built by daisy64
+  `--unity-aot` on an Intel Mac, and refused by name on Apple silicon; a 32-bit game's runtime and images are compiled
+  by unity_aot.sh, copied over the game's own runtime and beside its assemblies, and named to build.py after `--auto`
+  (Mono makes the images' names while it runs, so no scan finds them). A Unity Mono game no route compiles is refused
+  by name: its Windows Mono would JIT.
 - **Unity 2017.1-2020.1 MonoBleedingEdge on arm64**: the fork has no arm64 macOS port before 2020.2. Intel works; arm64
   waits for a back-port of the port.
 
@@ -297,6 +303,6 @@ assembly, stops naming any assembly without an image).
    pass the oracle); the legacy and 32-bit routes (section 7) after their own first oracle.
 8. Legacy runtime: the first build on the Intel PC (expect configure and clang-16 fixes for Mono 2.6), a legacy
    corpus game, and the ftnptr hooks (patch 09) ported to its marshal.c if a script needs them.
-9. 32-bit engines: the mingw runtime and cross compiler on the build Mac, the converter passing the runtime and every
-   `<assembly>.dll.dll` to tools/build.py with the engine, the 32-bit layer's calls Mono makes that it lacks (build.py
-   lists them), and SuspendThread/GetThreadContext for lifted code on arm64.
+9. 32-bit engines: the mingw runtime and cross compiler on the build Mac, and the 32-bit layer's calls Mono makes that
+   it lacks (build.py lists them). All the program's modules must fit below 0x1f000000 (build.py): a large game's
+   images may not.

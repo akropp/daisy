@@ -39,6 +39,13 @@ uses_mic() {   # uses_mic <folder>...: a program there calls a sound-capture fun
     find "$@" -type f \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.so' -o -iname '*.so.*' -o -perm -u+x \) -size -400M 2>/dev/null \
       | head -4000 | tr '\n' '\0' | "$PY" -I -B "$K/kit/tools/capscan.py" --stdin0 >/dev/null 2>&1
 }
+unity_info() {   # unity_info <game folder>: route, flavour, target, runtime DLL, Managed folder and the reason, tab-separated
+                 # (tools/unity.py detect --json; "-" for a field it does not give, as for a program that is not Unity)
+    "$PY" -I -B "$K/kit/tools/unity.py" detect "$1" --json 2>/dev/null | "$PY" -I -c 'import json, sys
+try: d = json.load(sys.stdin)
+except ValueError: d = {}
+print("\t".join(str(d.get(k) or "-") for k in ("route", "flavour", "target", "runtime_dll", "managed", "why")))'
+}
 install_app() {   # install_app <title> <work folder>: the .app in $1.app moves to $APPS, signed in place
     printf '%s\n' "$2" > "$1.app/Contents/Resources/daisy-root"
     local full="" net="${NET:-}" ent="$2/.entitlements.plist"
@@ -612,12 +619,15 @@ if [ -n "$managed" ]; then
     echo "PROGRESS 97"
 elif [ "$bits" = 64 ]; then
 # A Unity Mono game: its IL is compiled ahead of time with Unity's own Mono of the game's version (tools/unity_aot.sh,
-# docs/UNITY.md), cached per Unity version. IL2CPP, non-Unity programs and the Mono kinds still on the work list
-# (legacy runtime, 32-bit) go on as native programs.
-ua=""; uj=$("$PY" -I -B "$K/kit/tools/unity.py" detect "$f" --json 2>/dev/null)
-uroute=$(printf '%s' "$uj" | "$PY" -I -c 'import json,sys
-try: print(json.load(sys.stdin).get("route", ""))
-except ValueError: print("")')
+# docs/UNITY.md), cached per Unity version. IL2CPP and non-Unity programs go on as native programs. A game on Unity's
+# legacy runtime (Unity 5 to 2018, .NET 3.5) is compiled on an Intel Mac only: that Mono has no arm64 code generator.
+ua=""; IFS=$'\t' read -r uroute uflav utarget urt umg uwhy <<< "$(unity_info "$f")"
+if [ "$uroute" = aot ] && [ "$uflav" = legacy ] && [ "$A64" != x86_64 ]; then
+    echo "FAILED: this Unity game runs on Unity's legacy Mono runtime (Unity 5 to 2018), which has no Apple silicon version: convert it on an Intel Mac (DAISY_ARCH=x86_64 there). $uwhy"; exit 1
+fi
+# a Unity Mono game no route compiles (unity.py names why) would run its Windows Mono, whose JIT writes code while it
+# runs: refused by name instead of failing later
+[ "$uroute" = refuse ] && [ "$uflav" != - ] && { echo "FAILED: $uwhy"; exit 1; }
 if [ "$uroute" = aot ]; then
     echo "STAGE Compiling the game's C# code (Unity, ahead of time)"
     UC="$HOME/Library/Caches/DAISY/unity"; mkdir -p "$UC"
@@ -642,10 +652,28 @@ else   # 32-bit: the program and its libraries are rewritten and linked with the
     mkdir -p "$B/data"; echo "STAGE Copying game files"; rsync -a "${top%/}/" "$B/data/" || { echo "FAILED: could not copy the program files"; exit 1; }
     # a Clickteam Fusion game's runtime and extensions are packed inside its program: out first, so they are rewritten too
     "$PY" -I -B "$K/kit/tools/clickteam.py" "$B/data/$exe" "$B/data" >> "$B/build.log" 2>&1
+    # A 32-bit Unity Mono game: the same fork built as a 32-bit Windows runtime and every assembly compiled ahead of
+    # time into a 32-bit Windows DLL (tools/unity_aot.sh, docs/UNITY.md 7), put where the engine and Mono load them and
+    # rewritten with the engine. build.py is told their names: Mono makes the images' names while it runs.
+    uextra=""; IFS=$'\t' read -r uroute uflav utarget urt umg uwhy <<< "$(unity_info "$f")"
+    [ "$uroute" = refuse ] && [ "$uflav" != - ] && { echo "FAILED: $uwhy"; exit 1; }   # as for 64-bit, above
+    if [ "$uroute" = aot ] && [ "$utarget" = win32 ]; then
+        echo "STAGE Compiling the game's C# code (Unity, ahead of time)"
+        UC="$HOME/Library/Caches/DAISY/unity"; mkdir -p "$UC"
+        bash "$K/kit/tools/unity_aot.sh" "$f" "$UC" "$B/unity" > "$B/unity.log" 2>&1 \
+            || { tail -6 "$B/unity.log"; echo "FAILED: the Unity game's C# code did not compile"; exit 1; }
+        gd="$B/data/$("$PY" -I -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$f" "$top")"
+        cp "$B/unity/runtime/mono-2.0-bdwgc.dll" "$gd/$urt" || { echo "FAILED: could not put the compiled Mono runtime in place"; exit 1; }
+        uextra=$(basename "$urt")
+        for i in "$B/unity/managed/"*.dll.dll; do
+            cp "$i" "$gd/$umg/" || { echo "FAILED: could not put $(basename "$i") beside its assembly"; exit 1; }
+            uextra="$uextra $(basename "$i")"
+        done
+    fi
     echo "PROGRESS 20"; echo "STAGE Rewriting $exe"
     # a program that reads its own code (learned when it ran) is rewritten keeping every code address original
     grep -qx "\*" "$D/learn/code-read.txt" 2>/dev/null && export DAISY_ORIGINAL_CODE_PTRS=1
-    MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build.py" "$B/data" "$O32" "$exe" --auto --arch "$ARCH" 2>&1 \
+    MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build.py" "$B/data" "$O32" "$exe" --auto $uextra --arch "$ARCH" 2>&1 \
       | /usr/bin/awk -v lf="$B/build.log" '$1 == "@P" { print "PROGRESS " int(($2 == "rewrite" ? 20 : 90) + ($2 == "rewrite" ? 70 : 7) * $3); if ($2 == "compile") print "STAGE Building the Mac app"; fflush(); next }
            { print > lf; fflush(lf) }'
     rc=${PIPESTATUS[0]}; if [ "$rc" -gt 128 ]; then echo "the converter was stopped by signal $((rc - 128)) (out of memory, or a crash)" >> "$B/build.log"; elif [ "$rc" -ne 0 ]; then echo "the converter stopped with error code $rc" >> "$B/build.log"; fi
