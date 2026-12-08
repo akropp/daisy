@@ -106,6 +106,12 @@ class Lifter:
         self.top = None                  # the start of the block being written, when it loops to itself
         self.xloc = ()                   # the SSE registers the block being written keeps in locals
         self.nolock = False              # writing the plain version of a locked instruction (see insn)
+        # safepoints (a 32-bit Windows program, lift()): at every loop back-edge the block stores its registers into
+        # cpu_t and parks while a collector asks the thread to stop (c->poll; runtime/k32_core.c SuspendThread), so a
+        # stopped thread's registers are exact, never a block's entry state with newer values only in host registers.
+        # Every cycle of blocks has an edge to the same or a lower address (or goes through a64_go, which polls too)
+        self.safepoints = False
+        self.bstart = None
         self.W = bits // 8                               # stack slot and pointer size
         self.T = 'uint32_t' if bits == 32 else 'uint64_t'   # a register value
         self.A = self.T                                  # an address
@@ -316,13 +322,18 @@ class Lifter:
     def gaddr(self, rva):
         return hx64(rva + self.pe.base) if self.bits == 64 else hx(rva + self.pe.base)
 
+    POLL = 'if (__builtin_expect(__atomic_load_n(c->poll, __ATOMIC_RELAXED), 0))'
+
     def goto(self, rva):
         if rva == self.top:
             # a branch back to the start of this block (a loop that is one block): the registers and flags stay in
             # locals; going round through cpu_t stored and reloaded all of them on every iteration
+            if self.safepoints:
+                return [f'{self.POLL} {{ {self.SYNC} c->eip = {self.gaddr(rva)}; a64_safepoint(c); {self.RELOAD} }}', 'goto a64top;']
             return ['goto a64top;']
         if rva in self.blocks:
-            return [self.SYNC, f'MUSTTAIL return {self.B(rva)}(c);']
+            sp = [f'{self.POLL} {{ c->eip = {self.gaddr(rva)}; a64_safepoint(c); }}'] if self.safepoints and self.bstart is not None and rva <= self.bstart else []
+            return [self.SYNC] + sp + [f'MUSTTAIL return {self.B(rva)}(c);']
         return [f'c->eip = {self.gaddr(rva)};', self.SYNC, 'MUSTTAIL return a64_go(c);']
 
     def go_ind(self, target):
@@ -1780,6 +1791,7 @@ class Lifter:
         rva = start
         dirty = set()
         self.top = start if self.loops_to(start) else None
+        self.bstart = start
         if self.top is not None:
             out.append('    a64top: __attribute__((unused));')
             if self.precise:
@@ -2666,6 +2678,7 @@ def lift(path, prefix, outdir, base=None):
         rw = Rewriter(PE(path, base), prefix)
         rw.discover()
         lf = Lifter(rw, 32)
+        lf.safepoints = True             # runtime/arm64/glue.c and k32_core.c: the collector's stop
     files = lf.emit(prefix, outdir)
     return rw.pe, rw, lf, files
 

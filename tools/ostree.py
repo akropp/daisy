@@ -183,6 +183,12 @@ MAX_PART = 1 << 30            # a static delta part, uncompressed (ostree's own 
 MAX_SUMMARY = 256 << 20       # a subsummary, uncompressed (Flathub's are a few MiB)
 MAX_ENTRIES = 2_000_000       # entries in one commit's tree (a full GNOME runtime has about 100,000)
 MAX_DEPTH = 256               # nested directories
+# what one response from a repository may be (read in pieces, refused as soon as it passes): ostree's own bound on
+# metadata (OSTREE_MAX_METADATA_SIZE) for summaries, their index and signatures, commits, dirtrees and dirmetas; a
+# file object (.filez, compressed) up to 8 GiB; a .flatpakrepo page 1 MiB
+MAX_META = 128 << 20
+MAX_FILEZ = 8 << 30
+MAX_PAGE = 1 << 20
 
 
 def inflate(data, size, raw=True, what='data'):
@@ -430,19 +436,30 @@ def read_bundle(data, unsigned_ok=False):
 class Repo:
     """an OSTree repository by URL (https:// or file://), read the way ostree pull reads an archive repository"""
 
-    def __init__(self, url, get=None, keys=None, unsigned_ok=False):
+    def __init__(self, url, get=None, keys=None, unsigned_ok=False, state=None, now=None):
         """keys: the trusted OpenPGP keys (the .flatpakref's or .flatpakrepo's GPGKey): the summary (or summary.idx)
         must carry a signature one of them made (its summary.sig), else Bad: unverified signature - unless unsigned_ok
-        (DAISY_FLATPAK_UNSIGNED=1), which goes on and says so in .signed. No keys: nothing to check (.signed 'unsigned')"""
+        (DAISY_FLATPAK_UNSIGNED=1), which goes on and says so in .signed. No keys: nothing to check (.signed 'unsigned').
+        get(url) -> bytes replaces the network (tests); every response is held to a size by kind either way.
+        state: the file that keeps, per repository, the newest summary time seen (DAISY_FLATPAK_STATE, else
+        ~/Library/Application Support/DAISY/flatpak-remotes.json): a signed summary older than it is a replay"""
         self.url = url.rstrip('/') + '/'
-        self.get = get or self._urlopen
+        self.get = get
         self.store = Store()
-        self.keys, self.unsigned_ok, self.signed = keys, unsigned_ok, None
+        self.keys, self.unsigned_ok, self.signed, self.fresh = keys, unsigned_ok, None, None
+        self.state = state or os.environ.get('DAISY_FLATPAK_STATE') or os.path.expanduser('~/Library/Application Support/DAISY/flatpak-remotes.json')
+        self.now = now
+
+    def _get(self, url, cap=MAX_META):
+        if self.get is None: return self._urlopen(url, cap)
+        b = self.get(url)
+        if len(b) > cap: raise Bad(f'{url}: {len(b)} bytes, more than the {cap} it may be')
+        return b
 
     def _signed(self, name, data):
         if not self.keys: self.signed = 'unsigned (no key given)'; return
         try:
-            sig = gv_parse('a{sv}', self.get(self.url + name + '.sig')); what = name
+            sig = gv_parse('a{sv}', self._get(self.url + name + '.sig')); what = name
         except Exception as ex:
             sig = {}; what = f'{name} ({name}.sig could not be read: {ex})'
         try: self.signed = check_sigs(self.keys, sigs_of(sig), data, what)
@@ -451,22 +468,31 @@ class Repo:
             self.signed = f'NOT VERIFIED: {ex}'
 
     @staticmethod
-    def _urlopen(url):
+    def _urlopen(url, cap=MAX_META):
+        """a response, read in 1 MiB pieces and refused as soon as it passes cap (or announces more)"""
         import urllib.request
-        with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'DAISY'}), timeout=120) as r: return r.read()
+        with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'DAISY'}), timeout=120) as r:
+            n = r.headers.get('Content-Length')
+            if n and n.strip().isdigit() and int(n) > cap: raise Bad(f'{url}: announces {n} bytes, more than the {cap} it may be')
+            out = bytearray()
+            while True:
+                piece = r.read(1 << 20)
+                if not piece: return bytes(out)
+                out += piece
+                if len(out) > cap: raise Bad(f'{url}: more than the {cap} bytes it may be')
 
     def refs(self, arch=None):
         """{ref: commit checksum} from the summary, or from summary.idx and the subsummary of arch"""
         try:
-            idxb = self.get(self.url + 'summary.idx'); idx = gv_parse(T_SUMMARY_IDX, idxb)
+            idxb = self._get(self.url + 'summary.idx'); idx = gv_parse(T_SUMMARY_IDX, idxb)
         except Exception:
             idx = None
         if idx and idx[0]:
             self._signed('summary.idx', idxb)        # the subsummaries are checked by the SHA-256 the index gives
-            out = {}
+            out, metas = {}, [idx[1]]
             for name, (digest, _hist, _m) in idx[0].items():
                 if arch and name != arch and not name.startswith(arch + '-'): continue
-                z = self.get(self.url + f'summaries/{digest.hex()}.gz')
+                z = self._get(self.url + f'summaries/{digest.hex()}.gz')
                 s = None
                 for wb in (47, -15):                     # gzip or zlib, else raw deflate; capped (a bomb is Bad)
                     try:
@@ -476,16 +502,29 @@ class Repo:
                     except zlib.error: s = None
                 if s is None: raise Bad(f'subsummary {name}: not gzip, zlib or deflate data')
                 if hashlib.sha256(s).hexdigest() != digest.hex(): raise Bad(f'subsummary {name}: its SHA-256 differs')
-                out.update({r: v[1].hex() for r, v in gv_parse(T_SUMMARY, s)[0]})
+                sv = gv_parse(T_SUMMARY, s); metas.append(sv[1])
+                out.update({r: v[1].hex() for r, v in sv[0]})
+            self._fresh(metas)
             return out
-        sb = self.get(self.url + 'summary')
+        sb = self._get(self.url + 'summary')
         self._signed('summary', sb)
-        return {r: v[1].hex() for r, v in gv_parse(T_SUMMARY, sb)[0]}
+        sv = gv_parse(T_SUMMARY, sb)
+        self._fresh([sv[1]])
+        return {r: v[1].hex() for r, v in sv[0]}
+
+    def _fresh(self, metas):
+        """replay and expiry, for a summary its keys verified (an unverified one proves nothing and is not kept)"""
+        if not (isinstance(self.signed, str) and re.fullmatch(r'[0-9a-f]{16}', self.signed)): return
+        try: self.fresh = check_fresh(self.state, self.url, metas, self.now)
+        except Bad as ex:
+            if not self.unsigned_ok: raise Bad(f'{ex} (DAISY_FLATPAK_UNSIGNED=1 converts it anyway)')
+            self.fresh = f'NOT CHECKED: {ex}'
+
 
     def fetch(self, kind, csum):
         if not re.fullmatch(r'[0-9a-f]{64}', csum): raise Bad(f'a checksum {csum!r}')
         path = f'objects/{csum[:2]}/{csum[2:]}.' + (kind if kind != FILE else 'filez')
-        b = self.get(self.url + path)
+        b = self._get(self.url + path, MAX_FILEZ if kind == FILE else MAX_META)
         if kind != FILE: self.store.add_meta(kind, csum, b); return
         if len(b) < 8: raise Bad(f'file {csum}: a truncated archive object')
         hl = int.from_bytes(b[:4], 'big')
@@ -497,6 +536,45 @@ class Repo:
         self.store.add_file(csum, uid, gid, mode, content, target, xattrs)
 
     def fetch_file(self, csum): self.fetch(FILE, csum)
+
+
+def summary_times(metas):
+    """(last-modified, expires) from summaries' metadata (ostree.summary.last-modified / .expires: seconds, a 't' stored
+    big-endian, ostree-repo.c), the newest of each; None where none says"""
+    lm = ex = None
+    for m in metas:
+        if not isinstance(m, dict): continue
+        for key, cur in (('ostree.summary.last-modified', 'lm'), ('ostree.summary.expires', 'ex')):
+            v = m.get(key)
+            if v and v[0] == 't':
+                t = be64(v[1])
+                if cur == 'lm': lm = t if lm is None else max(lm, t)
+                else: ex = t if ex is None else max(ex, t)
+    return lm, ex
+
+
+def check_fresh(state, url, metas, now=None):
+    """a verified summary is not expired and not older than the newest one seen from url (kept in state, a JSON file
+    written atomically). Returns what was checked; Bad on a replay or an expired summary"""
+    import json, time
+    now = time.time() if now is None else now
+    lm, ex = summary_times(metas)
+    if ex is not None and ex <= now: raise Bad(f'the summary of {url} expired ({ex}, now {int(now)}): a replayed old summary?')
+    if lm is None: return 'no last-modified in the summary: a replay is not checked'
+    try:
+        with open(state) as f: seen = json.load(f)
+        if not isinstance(seen, dict): seen = {}
+    except (OSError, ValueError): seen = {}
+    last = seen.get(url, {}).get('last_modified') if isinstance(seen.get(url), dict) else None
+    if isinstance(last, int) and lm < last:
+        raise Bad(f'the summary of {url} is older ({lm}) than one already seen from it ({last}): a replay, refused')
+    if last != lm:
+        seen[url] = {'last_modified': max(lm, last) if isinstance(last, int) else lm}
+        os.makedirs(os.path.dirname(state) or '.', exist_ok=True)
+        tmp = f'{state}.{os.getpid()}.tmp'
+        with open(tmp, 'w') as f: json.dump(seen, f, indent=1, sort_keys=True)
+        os.replace(tmp, state)
+    return f'last-modified {lm}' + (f', expires {ex}' if ex is not None else '') + ' (not older than any seen)'
 
 
 def bundle_tree(path, root, unsigned_ok=False):
@@ -573,6 +651,39 @@ def selftest():
     st, cc = tree_store(1, dup=True)
     r = refused(lambda: walk_commit(st, cc))
     arm('a file and a directory with one name in one dirtree are Bad (the file could be a link the directory is written through)', r.startswith('Bad'), r)
+    # every response is held to a size by kind
+    import tempfile
+    tmpd = tempfile.mkdtemp(prefix='ostree-st-')
+    try:
+        big = os.path.join(tmpd, 'big'); open(big, 'wb').write(b'\0' * (2 << 20))
+        r = refused(lambda: Repo._urlopen('file://' + big, 1 << 20))
+        r2 = refused(lambda: Repo._urlopen('file://' + big, 4 << 20))
+        arm('a response larger than its kind may be is refused while it is read (file://, 2 MiB against 1 MiB); within it, read',
+            r.startswith('Bad') and r2 == 'taken', (r, r2))
+        rp = Repo('file:///nonexistent', get=lambda u: b'\0' * 2000)
+        arm('a test or replacement get() is held to the same sizes', refused(lambda: rp._get('x', 1000)).startswith('Bad'))
+        # replay and expiry
+        st = os.path.join(tmpd, 'remotes.json'); U = 'https://repo.example.invalid/'
+        m = lambda lm=None, ex=None: {**({'ostree.summary.last-modified': ('t', be64(lm))} if lm is not None else {}),
+                                     **({'ostree.summary.expires': ('t', be64(ex))} if ex is not None else {})}
+        a1 = refused(lambda: check_fresh(st, U, [m(1000)], now=2000))
+        a2 = refused(lambda: check_fresh(st, U, [m(900)], now=2000))
+        a3 = refused(lambda: check_fresh(st, U, [m(1000)], now=2000))
+        a4 = refused(lambda: check_fresh(st, U, [m(1500)], now=2000))
+        a5 = refused(lambda: check_fresh(st, U, [m(1200)], now=2000))
+        arm('a summary older than the newest seen from that repository is refused as a replay; the same or newer is taken '
+            'and kept', (a1, a3, a4) == ('taken',) * 3 and a2.startswith('Bad') and a5.startswith('Bad') and 'older' in a2, (a1, a2, a3, a4, a5))
+        arm('another repository has its own record', refused(lambda: check_fresh(st, U + 'other/', [m(10)], now=2000)) == 'taken')
+        e1 = refused(lambda: check_fresh(st, U, [m(1600, 1900)], now=2000))
+        e2 = refused(lambda: check_fresh(st, U, [m(1600, 2100)], now=2000))
+        arm('a summary past its ostree.summary.expires is refused; one before it is taken', e1.startswith('Bad') and e2 == 'taken', (e1, e2))
+        arm('a summary with no last-modified is taken, and the result says replay was not checked',
+            'not checked' in check_fresh(st, U, [m()], now=2000))
+        rq = Repo(U, get=lambda u: b'', state=os.path.join(tmpd, 'never.json')); rq.signed = 'unsigned (no key given)'; rq._fresh([m(5)])
+        arm('an unverified summary is never recorded (it could plant a far-future time and lock the real one out)',
+            not os.path.exists(os.path.join(tmpd, 'never.json')) and rq.fresh is None)
+    finally:
+        import shutil; shutil.rmtree(tmpd, ignore_errors=True)
     print('ostree selftest: ' + ('all passed' if not bad else f'FAILED {len(bad)}')); return 1 if bad else 0
 
 

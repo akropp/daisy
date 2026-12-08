@@ -183,6 +183,8 @@ static uint32_t call_native(cpu_t *c, uint32_t t) {
 void a64_go(cpu_t *c) {
     uint32_t t = c->eip;
     for (;;) {
+        /* a safepoint: every return, indirect branch and native call passes here with the registers in cpu_t */
+        if (__builtin_expect(__atomic_load_n(c->poll, __ATOMIC_RELAXED), 0)) { c->eip = t; a64_safepoint(c); }
         blk_fn f = lookup(t);
         if (f) MUSTTAIL return f(c);
         if (t == SENTINEL) return;                        /* the end of a native -> guest call */
@@ -212,44 +214,23 @@ static cpu_t *cpu_get(void) {
         t_cpu = calloc(1, sizeof *t_cpu);
         t_cpu->fcw = 0x37f; t_cpu->mxcsr = 0x1f80; memset(t_cpu->ftag, 1, 8);
         t_cpu->fop = FOP(F_RAW, 2);
+        t_cpu->poll = pe2_poll_word();              /* the stop a collector asks of this thread (k32_core.c) */
     }
     return t_cpu;
 }
 
-/* each thread's register file by its TEB, for GetThreadContext on another thread (k32_core.c: a Mono runtime's
-   collector reads every thread it stopped). A thread's TEB and cpu_t live as long as the thread (a cpu_t is never
-   freed, so an entry left by a thread that ended reads old values, never freed memory).
-   No lock: the reader runs while the thread it asks about is stopped by thread_suspend, which can stop it anywhere,
-   including inside this registration. With a mutex here, a thread stopped holding it would hang the collector in
-   pe2_guest_regs. A slot is claimed with an atomic add, its cpu_t published before its TEB, and each thread
-   registers once per TEB (run() is called on every callback into program code). */
-static struct { _Atomic(const void *) teb; _Atomic(cpu_t *) c; } g_cpus[2048]; static _Atomic int g_ncpu;
-static __thread const void *t_cpu_teb;
-static void cpu_register(const void *teb, cpu_t *c) {
-    if (t_cpu_teb == teb) return;
-    int n = atomic_load(&g_ncpu); if (n > 2048) n = 2048;
-    for (int i = 0; i < n; i++) if (atomic_load(&g_cpus[i].teb) == teb) { atomic_store(&g_cpus[i].c, c); t_cpu_teb = teb; return; }
-    int i = atomic_fetch_add(&g_ncpu, 1);
-    if (i >= 2048) return;                      /* full: this thread's context reads as zeros, as before it was kept */
-    atomic_store(&g_cpus[i].c, c); atomic_store(&g_cpus[i].teb, teb); t_cpu_teb = teb;
-}
-/* the program's registers of a stopped thread: eax ecx edx ebx esp ebp esi edi, then eip. Lifted code keeps the
-   registers in host registers inside a basic block and stores them at every exit, so a thread stopped mid-block shows
-   the block's entry state here, and the block may since have pushed, or lowered esp by any amount (sub esp, N) and
-   stored pointers there. So esp is answered as the bottom of the thread's stack (TEB StackLimit): a scan from it
-   covers every frame the block made (the area below the real esp is never live on Windows x86, which has no red zone,
-   so scanning it only keeps stale values alive, never misses one). Values the block holds only in host registers are
-   not seen: docs/UNITY.md 7 names that limit. 0 when the thread has no lifted code state. */
-int pe2_guest_regs(const void *teb, uint32_t out[9]) {
-    cpu_t *c = 0; int n = atomic_load(&g_ncpu); if (n > 2048) n = 2048;
-    for (int i = 0; i < n && !c; i++) if (atomic_load(&g_cpus[i].teb) == teb) c = atomic_load(&g_cpus[i].c);
-    if (!c) return 0;
+/* the program's registers of a thread the collector stopped (k32_core.c GetThreadContext): eax ecx edx ebx esp ebp
+   esi edi, then eip. Exact: a stopped thread is parked at a safepoint (a64_safepoint: lifted code stores every
+   register into cpu_t before it polls) or is inside a native (a64_go calls natives with the registers stored). */
+int pe2_guest_regs(const void *cpu, uint32_t out[9]) {
+    const cpu_t *c = cpu;
     for (int k = 0; k < 8; k++) out[k] = (uint32_t)c->r[k];
-    uint32_t lim = ((const uint32_t *)teb)[TEB_STACKLIM / 4];
-    out[ESP] = lim && lim < out[ESP] ? lim : out[ESP] > 0x10000 + 256 ? out[ESP] - 256 : out[ESP];
     out[8] = (uint32_t)c->eip;
     return 1;
 }
+/* a safepoint: lifted code calls this at a loop back-edge when a stop is asked of the thread, after storing its
+   registers (and the dispatcher at every dispatch) */
+void a64_safepoint(cpu_t *c) { (void)c; pe2_safepoint(); }
 /* A nested call (a native the program called, calling back into it) runs on the same cpu_t: the caller's registers
    are saved in the native frame (host stack), where a collector scanning the program's stack cannot see them, and
    the callee starts with ebx/esi/edi/ebp zero. A pointer the caller kept in esi across the call (the callee-saved
@@ -263,7 +244,7 @@ static void spill_outer(const cpu_t *saved) {
 static void run(cpu_t *c, uint32_t target, const uint32_t *args, uint32_t n, uint32_t sp, uint32_t ecx, uint64_t teb) {
     uint8_t *M = pe2_mem;
     pthread_once(&g_once, map_init);
-    cpu_register((const void *)(uintptr_t)teb, c);
+    pe2_ts_cpu(c);
     c->fsbase = A32((void *)(uintptr_t)teb);
     for (uint32_t i = n; i-- > 0;) { sp -= 4; ST32(M, sp, args[i]); }
     sp -= 4; ST32(M, sp, SENTINEL);

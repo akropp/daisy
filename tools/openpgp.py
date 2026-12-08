@@ -15,9 +15,12 @@ signatures, where old keys still carry it; MD5 never); a subkey signs only when 
 (key flags) and carries the subkey's own back-signature (GnuPG's rule since 2.1); a damaged packet is Bad, never an
 IndexError that a caller might not expect.
 
-Not done (said where it matters): revocations and key or signature expiry are not read."""
+Revocations and expiry are read: a key revoked by its own revocation signature (0x20 on a primary, 0x28 on a subkey,
+each checked), a key past the expiry its newest self-signature gives (subpacket 9: a user ID certification or a
+direct-key signature for a primary, the binding for a subkey), and a document signature past its own expiry
+(subpacket 3) or made before its key existed are all refused, each by name."""
 import sys; sys.dont_write_bytecode = True
-import base64, hashlib, re, struct
+import base64, hashlib, re, struct, time
 
 HASHES = {1: 'md5', 2: 'sha1', 8: 'sha256', 9: 'sha384', 10: 'sha512', 11: 'sha224'}
 DOC_HASHES = {'sha224', 'sha256', 'sha384', 'sha512'}          # a document signature
@@ -97,6 +100,7 @@ class Key:
         self.body, self.algo, self.pub = body, body[5], None
         self.fpr = hashlib.sha1(b'\x99' + len(body).to_bytes(2, 'big') + body).digest()
         self.keyid = self.fpr[-8:]
+        self.created = int.from_bytes(body[1:5], 'big')
         o = 6
         if self.algo in (1, 3):
             self.n, o = _mpi(body, o); self.e, o = _mpi(body, o)
@@ -144,9 +148,15 @@ class Sig:
                 if t == 33 and v[:1] == b'\x04': self.issuers.add(v[-8:])   # issuer fingerprint (v4)
         o = 8 + hl + ul
         self.left16 = body[o:o + 2]; o += 2
+        self.created = self.after(2) or 0
         self.mpis = []
         while o < len(body):
             v, o = _mpi(body, o); self.mpis.append(v)
+
+    def after(self, t):
+        """a hashed time subpacket (2 creation, 3 signature expiry, 9 key expiry: seconds) as a number, else None"""
+        v = next((v for tt, v, h in self.subs if tt == t and h and len(v) == 4), None)
+        return None if v is None else int.from_bytes(v, 'big')
 
     def digest(self, data, allowed=DOC_HASHES):
         name = HASHES.get(self.hash)
@@ -247,23 +257,54 @@ def check(key, sig, data, allowed=DOC_HASHES):
 
 
 # ---------------------------------------------------------------- keyrings and verdicts
-def keyring(data):
-    """the signing keys of a keyring: every primary key, and every subkey whose binding signature its primary made"""
-    out, primary, last_sub = [], None, None
+def _pm(k):
+    """a key as hashed by the signatures over it"""
+    return b'\x99' + len(k.body).to_bytes(2, 'big') + k.body
+
+
+def keyring(data, now=None):
+    """the signing keys of a keyring that are good now: each primary key that is not revoked or expired, and each
+    subkey of one whose binding its primary made (signing allowed, back-signed) and that is not revoked or expired.
+    Bad naming every key left out when none is left"""
+    now = time.time() if now is None else now
+    blocks, cur, ctx = [], None, None
     for tag, body in packets(dearmor(data)):
         if tag == 6:
-            primary = Key(body); out.append(primary); last_sub = None
-        elif tag == 14 and primary is not None:
-            last_sub = Key(body)
-        elif tag == 2 and last_sub is not None:
-            try: s = Sig(body)
+            cur = (Key(body), [], [], []); blocks.append(cur); ctx = cur[1]          # direct-key signatures
+        elif cur is None: continue
+        elif tag in (13, 17):
+            cur[2].append((tag, body, [])); ctx = cur[2][-1][2]                   # a user ID and its certifications
+        elif tag == 14:
+            cur[3].append((Key(body), [])); ctx = cur[3][-1][1]                    # a subkey and its bindings
+        elif tag == 2:
+            try: ctx.append(Sig(body))
             except Bad: continue
-            if s.type != 0x18: continue
-            bound = b'\x99' + len(primary.body).to_bytes(2, 'big') + primary.body + b'\x99' + len(last_sub.body).to_bytes(2, 'big') + last_sub.body
-            try:
-                if check(primary, s, bound, BIND_HASHES) and _may_sign(last_sub, s, bound): out.append(last_sub); last_sub = None
-            except Bad: pass
-    if not out: raise Bad('no OpenPGP public key in the keyring')
+    out, why = [], []
+    for P, direct, uids, subs in blocks:
+        pm, pid = _pm(P), P.keyid.hex()
+
+        def by_p(sig, data, P=P):
+            if sig.issuers and P.keyid not in sig.issuers: return False      # another's certification: not read
+            try: return check(P, sig, data, BIND_HASHES)
+            except Bad: return False
+        if any(sg.type == 0x20 and by_p(sg, pm) for sg in direct): why.append(f'key {pid} is revoked'); continue
+        selfs = [sg for sg in direct if sg.type == 0x1f and by_p(sg, pm)]
+        for tag, ub, sgs in uids:
+            um = pm + (b'\xb4' if tag == 13 else b'\xd1') + len(ub).to_bytes(4, 'big') + ub
+            selfs += [sg for sg in sgs if 0x10 <= sg.type <= 0x13 and by_p(sg, um)]
+        newest = max(selfs, key=lambda sg: sg.created, default=None)
+        kx = newest.after(9) if newest else None
+        if kx and P.created + kx <= now: why.append(f'key {pid} expired'); continue
+        out.append(P)
+        for S, sgs in subs:
+            sm, sid = pm + _pm(S), S.keyid.hex()
+            if any(sg.type == 0x28 and by_p(sg, sm) for sg in sgs): why.append(f'subkey {sid} is revoked'); continue
+            binds = [sg for sg in sgs if sg.type == 0x18 and by_p(sg, sm) and _may_sign(S, sg, sm)]
+            if not binds: continue
+            kx = max(binds, key=lambda sg: sg.created).after(9)
+            if kx and S.created + kx <= now: why.append(f'subkey {sid} expired'); continue
+            out.append(S)
+    if not out: raise Bad('no usable OpenPGP public key in the keyring' + (': ' + '; '.join(why) if why else ''))
     return out
 
 
@@ -282,9 +323,10 @@ def _may_sign(sub, binding, bound):
     return False
 
 
-def verify(keys, sigdata, data):
+def verify(keys, sigdata, data, now=None):
     """the key id (hex) of the first trusted key whose signature in sigdata (one or more signature packets) covers
-    data, else Bad naming why"""
+    data, else Bad naming why. A signature past its own expiry, or made before its key, is refused"""
+    now = time.time() if now is None else now
     seen = []
     for tag, body in packets(dearmor(sigdata)):
         if tag != 2: continue
@@ -292,6 +334,9 @@ def verify(keys, sigdata, data):
         if s.type not in (0x00, 0x01): seen.append(f'signature type {s.type:#x}'); continue
         for k in keys:
             if s.issuers and k.keyid not in s.issuers: continue
+            sx = s.after(3)
+            if sx and s.created + sx <= now: seen.append(f'the signature by {k.keyid.hex()} expired'); continue
+            if s.created < k.created: seen.append(f'the signature by {k.keyid.hex()} is dated before its key'); continue
             try:
                 if check(k, s, data): return k.keyid.hex()
             except Bad as ex: seen.append(str(ex)); continue
@@ -422,6 +467,43 @@ def selftest():
     except Bad: e2 = 'Bad'
     except Exception as ex: e2 = type(ex).__name__
     arm('a truncated signature or key packet is Bad (a refusal), never an IndexError or struct.error', e1 == e2 == 'Bad', (e1, e2))
+    # revocation and expiry (keys created at 0x60000000; "now" is given, so the arms do not age)
+    T = 0x60000000; NOW = T + 1000
+    pm = b'\x99' + len(rsa_body).to_bytes(2, 'big') + rsa_body
+    uid = b'Repo <r@example.invalid>'; um = pm + b'\xb4' + len(uid).to_bytes(4, 'big') + uid
+    ts = lambda t: (t).to_bytes(4, 'big')
+
+    def cert(kexp=None, created=T + 5):
+        hs = sub(2, ts(created)) + (sub(9, ts(kexp)) if kexp is not None else b'')
+        return pkt(13, uid) + pkt(2, mksig(1, None, 0x13, 8, um, hs, iss))
+    doc = mksig(1, None, 0, 8, data, sub(2, ts(T + 100)), iss)
+
+    def good(ring, sig=doc):
+        try: return verify(keyring(ring, now=NOW), pkt(2, sig), data, now=NOW) is not None
+        except Bad: return False
+    arm('a key whose self-certification gives it 10000 s verifies at 1000 s (the control)', good(pkt(6, rsa_body) + cert(10000)))
+    arm('the same key whose self-certification gives it 500 s is expired at 1000 s: refused', not good(pkt(6, rsa_body) + cert(500)))
+    arm('a newer self-certification that extends the key wins over an older one that let it expire',
+        good(pkt(6, rsa_body) + cert(500, T + 5) + pkt(2, mksig(1, None, 0x13, 8, um, sub(2, ts(T + 9)) + sub(9, ts(10000)), iss))))
+    rev = pkt(2, mksig(1, None, 0x20, 8, pm, sub(2, ts(T + 50)), iss))
+    arm('a key with its own revocation signature (0x20) is refused', not good(pkt(6, rsa_body) + rev + cert()))
+    bad_rev = bytearray(rev); bad_rev[-3] ^= 1
+    arm('a revocation signature that does not verify revokes nothing', good(pkt(6, rsa_body) + bytes(bad_rev) + cert()))
+    hs_b = sub(2, ts(T + 6)) + sub(27, b'\x02') + sub(32, back)
+    binding = pkt(2, mksig(1, None, 0x18, 8, bound, hs_b, iss))
+    sub_rev = pkt(2, mksig(1, None, 0x28, 8, bound, sub(2, ts(T + 60)), iss))
+    sub_exp = pkt(2, mksig(1, None, 0x18, 8, bound, sub(2, ts(T + 6)) + sub(27, b'\x02') + sub(32, back) + sub(9, ts(10)), iss))
+    edd = mksig(22, seed, 0, 10, data, sub(2, ts(T + 100)), sub(16, keyid(ed_body)))
+    base = pkt(6, rsa_body) + cert() + pkt(14, ed_body)
+    arm('a subkey signs with its binding (control); revoked (0x28) it does not; bound for 10 s it has expired',
+        good(base + binding, edd) and not good(base + binding + sub_rev, edd) and not good(base + sub_exp, edd))
+    arm('a document signature past its own expiry (subpacket 3) is refused; one still within it verifies',
+        not good(pkt(6, rsa_body) + cert(), mksig(1, None, 0, 8, data, sub(2, ts(T + 100)) + sub(3, ts(60)), iss))
+        and good(pkt(6, rsa_body) + cert(), mksig(1, None, 0, 8, data, sub(2, ts(T + 100)) + sub(3, ts(5000)), iss)))
+    arm('a document signature dated before its key was made is refused', not good(pkt(6, rsa_body) + cert(), mksig(1, None, 0, 8, data, sub(2, ts(T - 1)), iss)))
+    try: keyring(pkt(6, rsa_body) + rev, now=NOW); why = ''
+    except Bad as ex: why = str(ex)
+    arm('a keyring with nothing usable left says which key and why', 'revoked' in why and keyid(rsa_body).hex() in why, why)
     print('openpgp selftest: ' + ('all passed' if not bad else f'FAILED {len(bad)}')); return 1 if bad else 0
 
 

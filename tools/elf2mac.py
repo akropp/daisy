@@ -442,7 +442,8 @@ def runtime_repo_source(rru, url, key, unsigned_ok, get=None):
     kept when the .flatpakrepo is not used"""
     if not rru.startswith(('https://', 'file://')) and key and not unsigned_ok:
         return url, key, f'RuntimeRepo {rru} is not https: not used (DAISY_FLATPAK_UNSIGNED=1 uses it anyway)'
-    try: rr = _keyfile((get or _ostree().Repo._urlopen)(rru).decode('utf-8', 'replace')).get('Flatpak Repo', {})
+    ost = _ostree()
+    try: rr = _keyfile((get or (lambda u: ost.Repo._urlopen(u, ost.MAX_PAGE)))(rru).decode('utf-8', 'replace')).get('Flatpak Repo', {})
     except Exception as ex: return url, key, str(ex)
     return rr.get('Url') or url, rr.get('GPGKey') or key, None
 
@@ -877,7 +878,7 @@ def unpack(path, out):
                         if not ref: raise ost.Bad(f'app/{info["flatpak_id"]}/<arch>/{info["branch"]} is not in {info["url"]}')
                         ents = ost.walk_commit(repo.store, refs[ref], repo.fetch)
                         nf, nl = ost.write_tree(repo.store, ents, R, None, repo.fetch_file)
-                        res.update(flatpak_ref=ref, objects=nf + nl, signed=repo.signed)
+                        res.update(flatpak_ref=ref, objects=nf + nl, signed=repo.signed, fresh=repo.fresh)
                 except ost.Bad as ex:
                     raise SystemExit(f'elf2mac: {os.path.basename(path)}: {ex}')
             else:
@@ -891,6 +892,7 @@ def unpack(path, out):
             app['flatpak_ref'], app['objects'] = res.get('flatpak_ref', ''), res.get('objects', 0)
             app['files'], app['skipped'], app['collisions'] = res['files'], res['skipped'], res['collisions']
             app['signed'], app['warnings'] = res.get('signed'), res.get('warnings') or []
+            app['fresh'] = res.get('fresh')
             rt = app.get('runtime')
             if kind == 'flatpakref' and rt and not app.get('kit'):
                 # the runtime's libraries the app needs, from the runtime's repository (RuntimeRepo names a .flatpakrepo,
@@ -4015,6 +4017,7 @@ def flatpak_ostree_arms(arm, d):
     differs, a delta from another commit, a bspatch operation"""
     sys.path.insert(0, os.path.join(H, 'tools'))
     import ostree as O
+    os.environ['DAISY_FLATPAK_STATE'] = os.path.join(d, 'flatpak-remotes.json')     # never the user's own record
     t = os.path.join(H, 'tests', 'linux', 'flatpak'); src = os.path.join(d, 'fpsrc'); fo = os.path.join(d, 'fpout')
     os.makedirs(os.path.join(src, 'app', 'files', 'bin')); rl = os.path.join(src, 'runtime', 'files', 'lib', 'x86_64-linux-gnu'); os.makedirs(rl)
     open(os.path.join(src, 'app', 'metadata'), 'w').write('[Application]\nname=org.example.Hello\nruntime=org.example.Platform/x86_64/1\n'
@@ -5135,6 +5138,21 @@ def selftest():
                 (dict(lf.unimpl), 'c->mm[0] = mx0_.q[1]' in txt, 'mx0_.q[1] = mx1_.q[0]' in txt, re.findall(r'ST64o?\(M, [^;]*;', txt)[:2]))
             arm('a jmp through a register no table explains makes every instruction of its function a block start (computed goto)',
                 rw.stats['computed'] == 1 and {mt + 0x19, mt + 0x1a} <= rw.entries, (rw.stats, sorted(map(hex, rw.entries))))
+            # safepoints (the 32-bit Windows route turns them on; Linux keeps them off): a one-block loop and a backward
+            # jump to another block poll c->poll, a forward branch does not
+            lcode = (b'\x31\xc0' b'\x40' b'\x83\xf8\x0a' b'\x75\xfa'        # 0 xor eax; 2 inc eax; cmp eax, 10; jne 2 (a one-block loop)
+                     b'\x41' b'\x83\xf9\x05' b'\x74\x03'                 # 8 inc ecx; cmp ecx, 5; je 11 (forward)
+                     b'\x4a' b'\xeb\xf7' b'\xc3')                          # e dec edx; jmp 8 (backward); 11 ret
+            lb_, lt_, _ = _elf32(code=lcode, syms=[('lp', 0, len(lcode), 2)])
+            sp_txt = {}
+            for on in (False, True):
+                rw = Disc32(ElfImage32(put(f'sp32{on}', lb_))); rw.discover()
+                lf = Lifter32(rw); lf.safepoints = on; ld_ = os.path.join(d, f'lift32sp{on}'); lf.emit('lxs', ld_)
+                sp_txt[on] = ''.join(open(os.path.join(ld_, f_)).read() for f_ in os.listdir(ld_) if f_.endswith('.c'))
+            arm('safepoints on: the one-block loop and the backward jump each poll and park (2), with the registers stored first; '
+                'off (Linux): none', sp_txt[True].count('a64_safepoint(c)') == 2 and sp_txt[False].count('a64_safepoint') == 0
+                and re.search(r'c->poll[^;]*\) \{ c->r\[0\] = eax;', sp_txt[True]) is not None,
+                (sp_txt[True].count('a64_safepoint(c)'), sp_txt[False].count('a64_safepoint')))
         # the image adapter on a real layout: a fixed-address and a position-independent program
         e = Elf(static, 'static')
         arm('ElfImage-style facts: entry and loads read back', e.entry == 0x1000 and e.phdrs[0]['type'] == PT_LOAD)

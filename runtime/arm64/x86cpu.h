@@ -45,12 +45,15 @@ typedef struct cpu {
     uint32_t idf;                  /* EFLAGS ID (bit 21) as popf last wrote it: MinGW code flips it to prove cpuid
                                       exists (SDL2 saw no cpuid, so no SSE2 and no audio converters) */
     xmm_t yh[NXMM];                /* upper halves of the ymm registers (AVX); x[] holds the lower halves */
+    volatile uint32_t *poll;       /* nonzero: a collector asks this thread to stop at its next safepoint (32-bit
+                                      Windows programs: runtime/k32_core.c SuspendThread, a64_safepoint) */
 } cpu_t;
 
 enum { EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI };
 
 extern uint8_t *pe2_mem;
 void a64_go(cpu_t *c);                                   /* dispatch to c->eip */
+void a64_safepoint(cpu_t *c);                            /* registers stored: park while a stop is asked */
 void a64_unimpl(cpu_t *c, greg_t addr, const char *what) __attribute__((noreturn));
 void a64_trap(cpu_t *c, greg_t addr, int kind) __attribute__((noreturn));
 #ifdef GUEST64

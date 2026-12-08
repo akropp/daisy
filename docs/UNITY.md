@@ -246,12 +246,13 @@ The oracle is the corpus game, run once on the candidate, with arms that must fa
   the engine are then rewritten together by DAISY's 32-bit route (`tools/build.py`): one pointer width, one calling
   convention, no bridge, no thunks; the engine loads the runtime as on Windows. What the 32-bit layer had to learn:
   Boehm on Windows stops each thread with SuspendThread and reads it with GetThreadContext, which only counted and
-  answered zeros; with a Mono runtime loaded they now stop the thread and read its registers (`runtime/k32_core.c`;
-  on arm64 the lifted code's register file, `runtime/arm64/glue.c` pe2_guest_regs: a thread stopped inside a basic
-  block shows the block's entry state, and its esp is answered as the stack's bottom (TEB StackLimit) so the scan
-  covers whatever the block pushed or reserved; a nested callback's caller registers are written into the stack gap the
-  scan covers. Still open on arm64: a pointer the block holds only in a host register, not yet stored back, is not
-  seen by the collector; a collection landing in exactly that window can free a live object). Both
+  answered zeros; with a Mono runtime loaded they now stop the thread by a handshake like Mono's own safepoints
+  (`runtime/tstate.h`, design in `runtime/k32_core.c`): a thread inside a DAISY native is left running (it may hold
+  malloc's lock) and parks on its way back to program code; a thread in program code is stopped where it is on x86-64
+  (its registers are the real ones) and at its next safepoint on arm64, where lifted code stores every register first
+  (each loop back-edge and every dispatch, `pe2mac/lift_a64.py` safepoints), so GetThreadContext answers exact
+  registers on both. A thread that has ended answers ERROR_ACCESS_DENIED (it keeps its own port right until then).
+  `clang -DTSTATE_SELFTEST -x c runtime/tstate.h` runs the handshake on real threads. Both
   Mac arches. A 32-bit game on the legacy runtime is refused by name: Mono 2.6 cannot cross-compile to 32-bit x86 from
   a 64-bit Mac.
 - **In the converter** (`app/convert.sh`): a legacy-runtime game is compiled by unity_aot.sh and built by daisy64
