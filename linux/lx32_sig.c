@@ -81,8 +81,10 @@ static void fault(int sig, siginfo_t *si, void *uc) {
 #ifdef LX32_MIPS
     /* the MIPS lift stores pc before every access (glift PRECISE): the fault names its instruction */
     if (a - w < 0x100000000ull && lx32_self && lx32_self->c)
-        fprintf(stderr, "linux: memory fault at guest address %#x (%s, pc %#x); the program's own handler for it is not run here\n",
-                (uint32_t)(a - w), sig == SIGBUS ? "SIGBUS" : "SIGSEGV", (uint32_t)LX32_PC(lx32_self->c));
+        fprintf(stderr, "linux: memory fault at guest address %#x (%s, pc %#x, ra %#x, sp %#x, a0-a3 %#x %#x %#x %#x); the program's "
+                "own handler for it is not run here\n", (uint32_t)(a - w), sig == SIGBUS ? "SIGBUS" : "SIGSEGV", (uint32_t)LX32_PC(lx32_self->c),
+                (uint32_t)lx32_self->c->m.r[31], (uint32_t)lx32_self->c->m.r[29], (uint32_t)lx32_self->c->m.r[4], (uint32_t)lx32_self->c->m.r[5],
+                (uint32_t)lx32_self->c->m.r[6], (uint32_t)lx32_self->c->m.r[7]);
     else
 #endif
     if (a - w < 0x100000000ull)
