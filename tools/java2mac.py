@@ -32,6 +32,27 @@ def host():
     return 'aarch64' if arm else 'x64'
 
 
+# Liberica Native Image Kit Full (BellSoft, GPLv2 with the Classpath Exception, as GraalVM CE): the same native-image
+# with AWT and Swing for macOS, which GraalVM CE leaves out. A program whose classes name java.awt or javax.swing uses it;
+# others stay on GraalVM. Pinned by the SHA-1 BellSoft publishes (api.bell-sw.com/v1/nik/releases).
+NIK_TAG = '23.1.13.1+1-21.0.13.1+6'
+NIK = {'aarch64': ('bellsoft-liberica-vm-full-openjdk21.0.13.1+6-23.1.13.1+1-macos-aarch64.tar.gz', 'c3f8c20970169417f407e9c6972fd5a28c39a2e3'),
+       'x64': ('bellsoft-liberica-vm-full-openjdk21.0.13.1+6-23.1.13.1+1-macos-amd64.tar.gz', 'e928b3f15495dffee2d24363917ab41a246347a3')}
+
+
+def uses_awt(jars):
+    """the program's own classes name AWT or Swing (a desktop program, not a game library's window)"""
+    for j in jars:
+        try:
+            with zipfile.ZipFile(j) as z:
+                for n in z.namelist():
+                    if n.endswith('.class') and not n.startswith('META-INF/'):
+                        b = z.read(n)
+                        if b'java/awt/' in b or b'javax/swing/' in b: return True
+        except (zipfile.BadZipFile, OSError): pass
+    return False
+
+
 def fetch(url, dst):
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     tmp = dst + '.part'
@@ -39,9 +60,37 @@ def fetch(url, dst):
     os.replace(tmp, dst); return dst
 
 
-def kit(cache, get):
-    """GraalVM's home for this Mac, fetched and checked once"""
-    a = host(); home = os.path.join(cache, f'graalvm-{GRAAL}-{a}')
+def nik_home(home):
+    for top, dirs, files in os.walk(home):
+        if 'native-image' in files and os.path.basename(top) == 'bin': return os.path.dirname(top)
+    return None
+
+
+def kit(cache, get, awt=False):
+    """the native-image kit's home for this Mac (GraalVM; Liberica NIK Full for an AWT/Swing program), fetched and
+    checked once"""
+    a = host()
+    if awt:
+        home = os.path.join(cache, f'liberica-nik-full-{NIK_TAG}-{a}')
+        h = nik_home(home) if os.path.isdir(home) else None
+        if h: return h
+        if not get: sys.exit(f'java2mac: Liberica NIK Full is not in {cache} (run with --fetch)')
+        f, sha1 = NIK[a]
+        tgz = fetch(f'https://github.com/bell-sw/LibericaNIK/releases/download/{NIK_TAG}/{f}', os.path.join(cache, f))
+        got = hashlib.sha1(open(tgz, 'rb').read()).hexdigest()
+        if got != sha1: os.remove(tgz); sys.exit(f'java2mac: {f} sha1 {got} != published {sha1}')
+        tmp = home + '.part'; shutil.rmtree(tmp, ignore_errors=True); os.makedirs(tmp)
+        with tarfile.open(tgz) as t:
+            try: t.extractall(tmp, filter='data')
+            except TypeError:
+                bad = [m.name for m in t.getmembers() if m.name.startswith('/') or '..' in m.name.split('/')]
+                if bad: sys.exit(f'java2mac: {f} has members outside its folder: {bad[:3]}')
+                t.extractall(tmp)
+        os.replace(tmp, home); os.remove(tgz)
+        h = nik_home(home)
+        if not h: sys.exit(f'java2mac: no native-image in {home}')
+        return h
+    home = os.path.join(cache, f'graalvm-{GRAAL}-{a}')
     ni = os.path.join(home, 'Contents/Home/bin/native-image')
     if os.path.exists(ni): return os.path.join(home, 'Contents/Home')
     if not get: sys.exit(f'java2mac: GraalVM {GRAAL} is not in {cache} (run with --fetch)')
@@ -195,6 +244,9 @@ def selftest():
         arm('each class\'s array type is registered too (Array.newInstance)', any(e['name'] == 'com.ex.Game$1[]' for e in rj), [e['name'] for e in rj])
         nl = os.path.join(T, 'nat.jar')
         with zipfile.ZipFile(nl, 'w') as z: z.writestr('libgame64.dylib', b'\xcf\xfa\xed\xfe\0java/lang/RuntimeException\0(Ljava/lang/String;)V\0xjava/lang/Fake\0arc/util/Own\0')
+        sw = os.path.join(T, 'swing.jar'); jar(sw, 'Manifest-Version: 1.0\n', [])
+        with zipfile.ZipFile(sw, 'a') as z: z.writestr('app/Main.class', b'\xca\xfe\xba\xbe javax/swing/JFrame ')
+        arm('a program whose classes name Swing goes to Liberica NIK Full; a game library window does not', uses_awt([sw]) and not uses_awt([nl]), (uses_awt([sw]), uses_awt([nl])))
         jj = jni_jdk_classes([nl], os.path.join(T, 'empty-folder'))
         arm('the JDK classes a native library names are found for JNI; partial and non-JDK names are not', jj == ['java.lang.RuntimeException'], jj)
     finally: shutil.rmtree(T, ignore_errors=True)
@@ -220,7 +272,9 @@ def main(argv):
     print(f'java2mac: {main_cls}, {len(cp)} jars, LWJGL {", ".join(f"{k} {v}" for k, v in sorted(mods.items())) or "none"}')
     if nat: print(f'java2mac: native libraries with no Mac build yet ({len(nat)}): ' + ', '.join(nat[:12]))
     if a.check: return 0
-    home = kit(a.kit, a.fetch); os.makedirs(a.out, exist_ok=True); work = os.path.join(a.out, '.work'); os.makedirs(work, exist_ok=True)
+    awt = uses_awt([j for j in cp if not os.path.basename(j).startswith('lwjgl')])
+    if awt: print('java2mac: an AWT/Swing program: Liberica Native Image Kit Full')
+    home = kit(a.kit, a.fetch, awt); os.makedirs(a.out, exist_ok=True); work = os.path.join(a.out, '.work'); os.makedirs(work, exist_ok=True)
     # LWJGL's macOS natives of the same version, onto the classpath: LWJGL loads them from there itself
     plat = 'macos-arm64' if host() == 'aarch64' else 'macos'
     for m, v in sorted(mods.items()):
