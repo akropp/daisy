@@ -16,6 +16,8 @@
      registers live in host locals, so a signal cannot be taken there.
    Numbers are Linux's inside the program; only signals with a macOS twin ever reach the Mac kernel. */
 #include "lx.h"
+#include "lx_common.h"
+#include <os/os_sync_wait_on_address.h>
 #include "lx_sysnr.h"
 #include <errno.h>
 #include <signal.h>
@@ -66,7 +68,29 @@ static void host_altstack(void) {
 }
 static void on_carrier(int s) { (void)s; }
 
+/* a timer (linux/lx_common.c) fired: its signal for the process or one thread (SIGEV_THREAD_ID: glibc's SIGEV_THREAD
+   timers wait for it in a helper thread), with the timer's id and value; a thread in rt_sigtimedwait for it takes it */
+static lx_thread *find_tid(int tid);
+static void timer_post(int s, int tid, int code, int timerid, int overrun, uint64_t value) {
+    if (s < 1 || s > 64) return;
+    lx_thread *t = 0;
+    if (tid) t = find_tid(tid);
+    else {
+        pthread_mutex_lock(&thr_mu);
+        for (lx_thread *w = threads; w && !t; w = w->next) if (__atomic_load_n(&w->waitset, __ATOMIC_SEQ_CST) & BIT(s)) t = w;
+        for (lx_thread *w = threads; w && !t; w = w->next) if (!(w->mask & BIT(s))) t = w;
+        pthread_mutex_unlock(&thr_mu);
+        if (!t) t = main_thread;
+    }
+    if (!t) return;
+    t->info[s] = (lx_siginfo){code, getpid(), 0, 0, 0, timerid, overrun, value};
+    __atomic_or_fetch(&t->pending, BIT(s), __ATOMIC_SEQ_CST);
+    os_sync_wake_by_address_all(&t->pending, 8, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    __atomic_store_n(&lx_sig_flag, 1, __ATOMIC_SEQ_CST);
+    if (t != lx_self && t->pt) pthread_kill(t->pt, CARRIER);
+}
 lx_thread *lx_thread_main(cpu_t *c) {
+    lxc_set_post(timer_post);
     lx_thread *t = calloc(1, sizeof *t);
     t->c = c; t->tid = getpid(); t->pt = pthread_self();
     tid_next = t->tid; threads = main_thread = lx_self = t;
@@ -116,9 +140,11 @@ enum { CLONE_VM_ = 0x100, CLONE_VFORK_ = 0x4000, CLONE_THREAD_ = 0x10000, CLONE_
 
 static int64_t do_clone(cpu_t *c, uint64_t fl, uint64_t sp, uint64_t ptid, uint64_t ctid, uint64_t tls) {
     lx_thread *me = lx_self;
-    if (!(fl & CLONE_VM_)) {
+    if (!(fl & CLONE_VM_) || ((fl & CLONE_VFORK_) && !(fl & CLONE_THREAD_))) {
         /* a new process (fork, vfork, posix_spawn's clone): the Mac fork copies the image and the lifted code with
-           it. Only the calling thread exists in the child, as on Linux. A vfork child runs as a fork child. */
+           it. Only the calling thread exists in the child, as on Linux. A vfork child runs as a fork child: glibc's
+           posix_spawn (system, popen) is clone(CLONE_VM | CLONE_VFORK) on a stack of its own, which went down the
+           thread path before, and the child's execve then replaced the whole program */
         if (sp && !(fl & CLONE_VFORK_)) return -L_EINVAL;   /* a new stack without shared memory: nothing uses it */
         fflush(0);
         pid_t pid = fork();
@@ -180,6 +206,7 @@ static void reflag(void) {
 static void queue(lx_thread *t, int s, int code, int pid, uint64_t addr) {
     t->info[s] = (lx_siginfo){code, pid, addr, 0, 0};
     __atomic_or_fetch(&t->pending, BIT(s), __ATOMIC_SEQ_CST);
+    os_sync_wake_by_address_all(&t->pending, 8, OS_SYNC_WAKE_BY_ADDRESS_NONE);   /* rt_sigtimedwait */
     __atomic_store_n(&lx_sig_flag, 1, __ATOMIC_SEQ_CST);
     if (t != lx_self && t->pt) pthread_kill(t->pt, CARRIER);
 }
@@ -191,6 +218,7 @@ static void on_async(int m, siginfo_t *si, void *uc) {
     if (!s || !t) return;
     t->info[s] = (lx_siginfo){si && si->si_code == SI_USER ? L_SI_USER : L_SI_KERNEL, si ? si->si_pid : 0, 0, 0, 0};
     __atomic_or_fetch(&t->pending, BIT(s), __ATOMIC_SEQ_CST);
+    os_sync_wake_by_address_all(&t->pending, 8, OS_SYNC_WAKE_BY_ADDRESS_NONE);   /* rt_sigtimedwait */
     __atomic_store_n(&lx_sig_flag, 1, __ATOMIC_SEQ_CST);
 }
 
@@ -271,6 +299,7 @@ static void build_frame(cpu_t *c, lx_thread *t, int s, lx_sigact *a, uint64_t ri
     w64(uc + UC_SIGMASK, t->mask);
     w32(inf, (uint32_t)s); w32(inf + 8, (uint32_t)si->code);
     if (s == L_SIGSEGV || s == L_SIGBUS || s == L_SIGFPE || s == L_SIGILL || s == L_SIGTRAP) w64(inf + 16, si->addr);
+    else if (si->code == -2) { w32(inf + 16, (uint32_t)si->timerid); w32(inf + 20, (uint32_t)si->overrun); w64(inf + 24, si->value); }   /* SI_TIMER */
     else { w32(inf + 16, (uint32_t)si->pid); w32(inf + 20, (uint32_t)getuid()); }
     t->mask = (t->mask | a->mask | ((a->flags & L_SA_NODEFER) ? 0 : BIT(s))) & ~UNBLOCKABLE;
     uint64_t handler = a->handler;
@@ -384,6 +413,11 @@ static int64_t sig_kill(int pid, int s, int tid) {
     if (s < 0 || s > 64) return -L_EINVAL;
     if (pid == getpid() || pid == 0) {
         lx_thread *t = tid ? find_tid(tid) : lx_self;
+        if (!tid && s) {   /* a thread waiting for it in rt_sigtimedwait takes a process-directed signal first */
+            pthread_mutex_lock(&thr_mu);
+            for (lx_thread *w = threads; w; w = w->next) if (__atomic_load_n(&w->waitset, __ATOMIC_SEQ_CST) & BIT(s)) { t = w; break; }
+            pthread_mutex_unlock(&thr_mu);
+        }
         if (!t) return -L_ESRCH;
         if (s) queue(t, s, tid ? L_SI_TKILL : L_SI_USER, getpid(), 0);
         return 0;
@@ -446,6 +480,40 @@ int64_t lx_sig_call(int id, const uint64_t *a, cpu_t *c) {
     case LX_tgkill: return sig_kill((int)a[0], (int)a[2], (int)a[1]);
     case LX_alarm: return alarm((unsigned)a[0]);
     case LX_pause: if (!(__atomic_load_n(&t->pending, __ATOMIC_SEQ_CST) & ~t->mask)) pause(); return -L_EINTR;
+    case LX_rt_sigtimedwait: {
+        /* the signals in set (blocked by the program): the first pending one is taken and its siginfo written, else
+           the wait goes on until one arrives or the timeout passes (-EAGAIN); a handled signal ends it with -EINTR */
+        uint64_t set = *(const uint64_t *)(uintptr_t)a[0] & ~UNBLOCKABLE;
+        int64_t ns = -1;
+        if (a[2]) { const int64_t *q = (const int64_t *)(uintptr_t)a[2]; ns = q[0] * 1000000000ll + q[1]; }
+        struct timespec t0; clock_gettime(CLOCK_UPTIME_RAW, &t0);
+        __atomic_store_n(&t->waitset, set, __ATOMIC_SEQ_CST);
+        int s = 0;
+        for (;;) {
+            uint64_t p = __atomic_load_n(&t->pending, __ATOMIC_SEQ_CST);
+            if (p & set) { s = __builtin_ctzll(p & set) + 1; __atomic_and_fetch(&t->pending, ~BIT(s), __ATOMIC_SEQ_CST); break; }
+            if (p & ~t->mask) break;
+            uint64_t left = 0;
+            if (ns >= 0) {
+                struct timespec t1; clock_gettime(CLOCK_UPTIME_RAW, &t1);
+                int64_t used = (int64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec);
+                if (used >= ns) break;
+                left = (uint64_t)(ns - used);
+            }
+            if (left) os_sync_wait_on_address_with_timeout(&t->pending, p, 8, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, left);
+            else os_sync_wait_on_address(&t->pending, p, 8, OS_SYNC_WAIT_ON_ADDRESS_NONE);
+        }
+        __atomic_store_n(&t->waitset, 0, __ATOMIC_SEQ_CST);
+        reflag();
+        if (!s) return (__atomic_load_n(&t->pending, __ATOMIC_SEQ_CST) & ~t->mask) ? -L_EINTR : -L_EAGAIN;
+        if (a[1]) {
+            uint8_t *o = (uint8_t *)(uintptr_t)a[1]; const lx_siginfo *si = &t->info[s]; memset(o, 0, 128);
+            w32(o, (uint32_t)s); w32(o + 8, (uint32_t)si->code);
+            if (si->code == -2) { w32(o + 16, (uint32_t)si->timerid); w32(o + 20, (uint32_t)si->overrun); w64(o + 24, si->value); }
+            else { w32(o + 16, (uint32_t)si->pid); w32(o + 20, (uint32_t)getuid()); }
+        }
+        return s;
+    }
     case LX_clone: return do_clone(c, a[0], a[1], a[2], a[3], a[4]);
     case LX_clone3: {
         /* struct clone_args: flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls */

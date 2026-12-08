@@ -863,8 +863,8 @@ SYSCALLS = [
     ('sched_yield', 24, 124, D, 1), ('mremap', 25, 216, E, 0), ('msync', 26, 227, T, 0), ('madvise', 28, 233, E, 1),
     ('shmget', 29, 194, E, 1), ('shmat', 30, 196, E, 1), ('shmctl', 31, 195, E, 1), ('shmdt', 67, 197, E, 1), ('pselect6', 270, 72, T, 1),
     ('pause', 34, None, D, 1), ('alarm', 37, None, D, 1), ('dup', 32, 23, D, 1), ('dup2', 33, None, D, 1), ('nanosleep', 35, 101, D, 1), ('getpid', 39, 172, D, 1),
-    ('socket', 41, 198, T, 0), ('connect', 42, 203, T, 0), ('clone', 56, 220, E, 1), ('fork', 57, None, D, 1),
-    ('vfork', 58, None, D, 1), ('execve', 59, 221, E, 0), ('exit', 60, 93, D, 1), ('wait4', 61, 260, T, 1),
+    ('socket', 41, 198, T, 1), ('connect', 42, 203, T, 1), ('clone', 56, 220, E, 1), ('fork', 57, None, D, 1),
+    ('vfork', 58, None, D, 1), ('execve', 59, 221, E, 1), ('exit', 60, 93, D, 1), ('wait4', 61, 260, T, 1),
     ('kill', 62, 129, T, 1), ('uname', 63, 160, E, 1), ('fcntl', 72, 25, T, 1), ('fsync', 74, 82, D, 1),
     ('getcwd', 79, 17, D, 1), ('chdir', 80, 49, D, 1), ('rename', 82, None, D, 1), ('mkdir', 83, None, D, 1),
     ('rmdir', 84, None, D, 1), ('unlink', 87, None, D, 1), ('readlink', 89, None, E, 1), ('umask', 95, 166, D, 1),
@@ -880,6 +880,14 @@ SYSCALLS = [
     ('dup3', 292, 24, T, 1), ('pipe2', 293, 59, T, 1), ('eventfd2', 290, 19, E, 0), ('prlimit64', 302, 261, T, 1),
     ('getrandom', 318, 278, D, 1), ('memfd_create', 319, 279, E, 0), ('statx', 332, 291, T, 0), ('rseq', 334, 293, R, 1),
     ('clone3', 435, 435, E, 1), ('faccessat2', 439, 439, T, 1),
+    # sockets, timers, timerfd and sigtimedwait (linux/lx_common.c; the i386 layer shares it)
+    ('socketpair', 53, 199, T, 1), ('bind', 49, 200, T, 1), ('listen', 50, 201, D, 1), ('accept', 43, 202, T, 1),
+    ('accept4', 288, 242, T, 1), ('getsockname', 51, 204, T, 1), ('getpeername', 52, 205, T, 1), ('sendto', 44, 206, T, 1),
+    ('recvfrom', 45, 207, T, 1), ('setsockopt', 54, 208, T, 1), ('getsockopt', 55, 209, T, 1), ('shutdown', 48, 210, D, 1),
+    ('sendmsg', 46, 211, T, 1), ('recvmsg', 47, 212, T, 1), ('timer_create', 222, 107, E, 1), ('timer_settime', 223, 110, E, 1),
+    ('timer_gettime', 224, 108, E, 1), ('timer_getoverrun', 225, 109, E, 1), ('timer_delete', 226, 111, E, 1),
+    ('timerfd_create', 283, 85, E, 1), ('timerfd_settime', 286, 86, E, 1), ('timerfd_gettime', 287, 87, E, 1),
+    ('rt_sigtimedwait', 128, 137, E, 1),
 ]
 # what a program that only prints and exits needs, and what a static glibc asks for before main
 CORE = ['read', 'write', 'openat', 'close', 'fstat', 'lseek', 'mmap', 'munmap', 'mprotect', 'brk', 'exit', 'exit_group',
@@ -912,7 +920,7 @@ def gen_header():
 # from this (gen-header32); the selftest holds the two, and the layer's cases, to each other.
 I386_SYSCALLS = [
     ('exit', 1, 1), ('fork', 2, 1), ('read', 3, 1), ('write', 4, 1), ('open', 5, 1), ('close', 6, 1), ('waitpid', 7, 1),
-    ('creat', 8, 1), ('link', 9, 1), ('unlink', 10, 1), ('execve', 11, 0), ('chdir', 12, 1), ('time', 13, 1),
+    ('creat', 8, 1), ('link', 9, 1), ('unlink', 10, 1), ('execve', 11, 1), ('chdir', 12, 1), ('time', 13, 1),
     ('chmod', 15, 1), ('lseek', 19, 1), ('getpid', 20, 1), ('getuid', 24, 1), ('alarm', 27, 1), ('pause', 29, 1),
     ('access', 33, 1), ('kill', 37, 1), ('rename', 38, 1), ('mkdir', 39, 1), ('rmdir', 40, 1), ('dup', 41, 1),
     ('pipe', 42, 1), ('times', 43, 1), ('brk', 45, 1), ('getgid', 47, 1), ('signal', 48, 0), ('geteuid', 49, 1),
@@ -920,7 +928,7 @@ I386_SYSCALLS = [
     ('getppid', 64, 1), ('getpgrp', 65, 1), ('setsid', 66, 1), ('sigaction', 67, 1), ('sigsuspend', 72, 0),
     ('getrlimit', 76, 1), ('getrusage', 77, 1), ('gettimeofday', 78, 1), ('symlink', 83, 1), ('readlink', 85, 1),
     ('mmap', 90, 1), ('munmap', 91, 1), ('truncate', 92, 1), ('ftruncate', 93, 1), ('fchmod', 94, 1),
-    ('socketcall', 102, 0), ('setitimer', 104, 0), ('stat', 106, 0), ('lstat', 107, 0), ('fstat', 108, 0),
+    ('socketcall', 102, 1), ('setitimer', 104, 0), ('stat', 106, 0), ('lstat', 107, 0), ('fstat', 108, 0),
     ('wait4', 114, 1), ('sysinfo', 116, 1), ('ipc', 117, 0), ('fsync', 118, 1), ('sigreturn', 119, 1), ('clone', 120, 1),
     ('uname', 122, 1), ('modify_ldt', 123, 0), ('mprotect', 125, 1), ('sigprocmask', 126, 1), ('getpgid', 132, 1),
     ('fchdir', 133, 1), ('personality', 136, 1), ('_llseek', 140, 1), ('getdents', 141, 0), ('_newselect', 142, 1),
@@ -929,7 +937,7 @@ I386_SYSCALLS = [
     ('sched_yield', 158, 1), ('sched_get_priority_max', 159, 1), ('sched_get_priority_min', 160, 1), ('nanosleep', 162, 1),
     ('mremap', 163, 1), ('getresuid', 165, 1), ('poll', 168, 1), ('getresgid', 171, 1), ('prctl', 172, 1),
     ('rt_sigreturn', 173, 1), ('rt_sigaction', 174, 1), ('rt_sigprocmask', 175, 1), ('rt_sigpending', 176, 1),
-    ('rt_sigtimedwait', 177, 0), ('rt_sigsuspend', 179, 1), ('pread64', 180, 1), ('pwrite64', 181, 1), ('chown', 182, 1),
+    ('rt_sigtimedwait', 177, 1), ('rt_sigsuspend', 179, 1), ('pread64', 180, 1), ('pwrite64', 181, 1), ('chown', 182, 1),
     ('getcwd', 183, 1), ('sigaltstack', 186, 1), ('sendfile', 187, 0), ('vfork', 190, 1), ('ugetrlimit', 191, 1),
     ('mmap2', 192, 1), ('truncate64', 193, 1), ('ftruncate64', 194, 1), ('stat64', 195, 1), ('lstat64', 196, 1),
     ('fstat64', 197, 1), ('lchown32', 198, 1), ('getuid32', 199, 1), ('getgid32', 200, 1), ('geteuid32', 201, 1),
@@ -945,11 +953,18 @@ I386_SYSCALLS = [
     ('ppoll', 309, 1), ('set_robust_list', 311, 1), ('get_robust_list', 312, 1), ('getcpu', 318, 1), ('utimensat', 320, 1),
     ('eventfd', 323, 0), ('fallocate', 324, 1), ('eventfd2', 328, 0), ('epoll_create1', 329, 0), ('dup3', 330, 1),
     ('pipe2', 331, 1), ('prlimit64', 340, 1), ('renameat2', 353, 1), ('getrandom', 355, 1), ('memfd_create', 356, 0),
-    ('socket', 359, 0), ('socketpair', 360, 0), ('connect', 362, 0), ('membarrier', 375, 1), ('statx', 383, 1),
+    ('socket', 359, 1), ('socketpair', 360, 1), ('connect', 362, 1), ('membarrier', 375, 1), ('statx', 383, 1),
     ('arch_prctl', 384, 1), ('rseq', 386, 1), ('clock_gettime64', 403, 1), ('clock_getres_time64', 406, 1),
     ('clock_nanosleep_time64', 407, 1), ('utimensat_time64', 412, 1), ('pselect6_time64', 413, 1), ('ppoll_time64', 414, 1),
-    ('rt_sigtimedwait_time64', 421, 0), ('futex_time64', 422, 1), ('clone3', 435, 1), ('close_range', 436, 1),
+    ('rt_sigtimedwait_time64', 421, 1), ('futex_time64', 422, 1), ('clone3', 435, 1), ('close_range', 436, 1),
     ('faccessat2', 439, 1),
+    # sockets, timers and timerfd (linux/lx_common.c)
+    ('bind', 361, 1), ('listen', 363, 1), ('accept4', 364, 1), ('getsockopt', 365, 1), ('setsockopt', 366, 1),
+    ('getsockname', 367, 1), ('getpeername', 368, 1), ('sendto', 369, 1), ('sendmsg', 370, 1), ('recvfrom', 371, 1),
+    ('recvmsg', 372, 1), ('shutdown', 373, 1), ('timer_create', 259, 1), ('timer_settime', 260, 1), ('timer_gettime', 261, 1),
+    ('timer_getoverrun', 262, 1), ('timer_delete', 263, 1), ('timerfd_create', 322, 1), ('timerfd_settime', 325, 1),
+    ('timerfd_gettime', 326, 1), ('timer_gettime64', 408, 1), ('timer_settime64', 409, 1), ('timerfd_gettime64', 410, 1),
+    ('timerfd_settime64', 411, 1),
 ]
 
 
@@ -2312,7 +2327,7 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
     # link order is address order in __text: the markers bracket the lifted code
     objs = [compile_(os.path.join(src, 'lx_lift_begin.c'), ['-O1'])] + lifted + [compile_(os.path.join(src, 'lx_lift_end.c'), ['-O1'])]
     rt = os.path.join(src, 'rt'); os.makedirs(rt)
-    for n in ('lx_rt.c', 'lx_sys.c', 'lx_sig.c', 'lx_bridge.c', 'lx_audio.c'):
+    for n in ('lx_rt.c', 'lx_sys.c', 'lx_sig.c', 'lx_bridge.c', 'lx_audio.c', 'lx_common.c'):
         shutil.copyfile(os.path.join(H, 'linux', n), os.path.join(rt, n))
         objs.append(compile_(os.path.join(rt, n), ['-O1']))
     # the X11 layer: its Xlib half is compiled with the kit's own X11 and GL headers (the structures programs read
@@ -3006,7 +3021,7 @@ def build32(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), c
             f.write(f'.section __TEXT,__lxfiles\n.p2align 4\n.globl _lx32_file_{k}\n_lx32_file_{k}:\n.incbin "file{k}.so"\n')
     objs = list(lifted)
     rt = os.path.join(src, 'rt'); os.makedirs(rt)
-    for n in ('lx32_rt.c', 'lx32_sys.c', 'lx32_sig.c'):
+    for n in ('lx32_rt.c', 'lx32_sys.c', 'lx32_sig.c', 'lx_common.c'):
         shutil.copyfile(os.path.join(H, 'linux', n), os.path.join(rt, n))
         objs.append(compile_(os.path.join(rt, n), ['-O1']))
     objs.append(compile_(os.path.join(src, 'lx32_image.c'), ['-O1']))
@@ -3188,7 +3203,7 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
                     f'const uint32_t la_nunits = {len(spans)};\n'
                     f'const uint64_t la_hwcap = {la64.HWCAP:#x}ull, la_hwcap2 = {la64.HWCAP2:#x}ull;\n')
         objs.append(cc(os.path.join(sd, 'la_image.c'), ['-O1'] + inc))
-        rt = ['la_rt.c', 'la_neon.c', 'lx_sys.c'] + (['lx_bridge.c', 'lx_audio.c'] if link else [])
+        rt = ['la_rt.c', 'la_neon.c', 'lx_sys.c', 'lx_common.c'] + (['lx_bridge.c', 'lx_audio.c'] if link else [])
         for n in rt: objs.append(cc(os.path.join(H, 'linux', n), ['-O1'] + inc))
         fw = []
         if link:
@@ -4009,6 +4024,29 @@ def selftest():
         cpuid = cpu32[cpu32.index('void a64_cpuid'):cpu32.index('uint64_t a64_rdtsc')]
         arm('the i386 cpuid offers no RTM/HLE or PKU (leaf 7 is not answered), so glibc never picks xbegin or rdpkru',
             'leaf == 7' not in cpuid and 'leaf == 0) { a = 7' in cpuid and '1u << 11' not in cpuid, cpuid[:120])
+        # the shared layer (linux/lx_common.c): its own C selftest, built and run here (a small host compile)
+        cbin = os.path.join(d, 'lxc_selftest')
+        r = subprocess.run(['clang', '-O1', '-DLXC_SELFTEST', os.path.join(H, 'linux', 'lx_common.c'), '-o', cbin], capture_output=True, text=True)
+        if r.returncode: arm('linux/lx_common.c builds for its selftest', False, r.stderr[-400:])
+        else:
+            r = subprocess.run([cbin], capture_output=True, text=True, timeout=60, env=dict(os.environ, TMPDIR=d))
+            bad = [ln for ln in r.stdout.splitlines() if ln.startswith('FAIL')]
+            arm('linux/lx_common.c passes its own arms: futex WAKE_OP signs, termios both ways, sockaddr/sockopt/SCM_RIGHTS, exec targets, timers, timerfd',
+                r.returncode == 0 and r.stdout.strip().endswith('PASS: 0 failed') and r.stdout.count('\nok') >= 30, bad or r.stdout[-300:])
+        lsys = open(os.path.join(H, 'linux', 'lx_sys.c')).read(); l32 = open(os.path.join(H, 'linux', 'lx32_sys.c')).read()
+        lsig = open(os.path.join(H, 'linux', 'lx_sig.c')).read(); l32s = open(os.path.join(H, 'linux', 'lx32_sig.c')).read()
+        lart = open(os.path.join(H, 'linux', 'la_rt.c')).read()
+        arm('every layer answers futex, the terminal ioctls, sockets, execve and timers through the shared code (no second copy left)',
+            all(f in lsys and f in l32 for f in ('lxc_futex(', 'lxc_tty_ioctl(', 'lxc_bind(', 'lxc_execve(', 'lxc_timer_create(', 'lxc_timerfd_read('))
+            and not any(f in t for f in ('os_sync_wait_on_address', 'tcgetattr') for t in (lsys, l32)),
+            [f for f in ('os_sync_wait_on_address', 'tcgetattr') for t in (lsys, l32) if f in t])
+        arm('i386 sockets: socketcall (102) and each direct call (359-373) reach the shared socket code',
+            'case LX32_socketcall:' in l32 and all(f'case LX32_{n}:' in l32 for n in ('socket', 'bind', 'connect', 'accept4', 'sendmsg', 'recvmsg', 'shutdown')), '')
+        arm('a vfork-style clone (CLONE_VM | CLONE_VFORK, glibc posix_spawn: system, popen) is a fork in every layer, never a thread',
+            '(fl & CLONE_VFORK_) && !(fl & CLONE_THREAD_)' in lsig and '(flags & CL_VFORK) && !(flags & CL_THREAD)' in lart and '|| (fl & CLONE_VFORK_L))' in l32s, '')
+        arm('rt_sigtimedwait is answered by every layer and a timer signal carries SI_TIMER with its value',
+            'case LX_rt_sigtimedwait:' in lsig and 'case LX_rt_sigtimedwait:' in lart and 'case LX32_rt_sigtimedwait:' in l32s
+            and all('lxc_set_post(timer_post)' in t for t in (lsig, lart, l32s)), '')
         cv = open(os.path.join(H, 'app', 'convert.sh')).read()
         arm('convert.sh hands an i386 Linux program (route lift-i386) to elf2mac like an x86-64 one',
             re.search(r'case "\$lroute" in\s+[^)]*lift-i386[^)]*\)', cv) is not None, 'no lift-i386 in the route case')

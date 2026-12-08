@@ -54,7 +54,7 @@ extern uint32_t lx32_stack_size;
 extern char lx32_exe[1024];
 
 /* ---------------------------------------------------------------- threads and signals (lx32_sig.c) */
-typedef struct lx32_siginfo { int code, pid; uint32_t addr; } lx32_siginfo;
+typedef struct lx32_siginfo { int code, pid; uint32_t addr; int timerid, overrun; uint32_t value; } lx32_siginfo;   /* the last three: SI_TIMER */
 typedef struct lx32_thread {
     cpu_t *c;
     jmp_buf base;                    /* lx32_run's dispatch point: a synchronous signal restarts from here */
@@ -64,6 +64,7 @@ typedef struct lx32_thread {
     uint64_t pending;                /* atomic */
     lx32_siginfo info[65];
     uint32_t ss_sp, ss_size; int ss_on;
+    uint64_t waitset;                /* rt_sigtimedwait in progress: the signals it takes (atomic) */
     uint32_t clear_tid;              /* CLONE_CHILD_CLEARTID / set_tid_address */
     struct lx32_thread *next;
 } lx32_thread;
@@ -82,4 +83,4 @@ int lx32_restartable(uint32_t nr);                           /* a call SA_RESTAR
 /* after a system call: deliver the first pending signal; eip is where the program goes on (next), at the int 0x80
    itself, which runs again (eax = nr) when the call was cut short and the handler asked for SA_RESTART */
 int lx32_deliver_restart(cpu_t *c, lx32_thread *t, uint32_t next, uint32_t nr, int64_t r, uint32_t at);
-int64_t lx32_futex(uint32_t uaddr, int op, uint32_t val, int64_t ns, int absolute, uint32_t uaddr2, uint32_t val3);
+int64_t lx32_futex(uint32_t uaddr, int op, uint32_t val, int64_t ns, uint32_t uaddr2, uint32_t val2, uint32_t val3);

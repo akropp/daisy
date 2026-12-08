@@ -18,6 +18,7 @@
    every register before it calls a64_trap. */
 #include "lx32.h"
 #include "lx32_sysnr.h"
+#include "lx_common.h"
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -77,7 +78,25 @@ static void fault(int sig, siginfo_t *si, void *uc) {
     else fprintf(stderr, "linux: memory fault at host address %#llx (%s), outside the program's window\n", (unsigned long long)a, sig == SIGBUS ? "SIGBUS" : "SIGSEGV");
     fflush(0); _exit(128 + (sig == SIGBUS ? 7 : 11));
 }
+/* a timer (linux/lx_common.c) fired: its signal for the process, or for one thread (SIGEV_THREAD_ID: glibc's
+   SIGEV_THREAD timers wait for it in a helper thread), with the timer's id and value in the siginfo */
+static void post(lx32_thread *t, int s, int code, int pid);
+static lx32_thread *pick(int s);
+static int64_t send_self(lx32_thread *t, int s);
+static void recompute_flag(void);
+static void timer_post(int s, int tid, int code, int timerid, int overrun, uint64_t value) {
+    if (s < 1 || s > 64) return;
+    lx32_thread *t = tid ? by_tid(tid) : pick(s);
+    if (!t) return;
+    if (!tid && act[s].handler == 0 && !ignored_by_default(s) && !(__atomic_load_n(&t->waitset, __ATOMIC_SEQ_CST) & BIT(s))) {
+        send_self(t, s); return;                       /* no handler and nobody waiting: the default action */
+    }
+    if (act[s].handler == 1) return;
+    post(t, s, code, getpid());
+    t->info[s].timerid = timerid; t->info[s].overrun = overrun; t->info[s].value = (uint32_t)value;
+}
 lx32_thread *lx32_thread_main(cpu_t *c) {
+    lxc_set_post(timer_post);
     lx32_thread *t = calloc(1, sizeof *t);
     if (!t) { fprintf(stderr, "linux: no memory\n"); _exit(70); }
     t->c = c; t->tid = getpid(); t->pt = pthread_self();
@@ -102,7 +121,7 @@ static void thread_exit(lx32_thread *t, int code) {
     if (t->clear_tid) {
         /* CLONE_CHILD_CLEARTID: the tid word is cleared and its waiters woken (pthread_join waits on it) */
         __atomic_store_n((uint32_t *)G2H(t->clear_tid), 0, __ATOMIC_SEQ_CST);
-        lx32_futex(t->clear_tid, 1, 0x7fffffff, -1, 0, 0, 0);
+        lx32_futex(t->clear_tid, 1, 0x7fffffff, -1, 0, 0, 0);   /* (uaddr2 0, val2 0, val3 0) */
     }
     if (unlink_thread(t) == 0) { fflush(0); _exit(code & 0xff); }
     pthread_exit(0);
@@ -161,7 +180,7 @@ static void recompute_flag(void) {
 }
 static void post(lx32_thread *t, int s, int code, int pid) {
     if (!t) return;
-    t->info[s].code = code; t->info[s].pid = pid; t->info[s].addr = 0;
+    t->info[s].code = code; t->info[s].pid = pid; t->info[s].addr = 0; t->info[s].timerid = t->info[s].overrun = 0; t->info[s].value = 0;
     __atomic_or_fetch(&t->pending, BIT(s), __ATOMIC_SEQ_CST);
     os_sync_wake_by_address_all(&t->pending, 8, OS_SYNC_WAKE_BY_ADDRESS_NONE);   /* rt_sigsuspend */
     if (!(t->mask & BIT(s))) lx32_sig_flag = 1;
@@ -169,6 +188,8 @@ static void post(lx32_thread *t, int s, int code, int pid) {
 /* a process-directed signal goes to a thread that does not block it (this one first), else the main thread */
 static lx32_thread *pick(int s) {
     lx32_thread *me = lx32_self;
+    for (lx32_thread *w = threads; w; w = w->next)   /* a thread waiting for it in rt_sigtimedwait takes it first */
+        if (__atomic_load_n(&w->waitset, __ATOMIC_SEQ_CST) & BIT(s)) return w;
     if (me && !(me->mask & BIT(s))) return me;
     lx32_thread *t = threads, *last = 0;   /* (read without the lock: a signal handler must not take it) */
     for (; t; t = t->next) { if (!(t->mask & BIT(s))) return t; last = t; }
@@ -263,7 +284,9 @@ static int frame(cpu_t *c, lx32_thread *t, int s, uint32_t eip, uint64_t oldmask
         uint8_t *info = F + 16, *uc = F + 144;
         w32(F + 8, f + 16); w32(F + 12, f + 144);
         memset(info, 0, 128); w32(info, (uint32_t)s); w32(info + 8, (uint32_t)si->code);
-        if (s == 4 || s == 5 || s == 7 || s == 8 || s == 11) w32(info + 12, si->addr); else { w32(info + 12, (uint32_t)si->pid); w32(info + 16, getuid()); }
+        if (s == 4 || s == 5 || s == 7 || s == 8 || s == 11) w32(info + 12, si->addr);
+        else if (si->code == -2) { w32(info + 12, (uint32_t)si->timerid); w32(info + 16, (uint32_t)si->overrun); w32(info + 20, si->value); }   /* SI_TIMER */
+        else { w32(info + 12, (uint32_t)si->pid); w32(info + 16, getuid()); }
         memset(uc, 0, 116);
         w32(uc + 8, t->ss_sp); w32(uc + 12, t->ss_size ? (on ? 1u : 0u) : 2u); w32(uc + 16, t->ss_size);
         put_sc(uc + 20, c, eip, blob, oldmask, si->addr);
@@ -408,6 +431,47 @@ int64_t lx32_sig_call(uint32_t nr, const uint32_t *a, cpu_t *c, uint32_t next, i
     case LX32_rt_sigprocmask: return sigmask_(t, a[0], a[1], a[2], 1);
     case LX32_sigprocmask: return sigmask_(t, a[0], a[1], a[2], 0);
     case LX32_rt_sigpending: { uint64_t p = __atomic_load_n(&t->pending, __ATOMIC_SEQ_CST) & t->mask; memcpy(G2H(a[0]), &p, 8); return 0; }
+    case LX32_rt_sigtimedwait: case LX32_rt_sigtimedwait_time64: {
+        /* the signals in set, which the program blocks: the first pending one is taken and its siginfo written, else
+           the wait goes on until one arrives (post wakes it) or the timeout passes (-EAGAIN) */
+        uint64_t set; memcpy(&set, G2H(a[0]), 8); set &= ~UNBLOCKABLE;
+        int64_t ns = -1;
+        if (a[2]) {
+            const uint8_t *q = G2H(a[2]);
+            if (nr == LX32_rt_sigtimedwait_time64) { int64_t v[2]; memcpy(v, q, 16); ns = v[0] * 1000000000ll + v[1]; }
+            else ns = (int64_t)(int32_t)r32(q) * 1000000000ll + (int32_t)r32(q + 4);
+        }
+        struct timespec t0; clock_gettime(CLOCK_UPTIME_RAW, &t0);
+        __atomic_store_n(&t->waitset, set, __ATOMIC_SEQ_CST);
+        int s = 0;
+        for (;;) {
+            uint64_t p = __atomic_load_n(&t->pending, __ATOMIC_SEQ_CST) & set;
+            if (p) { s = __builtin_ctzll(p) + 1; __atomic_and_fetch(&t->pending, ~BIT(s), __ATOMIC_SEQ_CST); break; }
+            if (ns == 0) break;
+            uint64_t left = 0;
+            if (ns > 0) {
+                struct timespec t1; clock_gettime(CLOCK_UPTIME_RAW, &t1);
+                int64_t used = (int64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec);
+                if (used >= ns) break;
+                left = (uint64_t)(ns - used);
+            }
+            uint64_t cur = __atomic_load_n(&t->pending, __ATOMIC_SEQ_CST);
+            if (cur & set) continue;
+            if (left) os_sync_wait_on_address_with_timeout(&t->pending, cur, 8, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, left);
+            else os_sync_wait_on_address(&t->pending, cur, 8, OS_SYNC_WAIT_ON_ADDRESS_NONE);
+            if (__atomic_load_n(&t->pending, __ATOMIC_SEQ_CST) & ~t->mask & ~set) break;   /* a handled signal: -EINTR after it */
+        }
+        __atomic_store_n(&t->waitset, 0, __ATOMIC_SEQ_CST);
+        recompute_flag();
+        if (!s) return (__atomic_load_n(&t->pending, __ATOMIC_SEQ_CST) & ~t->mask) ? -LX_EINTR : -LX_EAGAIN;
+        if (a[1]) {
+            uint8_t *o = G2H(a[1]); lx32_siginfo *si = &t->info[s]; memset(o, 0, 128);
+            w32(o, (uint32_t)s); w32(o + 8, (uint32_t)si->code);
+            if (si->code == -2) { w32(o + 12, (uint32_t)si->timerid); w32(o + 16, (uint32_t)si->overrun); w32(o + 20, si->value); }
+            else { w32(o + 12, (uint32_t)si->pid); w32(o + 16, getuid()); }
+        }
+        return s;
+    }
     case LX32_rt_sigsuspend: {
         /* the mask the handler returns to is the one before the call; the wait ends when a signal it lets through is
            pending, and the handler runs before the program sees -EINTR */

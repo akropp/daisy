@@ -321,8 +321,8 @@ programs, Go programs (Go makes its own system calls, no libc) and a static glib
 | signal numbers (SIGBUS 7, SIGUSR1 10, SIGCHLD 17, ...) | 10, 30, 20 | `l2m` in `lx_sig.c`; 16, 30 and 32-64 exist only inside the program |
 | wait4 status, struct rusage (8-byte microseconds) | same encoding; 4-byte tv_usec | killing signal's number converted; rusage field by field |
 
-Not yet (named once on stderr, -ENOSYS): execve, sockets, select/ppoll/epoll (kqueue), eventfd, timerfd, inotify
-(kqueue/FSEvents), statx, mremap, msync, memfd_create, setitimer, tkill.
+Not yet (named once on stderr, -ENOSYS): epoll (kqueue), eventfd, inotify (kqueue/FSEvents), statx, mremap, msync,
+memfd_create, setitimer, tkill. execve, sockets, timers, timerfd and rt_sigtimedwait: section 8c.
 
 **libc boundary (D2).** Two ways, chosen per library:
 1. **Lift glibc with the program** (first): then glibc speaks only system calls and everything above it (struct
@@ -357,7 +357,8 @@ nested `a64_go` (as `a64_call64`).
   set_tid_address records the CLEARTID word.
 - **fork (works):** `fork`, `vfork` and `clone` without CLONE_VM are the Mac fork (the image and the lifted code are
   copied with the process; only the calling thread exists in the child, as on Linux); `wait4` converts the status
-  and rusage. `execve` of another Linux program (its lifted Mac twin, or a `#!` script with the Mac shell): not yet.
+  and rusage. A vfork-style clone (CLONE_VM | CLONE_VFORK: glibc's posix_spawn, so system and popen) is a fork child
+  too (it went down the thread path, and the child's execve replaced the whole program). `execve`: section 8c.
 - **futex (works for one process).** WAIT/WAKE/BITSET on `os_sync_wait_on_address`.
 - **Signals (works, `linux/lx_sig.c`).** `rt_sigaction` keeps the kernel's struct (handler, flags, restorer, mask)
   and sets the Mac twin's disposition (SIG_IGN, SIG_DFL, or a handler that only marks the signal pending).
@@ -641,14 +642,46 @@ lifted ahead of time to C and compiled for this Mac. Nothing interprets, transla
   - Memory protection is not modelled in the window: mprotect changes nothing, a guard page does not fault, a shared
     writable file mapping is a private copy (named once on stderr).
   - A dynamic i386 program without glibc's ld.so in its set (musl, or no libc) is refused by name.
-  - Not yet in the table (named once at run time): sockets (`socketcall` and the direct socket calls), SysV IPC,
-    epoll/eventfd/inotify, setitimer, execve, signalfd, memfd.
+  - Not yet in the table (named once at run time): SysV IPC, epoll/eventfd/inotify, setitimer, signalfd, memfd,
+    recvmmsg/sendmmsg. Sockets (`socketcall` and the direct calls), execve, timers and timerfd: section 8c.
 - **To run on a build Mac** (none of this can run on a Mac without capstone): `tests/linux/build.sh <work>` builds
   `hello32.c` fixed-address and static-pie with clang `-target i386-unknown-linux-gnu` + ld.lld, lifts them with
   `elf2mac.py build`, runs them (exit 42, last line `done`); `python3 tools/elf2mac.py --selftest` with capstone
   installed runs the two lifter arms the laptop reports UNKNOWN (a GOT-relative jump table read from a pc thunk, and
   `int 0x80`/`gs:`/`%gs` in the emitted C, MMX on `c->mm[]`, a computed goto). The glibc arm needs `DAISY_DEBROOT32`: an unpacked Debian i386 root with
   libc6-dev:i386 (or the kit plus crt files) to compile `tests/linux/glibc/cprog.c` with `-m32`.
+
+## 8c. What the three layers share (linux/lx_common.c, written 2026-12-08)
+
+The x86-64 and arm64 layer (`lx_sys.c`) and the i386 one (`lx32_sys.c`) answer these through one file, which takes
+host pointers and the guest's own layouts (a 32-bit msghdr, a 32-bit timeval) from its caller. Its selftest
+(`cc -DLXC_SELFTEST linux/lx_common.c`, run by elf2mac's selftest) has 39 named arms with negative controls.
+
+- **Running another program** (execve; posix_spawn, system and popen through it). Never Linux code as it is. The
+  target, in order: a program of the same package converted with this one (`app/convert.sh` converts the package's
+  programs the main one names in its own bytes, at most 8, into `Contents/MacOS/lxN-<name>`, and lists them in
+  `Contents/Resources/lxexec.map` as `<path in the package>\t<file>`; the path is matched from the package's "/" or
+  as a host path inside the app's copy of it); a Linux program of the package that is not in the map is refused with
+  ENOEXEC and named on stderr; then the Mac's own program at that path (`/bin/sh`, `/usr/bin/env`, ...) or its Mac
+  twin (`xdg-open`, `x-www-browser`, `sensible-browser`, `gio`: `open`; `dash`: `sh`); a `#!` script the Mac runs as
+  it is. Every layer's vfork-style clone is a fork child, so the spawn's execve replaces only the child.
+- **Sockets**, x86-64, arm64 and i386 (`socketcall` and calls 359-373): AF_UNIX (a 108-byte path; an abstract name
+  answers ECONNREFUSED, none exist on the Mac), AF_INET, AF_INET6 (10 <-> 30) addresses both ways; SOCK_NONBLOCK and
+  SOCK_CLOEXEC; MSG_* flags both ways (MSG_NOSIGNAL is SO_NOSIGPIPE on the socket from then on); SOL_SOCKET, TCP, IP
+  and IPv6 options by name (SO_RCVTIMEO/SNDTIMEO in the guest's timeval, SO_PEERCRED from getpeereid and
+  LOCAL_PEERPID, SO_DOMAIN/SO_PROTOCOL); sendmsg/recvmsg with SCM_RIGHTS in Linux's cmsghdr (an 8-byte cmsg_len on
+  64-bit, 4 on i386; MSG_CMSG_CLOEXEC); SCM_CREDENTIALS is refused. Not yet: recvmmsg/sendmmsg.
+- **Timers**: timer_create/settime/gettime/getoverrun/delete on a dispatch timer; SIGEV_SIGNAL, SIGEV_NONE and
+  SIGEV_THREAD_ID (glibc's SIGEV_THREAD runs on it), the siginfo SI_TIMER with the timer's id and sigval; TIMER_ABSTIME.
+  **timerfd**: a pipe the timer marks readable, read as an 8-byte expiration count (EAGAIN when nonblocking and none
+  is due), poll works on it. **rt_sigtimedwait** in every layer (a thread waiting for a signal takes a process-directed
+  one first; a handled one ends it with EINTR; the timeout gives EAGAIN). Overruns are not counted (0).
+- **Terminals**: TCGETS/TCSETS(W/F) convert every flag of c_iflag, c_oflag, c_cflag (CSIZE, the speed in CBAUD) and
+  c_lflag and every control character (VMIN/VTIME and the rest by their Linux indices, a disabled one 0 <-> 0xff),
+  both ways; TCSBRK, TCXONC, TCFLSH, TIOCSCTTY, TIOCNOTTY, TIOCGPGRP/SPGRP, TIOCOUTQ, TIOCGWINSZ/SWINSZ, FIONREAD, FIONBIO.
+- **futex** (all layers): WAIT, WAKE, the BITSET pair, REQUEUE/CMP_REQUEUE and WAKE_OP, whose oparg and cmparg are
+  12-bit signed fields (sign-extended as the kernel does: the i386 layer read them zero-extended). Linux's
+  CLOCK_MONOTONIC is the Mac's CLOCK_UPTIME_RAW in every layer (the i386 one used CLOCK_MONOTONIC).
 
 ## 9. What remains, in order
 

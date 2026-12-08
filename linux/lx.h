@@ -83,7 +83,7 @@ extern uint64_t lx_stack_size;
 int lx_errno(int mac_errno);         /* a macOS errno as the Linux number */
 
 /* ---------------------------------------------------------------- threads and signals (linux/lx_sig.c) */
-typedef struct lx_siginfo { int code, pid; uint64_t addr; int trapno, err; } lx_siginfo;
+typedef struct lx_siginfo { int code, pid; uint64_t addr; int trapno, err; int timerid, overrun; uint64_t value; } lx_siginfo;   /* the last three: SI_TIMER */
 typedef struct lx_thread {
     cpu_t *c;                        /* its registers (an lx_cpu) */
     jmp_buf base;                    /* lx_run's dispatch point: a fault delivered to a handler restarts from here with
@@ -97,6 +97,7 @@ typedef struct lx_thread {
     uint64_t clear_tid;              /* CLONE_CHILD_CLEARTID / set_tid_address: zeroed and woken at exit */
     uint64_t sys_next;               /* the address after the syscall being served (a clone child starts there) */
     jmp_buf *host_ret;               /* lx_guest_call in progress: where its guest function's return lands */
+    uint64_t waitset;                /* rt_sigtimedwait in progress: the signals it takes (atomic) */
     struct lx_thread *next;
 } lx_thread;
 extern __thread lx_thread *lx_self;

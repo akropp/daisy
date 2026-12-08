@@ -477,6 +477,39 @@ if [ $rc = 0 ] && [ -n "$j" ] && [ "$(get kind)" = linux ]; then
     mkdir -p "$A/Frameworks"; for l in libSDL2-2.0.0.dylib libMoltenVK.dylib; do [ -f "$R/../Frameworks/$l" ] && cp "$R/../Frameworks/$l" "$A/Frameworks/"; done
     # the package's files: what the layer's path map (docs/LINUX.md 5, not built yet) will serve as /usr/share/<pkg>, /opt/<pkg>
     rsync -a "${lf%/}/" "$A/Resources/root/" || { echo "FAILED: could not copy the package's files"; exit 1; }
+    # the package's other programs that the main one runs (its own bytes name them: a launcher and its game, a tool and
+    # its helper) are converted too, each into Contents/MacOS, and Contents/Resources/lxexec.map names them: execve,
+    # posix_spawn, system and popen of one of them run its Mac twin (linux/lx_common.c lxc_exec_target). A Linux program
+    # of the package that is not in the map is refused by name when run, never run as Linux code. At most 8 (each one
+    # is a lift of its own); DAISY_LINUX_SIBLINGS=0 turns this off
+    printf '%s\t%s\n' "$lexe" "$n" > "$A/Resources/lxexec.map"   # the main program too (a helper may run it again)
+    if [ "${DAISY_LINUX_SIBLINGS:-8}" != 0 ]; then
+        "$PY" -I -B -c '
+import json, os, sys
+j, root, main, cap = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4])
+body = open(os.path.join(root, main), "rb").read()
+out = []
+for c in j.get("candidates") or []:
+    e = c.get("exe") or ""; p = os.path.join(root, e)
+    if not e or e == main or not os.path.isfile(p): continue
+    with open(p, "rb") as f:
+        if f.read(4) != b"\x7fELF": continue
+    if os.path.basename(e).encode() not in body: continue
+    out.append(e)
+print("\n".join(out[:cap]))' "$j" "$lf" "$lexe" "${DAISY_LINUX_SIBLINGS:-8}" > "$B/siblings.txt" 2>/dev/null || : > "$B/siblings.txt"
+        k=0
+        while IFS= read -r sb; do
+            [ -n "$sb" ] || continue
+            k=$((k + 1)); sn="lx$k-$(basename "$sb" | tr -cd 'A-Za-z0-9._-' | cut -c1-32)"
+            echo "STAGE Rewriting $(basename "$sb") (run by $(basename "$lexe"))"
+            if "$PY" -I -B "$K/kit/tools/elf2mac.py" build "$lf/$sb" "$B/sib$k" --name "$sn" --root "$lf" --arch "$larch" > "$B/sib$k.log" 2>&1 && [ -x "$B/sib$k/$sn" ]; then
+                mv "$B/sib$k/$sn" "$A/MacOS/$sn"; printf '%s\t%s\n' "$sb" "$sn" >> "$A/Resources/lxexec.map"
+            else
+                echo "NOTE $(basename "$sb") did not convert; $(basename "$lexe") cannot run it ($(grep -m1 -E 'elf2mac:|error' "$B/sib$k.log"))"
+            fi
+            rm -rf "$B/sib$k"
+        done < "$B/siblings.txt"
+    fi
     printf '<?xml version="1.0"?><plist version="1.0"><dict/></plist>' > "$A/Info.plist"
     for kv in "CFBundleExecutable string $n" "CFBundleIdentifier string com.nullmoth.daisy.linux.$n" "CFBundlePackageType string APPL" \
               "CFBundleIconFile string AppIcon" "LSMinimumSystemVersion string 14.4" "LSAppNapIsDisabled bool true"; do

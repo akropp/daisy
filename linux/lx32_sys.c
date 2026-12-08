@@ -8,6 +8,7 @@
    so a program that needs it says so instead of failing somewhere later. Threads and signals: lx32_sig.c. */
 #include "lx32.h"
 #include "lx32_sysnr.h"
+#include "lx_common.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
@@ -29,7 +30,6 @@
 #include <sys/time.h>
 #include <sys/times.h>
 #include <sys/uio.h>
-#include <os/os_sync_wait_on_address.h>
 
 enum { LX_EPERM = 1, LX_ENOENT = 2, LX_EBADF = 9, LX_EAGAIN = 11, LX_ENOMEM = 12, LX_EFAULT = 14, LX_EEXIST = 17,
        LX_EINVAL = 22, LX_ENOTTY = 25, LX_ERANGE = 34, LX_ENOSYS = 38, LX_EOPNOTSUPP = 95, LX_ETIMEDOUT = 110 };
@@ -133,9 +133,11 @@ static void put_ts(uint32_t ga, int t64, const struct timespec *ts) {
 }
 static int clock_id(uint32_t l) {
     switch (l) {
-    case 0: return CLOCK_REALTIME; case 1: case 4: case 7: return CLOCK_MONOTONIC;   /* MONOTONIC, _RAW, BOOTTIME */
+    /* as linux/lx_sys.c maps them (and lx_common.c's futex and timers read them): MONOTONIC stops in sleep, as the
+       Mac's UPTIME does; BOOTTIME counts sleep */
+    case 0: case 5: case 8: return CLOCK_REALTIME; case 1: case 4: case 6: return CLOCK_UPTIME_RAW;
+    case 7: case 9: return CLOCK_MONOTONIC;
     case 2: return CLOCK_PROCESS_CPUTIME_ID; case 3: return CLOCK_THREAD_CPUTIME_ID;
-    case 5: return CLOCK_REALTIME; case 6: return CLOCK_MONOTONIC;                    /* the _COARSE twins */
     default: return -1;
     }
 }
@@ -178,49 +180,66 @@ static int special(const char *p) {
 }
 static DIR *dirs[1024];
 
-/* ---------------------------------------------------------------- futex */
-int64_t lx32_futex(uint32_t uaddr, int op, uint32_t val, int64_t ns, int absolute, uint32_t uaddr2, uint32_t val3) {
-    uint32_t *addr = G2H(uaddr);
-    int cmd = op & 127;   /* FUTEX_PRIVATE_FLAG (128) and FUTEX_CLOCK_REALTIME (256): every waiter here is in-process */
-    if (cmd == 0 || cmd == 9) {   /* WAIT, WAIT_BITSET (an absolute time) */
-        if (__atomic_load_n(addr, __ATOMIC_SEQ_CST) != val) return -LX_EAGAIN;
-        int r;
-        if (ns >= 0) {
-            if (absolute || cmd == 9) {
-                struct timespec now; clock_gettime((op & 256) ? CLOCK_REALTIME : CLOCK_MONOTONIC, &now);
-                int64_t t = (int64_t)now.tv_sec * 1000000000ll + now.tv_nsec;
-                ns = ns > t ? ns - t : 0;
-                if (!ns) return -LX_ETIMEDOUT;
-            }
-            r = os_sync_wait_on_address_with_timeout(addr, val, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)ns);
-        } else r = os_sync_wait_on_address(addr, val, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE);
-        if (r < 0) return errno == ETIMEDOUT ? -LX_ETIMEDOUT : errno == EINTR ? -4 : 0;
-        return 0;
+/* ---------------------------------------------------------------- futex (linux/lx_common.c) */
+int64_t lx32_futex(uint32_t uaddr, int op, uint32_t val, int64_t ns, uint32_t uaddr2, uint32_t val2, uint32_t val3) {
+    return lxc_futex(G2H(uaddr), op, val, ns, uaddr2 ? G2H(uaddr2) : 0, val2, val3);
+}
+
+/* ---------------------------------------------------------------- sockets (linux/lx_common.c) */
+/* one socket call by socketcall's number (1 SOCKET ... 18 ACCEPT4), with its arguments as 32-bit words: the direct
+   calls (359-373) and socketcall (102) both come here */
+static int64_t sock32(int call, const uint32_t *v) {
+    #define VP(k) (v[k] ? (void *)G2H(v[k]) : (void *)0)
+    switch (call) {
+    case 1: return lxc_socket((int)v[0], (int)v[1], (int)v[2]);
+    case 2: return lxc_bind((int)v[0], VP(1), v[2]);
+    case 3: return lxc_connect((int)v[0], VP(1), v[2]);
+    case 4: return lxc_listen((int)v[0], (int)v[1]);
+    case 5: case 18: return lxc_accept4((int)v[0], VP(1), VP(2), call == 18 ? (int)v[3] : 0);
+    case 6: case 7: return lxc_getname((int)v[0], call == 7, VP(1), VP(2));
+    case 8: { int sv[2]; int64_t r = lxc_socketpair((int)v[0], (int)v[1], (int)v[2], sv); if (!r) { w32(VP(3), (uint32_t)sv[0]); w32((uint8_t *)VP(3) + 4, (uint32_t)sv[1]); } return r; }
+    case 9: return lxc_sendto((int)v[0], VP(1), v[2], (int)v[3], 0, 0);                  /* SEND */
+    case 10: return lxc_recvfrom((int)v[0], VP(1), v[2], (int)v[3], 0, 0);               /* RECV */
+    case 11: return lxc_sendto((int)v[0], VP(1), v[2], (int)v[3], VP(4), v[5]);
+    case 12: return lxc_recvfrom((int)v[0], VP(1), v[2], (int)v[3], VP(4), VP(5));
+    case 13: return lxc_shutdown((int)v[0], (int)v[1]);
+    case 14: return lxc_setsockopt((int)v[0], (int)v[1], (int)v[2], VP(3), v[4], 1);
+    case 15: return lxc_getsockopt((int)v[0], (int)v[1], (int)v[2], VP(3), VP(4), 1);
+    case 16: case 17: {
+        /* struct msghdr, i386: name, namelen, iov, iovlen, control, controllen, flags - seven 32-bit words */
+        uint8_t *h = VP(1); if (!h) return -LX_EFAULT;
+        struct iovec io[1024]; int n = iov(r32(h + 8), (int)r32(h + 12), io); if (n < 0) return n;
+        lxc_msg m = {r32(h) ? G2H(r32(h)) : 0, r32(h + 4), io, n, r32(h + 16) ? G2H(r32(h + 16)) : 0, r32(h + 20), 4, 0};
+        if (call == 16) return lxc_sendmsg((int)v[0], &m, (int)v[2]);
+        int64_t r = lxc_recvmsg((int)v[0], &m, (int)v[2]);
+        if (r >= 0) { w32(h + 4, m.namelen); w32(h + 20, m.ctllen); w32(h + 24, (uint32_t)m.flags); }
+        return r;
     }
-    if (cmd == 1 || cmd == 10) {   /* WAKE, WAKE_BITSET: how many were woken */
-        int64_t k = 0;
-        while (k < (int64_t)val && os_sync_wake_by_address_any(addr, 4, OS_SYNC_WAKE_BY_ADDRESS_NONE) == 0) k++;
-        return k;
+    default: return -LX_ENOSYS;   /* RECVMMSG, SENDMMSG: not in the layer yet */
     }
-    if (cmd == 3 || cmd == 4) {    /* REQUEUE, CMP_REQUEUE: waking every waiter is allowed (a waiter rechecks its condition) */
-        if (cmd == 4 && __atomic_load_n(addr, __ATOMIC_SEQ_CST) != val3) return -LX_EAGAIN;
-        os_sync_wake_by_address_all(addr, 4, OS_SYNC_WAKE_BY_ADDRESS_NONE);
-        return 1;
-    }
-    if (cmd == 5) {                /* WAKE_OP: *uaddr2 = op(*uaddr2, arg); wake uaddr; wake uaddr2 if cmp(old, cmparg) */
-        uint32_t *a2 = G2H(uaddr2), o = (val3 >> 28) & 7, c = (val3 >> 24) & 15, arg = (val3 >> 12) & 0xfff, ca = val3 & 0xfff;
-        if (val3 >> 31) arg = 1u << (arg & 31);
-        uint32_t old = __atomic_load_n(a2, __ATOMIC_SEQ_CST), nw;
-        do {
-            nw = o == 0 ? arg : o == 1 ? old + arg : o == 2 ? (old | arg) : o == 3 ? (old & ~arg) : (old ^ arg);
-        } while (!__atomic_compare_exchange_n(a2, &old, nw, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
-        int64_t k = lx32_futex(uaddr, 1, val, -1, 0, 0, 0);
-        int yes = c == 0 ? old == ca : c == 1 ? old != ca : c == 2 ? (int32_t)old < (int32_t)ca : c == 3 ? (int32_t)old <= (int32_t)ca
-                : c == 4 ? (int32_t)old > (int32_t)ca : (int32_t)old >= (int32_t)ca;
-        if (yes) k += lx32_futex(uaddr2, 1, 0x7fffffff, -1, 0, 0, 0);
-        return k;
-    }
-    return -LX_ENOSYS;
+    #undef VP
+}
+
+/* ---------------------------------------------------------------- running another program (linux/lx_common.c) */
+static int64_t exec32(uint32_t path, uint32_t argv, uint32_t envp) {
+    enum { MAXARG = 8192 };
+    char **av = calloc(MAXARG + 1, sizeof *av), **ev = calloc(MAXARG + 1, sizeof *ev);
+    if (!av || !ev) { free(av); free(ev); return -LX_ENOMEM; }
+    int na = 0, ne = 0;
+    for (const uint32_t *p = argv ? G2H(argv) : 0; p && p[na] && na < MAXARG; na++) av[na] = G2H(p[na]);
+    for (const uint32_t *p = envp ? G2H(envp) : 0; p && p[ne] && ne < MAXARG; ne++) ev[ne] = G2H(p[ne]);
+    int64_t r = lxc_execve(G2H(path), av, ev, lx32_exe);
+    free(av); free(ev); return r;
+}
+
+/* ---------------------------------------------------------------- timers (linux/lx_common.c) */
+/* struct itimerspec: {interval, value}, each a 32-bit timespec (or 64-bit for the *_time64 calls) */
+static void get_its(uint32_t ga, int t64, struct timespec *iv, struct timespec *v) {
+    memset(iv, 0, sizeof *iv); memset(v, 0, sizeof *v);
+    if (ga) { get_ts(ga, t64, iv); get_ts(ga + (t64 ? 16 : 8), t64, v); }
+}
+static void put_its(uint32_t ga, int t64, const struct timespec *iv, const struct timespec *v) {
+    if (ga) { put_ts(ga, t64, iv); put_ts(ga + (t64 ? 16 : 8), t64, v); }
 }
 
 /* ---------------------------------------------------------------- a glibc set's libraries (as linux/lx_sys.c vcall) */
@@ -389,7 +408,7 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
     if (lx32_img.nmod && vcall(nr, a, &vr)) return vr;
     switch (nr) {
     /* files */
-    case LX32_read: RET(read(I(0), P(1), a[2]));
+    case LX32_read: if (lxc_is_timerfd(I(0))) return lxc_timerfd_read(I(0), P(1), a[2]); RET(read(I(0), P(1), a[2]));
     case LX32_write: RET(write(I(0), P(1), a[2]));
     case LX32_pread64: RET(pread(I(0), P(1), a[2], (off_t)OFF64(a[3], a[4])));
     case LX32_pwrite64: RET(pwrite(I(0), P(1), a[2], (off_t)OFF64(a[3], a[4])));
@@ -400,7 +419,7 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
     case LX32_open: { int s = special(S(0)); if (s != -2) RET(s); RET(open(S(0), open_flags(a[1]), (int)a[2])); }
     case LX32_openat: { int s = special(S(1)); if (s != -2) RET(s); RET(openat(dfd(a[0]), S(1), open_flags(a[2]), (int)a[3])); }
     case LX32_creat: RET(open(S(0), O_CREAT | O_WRONLY | O_TRUNC, (int)a[1]));
-    case LX32_close: if (I(0) >= 0 && I(0) < 1024 && dirs[I(0)]) { closedir(dirs[I(0)]); dirs[I(0)] = 0; } RET(close(I(0)));
+    case LX32_close: if (I(0) >= 0 && I(0) < 1024 && dirs[I(0)]) { closedir(dirs[I(0)]); dirs[I(0)] = 0; } lxc_timerfd_close(I(0)); RET(close(I(0)));
     case LX32_close_range: {
         for (uint64_t fd = a[0]; fd <= a[1] && fd < 65536; fd++) close((int)fd);
         return 0;
@@ -497,22 +516,10 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
         }
     case LX32_ioctl:
         switch (a[1]) {
-        case 0x5401: {   /* TCGETS (the kernel termios: the same on i386) */
-            struct termios t; if (tcgetattr(I(0), &t) < 0) return -LX_ENOTTY;
-            uint8_t *o = P(2); memset(o, 0, 36);
-            uint32_t lf = (t.c_lflag & ISIG ? 1u : 0) | (t.c_lflag & ICANON ? 2u : 0) | (t.c_lflag & ECHO ? 8u : 0);
-            w32(o + 12, lf); return 0;
+        default: {   /* the terminal ioctls, every termios field converted both ways (linux/lx_common.c) */
+            int h; int64_t r = lxc_tty_ioctl(I(0), a[1], a[1] == 0x5409 || a[1] == 0x540A || a[1] == 0x540B ? (void *)(uintptr_t)a[2] : PN(2), &h);
+            return h ? r : -LX_ENOTTY;
         }
-        case 0x5402: case 0x5403: case 0x5404: {
-            struct termios t; if (tcgetattr(I(0), &t) < 0) return -LX_ENOTTY;
-            uint32_t lf = r32((uint8_t *)P(2) + 12);
-            t.c_lflag = (t.c_lflag & ~(tcflag_t)(ISIG | ICANON | ECHO)) | (lf & 1 ? ISIG : 0) | (lf & 2 ? ICANON : 0) | (lf & 8 ? ECHO : 0);
-            RET(tcsetattr(I(0), a[1] == 0x5402 ? TCSANOW : a[1] == 0x5403 ? TCSADRAIN : TCSAFLUSH, &t));
-        }
-        case 0x5413: RET(ioctl(I(0), TIOCGWINSZ, P(2)));
-        case 0x541B: RET(ioctl(I(0), FIONREAD, P(2)));
-        case 0x5421: RET(ioctl(I(0), FIONBIO, P(2)));
-        default: return -LX_ENOTTY;
         }
     case LX32_getdents64: {
         int fd = I(0); if (fd < 0 || fd >= 1024) return -LX_EBADF;
@@ -627,9 +634,10 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
         return (int64_t)n;
     }
     case LX32_futex: case LX32_futex_time64: {
+        /* the fourth argument is a timeout for the waits, a count (val2) for REQUEUE, CMP_REQUEUE and WAKE_OP */
         int cmd = I(1) & 127; struct timespec ts; int64_t ns = -1;
         if ((cmd == 0 || cmd == 9) && get_ts(a[3], nr == LX32_futex_time64, &ts)) ns = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
-        return lx32_futex(a[0], I(1), a[2], ns, 0, a[4], a[5]);
+        return lx32_futex(a[0], I(1), a[2], ns, a[4], (cmd == 3 || cmd == 4 || cmd == 5) ? a[3] : 0, a[5]);
     }
     case LX32_getrlimit: case LX32_ugetrlimit: case LX32_prlimit64: {
         int r = rlim_res(nr == LX32_prlimit64 ? a[1] : a[0]); if (r < 0) return -LX_EINVAL;
@@ -732,6 +740,59 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
         return 0;
     }
     case LX32_getrandom: arc4random_buf(P(0), a[1]); return a[1];
+
+    /* sockets: socketcall's multiplexer (a call number and a pointer to its words) and the direct calls */
+    case LX32_socketcall: {
+        if (a[0] < 1 || a[0] > 20) return -LX_EINVAL;
+        static const uint8_t nargs[21] = {0, 3, 3, 3, 2, 3, 3, 3, 4, 4, 4, 6, 6, 2, 5, 5, 3, 3, 4, 5, 4};
+        uint32_t v[6] = {0}; memcpy(v, P(1), 4u * nargs[a[0]]);
+        return sock32((int)a[0], v);
+    }
+    case LX32_socket: return sock32(1, a);
+    case LX32_socketpair: return sock32(8, a);
+    case LX32_bind: return sock32(2, a);
+    case LX32_connect: return sock32(3, a);
+    case LX32_listen: return sock32(4, a);
+    case LX32_accept4: return sock32(18, a);
+    case LX32_getsockopt: return sock32(15, a);
+    case LX32_setsockopt: return sock32(14, a);
+    case LX32_getsockname: return sock32(6, a);
+    case LX32_getpeername: return sock32(7, a);
+    case LX32_sendto: return sock32(11, a);
+    case LX32_sendmsg: return sock32(16, a);
+    case LX32_recvfrom: return sock32(12, a);
+    case LX32_recvmsg: return sock32(17, a);
+    case LX32_shutdown: return sock32(13, a);
+
+    /* another program */
+    case LX32_execve: return exec32(a[0], a[1], a[2]);
+
+    /* timers: sigevent, i386: sigval, signo, notify, tid (four 32-bit words) */
+    case LX32_timer_create: {
+        int sig = 14, notify = 0, tid = 0; uint64_t val = 0;
+        if (a[1]) { const uint8_t *e = P(1); val = r32(e); sig = (int)r32(e + 4); notify = (int)r32(e + 8); tid = (int)r32(e + 12); }
+        int64_t id = lxc_timer_create(I(0), notify, sig, tid, a[1] ? val : 0);
+        if (id < 0) return id;
+        if (!a[1]) lxc_timer_delete((int)id), id = lxc_timer_create(I(0), 0, 14, 0, (uint64_t)id);   /* no sigevent: SIGALRM, si_value = the id */
+        w32(P(2), (uint32_t)id); return 0;
+    }
+    case LX32_timer_settime: case LX32_timer_settime64: case LX32_timerfd_settime: case LX32_timerfd_settime64: {
+        int t64 = nr == LX32_timer_settime64 || nr == LX32_timerfd_settime64, fd = nr == LX32_timerfd_settime || nr == LX32_timerfd_settime64;
+        struct timespec iv, v, oiv, ov; get_its(a[2], t64, &iv, &v);
+        int64_t r = fd ? lxc_timerfd_settime(I(0), I(1), &v, &iv, &ov, &oiv) : lxc_timer_settime(I(0), I(1), &v, &iv, &ov, &oiv);
+        if (!r) put_its(a[3], t64, &oiv, &ov);
+        return r;
+    }
+    case LX32_timer_gettime: case LX32_timer_gettime64: case LX32_timerfd_gettime: case LX32_timerfd_gettime64: {
+        int t64 = nr == LX32_timer_gettime64 || nr == LX32_timerfd_gettime64, fd = nr == LX32_timerfd_gettime || nr == LX32_timerfd_gettime64;
+        struct timespec iv, v;
+        int64_t r = fd ? lxc_timerfd_gettime(I(0), &v, &iv) : lxc_timer_gettime(I(0), &v, &iv);
+        if (!r) put_its(a[1], t64, &iv, &v);
+        return r;
+    }
+    case LX32_timer_getoverrun: return lxc_timer_getoverrun(I(0));
+    case LX32_timer_delete: return lxc_timer_delete(I(0));
+    case LX32_timerfd_create: return lxc_timerfd_create(I(0), I(1));
     /* threads, processes and signals: lx32_sig.c (lx32_int80 asks it first) */
     default: (void)c; return -LX_ENOSYS;
     }

@@ -26,6 +26,8 @@
    kernel is interrupted (a thread a signal is posted to is woken with SIGINFO, the Mac signals the program handles
    are installed without SA_RESTART) and, when the handler asked for SA_RESTART, runs again from its svc. Handlers run
    on the thread's sigaltstack when SA_ONSTACK asks for it. */
+#include "lx_common.h"
+#include <os/os_sync_wait_on_address.h>
 #include "lx.h"
 #include "lx_sysnr.h"
 #include "la_cpu.h"
@@ -205,14 +207,18 @@ static cpu_t dummy_cpu;              /* lx_sys's x86-64 register argument: no ar
 static __thread uint64_t tpending;          /* atomic: this thread's own */
 static __thread int32_t tcode[65];          /* the si_code each of them came with */
 static int32_t pcode[65], ppid_[65];         /* the same for process-directed ones (and the sender's pid) */
+static __thread int32_t ttmr[65]; static __thread uint64_t tval[65];   /* SI_TIMER: the timer's id and value */
+static int32_t ptmr[65]; static uint64_t pval[65];
+static uint32_t sigseq;                      /* moves on every signal marked: rt_sigtimedwait waits on it */
+static void kick(void) { __atomic_add_fetch(&sigseq, 1, __ATOMIC_SEQ_CST); os_sync_wake_by_address_all(&sigseq, 4, OS_SYNC_WAKE_BY_ADDRESS_NONE); }
 static __thread uint64_t blocked;
 #define LA_MAXTHR 1024
-static struct { int64_t tid; uint64_t *pend; int32_t *code; pthread_t pt; } thr[LA_MAXTHR];
+static struct { int64_t tid; uint64_t *pend; int32_t *code; int32_t *tmr; uint64_t *val; pthread_t pt; } thr[LA_MAXTHR];
 static pthread_mutex_t thr_mu = PTHREAD_MUTEX_INITIALIZER;
 static int thr_top;                          /* slots in use are below this (a blocked signal keeps la_go looking) */
 static void reg_thread(int64_t tid) {
     pthread_mutex_lock(&thr_mu);
-    for (int k = 0; k < LA_MAXTHR; k++) if (!thr[k].tid) { thr[k].tid = tid; thr[k].pend = &tpending; thr[k].code = tcode; thr[k].pt = pthread_self(); if (k >= thr_top) thr_top = k + 1; break; }
+    for (int k = 0; k < LA_MAXTHR; k++) if (!thr[k].tid) { thr[k].tid = tid; thr[k].pend = &tpending; thr[k].code = tcode; thr[k].tmr = ttmr; thr[k].val = tval; thr[k].pt = pthread_self(); if (k >= thr_top) thr_top = k + 1; break; }
     pthread_mutex_unlock(&thr_mu);
 }
 static void unreg_thread(void) {
@@ -324,7 +330,7 @@ static int linux_sig(int m) { for (int k = 1; k < 32; k++) if (l2m[k] == m) retu
 static void host_signal(int m) {
     /* an asynchronous signal for a handler the program installed: delivered at the next region boundary (la_go) */
     int s = linux_sig(m);
-    if (s) { pcode[s] = 0; ppid_[s] = 0; __atomic_or_fetch(&pending, 1ull << (s - 1), __ATOMIC_SEQ_CST); lx_sig_flag = 1; }
+    if (s) { pcode[s] = 0; ppid_[s] = 0; __atomic_or_fetch(&pending, 1ull << (s - 1), __ATOMIC_SEQ_CST); lx_sig_flag = 1; kick(); }
 }
 static void set_host(int m, uint64_t h) {
     /* the Mac side of the program's action: its handler interrupts a blocking call (no SA_RESTART: la_svc restarts it
@@ -356,7 +362,7 @@ enum { UC_SIGMASK = 40, UC_MCTX = 176, MC_REGS = 8, MC_SP = 256, MC_PC = 264, MC
        UC_SIZE = MC_RES + 4096 + UC_MCTX, FPSIMD_MAGIC = 0x46508001, FPSIMD_SIZE = 528 };
 enum { SA_ONSTACK_ = 0x08000000, SA_RESTART_ = 0x10000000, SS_ONSTACK_ = 1, SS_DISABLE_ = 2, UC_STACK = 16 };
 static int on_altstack(uint64_t sp) { return ss_size && sp - ss_sp < ss_size; }
-static void deliver(la_cpu *c, int s, int code, int pid, int fault, uint64_t addr) {
+static void deliver(la_cpu *c, int s, int code, int pid, int fault, uint64_t addr, int tmr, uint64_t val) {
     la_sigact *a = &acts[s];
     uint64_t top = c->sp;
     if ((a->flags & SA_ONSTACK_) && ss_size && !on_altstack(c->sp)) top = ss_sp + ss_size;   /* the sigaltstack */
@@ -365,6 +371,7 @@ static void deliver(la_cpu *c, int s, int code, int pid, int fault, uint64_t add
     memset(f, 0, 128 + UC_SIZE);
     int32_t si[4] = {s, 0, code, 0}; memcpy(f, si, 16);              /* signo, errno, code */
     if (fault) memcpy(f + 16, &addr, 8);                              /* si_addr */
+    else if (code == -2) { int32_t tv[2] = {tmr, 0}; memcpy(f + 16, tv, 8); memcpy(f + 24, &val, 8); }   /* SI_TIMER: si_tid, si_overrun, si_value */
     else { int32_t pu[2] = {pid, pid ? (int32_t)getuid() : 0}; memcpy(f + 16, pu, 8); }   /* si_pid, si_uid */
     uint64_t st[3] = {ss_sp, (uint64_t)(ss_size ? (on_altstack(c->sp) ? SS_ONSTACK_ : 0) : SS_DISABLE_), ss_size};
     memcpy(uc + UC_STACK, st, 24);
@@ -395,9 +402,9 @@ static void sig_check(la_cpu *c) {
     uint64_t pp = __atomic_load_n(&pending, __ATOMIC_SEQ_CST), tp_ = __atomic_load_n(&tpending, __ATOMIC_SEQ_CST);
     uint64_t p = (pp | tp_) & ~blocked;
     if (!p) { if (!pp && !any_thread_pending()) lx_sig_flag = 0; return; }   /* another thread's may still wait */
-    int s = __builtin_ctzll(p) + 1, code, pid;
-    if (tp_ & (1ull << (s - 1))) { __atomic_and_fetch(&tpending, ~(1ull << (s - 1)), __ATOMIC_SEQ_CST); code = tcode[s]; pid = getpid(); }
-    else { __atomic_and_fetch(&pending, ~(1ull << (s - 1)), __ATOMIC_SEQ_CST); code = pcode[s]; pid = ppid_[s]; }
+    int s = __builtin_ctzll(p) + 1, code, pid, tmr; uint64_t val;
+    if (tp_ & (1ull << (s - 1))) { __atomic_and_fetch(&tpending, ~(1ull << (s - 1)), __ATOMIC_SEQ_CST); code = tcode[s]; pid = getpid(); tmr = ttmr[s]; val = tval[s]; }
+    else { __atomic_and_fetch(&pending, ~(1ull << (s - 1)), __ATOMIC_SEQ_CST); code = pcode[s]; pid = ppid_[s]; tmr = ptmr[s]; val = pval[s]; }
     uint64_t h = acts[s].handler;
     if (h == 1) return;                                   /* SIG_IGN */
     if (h == 0) {                                         /* SIG_DFL: what the Mac does by default with it */
@@ -405,11 +412,11 @@ static void sig_check(la_cpu *c) {
         if (s == 17 || s == 23 || s == 28 || s == 18 || !m) return;   /* CHLD, URG, WINCH, CONT: ignored */
         signal(m, SIG_DFL); kill(getpid(), m); die(128 + m);
     }
-    deliver(c, s, code, pid, 0, 0);
+    deliver(c, s, code, pid, 0, 0, tmr, val);
 }
 /* a synchronous signal (sync_si) taken in la_run: its frame from la_cpu as the faulting instruction left it */
 static void sync_deliver(la_cpu *c) {
-    deliver(c, sync_si.sig, sync_si.code, 0, 1, sync_si.addr);
+    deliver(c, sync_si.sig, sync_si.code, 0, 1, sync_si.addr, 0, 0);
 }
 static void trap_to_handler(la_cpu *c, uint64_t pc, int sig) {
     if (c && run_set && !host_ret && acts[sig].handler > 1 && !(blocked & (1ull << (sig - 1)))) {
@@ -417,10 +424,10 @@ static void trap_to_handler(la_cpu *c, uint64_t pc, int sig) {
         siglongjmp(run_jb, 1);
     }
 }
-static int64_t send(int64_t pid, int s) {
+static int64_t sig_send(int64_t pid, int s) {
     if (s < 0 || s > 64) return -22;
     if (pid == getpid() || pid == 0 || pid == -getpid() || s >= 32 || !lx_mac_sig(s)) {
-        if (s) { pcode[s] = 0 /* SI_USER */; ppid_[s] = getpid(); __atomic_or_fetch(&pending, 1ull << (s - 1), __ATOMIC_SEQ_CST); lx_sig_flag = 1; poke(0); }
+        if (s) { pcode[s] = 0 /* SI_USER */; ppid_[s] = getpid(); __atomic_or_fetch(&pending, 1ull << (s - 1), __ATOMIC_SEQ_CST); lx_sig_flag = 1; poke(0); kick(); }
         return 0;
     }
     return kill((pid_t)pid, lx_mac_sig(s)) < 0 ? -lx_errno(errno) : 0;
@@ -436,8 +443,23 @@ static int64_t send_tid(int64_t tid, int s) {
     if (!s) return 0;
     code[s] = -6;
     __atomic_or_fetch(pend, 1ull << (s - 1), __ATOMIC_SEQ_CST); lx_sig_flag = 1;
-    poke(tid);
+    poke(tid); kick();
     return 0;
+}
+/* a timer (linux/lx_common.c) fired: for the process, or one thread (SIGEV_THREAD_ID), SI_TIMER with its id and value */
+static void timer_post(int s, int tid, int code, int timerid, int overrun, uint64_t value) {
+    (void)overrun;
+    if (s < 1 || s > 64 || acts[s].handler == 1) return;
+    if (tid) {
+        pthread_mutex_lock(&thr_mu);
+        for (int k = 0; k < thr_top; k++) if (thr[k].tid == tid && thr[k].pend) {
+            thr[k].code[s] = code; thr[k].tmr[s] = timerid; thr[k].val[s] = value;
+            __atomic_or_fetch(thr[k].pend, 1ull << (s - 1), __ATOMIC_SEQ_CST); break;
+        }
+        pthread_mutex_unlock(&thr_mu);
+    } else { pcode[s] = code; ppid_[s] = getpid(); ptmr[s] = timerid; pval[s] = value; __atomic_or_fetch(&pending, 1ull << (s - 1), __ATOMIC_SEQ_CST); }
+    lx_sig_flag = 1; kick();
+    poke(tid);   /* out of a blocking call, as a posted signal is (thr_mu is not held here) */
 }
 
 /* the thread, signal and process calls lx_sys hands back (the same names as linux/lx_sig.c serves for x86-64) */
@@ -503,10 +525,45 @@ int64_t lx_sig_call(int id, const uint64_t *a, cpu_t *unused) {
         return 0;
     }
     case LX_rt_sigreturn: sig_return(c); return 0;
-    case LX_kill: return send((int64_t)a[0], (int)a[1]);
+    case LX_kill: return sig_send((int64_t)a[0], (int)a[1]);
     case LX_tgkill: return (int64_t)a[0] != getpid() ? -3 : send_tid((int64_t)a[1], (int)a[2]);
     case LX_alarm: return alarm((unsigned)a[0]);
     case LX_pause: pause(); return -4;
+    case LX_rt_sigtimedwait: {
+        /* the signals in set (which the program blocks): the first pending one, the thread's own or the process's, is
+           taken and its siginfo written; else the wait goes on until one is marked (sigseq moves) or the timeout passes */
+        uint64_t set = *(const uint64_t *)(uintptr_t)a[0] & ~((1ull << 8) | (1ull << 18));
+        int64_t ns = -1;
+        if (a[2]) { const int64_t *q = (const int64_t *)(uintptr_t)a[2]; ns = q[0] * 1000000000ll + q[1]; }
+        struct timespec t0; clock_gettime(CLOCK_UPTIME_RAW, &t0);
+        for (;;) {
+            uint32_t seq = __atomic_load_n(&sigseq, __ATOMIC_SEQ_CST);
+            uint64_t tp_ = __atomic_load_n(&tpending, __ATOMIC_SEQ_CST), pp = __atomic_load_n(&pending, __ATOMIC_SEQ_CST);
+            uint64_t p = (tp_ | pp) & set;
+            if (p) {
+                int s = __builtin_ctzll(p) + 1, code, pid, tmr; uint64_t val; uint64_t b = 1ull << (s - 1);
+                if (tp_ & b) { if (!(__atomic_fetch_and(&tpending, ~b, __ATOMIC_SEQ_CST) & b)) continue; code = tcode[s]; pid = getpid(); tmr = ttmr[s]; val = tval[s]; }
+                else { if (!(__atomic_fetch_and(&pending, ~b, __ATOMIC_SEQ_CST) & b)) continue; code = pcode[s]; pid = ppid_[s]; tmr = ptmr[s]; val = pval[s]; }
+                if (a[1]) {
+                    uint8_t *o = (uint8_t *)(uintptr_t)a[1]; memset(o, 0, 128);
+                    int32_t h3[3] = {s, 0, code}; memcpy(o, h3, 12);
+                    if (code == -2) { int32_t tv[2] = {tmr, 0}; memcpy(o + 16, tv, 8); memcpy(o + 24, &val, 8); }
+                    else { int32_t pu[2] = {pid, (int32_t)getuid()}; memcpy(o + 16, pu, 8); }
+                }
+                return s;
+            }
+            if ((tp_ | pp) & ~blocked) return -4;          /* a handled signal: it runs, the call answers EINTR */
+            uint64_t left = 0;
+            if (ns >= 0) {
+                struct timespec t1; clock_gettime(CLOCK_UPTIME_RAW, &t1);
+                int64_t used = (int64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec);
+                if (used >= ns) return -11;                /* EAGAIN */
+                left = (uint64_t)(ns - used);
+            }
+            if (left) os_sync_wait_on_address_with_timeout(&sigseq, seq, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, left);
+            else os_sync_wait_on_address(&sigseq, seq, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE);
+        }
+    }
     default: return -38;
     }
 }
@@ -604,6 +661,7 @@ int main(int argc, char **argv) {
     struct sigaction pk; memset(&pk, 0, sizeof pk); pk.sa_handler = poked; sigaction(SIGINFO, &pk, 0);   /* no SA_RESTART */
     la_cpu *c = aligned_alloc(64, (sizeof(la_cpu) + 63) & ~(size_t)63); memset(c, 0, sizeof *c);
     c->sp = sp; c->pc = d->entry; my_tid = getpid(); la_cur = c; main_cpu = c; reg_thread(my_tid);
+    lxc_set_post(timer_post);
     if (LX_GLIBC()) {
         /* a glibc set: ld.so starts the process as on Linux (AT_BASE names it, AT_PHDR/AT_ENTRY the program); it maps
            the libraries through the layer, relocates, lays out TLS and runs the inits itself */
