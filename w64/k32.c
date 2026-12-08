@@ -109,8 +109,31 @@ K(GetModuleHandleW, void *, const uint16_t *n) { if (!n) return (void *)(w64_mai
 K(LoadLibraryExW, void *, const uint16_t *n, void *f, uint32_t fl) { char b[1024]; nar(n, b, 1024); void *h = w64_module(b); if (!h) err(126); return h; }
 K(LoadLibraryExA, void *, const char *n, void *f, uint32_t fl) { void *h = w64_module(n); if (!h) err(126); return h; }
 K(FreeLibrary, int, void *h) { return 1; }
-K(GetModuleFileNameA, uint32_t, void *h, char *b, uint32_t n) { const char *nm = w64_main ? w64_main->name : "app.exe"; const w64_mod *w64_mod_at(uint64_t), *q = h ? w64_mod_at((uint64_t)h) : 0; if (q) nm = q->name; else if (h && (uint64_t)h > 0x10000) nm = W64_NATNAME(h); char s[512]; int k = snprintf(s, 512, W64_PATHFMT, w64_exedir(), nm); for (int i = 0; i <= k && i < (int)n; i++) b[i] = s[i]; if (k >= (int)n) { if (n) b[n - 1] = 0; err(122); return n; } return k; }
-K(GetModuleFileNameW, uint32_t, void *h, uint16_t *b, uint32_t n) { const char *nm = w64_main ? w64_main->name : "app.exe"; const w64_mod *w64_mod_at(uint64_t), *q = h ? w64_mod_at((uint64_t)h) : 0; if (q) nm = q->name; else if (h && (uint64_t)h > 0x10000) nm = W64_NATNAME(h); char s[512]; int k = snprintf(s, 512, W64_PATHFMT, w64_exedir(), nm); for (int i = 0; i <= k && i < (int)n; i++) b[i] = s[i]; if (k >= (int)n) { if (n) b[n - 1] = 0; err(122); return n; } return k; }
+/* a module's file name with the case it has on disk. Module names are kept in lower case (Windows finds a DLL
+   whatever its case), but a program builds paths from its own file name: Unity takes "<exe>_Data" from it, and a
+   lower-case "kuppi's jenga game_Data" made Mono load the same assembly twice under two paths (it compares paths
+   by case), so the second copy had no ahead-of-time code. The file is asked for its real path (F_GETPATH); a file
+   that is not there keeps the stored name. */
+static int hpath(const char *w, char *o, int n);
+static int mod_u16(const char *s, uint16_t *o, int n) {   /* UTF-8 to UTF-16 with its NUL; returns the units before it */
+    const uint8_t *p = (const uint8_t *)s; int k = 0;
+    while (*p && k < n - 2) { uint32_t c = *p++;
+        if (c >= 0xf0 && p[0] && p[1] && p[2]) { c = (c & 7) << 18 | (p[0] & 63) << 12 | (p[1] & 63) << 6 | (p[2] & 63); p += 3; }
+        else if (c >= 0xe0 && p[0] && p[1]) { c = (c & 15) << 12 | (p[0] & 63) << 6 | (p[1] & 63); p += 2; }
+        else if (c >= 0xc0 && p[0]) { c = (c & 31) << 6 | (p[0] & 63); p += 1; }
+        if (c > 0xffff) { c -= 0x10000; o[k++] = 0xd800 | c >> 10; o[k++] = 0xdc00 | (c & 0x3ff); } else o[k++] = c; }
+    o[k] = 0; return k; }
+static const char *mod_realcase(const char *nm) {
+    static struct { const char *k; char v[256]; } c[64]; static int nc; static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    const char *r = nm; pthread_mutex_lock(&lk);
+    for (int i = 0; i < nc; i++) if (c[i].k == nm) { r = c[i].v; goto out; }
+    { char w[600], h[1024], pth[PATH_MAX]; snprintf(w, sizeof w, W64_PATHFMT, w64_exedir(), nm);
+      if (nc < 64 && hpath(w, h, sizeof h)) { int fd = open(h, O_RDONLY); if (fd >= 0) {
+          if (!fcntl(fd, F_GETPATH, pth)) { const char *b = strrchr(pth, '/'); if (b && !strcasecmp(b + 1, nm)) { c[nc].k = nm; snprintf(c[nc].v, 256, "%s", b + 1); r = c[nc++].v; } }
+          close(fd); } } }
+out: pthread_mutex_unlock(&lk); return r; }
+K(GetModuleFileNameA, uint32_t, void *h, char *b, uint32_t n) { const char *nm = w64_main ? w64_main->name : "app.exe"; const w64_mod *w64_mod_at(uint64_t), *q = h ? w64_mod_at((uint64_t)h) : 0; if (q) nm = q->name; else if (h && (uint64_t)h > 0x10000) nm = W64_NATNAME(h); nm = mod_realcase(nm); char s[512]; int k = snprintf(s, 512, W64_PATHFMT, w64_exedir(), nm); for (int i = 0; i <= k && i < (int)n; i++) b[i] = s[i]; if (k >= (int)n) { if (n) b[n - 1] = 0; err(122); return n; } return k; }
+K(GetModuleFileNameW, uint32_t, void *h, uint16_t *b, uint32_t n) { const char *nm = w64_main ? w64_main->name : "app.exe"; const w64_mod *w64_mod_at(uint64_t), *q = h ? w64_mod_at((uint64_t)h) : 0; if (q) nm = q->name; else if (h && (uint64_t)h > 0x10000) nm = W64_NATNAME(h); nm = mod_realcase(nm); char s[512]; snprintf(s, 512, W64_PATHFMT, w64_exedir(), nm); uint16_t t[512]; int k = mod_u16(s, t, 512); for (int i = 0; i <= k && i < (int)n; i++) b[i] = t[i]; if (k >= (int)n) { if (n) b[n - 1] = 0; err(122); return n; } return k; }
 K(GetSystemInfo, void, uint32_t *s) { memset(s, 0, 48); s[0] = 9; s[1] = 4096; ((uint64_t *)s)[1] = 0x10000; ((uint64_t *)s)[2] = 0x7ffffffeffffull; int n = 1; size_t z = 4; sysctlbyname("hw.logicalcpu", &n, &z, 0, 0); ((uint64_t *)s)[3] = n >= 64 ? ~0ull : (1ull << n) - 1; s[8] = n; s[9] = 8664; s[10] = 0x10000; ((uint16_t *)s)[22] = 6; }
 K(GlobalMemoryStatusEx, int, uint32_t *s) { uint64_t m = 0; size_t z = 8; sysctlbyname("hw.memsize", &m, &z, 0, 0); uint64_t *q = (uint64_t *)s; s[1] = 50; q[1] = m; q[2] = m / 2; q[3] = m * 2; q[4] = m; q[5] = 0x7ffffffe0000ull; q[6] = q[5] / 2; return 1; }
 K(GetCPInfo, int, uint32_t cp, uint32_t *i) { memset(i, 0, 20); i[0] = 1; ((uint8_t *)i)[4] = '?'; return 1; }

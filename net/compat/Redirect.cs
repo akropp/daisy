@@ -51,6 +51,20 @@ namespace DAISY.Compat
         // callers pick a per-assembly repository or resource root; the program's own assembly serves.
         public static Assembly GetCallingAssembly() => Assembly.GetEntryAssembly();
 
+        // GetType(name, throwOnError, ignoreCase: true): when the runtime's own lookup finds nothing, the assembly's
+        // types are compared ignoring case, as Windows does.
+        public static Type GetType(Assembly a, string name, bool throwOnError, bool ignoreCase)
+        {
+            var t = a.GetType(name, false, ignoreCase);
+            if (t == null && ignoreCase && name != null)
+            {
+                Type[] all;
+                try { all = a.GetTypes(); } catch (ReflectionTypeLoadException x) { all = x.Types; }
+                t = all.FirstOrDefault(x => x != null && string.Equals(x.FullName, name, StringComparison.OrdinalIgnoreCase));
+            }
+            return t ?? (throwOnError ? a.GetType(name, true, ignoreCase) : null);
+        }
+
         // GetCustomAttributes(typeof(X), ..) gives an X[] on Windows and programs cast it ("as AssemblyProductAttribute[]",
         // Greenshot's IniConfig): the result is returned as an array of the asked type
         public static object[] GetCustomAttributes(Assembly a, Type t, bool inherit)
