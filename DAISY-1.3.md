@@ -189,3 +189,17 @@ Open, from the research (licences checked; links in the research notes):
 - P8 IL2CPP: Il2CppDumper/Cpp2IL metadata (MIT) as exact function starts for the lifter.
 - P9 offline shaders: dxil-spirv (MIT) + SPIRV-Cross (Apache-2.0); metal-shaderconverter only if the user has it.
 - P10 PyInstaller: unpack (pyinstxtractor as a separate program, GPL-3), python-build-standalone runtime, macOS wheels.
+
+## No refusals (Owner 12-07): every program is rewritten and works fully
+Each stop that was left in the code is a route to build, in this order:
+| was refused | route to build |
+|---|---|
+| Java (java -jar) | tools/java2mac.py: the jar compiled ahead of time (GraalVM native-image), LWJGL natives swapped for the Mac's |
+| SteamStub (.bind) | strip the stub statically (the unpacked .text is in the file, the stub's decrypt is known) and lift the result |
+| Unity Mono, legacy runtime | the game's IL through Unity's newest Mono fork that loads the 3.5 profile, full ahead-of-time |
+| Unity Mono, 32-bit | 32-bit player lifted with a 32-bit-pointer Mono build (ILP32 on arm64) |
+| programs that write machine code at run time (--jit) | their generators re-targeted: the emitter's output lifted at build time where it is fixed, the engine's own JIT swapped for its interpreter/AOT mode |
+| ELF of other machines (arm 32, ppc, mips) | the lifter's front ends for those machines |
+| installers no reader unpacks | converted themselves (done 12-07); then the installed folder converted in the same run (installer stage) |
+| anti-cheat kernels | the anti-cheat's user-mode half answered by DAISY's layer; kernel half has no Mac part to talk to |
+Done = the converted app runs fully on a real Mac (window, input, sound, saves), proved on a real run.
