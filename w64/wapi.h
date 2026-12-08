@@ -51,8 +51,6 @@ W64(user32, GetTabbedTextExtentW, uint32_t, void *dc, const uint16_t *s, int n, 
 W64(user32, TabbedTextOutW, int32_t, void *dc, int x, int y, const uint16_t *s, int n, int nt, const int *t, int org) { if (n < 0) n = wl_(s); ((WINAPI64 int (*)(void *, int, int, const uint16_t *, int))w64_native_fn("gdi32.dll", "TextOutW"))(dc, x, y, s, n); return (int32_t)w_user32_GetTabbedTextExtentW(dc, s, n, nt, t); }
 W64(user32, GrayStringW, int, void *dc, void *br, void *f, int64_t d, int n, int x, int y, int cx, int cy) { if (f) return 0; const uint16_t *s = (const uint16_t *)d; if (!s) return 0; if (n <= 0) n = wl_(s); ((WINAPI64 int (*)(void *, int, int, const uint16_t *, int))w64_native_fn("gdi32.dll", "TextOutW"))(dc, x, y, s, n); return 1; }
 W64(user32, GetMenuCheckMarkDimensions, int32_t, void) { return 15 << 16 | 15; }
-W64(user32, RegisterHotKey, int, void *w, int id, uint32_t mod, uint32_t vk) { return 1; }   /* a system-wide key is not delivered; the program goes on */
-W64(user32, UnregisterHotKey, int, void *w, int id) { return 1; }
 W64(user32, ReplyMessage, int, int64_t r) { return 0; }
 W64(user32, WinHelpW, int, void *w, const uint16_t *f, uint32_t c, uint64_t d) { return 1; }
 /* DDE (another program opening files in this one) never happens here; a packed parameter is the low word itself */

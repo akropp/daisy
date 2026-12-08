@@ -158,11 +158,35 @@ U(GetProcessWindowStation, void *, void) { return (void *)(uint64_t)0x5157; }
 U(GetUserObjectInformationW, int, void *h, int idx, void *o, uint32_t n, uint32_t *need) { if (idx == 1) { if (need) *need = 12; if (!o || n < 12) { uerr(122); return 0; } uint32_t *f = o; f[0] = 0; f[1] = 0; f[2] = 1; return 1; }
     if (idx == 2 || idx == 3) { static const uint16_t nm[] = u"WinSta0"; uint32_t k = sizeof nm; if (need) *need = k; if (!o || n < k) { uerr(122); return 0; } memcpy(o, nm, k); return 1; } uerr(87); return 0; }
 U(OpenClipboard, int, void *w) { cbsync(); return 1; } U(CloseClipboard, int, void) { return 1; }
-U(EmptyClipboard, int, void) { [[NSPasteboard generalPasteboard] clearContents]; g_ncb = 0; g_cbc = [NSPasteboard generalPasteboard].changeCount; return 1; }
+/* The Mac pasteboard holds several kinds at once, as the Windows clipboard holds several formats: EmptyClipboard
+   clears it and each SetClipboardData after it adds its kind (an image's PNG beside its text). A program that sets
+   data without emptying first replaces the pasteboard, as before. g_owncc: the pasteboard generation our own
+   EmptyClipboard (or first write) started. */
+static NSInteger g_owncc = -1;
+static NSPasteboard *cb_write(void) { NSPasteboard *p = [NSPasteboard generalPasteboard]; if (p.changeCount != g_owncc) { [p clearContents]; g_owncc = p.changeCount; } return p; }
+static int cf_named(uint32_t f, const char *n) { return f >= 0xc200 && f < 0xc200u + g_ncf && !strcasecmp(g_cfn[f - 0xc200], n); }
+U(EmptyClipboard, int, void) { [[NSPasteboard generalPasteboard] clearContents]; g_ncb = 0; g_cbc = g_owncc = [NSPasteboard generalPasteboard].changeCount; return 1; }
 static void *galloc(uint64_t n) { WINAPI64 void *(*f)(uint32_t, uint64_t) = w64_native_fn("KERNEL32.dll", "GlobalAlloc"); return f(0x42, n); } static void *glock(void *h) { WINAPI64 void *(*f)(void *) = w64_native_fn("KERNEL32.dll", "GlobalLock"); return f(h); }
-U(SetClipboardData, void *, uint32_t f, void *h) { if (!h) return 0; if (f == 13) { clipput(glock(h), wl(glock(h))); } else if (f == 1) { uint16_t *t = w16(glock(h)); int have = 0; for (int i = 0; i < g_ncb; i++) have |= g_cb[i].f == 13; if (!have) clipput(t, wl(t)); free(t); } g_cbc = [NSPasteboard generalPasteboard].changeCount; for (int i = 0; i < g_ncb; i++) if (g_cb[i].f == f) { g_cb[i].h = h; return h; } if (g_ncb < 32) { g_cb[g_ncb].f = f; g_cb[g_ncb++].h = h; } for (int i = 0; i < g_nw; i++) if (g_w[i] && g_w[i]->cblis) post(g_w[i], 0x31d, 0, 0); return h; }
-U(GetClipboardData, void *, uint32_t f) { cbsync(); for (int i = 0; i < g_ncb; i++) if (g_cb[i].f == f) return g_cb[i].h; if (f == 13 || f == 1) { uint16_t *s = clipget(); if (!s) return 0; int n = wl(s); void *h = galloc(2 * n + 2); if (f == 13) memcpy(glock(h), s, 2 * n + 2); else nrw(s, glock(h), n + 1); free(s); return h; } return 0; }
-U(IsClipboardFormatAvailable, int, uint32_t f) { cbsync(); for (int i = 0; i < g_ncb; i++) if (g_cb[i].f == f) return 1; return (f == 13 || f == 1) && [[NSPasteboard generalPasteboard] availableTypeFromArray:@[NSPasteboardTypeString]] != nil; }
+static uint64_t gsize(void *h) { WINAPI64 uint64_t (*f)(void *) = w64_native_fn("KERNEL32.dll", "GlobalSize"); return f ? f(h) : 0; }
+static void cb_text(const uint16_t *s, int n) { NSString *q = [[NSString stringWithCharacters:s length:n] stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]; [cb_write() setString:q forType:NSPasteboardTypeString]; }
+/* an image the program puts on the clipboard as PNG (the registered "PNG" format: Greenshot, Office, browsers) goes on
+   the Mac pasteboard as PNG and TIFF, so any Mac program can paste it */
+static void cb_png(void *h) {
+    uint64_t n = gsize(h); const void *p = glock(h); if (!p || !n) return;
+    NSData *d = [NSData dataWithBytes:p length:n]; NSPasteboard *pb = cb_write(); [pb setData:d forType:NSPasteboardTypePNG];
+    NSBitmapImageRep *r = [NSBitmapImageRep imageRepWithData:d]; NSData *t = r ? [r TIFFRepresentation] : nil; if (t) [pb setData:t forType:NSPasteboardTypeTIFF]; }
+/* the pasteboard's image as PNG bytes (a screenshot, an image copied in another program), nil when it has none */
+static NSData *cb_png_from_mac(void) {
+    NSPasteboard *pb = [NSPasteboard generalPasteboard]; NSData *d = [pb dataForType:NSPasteboardTypePNG]; if (d) return d;
+    NSData *t = [pb dataForType:NSPasteboardTypeTIFF]; if (!t) return nil;
+    NSBitmapImageRep *r = [NSBitmapImageRep imageRepWithData:t]; return r ? [r representationUsingType:NSBitmapImageFileTypePNG properties:@{}] : nil; }
+U(SetClipboardData, void *, uint32_t f, void *h) { if (!h) return 0; if (f == 13) { const uint16_t *t = glock(h); cb_text(t, wl(t)); } else if (f == 1) { uint16_t *t = w16(glock(h)); int have = 0; for (int i = 0; i < g_ncb; i++) have |= g_cb[i].f == 13; if (!have) cb_text(t, wl(t)); free(t); } else if (cf_named(f, "PNG")) cb_png(h); g_cbc = [NSPasteboard generalPasteboard].changeCount; for (int i = 0; i < g_ncb; i++) if (g_cb[i].f == f) { g_cb[i].h = h; return h; } if (g_ncb < 32) { g_cb[g_ncb].f = f; g_cb[g_ncb++].h = h; } for (int i = 0; i < g_nw; i++) if (g_w[i] && g_w[i]->cblis) post(g_w[i], 0x31d, 0, 0); return h; }
+U(GetClipboardData, void *, uint32_t f) { cbsync(); for (int i = 0; i < g_ncb; i++) if (g_cb[i].f == f) return g_cb[i].h;
+    if (cf_named(f, "PNG")) { NSData *d = cb_png_from_mac(); if (!d) return 0; void *h = galloc(d.length); memcpy(glock(h), d.bytes, d.length); return h; }
+    if (f == 13 || f == 1) { uint16_t *s = clipget(); if (!s) return 0; int n = wl(s); void *h = galloc(2 * n + 2); if (f == 13) memcpy(glock(h), s, 2 * n + 2); else nrw(s, glock(h), n + 1); free(s); return h; } return 0; }
+U(IsClipboardFormatAvailable, int, uint32_t f) { cbsync(); for (int i = 0; i < g_ncb; i++) if (g_cb[i].f == f) return 1;
+    if (cf_named(f, "PNG")) return [[NSPasteboard generalPasteboard] availableTypeFromArray:@[NSPasteboardTypePNG, NSPasteboardTypeTIFF]] != nil;
+    return (f == 13 || f == 1) && [[NSPasteboard generalPasteboard] availableTypeFromArray:@[NSPasteboardTypeString]] != nil; }
 U(EnumClipboardFormats, uint32_t, uint32_t f) { cbsync(); if (!f) return g_ncb ? g_cb[0].f : w_user32_IsClipboardFormatAvailable(13) ? 13 : 0; for (int i = 0; i + 1 < g_ncb; i++) if (g_cb[i].f == f) return g_cb[i + 1].f; return 0; }
 U(CountClipboardFormats, int, void) { cbsync(); return g_ncb; } U(GetClipboardOwner, void *, void) { return 0; } U(AddClipboardFormatListener, int, void *h) { if (W(h)) W(h)->cblis = 1; return 1; } U(RemoveClipboardFormatListener, int, void *h) { if (W(h)) W(h)->cblis = 0; return 1; }
 /* ---- comctl32 entry points without names */

@@ -472,3 +472,76 @@ static void *test_keys(void *a) {
 __attribute__((constructor)) static void test_keys_start(void) { const char *e = getenv("W64_TEST_KEYS"); pthread_t t; if (e && *e && strchr(e, ':')) pthread_create(&t, 0, test_keys, (void *)e); }
 #endif
 
+#ifndef DAISY_W32
+/* ---- RegisterHotKey: a system-wide key, as Windows gives one. Carbon's hot keys (RegisterEventHotKey) need no
+   Accessibility permission, unlike an event tap; Carbon is opened at run time, so nothing more is linked. A press posts
+   WM_HOTKEY (wParam = id, lParam = virtual key << 16 | modifiers) to the window that registered it, or to the
+   registering thread when there is none. The key is the Mac key that sends that virtual key (km, inverted); Print
+   Screen, Scroll Lock and Pause are F13, F14 and F15, where a Mac's full keyboard has them. Ctrl is Command, as in
+   every converted desktop program's shortcuts; the Windows key is Control. */
+#include <Carbon/Carbon.h>
+#include <dlfcn.h>
+static void hk_err(uint32_t e) { uint8_t *t = w64_teb(); if (t) *(uint32_t *)(t + 0x68) = e; }   /* the thread's last error */
+typedef struct { void *hw; int id; uint32_t mod, vk, tid; EventHotKeyRef ref; } hotkey_t;
+static hotkey_t g_hot[256]; static int g_nhot; static pthread_mutex_t g_hotm = PTHREAD_MUTEX_INITIALIZER;
+static OSStatus (*hk_reg)(UInt32, UInt32, EventHotKeyID, EventTargetRef, OptionBits, EventHotKeyRef *);
+static OSStatus (*hk_unreg)(EventHotKeyRef);
+static int hk_mac_key(uint32_t vk) {
+    switch (vk) { case 0x2c: return 0x69; case 0x91: return 0x6b; case 0x13: return 0x71;   /* Print Screen, Scroll Lock, Pause */
+                  case 0x7c: return 0x69; case 0x7d: return 0x6b; case 0x7e: return 0x71; case 0x7f: return 0x6a; case 0x80: return 0x40; case 0x81: return 0x4f; case 0x82: return 0x50; }   /* F13-F19 */
+    for (int k = 0; k < 128; k++) if (km[k][0] == vk) return k;
+    return -1;
+}
+static OSStatus hk_event(EventHandlerCallRef next, EventRef ev, void *ud) {
+    OSStatus (*gp)(EventRef, EventParamName, EventParamType, EventParamType *, ByteCount, ByteCount *, void *) = dlsym(RTLD_DEFAULT, "GetEventParameter");
+    EventHotKeyID hid; if (!gp || gp(ev, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof hid, NULL, &hid)) return eventNotHandledErr;
+    pthread_mutex_lock(&g_hotm); hotkey_t h = {0}; int found = 0;
+    for (int i = 0; i < g_nhot; i++) if (g_hot[i].ref && (uint32_t)i == hid.id) { h = g_hot[i]; found = 1; break; }
+    pthread_mutex_unlock(&g_hotm);
+    if (!found) return eventNotHandledErr;
+    int64_t lp = (int64_t)(h.vk << 16 | (h.mod & 0xf));
+    if (h.hw) w_user32_PostMessageW(h.hw, 0x312, (uint64_t)h.id, lp); else w_user32_PostThreadMessageW(h.tid, 0x312, (uint64_t)h.id, lp);
+    return noErr;
+}
+static int hk_init(void) {
+    static int state; if (state) return state > 0;
+    void *c = dlopen("/System/Library/Frameworks/Carbon.framework/Carbon", RTLD_LAZY);
+    OSStatus (*inst)(EventTargetRef, EventHandlerUPP, ItemCount, const EventTypeSpec *, void *, EventHandlerRef *) = c ? dlsym(c, "InstallEventHandler") : 0;
+    EventTargetRef (*app)(void) = c ? dlsym(c, "GetApplicationEventTarget") : 0;
+    hk_reg = c ? dlsym(c, "RegisterEventHotKey") : 0; hk_unreg = c ? dlsym(c, "UnregisterEventHotKey") : 0;
+    state = -1;
+    if (!inst || !app || !hk_reg || !hk_unreg) { fprintf(stderr, "w64: RegisterHotKey: Carbon's hot keys are not available\n"); return 0; }
+    EventTypeSpec t = {kEventClassKeyboard, kEventHotKeyPressed};
+    __block OSStatus r = -1;
+    dispatch_block_t b = ^{ r = inst(app(), hk_event, 1, &t, NULL, NULL); };
+    if ([NSThread isMainThread]) b(); else dispatch_sync(dispatch_get_main_queue(), b);
+    if (r) { fprintf(stderr, "w64: RegisterHotKey: InstallEventHandler failed (%d)\n", (int)r); return 0; }
+    state = 1; return 1;
+}
+U(RegisterHotKey, int, void *w, int id, uint32_t mod, uint32_t vk) {
+    int key = hk_mac_key(vk & 0xff); if (key < 0 || !hk_init()) { hk_err(1409); return 0; }   /* ERROR_HOTKEY_ALREADY_REGISTERED: what a program shows the user */
+    UInt32 m = (mod & 2 ? cmdKey : 0) | (mod & 1 ? optionKey : 0) | (mod & 4 ? shiftKey : 0) | (mod & 8 ? controlKey : 0);
+    pthread_mutex_lock(&g_hotm);
+    for (int i = 0; i < g_nhot; i++) if (g_hot[i].ref && g_hot[i].hw == w && g_hot[i].id == id) { pthread_mutex_unlock(&g_hotm); hk_err(1409); return 0; }
+    int slot = -1; for (int i = 0; i < g_nhot; i++) if (!g_hot[i].ref) { slot = i; break; }
+    if (slot < 0 && g_nhot < 256) slot = g_nhot++;
+    pthread_mutex_unlock(&g_hotm);
+    if (slot < 0) { hk_err(1409); return 0; }
+    __block EventHotKeyRef ref = 0; __block OSStatus r = -1; EventHotKeyID hid = {'DASY', (UInt32)slot};
+    dispatch_block_t b = ^{ r = hk_reg((UInt32)key, m, hid, ((EventTargetRef (*)(void))dlsym(RTLD_DEFAULT, "GetApplicationEventTarget"))(), 0, &ref); };
+    if ([NSThread isMainThread]) b(); else dispatch_sync(dispatch_get_main_queue(), b);
+    if (r || !ref) { hk_err(1409); return 0; }   /* taken by another program, as Windows answers */
+    pthread_mutex_lock(&g_hotm); g_hot[slot] = (hotkey_t){w, id, mod, vk & 0xff, self(), ref}; pthread_mutex_unlock(&g_hotm);
+    return 1;
+}
+U(UnregisterHotKey, int, void *w, int id) {
+    EventHotKeyRef ref = 0;
+    pthread_mutex_lock(&g_hotm);
+    for (int i = 0; i < g_nhot; i++) if (g_hot[i].ref && g_hot[i].hw == w && g_hot[i].id == id) { ref = g_hot[i].ref; g_hot[i].ref = 0; break; }
+    pthread_mutex_unlock(&g_hotm);
+    if (!ref) { hk_err(1419); return 0; }   /* ERROR_HOTKEY_NOT_REGISTERED */
+    dispatch_block_t b = ^{ hk_unreg(ref); };
+    if ([NSThread isMainThread]) b(); else dispatch_sync(dispatch_get_main_queue(), b);
+    return 1;
+}
+#endif

@@ -568,6 +568,67 @@ static class Program
                 w.WriteLine($"<Assembly Name=\"{home}\">"); foreach (var x in set) w.WriteLine($"<Type Name=\"{System.Security.SecurityElement.Escape(x)}[]\" Dynamic=\"Required All\" />"); w.WriteLine("</Assembly>");
             }
             Console.WriteLine($"netfix: runtime directives for {attrArrays.Values.Sum(x => x.Count)} attribute arrays the program casts to");
+            // Settings collections the program reads and writes by reflection (Greenshot's IniValue: Activator.CreateInstance
+            // of the property's type, then GetProperty("Keys"), GetMethod("GetEnumerator"), "MoveNext", "Current", "Item",
+            // "Add" on it): a compiled program keeps a generic collection's code but not its members for reflection, so
+            // GetMethod answered null and writing the settings file failed. Every List<T> or Dictionary<K,V> a program's
+            // settings field or property holds (one marked with a settings attribute) is asked for whole, with the
+            // collections and enumerators those calls reach.
+            var colls = new SortedSet<string>(StringComparer.Ordinal);
+            // and every other type such a property holds (Color, a point or size struct, an effect class): the settings
+            // reader turns text into it with TypeDescriptor.GetConverter, which needs the type's members and its
+            // [TypeConverter] type's constructor; both are asked for, in their own assemblies
+            var held2 = new SortedDictionary<string, SortedSet<string>>(StringComparer.Ordinal);
+            void Held(TypeDefinition d)
+            {
+                var home = d.Module.Assembly.Name.Name;
+                if (home == "mscorlib" || home == "netstandard" || home == "System.Runtime") home = "System.Private.CoreLib";
+                if (!held2.TryGetValue(home, out var set)) held2[home] = set = new SortedSet<string>(StringComparer.Ordinal);
+                set.Add(d.FullName.Replace('/', '+'));
+            }
+            foreach (var m in mine)
+            {
+                var an = Path.GetFileNameWithoutExtension(m); if (!prog.Contains(an)) continue;
+                var ad4 = rr.Load(an); if (ad4 == null) continue;
+                foreach (var t in AllTypes(ad4.MainModule.Types))
+                {
+                    // a settings attribute by its name (Greenshot's IniProperty, .NET's UserScopedSetting and
+                    // ConfigurationProperty, most binders' own): marking every attributed member asked the compiler for
+                    // whole JSON and SVG model graphs
+                    static bool SettingsAttr(CustomAttribute a) { var n = a.AttributeType.Name; return n.Contains("Ini") || n.Contains("Setting") || n.Contains("Config"); }
+                    var held = t.Properties.Where(x => x.CustomAttributes.Any(SettingsAttr)).Select(x => x.PropertyType)
+                        .Concat(t.Fields.Where(x => x.CustomAttributes.Any(SettingsAttr)).Select(x => x.FieldType));
+                    foreach (var ft in held)
+                    {
+                        if (!(ft is GenericInstanceType) && !ft.IsArray && !ft.IsGenericParameter && !ft.IsPrimitive && ft.FullName != "System.String"
+                            && Safe(() => ft.Resolve()) is TypeDefinition hd && !hd.IsEnum && !hd.IsInterface && !hd.HasGenericParameters)
+                        {
+                            Held(hd);
+                            foreach (var ca in hd.CustomAttributes.Where(x => x.AttributeType.Name == "TypeConverterAttribute" && x.HasConstructorArguments))
+                                if (ca.ConstructorArguments[0].Value is TypeReference ctr && Safe(() => ctr.Resolve()) is TypeDefinition cd) Held(cd);
+                            continue;
+                        }
+                        if (!(ft is GenericInstanceType gi) || gi.ContainsGenericParameter) continue;
+                        var def = gi.ElementType.FullName;
+                        string[] kinds = def == "System.Collections.Generic.List`1" ? new[] { "", "+Enumerator" }
+                            : def == "System.Collections.Generic.Dictionary`2" ? new[] { "", "+Enumerator", "+KeyCollection", "+ValueCollection", "+KeyCollection+Enumerator", "+ValueCollection+Enumerator" }
+                            : null;
+                        if (kinds == null) continue;
+                        var args = gi.GenericArguments.Select(QualifiedArg).ToList();
+                        if (args.Any(x => x == null)) continue;
+                        var inst = "[" + string.Join(",", args.Select(x => "[" + x + "]")) + "]";
+                        foreach (var k in kinds) colls.Add(System.Security.SecurityElement.Escape(def + k + inst));
+                    }
+                }
+            }
+            foreach (var c in colls) core.Add($"<Type Name=\"{c}\" Dynamic=\"Required All\" />");
+            foreach (var (home, set) in held2)
+            {
+                if (home == "System.Private.CoreLib") { foreach (var x in set) core.Add($"<Type Name=\"{System.Security.SecurityElement.Escape(x)}\" Dynamic=\"Required All\" />"); continue; }
+                w.WriteLine($"<Assembly Name=\"{home}\">"); foreach (var x in set) w.WriteLine($"<Type Name=\"{System.Security.SecurityElement.Escape(x)}\" Dynamic=\"Required All\" />"); w.WriteLine("</Assembly>");
+            }
+            Console.WriteLine($"netfix: runtime directives for {held2.Values.Sum(x => x.Count)} other settings types and their converters");
+            Console.WriteLine($"netfix: runtime directives for {colls.Count} settings collection types (List, Dictionary and their enumerators)");
             w.WriteLine("<Assembly Name=\"System.Private.CoreLib\">"); foreach (var c in core) w.WriteLine(c); w.WriteLine("</Assembly>");
             w.WriteLine("</Application></Directives>");
             Console.WriteLine($"netfix: runtime directives for {n} enums -> {rdx}");
@@ -575,6 +636,16 @@ static class Program
         return broken ? 3 : 0;
     }
 
+    // "Ns.Type, Assembly" of a generic argument as runtime directives name it (nested types with '+', the assembly the
+    // type is defined in; the facades' core types live in System.Private.CoreLib); null when it cannot be resolved
+    static string QualifiedArg(TypeReference a)
+    {
+        if (a is GenericInstanceType || a is ArrayType || a.IsGenericParameter || a is ByReferenceType || a is PointerType) return null;
+        var d = Safe(() => a.Resolve()); if (d == null) return null;
+        var asm = d.Module.Assembly.Name.Name;
+        if (asm == "mscorlib" || asm == "netstandard" || asm == "System.Runtime" || asm == "System.Private.CoreLib") asm = "System.Private.CoreLib";
+        return d.FullName.Replace('/', '+') + "," + asm;
+    }
     static readonly Dictionary<string, int> WinChar = new() { ["DirectorySeparatorChar"] = '\\', ["AltDirectorySeparatorChar"] = '/', ["VolumeSeparatorChar"] = ':', ["PathSeparator"] = ';' };
     public static IEnumerable<TypeDefinition> AllTypesOf(ModuleDefinition m) => AllTypes(m.Types);
     static T Safe<T>(Func<T> f) where T : class { try { return f(); } catch (Exception e) when (e is AssemblyResolutionException || e is ResolutionException) { return null; } }
