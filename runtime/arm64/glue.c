@@ -15,6 +15,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -216,28 +217,47 @@ static cpu_t *cpu_get(void) {
 }
 
 /* each thread's register file by its TEB, for GetThreadContext on another thread (k32_core.c: a Mono runtime's
-   collector reads every thread it stopped). A thread's TEB and cpu_t live as long as the thread. */
-static struct { const void *teb; cpu_t *c; } g_cpus[2048]; static int g_ncpu; static pthread_mutex_t g_cpum = PTHREAD_MUTEX_INITIALIZER;
+   collector reads every thread it stopped). A thread's TEB and cpu_t live as long as the thread (a cpu_t is never
+   freed, so an entry left by a thread that ended reads old values, never freed memory).
+   No lock: the reader runs while the thread it asks about is stopped by thread_suspend, which can stop it anywhere,
+   including inside this registration. With a mutex here, a thread stopped holding it would hang the collector in
+   pe2_guest_regs. A slot is claimed with an atomic add, its cpu_t published before its TEB, and each thread
+   registers once per TEB (run() is called on every callback into program code). */
+static struct { _Atomic(const void *) teb; _Atomic(cpu_t *) c; } g_cpus[2048]; static _Atomic int g_ncpu;
+static __thread const void *t_cpu_teb;
 static void cpu_register(const void *teb, cpu_t *c) {
-    pthread_mutex_lock(&g_cpum); int i = 0;
-    while (i < g_ncpu && g_cpus[i].teb != teb) i++;
-    if (i < g_ncpu) g_cpus[i].c = c; else if (g_ncpu < 2048) { g_cpus[g_ncpu].teb = teb; g_cpus[g_ncpu++].c = c; }
-    pthread_mutex_unlock(&g_cpum);
+    if (t_cpu_teb == teb) return;
+    int n = atomic_load(&g_ncpu); if (n > 2048) n = 2048;
+    for (int i = 0; i < n; i++) if (atomic_load(&g_cpus[i].teb) == teb) { atomic_store(&g_cpus[i].c, c); t_cpu_teb = teb; return; }
+    int i = atomic_fetch_add(&g_ncpu, 1);
+    if (i >= 2048) return;                      /* full: this thread's context reads as zeros, as before it was kept */
+    atomic_store(&g_cpus[i].c, c); atomic_store(&g_cpus[i].teb, teb); t_cpu_teb = teb;
 }
 /* the program's registers of a stopped thread: eax ecx edx ebx esp ebp esi edi, then eip. Lifted code keeps the
    registers in host registers inside a basic block and stores them at every exit, so a thread stopped mid-block shows
-   the block's entry state here: its esp is lowered by 256 bytes, so a scan from it also covers what the block pushed
-   (the area below esp is never live data on Windows x86, which has no red zone). 0 when the thread has no lifted
-   code state. */
+   the block's entry state here, and the block may since have pushed, or lowered esp by any amount (sub esp, N) and
+   stored pointers there. So esp is answered as the bottom of the thread's stack (TEB StackLimit): a scan from it
+   covers every frame the block made (the area below the real esp is never live on Windows x86, which has no red zone,
+   so scanning it only keeps stale values alive, never misses one). Values the block holds only in host registers are
+   not seen: docs/UNITY.md 7 names that limit. 0 when the thread has no lifted code state. */
 int pe2_guest_regs(const void *teb, uint32_t out[9]) {
-    cpu_t *c = 0; pthread_mutex_lock(&g_cpum);
-    for (int i = 0; i < g_ncpu && !c; i++) if (g_cpus[i].teb == teb) c = g_cpus[i].c;
-    pthread_mutex_unlock(&g_cpum);
+    cpu_t *c = 0; int n = atomic_load(&g_ncpu); if (n > 2048) n = 2048;
+    for (int i = 0; i < n && !c; i++) if (atomic_load(&g_cpus[i].teb) == teb) c = atomic_load(&g_cpus[i].c);
     if (!c) return 0;
     for (int k = 0; k < 8; k++) out[k] = (uint32_t)c->r[k];
-    out[ESP] = out[ESP] > 0x10000 + 256 ? out[ESP] - 256 : out[ESP];
+    uint32_t lim = ((const uint32_t *)teb)[TEB_STACKLIM / 4];
+    out[ESP] = lim && lim < out[ESP] ? lim : out[ESP] > 0x10000 + 256 ? out[ESP] - 256 : out[ESP];
     out[8] = (uint32_t)c->eip;
     return 1;
+}
+/* A nested call (a native the program called, calling back into it) runs on the same cpu_t: the caller's registers
+   are saved in the native frame (host stack), where a collector scanning the program's stack cannot see them, and
+   the callee starts with ebx/esi/edi/ebp zero. A pointer the caller kept in esi across the call (the callee-saved
+   registers exist for exactly that) would be missed by a collection inside the callback, and its object freed. So
+   the caller's eight registers are also written into the gap left below its esp, which the scan covers. */
+static void spill_outer(const cpu_t *saved) {
+    uint8_t *M = pe2_mem; uint32_t sp = (uint32_t)saved->r[ESP];
+    for (int k = 0; k < 8; k++) ST32(M, sp - 4 * (k + 1), (uint32_t)saved->r[k]);
 }
 
 static void run(cpu_t *c, uint32_t target, const uint32_t *args, uint32_t n, uint32_t sp, uint32_t ecx, uint64_t teb) {
@@ -260,6 +280,7 @@ uint64_t pe2_call_game(uint64_t target, const uint32_t *args, uint32_t n, uint64
     cpu_t *c = cpu_get();
     if (!c->depth) { run(c, (uint32_t)target, args, n, (uint32_t)stacktop & ~15u, (uint32_t)ecx, teb); return (uint64_t)c->r[EDX] << 32 | c->r[EAX]; }
     cpu_t saved = *c;
+    spill_outer(&saved);
     run(c, (uint32_t)target, args, n, (saved.r[ESP] - 256) & ~15u, (uint32_t)ecx, teb);
     uint64_t r = (uint64_t)c->r[EDX] << 32 | c->r[EAX];
     uint16_t fcw = c->fcw; uint32_t mxcsr = c->mxcsr;
@@ -270,6 +291,7 @@ uint64_t pe2_call_game(uint64_t target, const uint32_t *args, uint32_t n, uint64
 long double a64_call_game_fp(uint64_t target, const uint32_t *args, uint32_t n, uint64_t stacktop, uint64_t ecx, uint64_t teb) {
     cpu_t *c = cpu_get();
     int nested = c->depth != 0; cpu_t saved = *c;
+    if (nested) spill_outer(&saved);
     run(c, (uint32_t)target, args, n, nested ? (saved.r[ESP] - 256) & ~15u : (uint32_t)stacktop & ~15u, (uint32_t)ecx, teb);
     double v = c->ftag[c->top] ? 0.0 : fpop(c);
     if (nested) { uint16_t fcw = c->fcw; uint32_t mxcsr = c->mxcsr; *c = saved; c->fcw = fcw; c->mxcsr = mxcsr; }

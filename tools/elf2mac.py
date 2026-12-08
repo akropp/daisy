@@ -434,6 +434,19 @@ def flatpak_keys(b64):
     except (ValueError, openpgp.Bad) as ex: raise SystemExit(f'elf2mac: the GPGKey is not an OpenPGP key: {ex}')
 
 
+def runtime_repo_source(rru, url, key, unsigned_ok, get=None):
+    """(repository URL, GPGKey, error or None) for a .flatpakref's RuntimeRepo (a .flatpakrepo). It names the runtime's
+    repository and the key its libraries are checked with, so it is taken only over https (or a local file) when the
+    app's own repository is signed: over plain http anyone on the network could name their own repository and key. A
+    .flatpakrepo with no or an empty GPGKey keeps the app's key: it cannot turn checking off. url and key are the app's,
+    kept when the .flatpakrepo is not used"""
+    if not rru.startswith(('https://', 'file://')) and key and not unsigned_ok:
+        return url, key, f'RuntimeRepo {rru} is not https: not used (DAISY_FLATPAK_UNSIGNED=1 uses it anyway)'
+    try: rr = _keyfile((get or _ostree().Repo._urlopen)(rru).decode('utf-8', 'replace')).get('Flatpak Repo', {})
+    except Exception as ex: return url, key, str(ex)
+    return rr.get('Url') or url, rr.get('GPGKey') or key, None
+
+
 def flatpak_arch():
     """the Flatpak arch to take when a repository has both: the one this Mac runs natively"""
     return 'aarch64' if os.uname().machine == 'arm64' else 'x86_64'
@@ -632,6 +645,9 @@ class _Root:
         r = self.rel(name)
         if r is None: self.skipped.append([name, 'leaves the folder']); return None
         p = os.path.join(self.root, r)
+        # checked BEFORE the folders are made: makedirs follows a link the package wrote earlier (a -> /somewhere, then
+        # a/b/c/x), and would make b/c out there even though x itself is then refused
+        if not self._inside(os.path.dirname(p)): self.skipped.append([name, 'its folder is a link out of the package']); return None
         os.makedirs(os.path.dirname(p), exist_ok=True)
         if not self._inside(os.path.dirname(p)): self.skipped.append([name, 'its folder is a link out of the package']); return None
         if os.path.islink(p) or (os.path.exists(p) and not os.path.isdir(p)): os.unlink(p)
@@ -650,6 +666,7 @@ class _Root:
         r = self.rel(name)
         if r is None: return
         p = os.path.join(self.root, r)
+        if not self._inside(p): self.skipped.append([name, 'its folder is a link out of the package']); return
         if not os.path.lexists(p): os.makedirs(p, exist_ok=True)
 
     def link(self, name, target):
@@ -880,10 +897,8 @@ def unpack(path, out):
                 # whose Url is the repository; else the app's own), fetched by name
                 url, rkey = info['url'], info.get('gpgkey')
                 if info.get('runtime_repo'):
-                    try:
-                        rr = _keyfile(ost.Repo._urlopen(info['runtime_repo']).decode('utf-8', 'replace')).get('Flatpak Repo', {})
-                        url, rkey = rr.get('Url', url), rr.get('GPGKey', rkey)
-                    except Exception as ex: app['runtime_repo_error'] = str(ex)
+                    url, rkey, err = runtime_repo_source(info['runtime_repo'], url, rkey, os.environ.get('DAISY_FLATPAK_UNSIGNED') == '1')
+                    if err: app['runtime_repo_error'] = err
                 meta_ = _keyfile(open(os.path.join(os.path.dirname(app['root']), 'metadata'), encoding='utf-8', errors='replace').read())
                 try:
                     kit, got, miss, inst = flatpak_runtime_fetch(url, 'runtime/' + rt, app['root'], out.rstrip('/') + '-runtime', None,
@@ -1721,9 +1736,29 @@ ABSENT_LIBS = {'libwayland-client.so.0': 'Wayland (no compositor on the Mac: the
                'libdrm.so.2': 'DRM (the Linux kernel\'s GPU interface)'}
 
 
+_ASM_SYM = re.compile(r'[A-Za-z_][A-Za-z0-9_.$]{0,255}')
+_ASM_VER = re.compile(r'[A-Za-z_][A-Za-z0-9_.]{0,127}')
+
+
+def asm_safe(want, what):
+    """want without the names that cannot go into an assembler file or a version script as they are: they come from
+    the program's own symbol tables (bytes it chose), and a name holding a newline would be an assembler directive
+    (.incbin of any file on this Mac into the library that ships in the app). A dropped name stays an unresolved
+    reference, which the loader reports by name"""
+    out, drop = {}, []
+    for nm, v in want.items():
+        ver = v[0] if isinstance(v, tuple) else v
+        if _ASM_SYM.fullmatch(nm) and (not ver or _ASM_VER.fullmatch(ver)): out[nm] = v
+        else: drop.append(nm)
+    if drop: print(f'elf2mac: {what}: {len(drop)} symbol names the program asks for are not plain names and are left out: '
+                   + ', '.join(repr(x)[:60] for x in drop[:5]))
+    return out
+
+
 def make_absent(soname, want, work, mach='x86_64'):
     """a library named soname whose functions answer 0 and whose data is zero: want is {symbol: (version, type, size)}
     of what the program's modules ask of it (their undefined symbols that name it)"""
+    want = asm_safe(want, f'absent {soname}')
     s = ['.text']
     for nm, (ver, typ, sz) in sorted(want.items()):
         if typ == 1:   # data (a Wayland interface description): zero bytes of its size
@@ -1752,6 +1787,7 @@ def make_absent(soname, want, work, mach='x86_64'):
 def make_bridge(soname, spec, kit, ids, work, versions=None, mach='x86_64'):
     """the stub library for a bridged soname: one exported function per name in the headers, each a system call the
     layer answers (LX_BRIDGE_NR + id). ids: the running list of (name, signature, why, library) it appends to."""
+    if versions: versions = asm_safe(versions, f'bridge {soname}')      # the version names are the program's
     paths = [os.path.join(r, h) for h in spec['headers'] for r in kit if os.path.exists(os.path.join(r, h))]
     if not paths: raise SystemExit(f'elf2mac: {soname} is answered by the Mac\'s {spec["name"]}, which needs its headers ({", ".join(spec["headers"])}) in the kit')
     api = c_api(paths, spec['export'], spec.get('decl', 'extern'), mach)
@@ -3870,6 +3906,36 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
     return exe
 
 
+def hostile_package_arms(arm, d):
+    """a package's own bytes chose these: a link it wrote earlier that later names go through, symbol names written into
+    an assembler file, and a RuntimeRepo that would swap the runtime's key"""
+    out_ = os.path.join(d, 'hp-outside'); os.makedirs(out_)
+    R = _Root(os.path.join(d, 'hp-root'))
+    R.link('a', out_); R.file('a/b/c/x', b'x'); R.dir('a/q/r')
+    arm('a link the package wrote (a -> outside) is never written or made folders through (a/b/c/x, a/q/r): nothing appears outside',
+        os.listdir(out_) == [] and len(R.skipped) == 2, (os.listdir(out_), R.skipped))
+    hostile = 'wl_x\n.incbin "/etc/hosts"\n'
+    w = asm_safe({'wl_display_connect': ('', 2, 0), hostile: ('', 2, 0), 'wl_y': ('BAD\nVER', 2, 0)}, 'test')
+    s_ = ''
+    try: make_absent('libwayland-client.so.0', {'wl_display_connect': (None, 2, 0), hostile: (None, 2, 0)}, os.path.join(d, 'hp-absent'))
+    except SystemExit: pass                                            # the toolchain is not needed for this arm
+    try: s_ = open(os.path.join(d, 'hp-absent', 'libwayland-client.so.0.s')).read()
+    except OSError: pass
+    arm('a symbol name holding a newline and an assembler directive (.incbin of a file on this Mac) never reaches the '
+        'absent library\'s assembler file; plain names do', list(w) == ['wl_display_connect'] and 'incbin' not in s_ and 'wl_display_connect:' in s_, (list(w), s_[:200]))
+    page = b'[Flatpak Repo]\nUrl=https://evil.example.invalid/repo\nGPGKey=\n'
+    r1 = runtime_repo_source('http://rt.example.invalid/x.flatpakrepo', 'https://app/', 'APPKEY', False, get=lambda u: page)
+    r2 = runtime_repo_source('https://rt.example.invalid/x.flatpakrepo', 'https://app/', 'APPKEY', False, get=lambda u: page)
+    r3 = runtime_repo_source('https://rt.example.invalid/x.flatpakrepo', 'https://app/', 'APPKEY', False,
+                             get=lambda u: b'[Flatpak Repo]\nUrl=https://rt/repo\nGPGKey=RTKEY\n')
+    import openpgp as _P, ostree as _O
+    arm('openpgp.py\'s and ostree.py\'s own selftests pass (exact RSA padding, Ed25519 encodings, the hash list, subkey '
+        'back-signatures; decompression bombs, a tree named 2^41 times)', _P.selftest() == 0 and _O.selftest() == 0, '')
+    arm('a RuntimeRepo over plain http is not used for a signed app; an empty GPGKey keeps the app\'s key; a real one is taken',
+        r1 == ('https://app/', 'APPKEY', r1[2]) and r1[2] and r2 == ('https://evil.example.invalid/repo', 'APPKEY', None)
+        and r3 == ('https://rt/repo', 'RTKEY', None), (r1, r2, r3))
+
+
 def absent_arms(arm, d):
     """Wayland and the kernel's GPU libraries are absent on the Mac: a program that links them gets a library of the
     same name whose functions answer 0 and whose data is zero, so it takes X11; glvnd's libOpenGL/libGLX are the GL
@@ -5078,6 +5144,7 @@ def selftest():
         x86_bridge_arms(arm, d)
         flatpak_arms(arm, d)
         absent_arms(arm, d)
+        hostile_package_arms(arm, d)
     finally:
         shutil.rmtree(d, ignore_errors=True)
     print(f'{"PASS" if not fails else "FAIL"}: {len(fails)} failed')

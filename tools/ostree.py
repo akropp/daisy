@@ -168,10 +168,31 @@ T_PART = '(a(uuu)aa(ayay)ayay)'
 T_SUMMARY = '(a(s(taya{sv}))a{sv})'
 T_SUMMARY_IDX = '(a{s(ayaaya{sv})}a{sv})'
 be32 = lambda v: int.from_bytes(v.to_bytes(4, 'little'), 'big')
+be64 = lambda v: int.from_bytes(v.to_bytes(8, 'little'), 'big')
 
 
 class Bad(Exception):
     pass
+
+
+# Bounds on what a bundle or a repository (the network) can make this code allocate or walk. A deflate stream expands
+# up to ~1000x and xz far more, so every decompression is capped at the size the data itself announced (a file's
+# header, a delta part's header) and must come out exactly that size; a commit's tree is a DAG, so one small dirtree
+# named 2 x 2 x ... times expands exponentially as it is walked.
+MAX_PART = 1 << 30            # a static delta part, uncompressed (ostree's own parts are about 32 MiB)
+MAX_SUMMARY = 256 << 20       # a subsummary, uncompressed (Flathub's are a few MiB)
+MAX_ENTRIES = 2_000_000       # entries in one commit's tree (a full GNOME runtime has about 100,000)
+MAX_DEPTH = 256               # nested directories
+
+
+def inflate(data, size, raw=True, what='data'):
+    """data inflated (raw deflate, or gzip/zlib when raw is False), refused unless it comes out exactly size bytes"""
+    if size == 0 and not data: return b''
+    d = zlib.decompressobj(-15 if raw else 47)
+    try: out = d.decompress(data, size + 1)
+    except zlib.error as ex: raise Bad(f'{what}: damaged deflate data ({ex})')
+    if len(out) != size or not d.eof: raise Bad(f'{what}: inflates to {"more than " if len(out) > size else ""}{len(out)} bytes, not the {size} it announces')
+    return out
 
 
 def file_header(uid, gid, mode, target='', xattrs=()):
@@ -210,22 +231,30 @@ class Store:
         return d
 
 
-def walk_commit(store, commit_csum, fetch=None):
-    """(path, kind, mode, file checksum) of every entry of a commit's tree, directories first"""
+def walk_commit(store, commit_csum, fetch=None, limit=MAX_ENTRIES):
+    """(path, kind, mode, file checksum) of every entry of a commit's tree, directories first. A name used twice in one
+    directory (a file and a directory both called x: the file could be a link the directory's files are then written
+    through), more than limit entries, or directories nested deeper than MAX_DEPTH are Bad"""
     c = gv_parse(T_COMMIT, store.get(COMMIT, commit_csum, fetch))
     out = []
 
-    def tree(prefix, tcsum, mcsum):
+    def tree(prefix, tcsum, mcsum, depth):
+        if depth > MAX_DEPTH: raise Bad(f'directories nested more than {MAX_DEPTH} deep at {prefix!r}')
         dm = gv_parse(T_DIRMETA, store.get(DIRMETA, mcsum, fetch))
         out.append((prefix, 'dir', be32(dm[2]) & 0o7777, None))
         files, dirs = gv_parse(T_DIRTREE, store.get(DIRTREE, tcsum, fetch))
+        seen = set()
+        for name in [f[0] for f in files] + [d_[0] for d_ in dirs]:
+            if name in seen: raise Bad(f'the name {name!r} twice in one dirtree')
+            seen.add(name)
+        if len(out) + len(files) + len(dirs) > limit: raise Bad(f'a commit tree of more than {limit} entries (a dirtree named over and over?)')
         for name, fc in files:
             if '/' in name or name in ('.', '..', ''): raise Bad(f'a file named {name!r} in a dirtree')
             out.append((prefix + '/' + name if prefix else name, 'file', 0, fc.hex()))
         for name, tc, mc in dirs:
             if '/' in name or name in ('.', '..', ''): raise Bad(f'a directory named {name!r} in a dirtree')
-            tree(prefix + '/' + name if prefix else name, tc.hex(), mc.hex())
-    tree('', c[6].hex(), c[7].hex())
+            tree(prefix + '/' + name if prefix else name, tc.hex(), mc.hex(), depth + 1)
+    tree('', c[6].hex(), c[7].hex(), 0)
     return out
 
 
@@ -258,11 +287,17 @@ def _varint(b, o):
         if not x & 0x80: return r, o
 
 
-def delta_part(raw):
-    """a delta part (compression byte, then the payload variant): 0 none, 'x' xz/lzma"""
+def delta_part(raw, usize=MAX_PART):
+    """a delta part (compression byte, then the payload variant): 0 none, 'x' xz/lzma. usize: the uncompressed size its
+    header announces; an xz part must come out exactly that size (and never past MAX_PART)"""
     if not raw: raise Bad('an empty static delta part')
     kind, body = raw[0], raw[1:]
-    if kind == ord('x'): body = lzma.decompress(body)
+    if kind == ord('x'):
+        if usize > MAX_PART: raise Bad(f'a static delta part of {usize} bytes uncompressed (more than {MAX_PART})')
+        d = lzma.LZMADecompressor()
+        try: body = d.decompress(body, usize + 1)
+        except lzma.LZMAError as ex: raise Bad(f'a damaged xz static delta part ({ex})')
+        if len(body) != usize or not d.eof: raise Bad(f'an xz static delta part inflates to {"more than " if len(body) > usize else ""}{len(body)} bytes, not the {usize} its header announces')
     elif kind != 0: raise Bad(f'static delta part compression {kind!r}')
     return gv_parse(T_PART, body)
 
@@ -373,7 +408,7 @@ def read_bundle(data, unsigned_ok=False):
         if pt != '(yay)': raise Bad(f'static delta part {i} has type {pt}')
         raw = bytes([pv[0]]) + pv[1]
         if len(csum) == 32 and hashlib.sha256(raw).digest() != csum: raise Bad(f'static delta part {i}: its SHA-256 differs')
-        execute_part(store, objects, delta_part(raw))
+        execute_part(store, objects, delta_part(raw, usize))
     info = {k: v[1] for k, v in keys.items() if k in ('ref', 'metadata', 'origin', 'runtime-repo', 'collection-id') and v[0] == 's'}
     info['warnings'] = warnings
     gk = keys.get('gpg-keys')
@@ -432,8 +467,14 @@ class Repo:
             for name, (digest, _hist, _m) in idx[0].items():
                 if arch and name != arch and not name.startswith(arch + '-'): continue
                 z = self.get(self.url + f'summaries/{digest.hex()}.gz')
-                try: s = zlib.decompress(z, 47)          # gzip or zlib
-                except zlib.error: s = zlib.decompress(z, -15)
+                s = None
+                for wb in (47, -15):                     # gzip or zlib, else raw deflate; capped (a bomb is Bad)
+                    try:
+                        d = zlib.decompressobj(wb); s = d.decompress(z, MAX_SUMMARY + 1)
+                        if len(s) > MAX_SUMMARY: raise Bad(f'subsummary {name}: more than {MAX_SUMMARY} bytes uncompressed')
+                        break
+                    except zlib.error: s = None
+                if s is None: raise Bad(f'subsummary {name}: not gzip, zlib or deflate data')
                 if hashlib.sha256(s).hexdigest() != digest.hex(): raise Bad(f'subsummary {name}: its SHA-256 differs')
                 out.update({r: v[1].hex() for r, v in gv_parse(T_SUMMARY, s)[0]})
             return out
@@ -451,7 +492,8 @@ class Repo:
         if hl > len(b) - 8: raise Bad(f'file {csum}: its header runs past it')
         size, uid, gid, mode, rdev, target, xattrs = gv_parse(T_ZFILEHDR, b[8:8 + hl])
         uid, gid, mode = be32(uid), be32(gid), be32(mode)
-        content = zlib.decompress(b[8 + hl:], -15) if (mode & 0o170000) == 0o100000 else b''
+        size = be64(size)                                 # big-endian like the rest of the header (ostree-core.c)
+        content = inflate(b[8 + hl:], size, True, f'file {csum}') if (mode & 0o170000) == 0o100000 else b''
         self.store.add_file(csum, uid, gid, mode, content, target, xattrs)
 
     def fetch_file(self, csum): self.fetch(FILE, csum)
@@ -474,3 +516,66 @@ def fetch_tree(repo, ref, root, want=None, arch=None):
     ents = walk_commit(repo.store, commit, repo.fetch)
     nf, nl = write_tree(repo.store, ents, root, want, repo.fetch_file)
     return commit, nf, nl
+
+
+# ---------------------------------------------------------------- selftest (the hostile shapes; the whole bundle and
+# repository paths are tools/elf2mac.py's flatpak arms, from tests/linux/flatpak/mk.py)
+def selftest():
+    bad = []
+
+    def arm(name, ok, got=''):
+        print(('ok    ' if ok else 'FAIL  ') + name + ('' if ok else f'   [{got}]'))
+        if not ok: bad.append(name)
+
+    def refused(f):
+        try: f(); return 'taken'
+        except Bad as ex: return 'Bad: ' + str(ex)[:80]
+        except Exception as ex: return type(ex).__name__
+
+    pv = gv_build(T_PART, ([], [[]], b'', b''))
+    arm('an xz static delta part of exactly its announced size is read (the control)', refused(lambda: delta_part(b'x' + lzma.compress(pv), len(pv))) == 'taken')
+    bomb = b'x' + lzma.compress(b'\0' * (64 << 20))                 # 64 MiB of zeros in about 10 KiB
+    r = refused(lambda: delta_part(bomb, 1000))
+    arm(f'an xz part that inflates past its announced size is Bad, read no further than that size ({len(bomb)} bytes in)', r.startswith('Bad'), r)
+    arm('an xz part announcing more than MAX_PART is Bad before any inflating', refused(lambda: delta_part(bomb, MAX_PART + 1)).startswith('Bad'))
+
+    def filez(content, size):
+        hdr = gv_build(T_ZFILEHDR, (be64(size), be32(0), be32(0), be32(0o100644), 0, '', []))
+        co = zlib.compressobj(6, zlib.DEFLATED, -15)
+        return len(hdr).to_bytes(4, 'big') + b'\0' * 4 + hdr + co.compress(content) + co.flush()
+    body = b'hello' * 100
+    cs = file_checksum(0, 0, 0o100644, body)
+    objs = {}
+    rp = Repo('file:///nonexistent', get=lambda u: objs[u.rsplit('/objects/', 1)[1]])
+    objs[f'{cs[:2]}/{cs[2:]}.filez'] = filez(body, len(body))
+    arm('a .filez object inflating to its header\'s size is taken (the control)', refused(lambda: rp.fetch(FILE, cs)) == 'taken')
+    objs[f'{cs[:2]}/{cs[2:]}.filez'] = filez(b'\0' * (32 << 20), len(body))
+    r = refused(lambda: Repo('file:///nonexistent', get=lambda u: objs[u.rsplit('/objects/', 1)[1]]).fetch(FILE, cs))
+    arm('a .filez object that inflates past its header\'s size (a deflate bomb from the network) is Bad as it inflates, '
+        'not after (its checksum would refuse it only once all of it sat in memory)', r.startswith('Bad') and 'inflates' in r, r)
+
+    def tree_store(levels, dup=False):
+        st = Store(); dm = gv_build(T_DIRMETA, (be32(0), be32(0), be32(0o40755), []))
+        mc = hashlib.sha256(dm).hexdigest(); st.add_meta(DIRMETA, mc, dm)
+        files = [('a', bytes(32))] if dup else []
+        t = gv_build(T_DIRTREE, (files, [])); tc = hashlib.sha256(t).hexdigest(); st.add_meta(DIRTREE, tc, t)
+        for _ in range(levels):                                    # every level names the one below twice
+            t = gv_build(T_DIRTREE, (files, [('a' if dup else 'l', bytes.fromhex(tc), bytes.fromhex(mc)), ('r', bytes.fromhex(tc), bytes.fromhex(mc))]))
+            tc = hashlib.sha256(t).hexdigest(); st.add_meta(DIRTREE, tc, t)
+        c = gv_build(T_COMMIT, ({}, b'', [], '', '', 0, bytes.fromhex(tc), bytes.fromhex(mc)))
+        cc = hashlib.sha256(c).hexdigest(); st.add_meta(COMMIT, cc, c)
+        return st, cc
+    st, cc = tree_store(4)
+    arm('a small tree whose subtrees repeat is walked whole (the control: 31 entries)', len(walk_commit(st, cc)) == 31, len(walk_commit(st, cc)))
+    st, cc = tree_store(40)                                        # 2^41 entries from 41 small objects
+    r = refused(lambda: walk_commit(st, cc, limit=10000))
+    arm('a tree that names one dirtree 2 x 2 x ... times (2^41 entries) is Bad at the entry limit, not walked', r.startswith('Bad'), r)
+    st, cc = tree_store(1, dup=True)
+    r = refused(lambda: walk_commit(st, cc))
+    arm('a file and a directory with one name in one dirtree are Bad (the file could be a link the directory is written through)', r.startswith('Bad'), r)
+    print('ostree selftest: ' + ('all passed' if not bad else f'FAILED {len(bad)}')); return 1 if bad else 0
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['--selftest']: sys.exit(selftest())
+    sys.exit(__doc__)

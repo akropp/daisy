@@ -250,6 +250,17 @@ JNIEXPORT void JNICALL Java_daisy_Launch_park(JNIEnv *e, jclass c) {
 """
 
 
+JAVA_NAME = re.compile(r'[A-Za-z_$][A-Za-z0-9_$]{0,255}(\.[A-Za-z_$][A-Za-z0-9_$]{0,255}){0,63}')
+
+
+def java_class_name(n):
+    """the manifest's Main-Class as a Java name, or None: it is the jar's text and is written into Java source and given
+    to native-image, so anything but a dotted name (a quote, a semicolon, a \\u escape javac turns into a newline) is
+    refused, never written"""
+    n = (n or '').strip().replace('/', '.')
+    return n if JAVA_NAME.fullmatch(n) else None
+
+
 def launch_java(main_cls, awt):
     """daisy.Launch: java.home set (a native image has none), then the program's main; for an AWT program, main on a
     second thread named "main" while the first thread runs AppKit's run loop. When main returns the program ends the way
@@ -369,6 +380,9 @@ def selftest():
         la, lg = launch_java('app.Main', True), launch_java('app.Main', False)
         arm('an AWT program: main runs on a second thread named main while the first thread parks in the run loop',
             'new Thread(' in la and '"main"' in la and 'park();' in la and 'onFirstThread()' in la and 'app.Main.main(a)' in la, la[-300:])
+        arm('a Main-Class that is not a Java name (code after a quote, a \\u000a escape) is refused; a dotted one, or one written '
+            'with slashes, is taken', java_class_name('x"); Runtime.getRuntime().exec("y') is None and java_class_name('a.B\\u000aimport') is None
+            and java_class_name('com.ex.Main') == 'com.ex.Main' and java_class_name(' com/ex/Main$1 ') == 'com.ex.Main$1', '')
         arm('a game (no AWT) keeps main on the first thread: no helper, no park (its window library wants that thread)',
             'park' not in lg and 'System.load' not in lg and 'app.Main.main(a)' in lg, lg)
         arm('an AWT program without its helper library still starts (said on stderr, not swallowed)', 'daisy: no first-thread helper' in la, '')
@@ -391,8 +405,10 @@ def main(argv):
     if not jar.lower().endswith('.jar'):   # a jar inside a Windows wrapper (.exe stub + zip): the classpath wants a .jar
         os.makedirs(os.path.join(a.out, '.work'), exist_ok=True); j2 = os.path.join(a.out, '.work', name + '.jar')
         shutil.copyfile(jar, j2); jar = j2
-    cp, main_cls = classpath(folder, jar)
-    if not main_cls: sys.exit(f'java2mac: {os.path.basename(jar)} names no Main-Class in its manifest')
+    cp, main_raw = classpath(folder, jar)
+    if not main_raw: sys.exit(f'java2mac: {os.path.basename(jar)} names no Main-Class in its manifest')
+    main_cls = java_class_name(main_raw)
+    if not main_cls: sys.exit(f'java2mac: {os.path.basename(jar)}: its Main-Class {main_raw[:80]!r} is not a Java class name')
     mods = lwjgl(cp); nat = [n for n in natives(folder) if 'lwjgl' not in n.lower()]
     print(f'java2mac: {main_cls}, {len(cp)} jars, LWJGL {", ".join(f"{k} {v}" for k, v in sorted(mods.items())) or "none"}')
     if nat: print(f'java2mac: native libraries with no Mac build yet ({len(nat)}): ' + ', '.join(nat[:12]))

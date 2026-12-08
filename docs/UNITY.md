@@ -248,7 +248,10 @@ The oracle is the corpus game, run once on the candidate, with arms that must fa
   Boehm on Windows stops each thread with SuspendThread and reads it with GetThreadContext, which only counted and
   answered zeros; with a Mono runtime loaded they now stop the thread and read its registers (`runtime/k32_core.c`;
   on arm64 the lifted code's register file, `runtime/arm64/glue.c` pe2_guest_regs: a thread stopped inside a basic
-  block shows the block's entry state, its esp lowered by 256 bytes so the scan covers what the block pushed). Both
+  block shows the block's entry state, and its esp is answered as the stack's bottom (TEB StackLimit) so the scan
+  covers whatever the block pushed or reserved; a nested callback's caller registers are written into the stack gap the
+  scan covers. Still open on arm64: a pointer the block holds only in a host register, not yet stored back, is not
+  seen by the collector; a collection landing in exactly that window can free a live object). Both
   Mac arches. A 32-bit game on the legacy runtime is refused by name: Mono 2.6 cannot cross-compile to 32-bit x86 from
   a 64-bit Mac.
 - **In the converter** (`app/convert.sh`): a legacy-runtime game is compiled by unity_aot.sh and built by daisy64

@@ -658,7 +658,7 @@ else   # 32-bit: the program and its libraries are rewritten and linked with the
     # A 32-bit Unity Mono game: the same fork built as a 32-bit Windows runtime and every assembly compiled ahead of
     # time into a 32-bit Windows DLL (tools/unity_aot.sh, docs/UNITY.md 7), put where the engine and Mono load them and
     # rewritten with the engine. build.py is told their names: Mono makes the images' names while it runs.
-    uextra=""; IFS=$'\t' read -r uroute uflav utarget urt umg uwhy <<< "$(unity_info "$f")"
+    uextra=(); IFS=$'\t' read -r uroute uflav utarget urt umg uwhy <<< "$(unity_info "$f")"
     [ "$uroute" = refuse ] && [ "$uflav" != - ] && { echo "FAILED: $uwhy"; exit 1; }   # as for 64-bit, above
     if [ "$uroute" = aot ] && [ "$utarget" = win32 ]; then
         echo "STAGE Compiling the game's C# code (Unity, ahead of time)"
@@ -666,17 +666,21 @@ else   # 32-bit: the program and its libraries are rewritten and linked with the
         bash "$K/kit/tools/unity_aot.sh" "$f" "$UC" "$B/unity" > "$B/unity.log" 2>&1 \
             || { tail -6 "$B/unity.log"; echo "FAILED: the Unity game's C# code did not compile"; exit 1; }
         gd="$B/data/$("$PY" -I -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$f" "$top")"
+        # the copy of the game keeps its links (rsync -a), and the runtime's and Managed folder's names are the game's:
+        # a link there (mono-2.0-bdwgc.dll -> a file of the user's) would have cp write through it, out of the build
+        in_data() { "$PY" -I -c 'import os, sys; b = os.path.realpath(sys.argv[1]); r = os.path.realpath(sys.argv[2]); sys.exit(0 if r.startswith(b + os.sep) else 1)' "$B/data" "$1"; }
+        in_data "$gd/$urt" && in_data "$gd/$umg" || { echo "FAILED: the game's Mono runtime or Managed folder is a link out of its folder ($urt, $umg)"; exit 1; }
         cp "$B/unity/runtime/mono-2.0-bdwgc.dll" "$gd/$urt" || { echo "FAILED: could not put the compiled Mono runtime in place"; exit 1; }
-        uextra=$(basename "$urt")
+        uextra=("$(basename "$urt")")
         for i in "$B/unity/managed/"*.dll.dll; do
             cp "$i" "$gd/$umg/" || { echo "FAILED: could not put $(basename "$i") beside its assembly"; exit 1; }
-            uextra="$uextra $(basename "$i")"
+            uextra+=("$(basename "$i")")     # one argument each: an assembly's name may hold a space
         done
     fi
     echo "PROGRESS 20"; echo "STAGE Rewriting $exe"
     # a program that reads its own code (learned when it ran) is rewritten keeping every code address original
     grep -qx "\*" "$D/learn/code-read.txt" 2>/dev/null && export DAISY_ORIGINAL_CODE_PTRS=1
-    MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build.py" "$B/data" "$O32" "$exe" --auto $uextra --arch "$ARCH" 2>&1 \
+    MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build.py" "$B/data" "$O32" "$exe" --auto ${uextra[@]+"${uextra[@]}"} --arch "$ARCH" 2>&1 \
       | /usr/bin/awk -v lf="$B/build.log" '$1 == "@P" { print "PROGRESS " int(($2 == "rewrite" ? 20 : 90) + ($2 == "rewrite" ? 70 : 7) * $3); if ($2 == "compile") print "STAGE Building the Mac app"; fflush(); next }
            { print > lf; fflush(lf) }'
     rc=${PIPESTATUS[0]}; if [ "$rc" -gt 128 ]; then echo "the converter was stopped by signal $((rc - 128)) (out of memory, or a crash)" >> "$B/build.log"; elif [ "$rc" -ne 0 ]; then echo "the converter stopped with error code $rc" >> "$B/build.log"; fi
