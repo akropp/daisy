@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""java2mac.py <program folder> <jar> <out dir> [--name N] [--kit DIR] [--fetch]: a Java program compiled ahead of time
+into a Mac program.
+
+A Java game or app ships bytecode (a .jar) and, on Linux or Windows, a bundled Java runtime for that system. DAISY
+never runs that runtime: the bytecode is compiled ahead of time with GraalVM Native Image (GPL-2.0 with the Classpath
+Exception; the compiler runs on this Mac at build time only, nothing of it is a runtime JIT in the result) into one
+Mac program for this Mac's processor, the way daisynet.py compiles .NET programs.
+
+What it does:
+  1. The kit: GraalVM Community for this Mac's processor, fetched once (--fetch) into the cache and checked against the
+     .sha256 file GitHub publishes beside it.
+  2. The classpath: the jar, every jar its manifest's Class-Path names, and the jars beside it; Main-Class from the
+     manifest.
+  3. Native libraries: LWJGL's (the graphics, sound and input library of most Java games) are replaced by LWJGL's own
+     macOS builds of the same version from Maven Central; any other .so/.dll the program carries is listed, because
+     each needs its Mac build (the work list, never ignored).
+  4. Reflection: Native Image needs every class a program reaches by name listed. Every class of the program's own
+     jars is registered (all constructors, methods and fields); LWJGL ships its own Native Image configuration.
+  5. native-image -> <out>/<name>, with the libraries beside it and the program's data folder as its working folder.
+"""
+import argparse, hashlib, json, os, platform, re, shutil, subprocess, sys, tarfile, urllib.request, zipfile
+
+GRAAL = '21.0.2'   # GraalVM for JDK 21: Native Image with LWJGL 3.3 support
+GRAAL_URL = ('https://github.com/graalvm/graalvm-ce-builds/releases/download/jdk-{v}/'
+             'graalvm-community-jdk-{v}_macos-{a}_bin.tar.gz')
+MAVEN = 'https://repo1.maven.org/maven2/org/lwjgl/{m}/{v}/{m}-{v}-natives-{p}.jar'
+
+
+def host():
+    arm = subprocess.run(['/usr/sbin/sysctl', '-n', 'hw.optional.arm64'], capture_output=True, text=True).stdout.strip() == '1'
+    return 'aarch64' if arm else 'x64'
+
+
+def fetch(url, dst):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = dst + '.part'
+    with urllib.request.urlopen(url, timeout=120) as r, open(tmp, 'wb') as f: shutil.copyfileobj(r, f)
+    os.replace(tmp, dst); return dst
+
+
+def kit(cache, get):
+    """GraalVM's home for this Mac, fetched and checked once"""
+    a = host(); home = os.path.join(cache, f'graalvm-{GRAAL}-{a}')
+    ni = os.path.join(home, 'Contents/Home/bin/native-image')
+    if os.path.exists(ni): return os.path.join(home, 'Contents/Home')
+    if not get: sys.exit(f'java2mac: GraalVM {GRAAL} is not in {cache} (run with --fetch)')
+    url = GRAAL_URL.format(v=GRAAL, a=a); tgz = fetch(url, os.path.join(cache, os.path.basename(url)))
+    want = urllib.request.urlopen(url + '.sha256', timeout=60).read().decode().split()[0].lower()
+    got = hashlib.sha256(open(tgz, 'rb').read()).hexdigest()
+    if got != want: os.remove(tgz); sys.exit(f'java2mac: {os.path.basename(tgz)} sha256 {got} != published {want}')
+    tmp = home + '.part'; shutil.rmtree(tmp, ignore_errors=True); os.makedirs(tmp)
+    with tarfile.open(tgz) as t: t.extractall(tmp, filter='data')
+    top = os.path.join(tmp, os.listdir(tmp)[0]); os.replace(top, home); shutil.rmtree(tmp, ignore_errors=True); os.remove(tgz)
+    if not os.path.exists(ni): sys.exit(f'java2mac: no native-image in {home}')
+    return os.path.join(home, 'Contents/Home')
+
+
+def manifest(jar):
+    try:
+        with zipfile.ZipFile(jar) as z: txt = z.read('META-INF/MANIFEST.MF').decode('utf-8', 'replace')
+    except (KeyError, zipfile.BadZipFile, OSError): return {}
+    txt = re.sub(r'\r?\n ', '', txt)   # continuation lines
+    return {k.strip(): v.strip() for k, _, v in (l.partition(':') for l in txt.splitlines()) if v}
+
+
+def classpath(folder, jar):
+    """the jar first, then its manifest's Class-Path, then the other jars in the program's folder"""
+    cp = [jar]; m = manifest(jar)
+    for e in m.get('Class-Path', '').split():
+        p = os.path.normpath(os.path.join(os.path.dirname(jar), e))
+        if p.endswith('.jar') and os.path.isfile(p) and p not in cp: cp.append(p)
+    for top, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in dirs if d.lower() not in ('jre', 'jdk', 'runtime', 'java')]   # the bundled runtime's own jars
+        for f in sorted(files):
+            p = os.path.join(top, f)
+            if f.endswith('.jar') and p not in cp: cp.append(p)
+    return cp, m.get('Main-Class')
+
+
+def lwjgl(cp):
+    """{module: version} of the LWJGL 3 modules on the classpath, read from each jar's manifest"""
+    mods = {}
+    for j in cp:
+        m = manifest(j); t = m.get('Implementation-Title', ''); v = m.get('Implementation-Version', '')
+        n = os.path.basename(j)[:-4]
+        mm = re.match(r'(lwjgl(?:-[a-z0-9]+)?)-(\d+\.\d+\.\d+)', n)
+        if mm: mods[mm.group(1)] = mm.group(2)
+        elif t.lower().startswith('lwjgl') and v:
+            mods[t.lower().replace(' ', '-')] = re.match(r'\d+\.\d+\.\d+', v).group(0) if re.match(r'\d+\.\d+\.\d+', v) else v
+        else:
+            try:
+                with zipfile.ZipFile(j) as z:
+                    if 'org/lwjgl/Version.class' in z.namelist(): mods.setdefault('lwjgl', '')
+            except (zipfile.BadZipFile, OSError): pass
+    return mods
+
+
+def natives(folder):
+    """native libraries the program carries for another system: each needs its Mac build"""
+    out = []
+    for top, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in dirs if d.lower() not in ('jre', 'jdk', 'runtime', 'java')]
+        for f in files:
+            if re.search(r'\.(so(\.\d+)*|dll)$', f, re.I): out.append(os.path.relpath(os.path.join(top, f), folder))
+    for j in os.listdir(folder):
+        if j.endswith('.jar'):
+            try:
+                with zipfile.ZipFile(os.path.join(folder, j)) as z:
+                    names = z.namelist(); mac = {re.sub(r'\.(dylib|jnilib)$', '', os.path.basename(n)) for n in names if n.endswith(('.dylib', '.jnilib'))}
+                    # a cross-platform jar carries the Mac build beside the Linux one (libsdl-arc64.so and .dylib)
+                    out += [f'{j}!{n}' for n in names if re.search(r'\.(so|dll)$', n) and 'lwjgl' not in n.lower()
+                            and re.sub(r'\.(so|dll)$', '', os.path.basename(n)) not in mac]
+            except (zipfile.BadZipFile, OSError): pass
+    return out
+
+
+def reflect_config(cp, own, path):
+    """every class of the program's own jars, reachable by name (Class.forName, serialization, scripting)"""
+    cls = []
+    for j in own:
+        try:
+            with zipfile.ZipFile(j) as z:
+                for n in z.namelist():
+                    if n.endswith('.class') and not n.startswith(('META-INF/', 'module-info')) and '$$' not in n:
+                        cls.append(n[:-6].replace('/', '.'))
+        except (zipfile.BadZipFile, OSError): pass
+    json.dump([dict(name=c, allDeclaredConstructors=True, allDeclaredMethods=True, allDeclaredFields=True) for c in sorted(set(cls))],
+              open(path, 'w'))
+    return len(cls)
+
+
+def selftest():
+    import tempfile
+    T = tempfile.mkdtemp(prefix='java2mac-selftest.'); bad = []
+    def arm(name, ok, got=''):
+        print(('ok    ' if ok else 'FAIL  ') + name + ('' if ok else f'   [{got}]'))
+        if not ok: bad.append(name)
+    def jar(p, mf, files=()):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with zipfile.ZipFile(p, 'w') as z:
+            z.writestr('META-INF/MANIFEST.MF', mf)
+            for n in files: z.writestr(n, b'x')
+        return p
+    try:
+        g = os.path.join(T, 'Game')
+        j = jar(os.path.join(g, 'game.jar'), 'Manifest-Version: 1.0\r\nMain-Class: com.ex.Ga\r\n me\r\nClass-Path: lib/lwjgl-3.3.3.jar lib/lwjgl-glfw-3.3.3.jar\r\n',
+                ['com/ex/Game.class', 'com/ex/Game$1.class', 'libarc64.so', 'libarc64.dylib', 'libsteam.so'])
+        jar(os.path.join(g, 'lib/lwjgl-3.3.3.jar'), 'Manifest-Version: 1.0\n', ['org/lwjgl/Version.class'])
+        jar(os.path.join(g, 'lib/lwjgl-glfw-3.3.3.jar'), 'Manifest-Version: 1.0\n')
+        jar(os.path.join(g, 'jre/lib/rt.jar'), 'Manifest-Version: 1.0\n')
+        open(os.path.join(g, 'libfmod.so'), 'wb').write(b'\x7fELF')
+        cp, m = classpath(g, j)
+        arm('Main-Class read across a continuation line', m == 'com.ex.Game', m)
+        arm('the classpath: the jar, its Class-Path, never the bundled runtime',
+            [os.path.relpath(x, g) for x in cp] == ['game.jar', 'lib/lwjgl-3.3.3.jar', 'lib/lwjgl-glfw-3.3.3.jar'], cp)
+        arm('LWJGL modules and their version from the jar names', lwjgl(cp) == {'lwjgl': '3.3.3', 'lwjgl-glfw': '3.3.3'}, lwjgl(cp))
+        nat = natives(g)
+        arm('native libraries without a Mac build are listed; one with a .dylib beside it is not',
+            sorted(nat) == ['game.jar!libsteam.so', 'libfmod.so'], nat)
+        n = reflect_config(cp, [j], os.path.join(T, 'r.json'))
+        arm("every class of the program's own jars is registered for reflection", n == 2 and 'com.ex.Game$1' in open(os.path.join(T, 'r.json')).read(), n)
+    finally: shutil.rmtree(T, ignore_errors=True)
+    print('java2mac selftest: ' + ('all passed' if not bad else f'FAILED {len(bad)}')); return 1 if bad else 0
+
+
+def main(argv):
+    if argv[:1] == ['--selftest']: return selftest()
+    ap = argparse.ArgumentParser(prog='java2mac.py'); ap.add_argument('folder'); ap.add_argument('jar'); ap.add_argument('out')
+    ap.add_argument('--name'); ap.add_argument('--kit', default=os.path.expanduser('~/Library/Caches/DAISY/java'))
+    ap.add_argument('--fetch', action='store_true'); ap.add_argument('--check', action='store_true', help='plan only, no build')
+    a = ap.parse_args(argv)
+    folder = os.path.abspath(a.folder); jar = a.jar if os.path.isabs(a.jar) else os.path.join(folder, a.jar)
+    if not os.path.isfile(jar): sys.exit(f'java2mac: no jar {jar}')
+    name = a.name or re.sub(r'[^A-Za-z0-9]', '', os.path.basename(jar)[:-4]) or 'game'
+    cp, main_cls = classpath(folder, jar)
+    if not main_cls: sys.exit(f'java2mac: {os.path.basename(jar)} names no Main-Class in its manifest')
+    mods = lwjgl(cp); nat = [n for n in natives(folder) if 'lwjgl' not in n.lower()]
+    print(f'java2mac: {main_cls}, {len(cp)} jars, LWJGL {", ".join(f"{k} {v}" for k, v in sorted(mods.items())) or "none"}')
+    if nat: print(f'java2mac: native libraries with no Mac build yet ({len(nat)}): ' + ', '.join(nat[:12]))
+    if a.check: return 0
+    home = kit(a.kit, a.fetch); os.makedirs(a.out, exist_ok=True); work = os.path.join(a.out, '.work'); os.makedirs(work, exist_ok=True)
+    # LWJGL's macOS natives of the same version, onto the classpath: LWJGL loads them from there itself
+    plat = 'macos-arm64' if host() == 'aarch64' else 'macos'
+    for m, v in sorted(mods.items()):
+        if not v: print(f'java2mac: {m} has no version in its manifest; its natives are not fetched'); continue
+        dst = os.path.join(a.kit, 'lwjgl', f'{m}-{v}-natives-{plat}.jar')
+        if not os.path.exists(dst):
+            try: fetch(MAVEN.format(m=m, v=v, p=plat), dst)
+            except OSError as e: print(f'java2mac: {m} {v} natives for {plat} not fetched ({e})'); continue
+        cp.append(dst)
+    own = [j for j in cp if not os.path.basename(j).startswith('lwjgl')]
+    n = reflect_config(cp, own, os.path.join(work, 'reflect-config.json'))
+    cmd = [os.path.join(home, 'bin/native-image'), '-cp', ':'.join(cp), main_cls, '-o', os.path.join(a.out, name),
+           '--no-fallback', '-H:+UnlockExperimentalVMOptions', '-H:+ReportExceptionStackTraces',
+           f'-H:ReflectionConfigurationFiles={work}/reflect-config.json', '--initialize-at-run-time=org.lwjgl',
+           '-Djava.awt.headless=false', '--enable-url-protocols=http,https']
+    print(f'java2mac: {n} classes reachable by name; compiling (native-image)'); sys.stdout.flush()
+    r = subprocess.run(cmd, cwd=work)
+    if r.returncode or not os.path.exists(os.path.join(a.out, name)): sys.exit(f'java2mac: native-image failed ({r.returncode})')
+    print(f'java2mac: -> {os.path.join(a.out, name)}'); return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -269,6 +269,33 @@ src=$(du -sk "$1" | cut -f1); [ -d "$1" ] || src=$((src * 5 / 2)); [ "$src" -gt 
 ( while sleep 1; do n=$(du -sk "$W/game" 2>/dev/null | cut -f1); echo "PROGRESS $((2 + 10 * ${n:-0} / src > 11 ? 11 : 2 + 10 * ${n:-0} / src))"; done ) & mon=$!
 j=$("$PY" -I -B "$K/kit/tools/intake.py" "$1" "$W/game" 2>"$W/intake.err"); rc=$?; kill $mon 2>/dev/null; wait $mon 2>/dev/null; j=$(printf '%s\n' "$j" | tail -1)
 get() { "$PY" -I -B -c 'import json,sys; v=json.loads(sys.argv[1]).get(sys.argv[2]); print("" if v is None else v)' "$j" "$1"; }
+# a Java program (intake.py says kind "java"): the jar compiled ahead of time into a Mac program (tools/java2mac.py,
+# GraalVM Native Image, fetched once), started in the package's folder, where it reads its files
+if [ $rc = 0 ] && [ -n "$j" ] && [ "$(get kind)" = java ]; then
+    lf=$(get folder); jar=$(get jar)
+    t="${DAISY_TITLE:-$(get title)}"; [ -n "$t" ] || t=$(basename "$jar" .jar); t=$(printf '%s' "$t" | tr -d '/:')
+    n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9' | cut -c1-24); [ -n "$n" ] || n=program
+    case "$t" in ''|.|..|-*|*/*) t="$n";; esac
+    D="$OUT/$t"; B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1; trap 'rm -rf "$B"' EXIT
+    echo "STAGE Compiling $(basename "$jar") for the Mac"; echo "PROGRESS 15"
+    "$PY" -I -B "$K/kit/tools/java2mac.py" "$lf" "$jar" "$B/o" --name "$n" --fetch > "$B/build.log" 2>&1
+    [ -x "$B/o/$n" ] || { grep -E "java2mac:|Error|error" "$B/build.log" | tail -8; echo "FAILED: the Java program did not build"; exit 1; }
+    echo "PROGRESS 90"; echo "STAGE Finishing"
+    A="$B/$n.app/Contents"; mkdir -p "$A/MacOS" "$A/Resources"; mv "$B/o/$n" "$A/MacOS/$n.bin"
+    for l in "$B/o"/*.dylib; do [ -e "$l" ] && mv "$l" "$A/MacOS/"; done
+    rsync -a --exclude jre --exclude jdk "${lf%/}/" "$A/Resources/root/" || { echo "FAILED: could not copy the program's files"; exit 1; }
+    printf '#!/bin/sh\ncd "$(dirname "$0")/../Resources/root" && exec "../../MacOS/%s.bin" "$@"\n' "$n" > "$A/MacOS/$n"; chmod 755 "$A/MacOS/$n"
+    printf '<?xml version="1.0"?><plist version="1.0"><dict/></plist>' > "$A/Info.plist"
+    for kv in "CFBundleExecutable string $n" "CFBundleIdentifier string com.nullmoth.daisy.java.$n" "CFBundlePackageType string APPL" \
+              "CFBundleIconFile string AppIcon" "LSMinimumSystemVersion string 13.0"; do
+        /usr/libexec/PlistBuddy -c "Add :$kv" "$A/Info.plist" >/dev/null 2>&1
+    done
+    /usr/libexec/PlistBuddy -c "Add :CFBundleName string $t" "$A/Info.plist" >/dev/null 2>&1
+    cp "$R/daisy.icns" "$A/Resources/AppIcon.icns" 2>/dev/null
+    rm -rf "$B/o" "$W"; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; cd "$D" || exit 1
+    [ "$n" = "$t" ] || mv "$n.app" "$t.app"
+    install_app "$t" "$D"; exit 0
+fi
 # a Linux program (intake.py says kind "linux", docs/LINUX.md section 8): elf2mac.py lifts it into a native program,
 # the libraries the package holds linked in at build time (--root), and the package's files ride in the app
 if [ $rc = 0 ] && [ -n "$j" ] && [ "$(get kind)" = linux ]; then
