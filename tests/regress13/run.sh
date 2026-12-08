@@ -1,0 +1,442 @@
+#!/bin/bash
+# tests/regress13/run.sh [options] <corpus root> <DAISY.app>: the DAISY 1.3 regression run, for a build Mac.
+#
+# Every input in the corpus goes through the app's own convert.sh, the way DAISY.app runs it, each in a sandbox of
+# its own (HOME, DAISY_APPS and DAISY_TMP under the work folder, a clean environment), bounded in time and killed by
+# pid when it overruns. A converted program is then run, bounded too, and checked with what its route offers. One line
+# per input: PASS, FAIL, STOP-BY-NAME (an input that must stop, stopped, and convert.sh named why), UNKNOWN (a check
+# that could not run: never counted as a pass) or SKIP (not for this Mac). A summary table and an exit status end it:
+# 0 all passed, 1 anything failed or a category has no control that stopped by name, 2 nothing failed but something
+# is UNKNOWN, 3 bad arguments.
+#
+# Corpus layout: <corpus root>/<category>/<input>, an input being what a user drops on DAISY (a folder, an installer,
+# an archive, a .jar, a .flatpak, a plug-in, an old .app). The category names the checks:
+#   win64 win32 windows d3d9 d3d11 d3d12 wpf winforms   Windows programs: the frame dump (W64_SHOT) is read when the
+#                       program writes one; d3d11 also wants its "d3d11: swap chain ... view ok" line
+#   dotnet              as Windows, plus no "daisy: exception" line in the program's output
+#   unity               as Windows, plus Player.log (under the game's DAISY folder) with no Exception, JIT or
+#                       "Invalid path" line; no Player.log is UNKNOWN
+#   plugin              no program run: each installed bundle goes to tests/plug/plugcheck (VST 2 and CLAP sound),
+#                       tests/plug/editcheck (VST 2 editor), Steinberg's validator (VST 3), clap-validator, auval (AU)
+#   java linux linux-a64 flatpak mac32, or any other name   the program runs; evidence lines from the sidecar
+# Sidecar <input>.regress beside an input, one setting per line:
+#   stop <ERE>            this input must stop; convert.sh's FAILED reason must match <ERE>
+#   stop-on <arch> <ERE>  the same, only when converting for <arch> (arm64 or x86_64)
+#   arch <arch>           only run on a Mac converting for <arch> (else SKIP)
+#   timeout <s>           the program's run (default --run-timeout); convert-timeout <s> for its conversion
+#   keys <ms>:<vk>,...    W64_TEST_KEYS for the run (keys into the program's own window, w64/user32.m)
+#   evidence <ERE>        a line the program's output must hold (repeatable: every one must match)
+#   shot 1                the frame dump must exist and not be flat
+#   env NAME=VALUE        extra environment for the conversion and the run (repeatable)
+# Negative controls: a harness that passes everything must be caught, so every category needs an input that stops by
+# name. The run makes one where it can: Windows, Java, Linux and Flatpak folders get a copy (an APFS clone) of their
+# smallest folder input with the EICAR test file added (DAISY's malware check must stop it, before anything builds);
+# plugin gets a .vst holding only 64-bit code (nothing to convert); mac32 an .app holding only 64-bit code (it has a
+# 64-bit version). A category whose inputs are all files needs a sidecar "stop" input of its own. A category with no
+# control that stopped by name is a FAIL.
+#
+# Options:
+#   --dry-run              list the plan (inputs, expectations, controls, suites, what each check needs) and stop
+#   --work <folder>        where the sandboxes, logs and results go (default .scratch/regress13/<UTC time> here)
+#   --only <ERE>           only inputs whose "<category>/<name>" matches
+#   --convert-timeout <s>  per conversion (default 3600)        --run-timeout <s>  per program run (default 60)
+#   --no-suites            skip the suites   --heavy  also the arm64 glibc proof (minutes, several GB)
+#   --keep                 keep converted apps and their DAISY folders (default: removed after the checks, logs kept)
+# Suites (from this checkout): every kit tool's --selftest with the app's own Python, tests/linux/build.sh,
+# tests/java/build.sh, tests/unity/*_test.sh. A suite whose tools are missing is UNKNOWN, never PASS.
+# Environment: DAISY_ARCH (passed to convert.sh), REGRESS_VST3_VALIDATOR / REGRESS_CLAP_VALIDATOR (paths, else
+# PATH), REGRESS_AU_REAL=1 (auval reads the account's real Components folder, not $HOME: this lets the run copy a
+# converted component there for the check and remove it after; one already there under that name is never touched),
+# REGRESS_MIN_FREE_GB (default 30: an input is not started with less free space on the work disk).
+# Outside the work folder the run reads crash reports in the account's DiagnosticReports, and a sandboxed app gets
+# its container under the account's Library/Containers, as any app does.
+
+usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; }
+
+H=$(cd "$(dirname "$0")/../.." && pwd)
+# the system's own tools first: a user folder on PATH may hold its own "env" or "grep" (one such env ran nothing and
+# returned 0); compilers and validators from other folders are still found after these
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+DRY=""; WORK=""; ONLY=""; CT=3600; RT=60; SUITES=1; HEAVY=""; KEEP=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --dry-run) DRY=1;;
+    --work) WORK="$2"; shift;;
+    --only) ONLY="$2"; shift;;
+    --convert-timeout) CT="$2"; shift;;
+    --run-timeout) RT="$2"; shift;;
+    --no-suites) SUITES="";;
+    --heavy) HEAVY=1;;
+    --keep) KEEP=1;;
+    -h|--help) usage; exit 0;;
+    --) shift; break;;
+    -*) echo "run.sh: unknown option $1" >&2; exit 3;;
+    *) break;;
+    esac
+    shift
+done
+[ $# -eq 2 ] || { usage >&2; exit 3; }
+CORPUS=$(cd "$1" 2>/dev/null && pwd) || { echo "run.sh: no corpus folder at $1" >&2; exit 3; }
+APP="${2%/}"; case "$APP" in /*) ;; *) APP="$PWD/$APP";; esac
+CONV="$APP/Contents/Resources/convert.sh"
+HOSTARCH=x86_64; [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && HOSTARCH=arm64
+ARCH="${DAISY_ARCH:-$HOSTARCH}"
+APY="$APP/Contents/Resources/py/$HOSTARCH/bin/python3"
+KIT="$APP/Contents/Resources/kit"
+if [ -z "$DRY" ]; then
+    [ -f "$CONV" ] || { echo "run.sh: no convert.sh in $APP (not a DAISY.app?)" >&2; exit 3; }
+    [ -x "$APY" ] || { echo "run.sh: no Python for $HOSTARCH in $APP" >&2; exit 3; }
+fi
+REAL_HOME=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk '{print $2}'); [ -n "$REAL_HOME" ] || REAL_HOME="$HOME"
+[ -n "$WORK" ] || WORK="$H/.scratch/regress13/$(date -u +%Y%m%d-%H%M%S)"
+case "$WORK" in /*) ;; *) WORK="$PWD/$WORK";; esac
+# /tmp is wiped at restart and sits on the system disk; converted games are large
+case "$WORK/" in /tmp/*|/private/tmp/*) echo "run.sh: the work folder must not be under /tmp" >&2; exit 3;; esac
+PATH0="/usr/bin:/bin:/usr/sbin:/sbin"
+RES="$WORK/results.tsv"
+WINCATS=" win64 win32 windows d3d9 d3d11 d3d12 wpf winforms dotnet unity "
+EICARCATS="$WINCATS java linux linux-a64 flatpak "
+
+# ---- bounded runs: <secs> <log> <command...>; sets BRC (exit status), BT (1 when killed), BS (seconds) ----
+descendants() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do echo "$c"; descendants "$c"; done; }
+killtree() {   # the whole tree, gathered before the first signal (a killed parent's children move to launchd)
+    local all="$1 $(descendants "$1" | tr '\n' ' ')" p
+    for p in $all; do kill -TERM "$p" 2>/dev/null; done
+    sleep 3
+    for p in $all; do kill -KILL "$p" 2>/dev/null; done
+}
+bounded() {
+    local secs="$1" log="$2"; shift 2
+    exec 3>&2 2>/dev/null   # the shell's own "Terminated" notice for a killed run stays out of the table
+    "$@" > "$log" 2>&1 &
+    local p=$! t=0; BT=0
+    while kill -0 "$p" 2>/dev/null; do
+        if [ "$t" -ge "$secs" ]; then BT=1; killtree "$p"; break; fi
+        sleep 1; t=$((t + 1))
+    done
+    wait "$p"; BRC=$?; BS=$t
+    exec 2>&3 3>&-
+}
+
+side() {   # side <file> <key>: the first value of <key>, or nothing
+    [ -f "$1" ] && grep -E "^$2[[:space:]]" "$1" | head -1 | sed -E "s/^$2[[:space:]]+//"
+}
+incat() { case "$2" in *" $1 "*) return 0;; esac; return 1; }
+say() {   # say <status> <category/name> <seconds> <reason>
+    printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$RES"
+    printf '%-12s %-40s %5ss  %s\n' "$1" "$2" "$3" "$4"
+}
+sizek() { du -sk "$1" 2>/dev/null | awk '{print $1}'; }
+
+# ---- the plan: one tab-separated row per input ----
+# category, path, expect (pass|stop), stop ERE, convert timeout, run timeout, sidecar, origin (corpus|control), only-arch;
+# "-" for an empty field (tab is whitespace to read, so an empty field would merge with the next)
+[ -n "$TMPDIR" ] || mkdir -p "$H/.scratch"
+PLAN=$(mktemp "${TMPDIR:-$H/.scratch}/regress13-plan.XXXXXX") || exit 3
+trap 'rm -f "$PLAN"' EXIT
+for cdir in "$CORPUS"/*/; do
+    cat=$(basename "$cdir"); case "$cat" in .*|_*) continue;; esac
+    best=""; bestk=""
+    for p in "$cdir"*; do
+        [ -e "$p" ] || continue
+        b=$(basename "$p"); case "$b" in *.regress|.*) continue;; esac
+        [ -n "$ONLY" ] && ! printf '%s\n' "$cat/$b" | grep -Eq -- "$ONLY" && continue
+        sc="$p.regress"; exp=pass; re=""
+        s=$(side "$sc" stop); [ -n "$s" ] && { exp=stop; re="$s"; }
+        s=$(side "$sc" stop-on); if [ -n "$s" ] && [ "${s%% *}" = "$ARCH" ]; then exp=stop; re="${s#* }"; fi
+        ct=$(side "$sc" convert-timeout); rt=$(side "$sc" timeout)
+        oa=$(side "$sc" arch)
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\tcorpus\t%s\n' "$cat" "$p" "$exp" "${re:--}" "${ct:-$CT}" "${rt:-$RT}" "$sc" "${oa:--}" >> "$PLAN"
+        # the EICAR control is cut from the smallest folder input that must convert
+        if [ "$exp" = pass ] && [ -d "$p" ] && incat "$cat" "$EICARCATS"; then
+            k=$(sizek "$p"); if [ -z "$bestk" ] || [ "${k:-0}" -lt "$bestk" ]; then best="$p"; bestk="${k:-0}"; fi
+        fi
+    done
+    awk -F'\t' -v c="$cat" '$1 == c' "$PLAN" | grep -q . || continue
+    if [ "$cat" = plugin ]; then
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t-\tcontrol\t-\n' "$cat" "GEN:vst64" stop "none of these plug-ins could be converted" "$CT" "$RT" >> "$PLAN"
+    elif [ "$cat" = mac32 ]; then
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t-\tcontrol\t-\n' "$cat" "GEN:app64" stop "already has a 64-bit version" "$CT" "$RT" >> "$PLAN"
+    elif [ -n "$best" ]; then
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t-\tcontrol\t-\n' "$cat" "GEN:eicar:$best" stop "known malware" "$CT" "$RT" >> "$PLAN"
+    fi
+done
+[ -s "$PLAN" ] || { echo "run.sh: no inputs in $CORPUS (layout: <corpus>/<category>/<input>)" >&2; exit 3; }
+
+# ---- what each suite needs, and whether this Mac has it ----
+suite_list() {   # name <tab> status (run|UNKNOWN: why|SKIP: why)
+    local t
+    if [ -d "$KIT/tools" ]; then
+        for t in "$KIT"/tools/*.py; do grep -q -- "--selftest" "$t" 2>/dev/null && printf 'selftest-%s\trun\n' "$(basename "$t" .py)"; done
+    else printf 'kit-selftests\tUNKNOWN: no kit/tools in the app\n'; fi
+    if command -v ld.lld >/dev/null 2>&1 || [ -n "$DAISY_PREBUILT" ]; then printf 'linux\trun\n'
+    else printf 'linux\tUNKNOWN: no ld.lld on this Mac (DAISY_PREBUILT=1 with programs built elsewhere)\n'; fi
+    if command -v javac >/dev/null 2>&1 || [ -x "$JAVA_HOME/bin/javac" ]; then printf 'java\trun\n'
+    else printf 'java\tUNKNOWN: no JDK (javac) on PATH or JAVA_HOME\n'; fi
+    printf 'unity-cert\trun\nunity-sockpair\trun\n'
+    if [ "$HOSTARCH" = x86_64 ]; then printf 'unity-ftnptr\trun\nunity-tls_bridge\trun\n'
+    else printf 'unity-ftnptr\tSKIP: builds x86_64 only (the Intel Mac runs it)\nunity-tls_bridge\tSKIP: builds x86_64 only (the Intel Mac runs it)\n'; fi
+    if [ -n "$HEAVY" ]; then printf 'a64-glibc-proof\trun\n'; fi
+}
+
+checks_for() {
+    case "$1" in
+    plugin) echo "plugcheck vst2/clap, editcheck vst2, validator vst3, clap-validator, auval (REGRESS_AU_REAL=1)";;
+    unity) echo "run, crash reports, daisy: exception, Player.log Exception/JIT/Invalid path, frame dump";;
+    dotnet) echo "run, crash reports, daisy: exception, frame dump";;
+    d3d11) echo "run, crash reports, d3d11 swap chain line, frame dump";;
+    *) if incat "$1" "$WINCATS"; then echo "run, crash reports, frame dump"; else echo "run, crash reports"; fi;;
+    esac
+}
+
+if [ -n "$DRY" ]; then
+    echo "DAISY 1.3 regression plan: corpus $CORPUS, app $APP, converting for $ARCH on $HOSTARCH"
+    [ -f "$CONV" ] || echo "NOTE no convert.sh in that app yet: a real run stops at once"
+    echo "work folder: $WORK"
+    while IFS=$'\t' read -r cat p exp re ct rt sc origin oa; do
+    [ "$re" = - ] && re=""; [ "$sc" = - ] && sc=""; [ "$oa" = - ] && oa=""
+        n=${p#"$CORPUS"/}
+        extra=""; [ -n "$sc" ] && [ -f "$sc" ] && extra=" sidecar:$(grep -cE '^[a-z]' "$sc") settings"
+        [ -n "$oa" ] && [ "$oa" != "$ARCH" ] && { printf 'PLAN  SKIP         %-40s only for %s\n' "$n" "$oa"; continue; }
+        if [ "$exp" = stop ]; then
+            case "$p" in GEN:eicar:*) n="$cat/(EICAR in a copy of ${p#GEN:eicar:"$CORPUS"/})";; GEN:*) n="$cat/(${p#GEN:})";; esac
+            printf 'PLAN  must STOP    %-40s reason ~ /%s/ (convert <= %ss)\n' "$n" "$re" "$ct"
+        else
+            printf 'PLAN  must PASS    %-40s convert <= %ss, run <= %ss; %s%s\n' "$n" "$ct" "$rt" "$(checks_for "$cat")" "$extra"
+        fi
+    done < "$PLAN"
+    for cat in $(cut -f1 "$PLAN" | sort -u); do
+        awk -F'\t' -v c="$cat" '$1 == c && $3 == "stop"' "$PLAN" | grep -q . \
+          || echo "PLAN  NO CONTROL   $cat: no input here must stop (its folder inputs are all files, or none): a real run FAILS this category"
+    done
+    if [ -n "$SUITES" ]; then suite_list | while IFS=$'\t' read -r n st; do printf 'PLAN  suite        %-40s %s\n' "$n" "$st"; done; fi
+    exit 0
+fi
+
+mkdir -p "$WORK/items" "$WORK/controls" "$WORK/kit" "$WORK/bin" "$WORK/suites" || exit 3
+: > "$RES"
+{ echo "corpus $CORPUS"; echo "app $APP ($( [ -f "$APP/Contents/Info.plist" ] && /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null))"
+  echo "checkout $(git -C "$H" rev-parse --short HEAD 2>/dev/null) ($(git -C "$H" status --porcelain 2>/dev/null | wc -l | tr -d ' ') changed files)"
+  echo "host $HOSTARCH, converting for $ARCH, $(sw_vers -productVersion 2>/dev/null)"; date -u; } > "$WORK/run-info.txt"
+cat "$WORK/run-info.txt"
+
+# ---- controls made at run time ----
+make_control() {   # make_control <GEN:...> <folder> -> prints the input path, or nothing
+    local g="$1" d="$2"; mkdir -p "$d"
+    case "$g" in
+    GEN:vst64)
+        mkdir -p "$d/Ctl64.vst/Contents/MacOS" && cp /usr/bin/true "$d/Ctl64.vst/Contents/MacOS/Ctl64" \
+          && printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>Ctl64</string></dict></plist>\n' > "$d/Ctl64.vst/Contents/Info.plist" \
+          && echo "$d/Ctl64.vst";;
+    GEN:app64)
+        mkdir -p "$d/Ctl64.app/Contents/MacOS" && cp /usr/bin/true "$d/Ctl64.app/Contents/MacOS/Ctl64" \
+          && printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>Ctl64</string></dict></plist>\n' > "$d/Ctl64.app/Contents/Info.plist" \
+          && echo "$d/Ctl64.app";;
+    GEN:eicar:*)
+        local src="${g#GEN:eicar:}" dst="$d/$(basename "${g#GEN:eicar:}")"
+        # an APFS clone costs nothing; a real copy only for a small input (the control must not fill the disk)
+        cp -cR "$src" "$dst" 2>/dev/null || { [ "$(sizek "$src")" -lt 2097152 ] && cp -R "$src" "$dst"; } || return
+        # the EICAR test string, assembled here so this script is not itself a match
+        printf '%s%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$' 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > "$dst/regress-eicar.pak" && echo "$dst";;
+    esac
+}
+
+# ---- the plug-in checkers, built once from this checkout for this Mac ----
+build_plugtools() {
+    [ -f "$WORK/bin/.tried" ] && return; : > "$WORK/bin/.tried"
+    clang -O1 -I "$H/m32/shim" "$H/tests/plug/plugcheck.c" -o "$WORK/bin/plugcheck" > "$WORK/bin/plugcheck.log" 2>&1
+    clang -fobjc-arc -O1 "$H/tests/plug/editcheck.m" -framework Cocoa -o "$WORK/bin/editcheck" > "$WORK/bin/editcheck.log" 2>&1
+}
+
+check_plugins() {   # check_plugins <item folder> -> sets F (failures), U (unknowns), N (notes)
+    local IT="$1" PD="$1/home/Library/Audio/Plug-Ins" b k got=0 tool t s m dest
+    build_plugtools
+    while IFS= read -r b; do
+        [ -n "$b" ] || continue; got=$((got + 1)); k=$(basename "$b")
+        case "$b" in
+        *.vst|*.clap)
+            local fmt=vst2; case "$b" in *.clap) fmt=clap;; esac
+            if [ "$ARCH" != "$HOSTARCH" ] && [ "$ARCH" != universal ]; then U="$U; $k sound: plug-ins for $ARCH are checked on that Mac"
+            elif [ -x "$WORK/bin/plugcheck" ]; then
+                bounded 120 "$IT/plugcheck-$k.log" "$WORK/bin/plugcheck" "$fmt" "$b"
+                if [ "$BRC" = 0 ] && [ "$BT" = 0 ]; then N="$N; $k sound ok"; else F="$F; $k sound: $(tail -1 "$IT/plugcheck-$k.log" | cut -c1-100)"; fi
+            else U="$U; $k sound: plugcheck did not build"; fi
+            if [ "$fmt" = vst2 ] && { [ "$ARCH" = "$HOSTARCH" ] || [ "$ARCH" = universal ]; }; then
+                if [ -x "$WORK/bin/editcheck" ]; then
+                    bounded 120 "$IT/editcheck-$k.log" "$WORK/bin/editcheck" "$b" "$IT/editor-$k.png"
+                    if [ "$BRC" = 0 ] && [ "$BT" = 0 ]; then N="$N; $k editor ok"; else F="$F; $k editor: $(tail -1 "$IT/editcheck-$k.log" | cut -c1-100)"; fi
+                else U="$U; $k editor: editcheck did not build"; fi
+            fi
+            if [ "$fmt" = clap ]; then
+                tool="${REGRESS_CLAP_VALIDATOR:-$(command -v clap-validator)}"
+                if [ -x "$tool" ]; then bounded 300 "$IT/clapval-$k.log" "$tool" validate "$b"
+                    if [ "$BRC" = 0 ] && [ "$BT" = 0 ]; then N="$N; $k clap-validator ok"; else F="$F; $k clap-validator rc $BRC"; fi
+                else U="$U; $k: no clap-validator"; fi
+            fi;;
+        *.vst3)
+            tool="${REGRESS_VST3_VALIDATOR:-$(command -v validator)}"
+            if [ -x "$tool" ]; then bounded 300 "$IT/validator-$k.log" "$tool" "$b"
+                if [ "$BRC" = 0 ] && [ "$BT" = 0 ]; then N="$N; $k validator ok"; else F="$F; $k validator rc $BRC: $(grep -iE 'passed|failed' "$IT/validator-$k.log" | tail -1 | cut -c1-80)"; fi
+            else U="$U; $k: no VST 3 validator (REGRESS_VST3_VALIDATOR)"; fi;;
+        *.component)
+            t=$(/usr/libexec/PlistBuddy -c 'Print :AudioComponents:0:type' "$b/Contents/Info.plist" 2>/dev/null)
+            s=$(/usr/libexec/PlistBuddy -c 'Print :AudioComponents:0:subtype' "$b/Contents/Info.plist" 2>/dev/null)
+            m=$(/usr/libexec/PlistBuddy -c 'Print :AudioComponents:0:manufacturer' "$b/Contents/Info.plist" 2>/dev/null)
+            dest="$REAL_HOME/Library/Audio/Plug-Ins/Components/$k"
+            if [ -z "$t" ] || [ -z "$s" ] || [ -z "$m" ]; then F="$F; $k: no AudioComponents entry (macOS will not list it)"
+            elif [ "$REGRESS_AU_REAL" != 1 ]; then U="$U; $k auval: needs REGRESS_AU_REAL=1 (auval reads the account's own Components folder)"
+            elif [ -e "$dest" ]; then U="$U; $k auval: a component of that name is already installed (left alone)"
+            else
+                mkdir -p "$(dirname "$dest")" && cp -R "$b" "$dest" && killall -9 AudioComponentRegistrar >/dev/null 2>&1
+                bounded 300 "$IT/auval-$k.log" auval -v "$t" "$s" "$m"
+                rm -rf "$dest"; killall -9 AudioComponentRegistrar >/dev/null 2>&1
+                if [ "$BRC" = 0 ] && [ "$BT" = 0 ] && grep -q "AU VALIDATION SUCCEEDED" "$IT/auval-$k.log"; then N="$N; $k auval ok"
+                else F="$F; $k auval: $(grep -E 'FAIL|ERROR' "$IT/auval-$k.log" | head -1 | cut -c1-80)"; fi
+            fi;;
+        esac
+    done < <(find "$PD" -maxdepth 2 \( -name '*.vst' -o -name '*.vst3' -o -name '*.clap' -o -name '*.component' \) -newer "$IT/start" 2>/dev/null)
+    [ "$got" -gt 0 ] || F="$F; no plug-in bundle installed under the sandbox's Plug-Ins"
+}
+
+check_program() {   # check_program <item folder> <category> <app> <sidecar> -> F, U, N
+    local IT="$1" cat="$2" app="$3" sc="$4" exe bin root shot ev keys n
+    exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist" 2>/dev/null)
+    bin="$app/Contents/MacOS/$exe"; [ -x "$bin" ] || { F="$F; no program in $app"; return; }
+    root=$(cat "$app/Contents/Resources/daisy-root" 2>/dev/null)
+    shot=""; incat "$cat" "$WINCATS" && [ -d "$root" ] && { shot="$root/.regress-frame.bgra"; rm -f "$shot" "$shot.size"; }
+    keys=$(side "$sc" keys)
+    local -a E=(HOME="$IT/home" PATH="$PATH0" USER="$(id -un)" LOGNAME="$(id -un)" LANG=en_US.UTF-8 TMPDIR="$IT/tmp/")
+    [ -n "$shot" ] && E+=(W64_SHOT="$shot")
+    [ -n "$keys" ] && E+=(W64_TEST_KEYS="$keys")
+    [ -f "$sc" ] && while IFS= read -r n; do E+=("$n"); done < <(grep -E '^env[[:space:]]' "$sc" | sed -E 's/^env[[:space:]]+//')
+    local rt; rt=$(side "$sc" timeout); rt="${rt:-$RT}"
+    (cd "$IT/tmp" && bounded "$rt" "$IT/run.log" /usr/bin/env -i "${E[@]}" "$bin"; echo "$BRC $BT $BS" > "$IT/run.rc")
+    read -r BRC BT BS < "$IT/run.rc"
+    if [ "$BT" = 1 ]; then N="$N; ran ${rt}s and was stopped"
+    elif [ "$BRC" = 0 ]; then N="$N; exited 0 after ${BS}s"
+    elif [ "$BRC" -gt 128 ]; then F="$F; died by signal $((BRC - 128)) after ${BS}s"
+    else F="$F; exited $BRC after ${BS}s: $(tail -1 "$IT/run.log" | cut -c1-80)"; fi
+    n=$(find "$REAL_HOME/Library/Logs/DiagnosticReports" -maxdepth 1 -newer "$IT/start" -name "$exe*" 2>/dev/null | head -1)
+    [ -n "$n" ] && { cp "$n" "$IT/" 2>/dev/null; F="$F; crash report $(basename "$n")"; }
+    while IFS= read -r ev; do
+        [ -n "$ev" ] || continue
+        grep -Eq -- "$ev" "$IT/run.log" && N="$N; evidence /$ev/" || F="$F; no output line matches /$ev/"
+    done < <([ -f "$sc" ] && grep -E '^evidence[[:space:]]' "$sc" | sed -E 's/^evidence[[:space:]]+//')
+    n=$(grep -m1 'daisy: exception' "$IT/run.log"); [ -n "$n" ] && F="$F; $(echo "$n" | cut -c1-120)"
+    if grep -q 'd3d11: swap chain .*view MISSING' "$IT/run.log"; then F="$F; d3d11 swap chain has no view"
+    elif grep -q 'd3d11: swap chain' "$IT/run.log"; then N="$N; $(grep -m1 -o 'd3d11: swap chain [0-9]*x[0-9]*' "$IT/run.log")"
+    elif [ "$cat" = d3d11 ]; then F="$F; no d3d11 swap chain line"; fi
+    if [ "$cat" = unity ]; then
+        n=$(find "$root" -name Player.log -newer "$IT/start" 2>/dev/null | head -1)
+        if [ -z "$n" ]; then U="$U; no Player.log written under $root"
+        else cp "$n" "$IT/Player.log"; ev=$(grep -m1 -E 'Exception|JIT|Invalid path' "$n")
+            [ -n "$ev" ] && F="$F; Player.log: $(echo "$ev" | cut -c1-120)" || N="$N; Player.log clean"; fi
+    fi
+    if [ -n "$shot" ] && [ -s "$shot" ]; then
+        cp "$shot" "$IT/frame.bgra"; [ -f "$shot.size" ] && cp "$shot.size" "$IT/frame.bgra.size"
+        n=$("$APY" -I -B -c 'import sys
+b = open(sys.argv[1], "rb").read(64 << 20)
+print(len({b[i:i + 3] for i in range(0, len(b) - 3, 4 * 7)}))' "$shot" 2>/dev/null)
+        if [ "${n:-0}" -ge 8 ]; then N="$N; frame $n colours"; else F="$F; frame flat (${n:-?} colours)"; fi
+    elif [ "$(side "$sc" shot)" = 1 ]; then F="$F; no frame dump written"
+    elif [ -n "$shot" ]; then N="$N; no frame dump (console program, or no frame drawn)"; fi
+}
+
+clean_item() {   # the big parts go; logs, frames and checker output stay
+    [ -n "$KEEP" ] && return
+    local p; for p in "$1/apps" "$1/tmp" "$1/home/Library/Application Support/DAISY/Games" "$1/home/Library/Audio" "$1/input"; do
+        case "$p" in "$WORK"/items/*|"$WORK"/controls/*) rm -rf "$p";; esac
+    done
+}
+
+# ---- the inputs ----
+while IFS=$'\t' read -r cat p exp re ct rt sc origin oa; do
+    [ "$re" = - ] && re=""; [ "$sc" = - ] && sc=""; [ "$oa" = - ] && oa=""
+    case "$p" in GEN:eicar:*) name="$cat/(EICAR control)";; GEN:*) name="$cat/(${p#GEN:} control)";; *) name="$cat/$(basename "$p")";; esac
+    [ -n "$oa" ] && [ "$oa" != "$ARCH" ] && { say SKIP "$name" 0 "only for $oa"; continue; }
+    id=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_'); IT="$WORK/items/$id"
+    mkdir -p "$IT/home/Library/Application Support/DAISY" "$IT/apps" "$IT/tmp"
+    # one copy of DAISY's kit serves every sandbox (convert.sh syncs it into $HOME's DAISY folder each run)
+    [ -e "$IT/home/Library/Application Support/DAISY/kit" ] || ln -s "$WORK/kit" "$IT/home/Library/Application Support/DAISY/kit"
+    freeg=$(df -k "$WORK" | awk 'NR == 2 {print int($4 / 1048576)}')
+    [ "${freeg:-0}" -ge "${REGRESS_MIN_FREE_GB:-30}" ] || { say UNKNOWN "$name" 0 "not started: ${freeg} GB free on the work disk"; continue; }
+    input="$p"
+    if [ "$origin" = control ]; then
+        input=$(make_control "$p" "$IT/input")
+        [ -n "$input" ] || { say UNKNOWN "$name" 0 "the control could not be made (copy of ${p#GEN:eicar:})"; continue; }
+    fi
+    : > "$IT/start"; sleep 1   # crash reports, Player.log and plug-ins are judged newer than this
+    E=(HOME="$IT/home" PATH="$PATH0" USER="$(id -un)" LOGNAME="$(id -un)" LANG=en_US.UTF-8 DAISY_APPS="$IT/apps" DAISY_TMP="$IT/tmp")
+    [ -n "$DAISY_ARCH" ] && E+=(DAISY_ARCH="$DAISY_ARCH")
+    [ -f "$sc" ] && while IFS= read -r n; do E+=("$n"); done < <(grep -E '^env[[:space:]]' "$sc" | sed -E 's/^env[[:space:]]+//')
+    bounded "$ct" "$IT/convert.log" /usr/bin/env -i "${E[@]}" /bin/bash "$CONV" "$input"
+    cs=$BS; last=$(grep -E '^(DONE |FAILED: )' "$IT/convert.log" | tail -1)
+    if [ "$BT" = 1 ]; then say FAIL "$name" "$cs" "conversion did not finish in ${ct}s (killed)"; clean_item "$IT"; continue; fi
+    if [ "$exp" = stop ]; then
+        case "$last" in
+        "FAILED: "*) if printf '%s\n' "${last#FAILED: }" | grep -Eq -- "$re"; then say STOP-BY-NAME "$name" "$cs" "${last#FAILED: }"
+                     else say FAIL "$name" "$cs" "stopped, but not for /$re/: ${last#FAILED: }"; fi;;
+        "DONE "*) say FAIL "$name" "$cs" "a control converted (it must stop by name): ${last#DONE }";;
+        *) say FAIL "$name" "$cs" "convert.sh ended $BRC with no DONE or FAILED line";;
+        esac
+        clean_item "$IT"; continue
+    fi
+    case "$last" in
+    "FAILED: "*) say FAIL "$name" "$cs" "stopped: ${last#FAILED: }"; clean_item "$IT"; continue;;
+    "DONE "*) ;;
+    *) say FAIL "$name" "$cs" "convert.sh ended $BRC with no DONE or FAILED line"; clean_item "$IT"; continue;;
+    esac
+    F=""; U=""; N=""
+    if [ "$cat" = plugin ]; then check_plugins "$IT"
+    else
+        app="${last#DONE }"
+        if [ -d "$app" ]; then check_program "$IT" "$cat" "$app" "$sc"; else F="; DONE names $app, which is not there"; fi
+    fi
+    if [ -n "$F" ]; then say FAIL "$name" "$cs" "${F#; }${U:+ | unknown: ${U#; }}"
+    elif [ -n "$U" ]; then say UNKNOWN "$name" "$cs" "${U#; }${N:+ | ${N#; }}"
+    else say PASS "$name" "$cs" "${N#; }"; fi
+    clean_item "$IT"
+done < "$PLAN"
+
+# ---- the suites, from this checkout ----
+run_suite() {   # run_suite <name> <secs> <command...>, in its own folder
+    local n="$1" secs="$2" S="$WORK/suites/$1"; shift 2
+    mkdir -p "$S/tmp"
+    (cd "$S" && export TMPDIR="$S/tmp/" DAISY_PY="$APY" && bounded "$secs" "$S/out.log" "$@"; echo "$BRC $BT $BS" > "$S/rc")
+    read -r BRC BT BS < "$S/rc"
+    if [ "$BT" = 1 ]; then say FAIL "suite/$n" "$BS" "did not finish in ${secs}s (killed)"
+    elif [ "$BRC" != 0 ]; then say FAIL "suite/$n" "$BS" "exit $BRC: $(grep -E 'FAIL|BAD|rror' "$S/out.log" | head -1 | cut -c1-100)"
+    elif grep -q '^UNKNOWN' "$S/out.log"; then say UNKNOWN "suite/$n" "$BS" "$(grep -m1 '^UNKNOWN' "$S/out.log" | cut -c1-100)"
+    else say PASS "suite/$n" "$BS" "$(tail -1 "$S/out.log" | cut -c1-100)"; fi
+}
+if [ -n "$SUITES" ]; then
+    while IFS=$'\t' read -r n st; do
+        case "$st" in UNKNOWN*) say UNKNOWN "suite/$n" 0 "${st#UNKNOWN: }"; continue;; SKIP*) say SKIP "suite/$n" 0 "${st#SKIP: }"; continue;; esac
+        case "$n" in
+        selftest-*) run_suite "$n" 900 "$APY" -I -B "$KIT/tools/${n#selftest-}.py" --selftest;;
+        linux) run_suite linux 1800 /bin/sh "$H/tests/linux/build.sh" "$WORK/suites/linux/w";;
+        java) run_suite java 1800 /bin/sh "$H/tests/java/build.sh" "$WORK/suites/java/w";;
+        unity-*) run_suite "$n" 600 /bin/bash "$H/tests/unity/${n#unity-}_test.sh";;
+        a64-glibc-proof) run_suite "$n" 7200 /bin/bash "$H/tests/linux-a64/glibc/proof.sh" "$WORK/suites/$n/w" "$ARCH";;
+        esac
+    done < <(suite_list)
+fi
+
+# ---- every category needs a control that stopped by name ----
+for cat in $(cut -f1 "$PLAN" | sort -u); do
+    awk -F'\t' -v c="$cat/" 'index($2, c) == 1 && $1 == "STOP-BY-NAME"' "$RES" | grep -q . \
+      || say FAIL "$cat/(controls)" 0 "no input in this category stopped by name: a harness that passes everything would pass here"
+done
+
+# ---- summary ----
+echo
+printf '%-12s %5s %5s %13s %8s %5s\n' category PASS FAIL STOP-BY-NAME UNKNOWN SKIP
+awk -F'\t' '{ split($2, a, "/"); c = a[1]; cats[c] = 1; n[c, $1]++ }
+    END { for (c in cats) printf "%-12s %5d %5d %13d %8d %5d\n", c, n[c, "PASS"], n[c, "FAIL"], n[c, "STOP-BY-NAME"], n[c, "UNKNOWN"], n[c, "SKIP"] }' "$RES" | sort
+nf=$(grep -c '^FAIL' "$RES"); nu=$(grep -c '^UNKNOWN' "$RES")
+[ "$nf" -gt 0 ] && { echo; echo "FAILED:"; grep '^FAIL' "$RES" | cut -f2,4 | sed 's/^/  /'; }
+[ "$nu" -gt 0 ] && { echo; echo "UNKNOWN:"; grep '^UNKNOWN' "$RES" | cut -f2,4 | sed 's/^/  /'; }
+echo; echo "results: $RES (per-input logs in $WORK/items)"
+[ "$nf" -gt 0 ] && exit 1
+[ "$nu" -gt 0 ] && exit 2
+exit 0
