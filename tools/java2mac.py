@@ -132,8 +132,11 @@ def reflect_config(cp, own, path):
                     if n.endswith('.class') and not n.startswith(('META-INF/', 'module-info')) and '$$' not in n:
                         cls.append(n[:-6].replace('/', '.'))
         except (zipfile.BadZipFile, OSError): pass
-    json.dump([dict(name=c, allDeclaredConstructors=True, allDeclaredMethods=True, allDeclaredFields=True) for c in sorted(set(cls))],
-              open(path, 'w'))
+    # each class's array type too (java.lang.reflect.Array.newInstance: Mindustry's entity pools make
+    # mindustry.gen.EffectState[] this way), and each class may be made without a constructor (Unsafe.allocateInstance)
+    cs = sorted(set(cls))
+    json.dump([dict(name=c, allDeclaredConstructors=True, allDeclaredMethods=True, allDeclaredFields=True, unsafeAllocated=True) for c in cs]
+              + [dict(name=c + '[]', unsafeAllocated=True) for c in cs], open(path, 'w'))
     return len(cls)
 
 
@@ -188,6 +191,8 @@ def selftest():
             sorted(nat) == ['game.jar!libsteam.so', 'libfmod.so'], nat)
         n = reflect_config(cp, [j], os.path.join(T, 'r.json'))
         arm("every class of the program's own jars is registered for reflection", n == 2 and 'com.ex.Game$1' in open(os.path.join(T, 'r.json')).read(), n)
+        rj = json.load(open(os.path.join(T, 'r.json')))
+        arm('each class\'s array type is registered too (Array.newInstance)', any(e['name'] == 'com.ex.Game$1[]' for e in rj), [e['name'] for e in rj])
         nl = os.path.join(T, 'nat.jar')
         with zipfile.ZipFile(nl, 'w') as z: z.writestr('libgame64.dylib', b'\xcf\xfa\xed\xfe\0java/lang/RuntimeException\0(Ljava/lang/String;)V\0xjava/lang/Fake\0arc/util/Own\0')
         jj = jni_jdk_classes([nl], os.path.join(T, 'empty-folder'))
