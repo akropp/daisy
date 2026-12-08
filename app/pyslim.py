@@ -6,8 +6,18 @@ src, out, scripts = os.path.realpath(sys.argv[1]), os.path.abspath(sys.argv[2]),
 lib = os.path.join(src, 'lib', 'python3.12')
 # startup modules (encodings, site and friends) plus everything the scripts reach
 need = set(sys.modules.values())
+class _Finder(modulefinder.ModuleFinder):
+    # a DAISY module run as a script that imports its package siblings relatively (tools/glift: "from . import core",
+    # with a plain-import fallback at run time) made modulefinder raise "relative importpath too deep" and stopped the
+    # app build; such an import names DAISY's own files, which are scanned as scripts in their own right
+    def determine_parent(self, caller, level=-1):
+        try:
+            return super().determine_parent(caller, level)
+        except ImportError as e:
+            if 'too deep' not in str(e): raise
+            return modulefinder.Module('_daisy_sibling')   # "from . import x" at top level: a name that resolves to nothing
 for s in scripts:
-    f = modulefinder.ModuleFinder(path=[os.path.dirname(os.path.abspath(s)), os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(s))), 'pe2mac')] + sys.path)
+    f = _Finder(path=[os.path.dirname(os.path.abspath(s)), os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(s))), 'pe2mac')] + sys.path)
     f.run_script(s); need |= set(f.modules.values())
 files = set()
 for m in need:
