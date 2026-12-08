@@ -554,6 +554,10 @@ if [ -n "$packed" ]; then
         upx -d -q "$U/$p" >> "$W/upx.log" 2>&1 || echo "upx: $p was not unpacked" >> "$W/upx.log"
     done
 fi
+# other packers and copy protection, named (pe2mac/packers.py): a program DAISY cannot unpack without running it, or
+# one protected against copying, stops here with the tool's name rather than deep in the rewrite with none
+why=$("$PY" -I -B "$K/kit/tools/intake.py" --packer-stop "$f" "$exe" 2>&1)
+[ -z "$why" ] || { echo "FAILED: $why"; exit 1; }
 echo "PROGRESS 12"
 
 # the title is what the user dropped: a folder's name, an archive's or installer's name, or a bare .exe's folder

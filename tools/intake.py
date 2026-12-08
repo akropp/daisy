@@ -741,7 +741,23 @@ if sys.argv[1:2] == ['--list']:   # the app's candidate list, before converting:
     # sends no choice, and a helper-word program ranked first by score (tier 0) was listed there and never converted
     e0 = exes(sys.argv[2])
     print(json.dumps(dict(candidates=listed(sys.argv[2], R, top=e0[0][1] if e0 else None), plausible=sum(c['tier'] == 2 for c in R)))); sys.exit(0)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'pe2mac'))
+if sys.argv[1:2] == ['--packer-stop']:   # <folder> <exe>: why the program (or a library beside it) cannot be converted
+    # packed by a tool DAISY cannot unpack statically, or copy-protected (pe2mac/packers.py); runs after the UPX step,
+    # so a UPX file still packed here is one upx -d could not unpack. Prints nothing when nothing blocks it.
+    import packers
+    ex = sys.argv[3] if os.path.isabs(sys.argv[3]) else os.path.join(sys.argv[2], sys.argv[3])
+    if not os.path.isfile(ex): sys.exit(0)   # a name in another case: the rewrite finds it and says so itself
+    d = os.path.dirname(ex); fs = [ex] + sorted(os.path.join(d, n) for n in os.listdir(d) if n.lower().endswith('.dll')) if os.path.isdir(d) else [ex]
+    for x in fs:
+        r = packers.identify(x)
+        if any(k == 'unpack' for k, _, _ in r):
+            print(f'{os.path.basename(x)} is still packed with UPX: upx -d could not unpack it (see upx.log)'); sys.exit(0)
+        m = packers.stop_message(x)
+        if m: print(m); sys.exit(0)
+    sys.exit(0)
 if sys.argv[1:2] == ['--packed']:   # the programs and libraries UPX packed (convert.sh unpacks them in a clone with upx -d)
+    import packers
     for t, _, fs in os.walk(sys.argv[2]):
         for n in fs:
             x = os.path.join(t, n)
@@ -750,7 +766,8 @@ if sys.argv[1:2] == ['--packed']:   # the programs and libraries UPX packed (con
                 try:
                     with open(x, 'rb') as h: hd = h.read(4096)
                 except OSError: hd = b''
-                if 'upx0' in sec or 'upx1' in sec or b'UPX!' in hd: print(os.path.relpath(x, sys.argv[2]))
+                if 'upx0' in sec or 'upx1' in sec or b'UPX!' in hd or any(k == 'unpack' for k, _, _ in packers.identify(x)):
+                    print(os.path.relpath(x, sys.argv[2]))
     sys.exit(0)
 if sys.argv[1:2] == ['--check-exe']: print(chosen(sys.argv[2], sys.argv[3])); sys.exit(0)
 src, out = sys.argv[1], sys.argv[2]
