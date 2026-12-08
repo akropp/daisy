@@ -30,7 +30,7 @@ typedef struct { int32_t type, byteSize, deltaFrames, flags, noteLength, noteOff
 
 typedef struct {
     clap_plugin_t plug; const clap_host_t *host; const clap_host_params_t *hparams;
-    pclient c; pipc_info in; int started; float *pv;
+    pclient c; pipc_info in; int started; float *pv, *def;   /* def: each parameter's value when the plug-in opened (its default) */
     void *view; int vw, vh;
     pthread_mutex_t lk; pipc_note pend[256]; int npend;   /* edits from the editor, for the next flush or process */
 } cl;
@@ -52,7 +52,7 @@ static void pstring(cl *o, int op, int i, char *buf, size_t n) {
 static uint32_t p_count(const clap_plugin_t *p) { return (uint32_t)CL(p)->in.numParams; }
 static bool p_info(const clap_plugin_t *p, uint32_t i, clap_param_info_t *info) {
     cl *o = CL(p); if ((int32_t)i >= o->in.numParams) return false;
-    memset(info, 0, sizeof *info); info->id = i; info->flags = CLAP_PARAM_IS_AUTOMATABLE; info->min_value = 0; info->max_value = 1; info->default_value = o->pv[i];
+    memset(info, 0, sizeof *info); info->id = i; info->flags = CLAP_PARAM_IS_AUTOMATABLE; info->min_value = 0; info->max_value = 1; info->default_value = o->def[i];
     char nm[PIPC_DATA]; pstring(o, PV_GETPARAMNAME, (int)i, nm, sizeof nm); if (!nm[0]) snprintf(nm, sizeof nm, "Parameter %u", i + 1);
     snprintf(info->name, sizeof info->name, "%s", nm); return true;
 }
@@ -65,7 +65,8 @@ static bool p_totext(const clap_plugin_t *p, clap_id id, double v, char *out, ui
     } else snprintf(out, n, "%.3f", v);
     return true;
 }
-static bool p_fromtext(const clap_plugin_t *p, clap_id id, const char *t, double *v) { char *e; double x = strtod(t, &e); if (e == t) return false; *v = x < 0 ? 0 : x > 1 ? 1 : x; return true; }
+/* VST 2 has no text-to-value: offered for none (CLAP wants all or none; numbers alone failed "Off") */
+static bool p_fromtext(const clap_plugin_t *p, clap_id id, const char *t, double *v) { return false; }
 static void events_in(cl *o, const clap_input_events_t *in, uint8_t *midi, int *nmidi, int maxm);
 static void events_out(cl *o, const clap_output_events_t *out);
 static void p_flush(const clap_plugin_t *p, const clap_input_events_t *in, const clap_output_events_t *out) {
@@ -116,6 +117,7 @@ static bool s_load(const clap_plugin_t *p, const clap_istream_t *st) {
     if (kind == 1) { memcpy(o->c.sh->chunk, b, len); pipc_msg m; memset(&m, 0, sizeof m - PIPC_DATA); m.op = PIPC_DISPATCH; m.opcode = PV_SETCHUNK; m.value = len; m.len = len; pc_call(&o->c, &m); }
     else for (int i = 0; i < len / 4 && i < o->in.numParams; i++) setparam(o, i, ((float *)b)[i]);
     for (int i = 0; i < o->in.numParams; i++) o->pv[i] = getparam(o, i);
+    if (o->hparams) o->hparams->rescan(o->host, CLAP_PARAM_RESCAN_VALUES);   /* the host rereads them (required) */
     free(b); return true;
 }
 static const clap_plugin_state_t STATE = { s_save, s_load };
@@ -207,15 +209,15 @@ static bool init(const clap_plugin_t *p) {
     memcpy(&o->in, m.data, sizeof o->in); o->started = 1;
     if (o->in.numInputs > PIPC_MAXCH) o->in.numInputs = PIPC_MAXCH;
     if (o->in.numOutputs > PIPC_MAXCH) o->in.numOutputs = PIPC_MAXCH;
-    o->pv = calloc(o->in.numParams > 0 ? o->in.numParams : 1, sizeof *o->pv);
-    for (int i = 0; i < o->in.numParams; i++) o->pv[i] = getparam(o, i);
+    o->pv = calloc(o->in.numParams > 0 ? o->in.numParams : 1, sizeof *o->pv); o->def = calloc(o->in.numParams > 0 ? o->in.numParams : 1, sizeof *o->def);
+    for (int i = 0; i < o->in.numParams; i++) o->def[i] = o->pv[i] = getparam(o, i);
     o->hparams = o->host->get_extension(o->host, CLAP_EXT_PARAMS);
     return true;
 }
 static void destroy(const clap_plugin_t *p) {
     cl *o = CL(p); g_destroy(p);
     if (o->started && !o->c.dead) dispatch(o, effClose, 0, 0, 0, NULL);
-    pc_stop(&o->c); free(o->pv); pthread_mutex_destroy(&o->lk); free(o);
+    pc_stop(&o->c); free(o->pv); free(o->def); pthread_mutex_destroy(&o->lk); free(o);
 }
 static bool activate(const clap_plugin_t *p, double rate, uint32_t minf, uint32_t maxf) {
     cl *o = CL(p); dispatch(o, effSetSampleRate, 0, 0, (float)rate, NULL); dispatch(o, effSetBlockSize, 0, maxf, 0, NULL); dispatch(o, effMainsChanged, 0, 1, 0, NULL); return true;

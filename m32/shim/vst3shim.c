@@ -55,6 +55,7 @@ struct obj {
     struct Steinberg_Vst_IComponentHandler *handler;
     view3 *view;
     double *pv;                                  /* the parameters' values as the host last saw them */
+    double *def;                                 /* each parameter's value when the plug-in opened: its default */
 };
 #define FROM(p, field) ((obj *)((char *)(p) - offsetof(obj, field)))
 
@@ -79,8 +80,8 @@ static int start(obj *o) {                      /* the helper, once, when the ho
     memcpy(&o->in, m.data, sizeof o->in);
     if (o->in.numInputs > PIPC_MAXCH) o->in.numInputs = PIPC_MAXCH;
     if (o->in.numOutputs > PIPC_MAXCH) o->in.numOutputs = PIPC_MAXCH;
-    o->pv = calloc(o->in.numParams > 0 ? o->in.numParams : 1, sizeof *o->pv);
-    for (int i = 0; i < o->in.numParams; i++) o->pv[i] = getparam(o, i);
+    o->pv = calloc(o->in.numParams > 0 ? o->in.numParams : 1, sizeof *o->pv); o->def = calloc(o->in.numParams > 0 ? o->in.numParams : 1, sizeof *o->def);
+    for (int i = 0; i < o->in.numParams; i++) o->def[i] = o->pv[i] = getparam(o, i);
     return 0;
 }
 static uint32_t addref(obj *o) { return (uint32_t)++o->refs; }
@@ -88,7 +89,7 @@ static uint32_t release(obj *o) {
     int r = --o->refs;
     if (r == 0) {
         if (o->started && !o->c.dead) dispatch(o, effClose, 0, 0, 0, NULL);
-        pc_stop(&o->c); if (o->handler) o->handler->lpVtbl->release(o->handler); free(o->pv); free(o);
+        pc_stop(&o->c); if (o->handler) o->handler->lpVtbl->release(o->handler); free(o->pv); free(o->def); free(o);
     }
     return (uint32_t)(r < 0 ? 0 : r);
 }
@@ -155,6 +156,7 @@ static tres API c_setstate(void *t, struct Steinberg_IBStream *s) {
         pipc_msg m; memset(&m, 0, sizeof m - PIPC_DATA); m.op = PIPC_DISPATCH; m.opcode = PV_SETCHUNK; m.index = 0; m.value = len; m.len = len; pc_call(&o->c, &m);
     } else for (int i = 0; i < len / 4 && i < o->in.numParams; i++) setparam(o, i, ((float *)b)[i]);
     for (int i = 0; i < o->in.numParams; i++) o->pv[i] = getparam(o, i);
+    if (o->handler) o->handler->lpVtbl->restartComponent(o->handler, Steinberg_Vst_RestartFlags_kParamValuesChanged);   /* the host rereads them */
     free(b); return OK;
 }
 static Steinberg_Vst_IComponentVtbl COMP = { c_query, c_addref, c_release, c_initialize, c_terminate, c_controller, c_iomode,
@@ -275,7 +277,7 @@ static tres API e_info(void *t, int32_t i, struct Steinberg_Vst_ParameterInfo *p
     pstring(o, PV_GETPARAMNAME, i, name, sizeof name); pstring(o, PV_GETPARAMLABEL, i, unit, sizeof unit);
     if (!name[0]) snprintf(name, sizeof name, "Parameter %d", i + 1);
     memset(p, 0, sizeof *p); p->id = (uint32_t)i; u16(p->title, name); u16(p->shortTitle, name); u16(p->units, unit);
-    p->stepCount = 0; p->defaultNormalizedValue = o->pv[i]; p->unitId = 0; p->flags = Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate;
+    p->stepCount = 0; p->defaultNormalizedValue = o->def[i]; p->unitId = 0; p->flags = Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate;
     return OK;
 }
 static tres API e_tostring(void *t, uint32_t id, double v, Steinberg_Vst_String128 s) {
