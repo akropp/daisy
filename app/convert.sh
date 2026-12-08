@@ -168,11 +168,13 @@ plugins_run() {   # converts and installs everything in PLUGS, then ends the run
             ln -s "$B/o/data" "$(dirname "$HELPER")/data"; DATA="$B/o/data";;
         lx)
             # the prebuilt Linux helper (kit/linux/lxplug) with this plug-in's file name in its slot, lifted with the
-            # plug-in by elf2mac; the plug-in's own folder is the package's lib/, so libraries it carries are found
+            # plug-in by elf2mac. The package is the plug-in and the libraries beside it (lib*.so*, not the other plug-ins
+            # of its folder), copied: elf2mac takes no library whose real path is outside the package
             nn=$(printf '%s' "$n" | tr -cd 'A-Za-z0-9'); [ -n "$nn" ] || nn=plugin; so=$(basename "$V")
             [ -f "$K/kit/linux/lxplug" ] || { echo "SKIP $t: this DAISY has no Linux plug-in helper"; rm -rf "$B"; continue; }
             echo "STAGE Rewriting $t"; echo "PROGRESS $((5 + 85 * (k - 1) / total))"
-            mkdir -p "$B/pkg/usr/bin"; ln -s "$(cd "$(dirname "$V")" && pwd)" "$B/pkg/lib"
+            mkdir -p "$B/pkg/usr/bin" "$B/pkg/usr/lib"; cp "$V" "$B/pkg/usr/lib/$so"
+            for l in "$(dirname "$V")"/lib*.so*; do [ -f "$l" ] && cp "$l" "$B/pkg/usr/lib/"; done
             "$PY" -I -B "$K/kit/tools/elf2mac.py" plugslot "$K/kit/linux/lxplug" "$so" "$B/pkg/usr/bin/$nn-lx" > "$B/build.log" 2>&1 \
                 && "$PY" -I -B "$K/kit/tools/elf2mac.py" build "$B/pkg/usr/bin/$nn-lx" "$B/o" --name "$nn-host" --root "$B/pkg" --dlopen "$so" \
                      --arch "$([ "$PARCH" = universal ] && echo "$HOSTARCH" || echo "$PARCH")" >> "$B/build.log" 2>&1
