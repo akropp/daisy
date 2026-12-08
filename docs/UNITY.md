@@ -7,7 +7,7 @@ ship decides the route.
 |---|---|---|
 | IL2CPP | `GameAssembly.dll` beside the exe (the scripts, already machine code) + `X_Data/il2cpp_data` | native: GameAssembly.dll is rewritten like any DLL. Nothing runs as IL, nothing is compiled while running. Works today (intake.py names it "Unity IL2CPP" and goes on). |
 | Mono, MonoBleedingEdge (2017.1 and later) | `X_Data/Managed/*.dll` (IL) + `MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll` | ahead of time (this document): every method compiled to machine code before the app ships; the runtime has no JIT and no interpreter. |
-| Mono, legacy (Unity 5 and earlier, 2017 with the old runtime) | `X_Data/Managed/*.dll` + `X_Data/Mono/mono.dll` (Mono 2.x, .NET 3.5 profile) | refused by name (section 7) |
+| Mono, legacy (Unity 5 to 2018 with the old runtime) | `X_Data/Managed/*.dll` + `X_Data/Mono/mono.dll` (Mono 2.6, .NET 3.5 profile) | full AOT with the legacy fork, Intel only (section 7); a 32-bit engine on either runtime: section 7 |
 
 `MonoBleedingEdge`'s runtime JIT-compiles IL into machine code while the game runs. That is translation at run time,
 which DAISY does not do: `--jit` / `W64_JIT` is gone (daisy64.py refuses it), and the Mono interpreter is ruled out
@@ -223,16 +223,35 @@ The oracle is the corpus game, run once on the candidate, with arms that must fa
 - the first scene draws (frame dump), an internal call that throws reaches its managed `catch`, a P/Invoke into a
   plug-in DLL returns, and a delegate callback from a plug-in arrives.
 
-## 7. Refused by name, and why
+## 7. The other two runtimes: legacy Mono and 32-bit engines
 
-- **Legacy Mono** (Mono 2.x, 3.5 profile): its fork has no arm64 code generator and no x86-64 full-AOT mode Unity
-  ever shipped. Later: move such a game onto MonoBleedingEdge's runtime (its scripts target the 3.5 API, a subset).
-  Note: intake.py's refusal today checks for MonoBleedingEdge only; a legacy game is not refused there and would
-  fail when its runtime tries to JIT. `unity.py detect` refuses it.
-- **32-bit Unity Mono**: DAISY's 32-bit route keeps pointers in the low 4 GB and the engine stores runtime pointers
-  in 32-bit fields; a Mac Mono runtime is 64-bit only.
-- **Unity 2017.1-2020.1 on arm64**: the fork has no arm64 macOS port before 2020.2. Intel works; arm64 waits for a
-  back-port of the port.
+- **Legacy Mono** (Unity 5.0 to 2018.4 games on the old runtime: `X_Data/Mono/mono.dll`, mscorlib 2.0, the 3.5
+  profile). Its fork is Mono 2.6 (`unity-5.x`, `unity-2017.x`, `unity-2018.x` branches; `unity.py` picks
+  `unity-<major>.<minor>`, then `-staging`, then the last of that line). That Mono has a JIT-free full-AOT mode on
+  x86-64: `--enable-minimal=jit` is `DISABLE_JIT` (full AOT only) and no interpreter is built unless asked
+  (`--with-interp`). `unity_aot.sh` builds it with Unity's own macOS options (`--with-glib=embedded`, Boehm from the
+  tree, `_XOPEN_SOURCE`, no shared handles) plus the warnings clang 16 turned into errors, and compiles every image
+  `--aot=full` (no gsharedvt and no print-skipped in that Mono: what it leaves out it says in each log). The runtime
+  is `libmono.0.dylib`; the bridge opens it and, as that Mono has no aot modes, calls `mono_jit_set_aot_only(TRUE)`.
+  Its file layer is `mono/io-layer`, so the Windows-path conversion is its own patch
+  (`tools/unity_patches_legacy/01`, checked to apply on unity-5.0, 5.6, 2017.4 and 2018.4).
+  **Intel Macs only**: Mono 2.6 has no arm64 code generator, and it builds only on an Intel Mac (it has no offsets tool
+  for a cross compiler). Moving such a game onto MonoBleedingEdge's runtime stays the way to arm64.
+- **32-bit engines** (a 32-bit `UnityPlayer.dll` and `mono-2.0-bdwgc.dll`). The engine keeps runtime pointers in
+  32-bit fields and reads managed objects with the 32-bit layout (8-byte header, array data at 16), so no 64-bit
+  runtime can sit under it, whatever the bridge does. Instead the same fork is built as a 32-bit Windows runtime
+  (mingw: `--host=i686-w64-mingw32`, JIT and interpreter compiled out, libgcc linked in) and every image as a 32-bit
+  Windows DLL (`<assembly>.dll.dll`, the name Mono looks for on Windows; every symbol exported, as it finds its tables
+  by GetProcAddress), compiled by a cross compiler built here with the fork's offsets tool. The runtime, the images and
+  the engine are then rewritten together by DAISY's 32-bit route (`tools/build.py`): one pointer width, one calling
+  convention, no bridge, no thunks; the engine loads the runtime as on Windows. What the 32-bit layer had to learn:
+  Boehm on Windows stops each thread with SuspendThread and reads it with GetThreadContext, which only counted and
+  answered zeros; with a Mono runtime loaded they now stop the thread and read its registers (`runtime/k32_core.c`,
+  x86-64 rewrite only). **Intel Macs first**: on arm64 the lifted code's registers are partly in host registers, not
+  done yet. A 32-bit game on the legacy runtime is refused: Mono 2.6 cannot cross-compile to 32-bit x86 from a 64-bit
+  Mac.
+- **Unity 2017.1-2020.1 MonoBleedingEdge on arm64**: the fork has no arm64 macOS port before 2020.2. Intel works; arm64
+  waits for a back-port of the port.
 
 ## 8. Commands (build machine: the Intel test PC)
 
@@ -275,4 +294,9 @@ assembly, stops naming any assembly without an image).
    compiled; the oracle is a plug-in callback set through an `IntPtr` and a Burst function pointer in the corpus game.
 6. The fork patch for paths (4.7) and the arm64 root-scanning accessor in a64glue (4.8).
 7. intake.py: route Unity Mono to this instead of refusing (it refuses by name today, which stays correct until 1-3
-   pass the oracle), and refuse legacy Mono by name there too.
+   pass the oracle); the legacy and 32-bit routes (section 7) after their own first oracle.
+8. Legacy runtime: the first build on the Intel PC (expect configure and clang-16 fixes for Mono 2.6), a legacy
+   corpus game, and the ftnptr hooks (patch 09) ported to its marshal.c if a script needs them.
+9. 32-bit engines: the mingw runtime and cross compiler on the build Mac, the converter passing the runtime and every
+   `<assembly>.dll.dll` to tools/build.py with the engine, the 32-bit layer's calls Mono makes that it lacks (build.py
+   lists them), and SuspendThread/GetThreadContext for lifted code on arm64.

@@ -122,8 +122,9 @@ static void *rt_open(void) {
         char e[1024], d[1200]; uint32_t n = sizeof e;
         if (_NSGetExecutablePath(e, &n)) stop("the executable's path is too long", 0);
         char *q = strrchr(e, '/'); if (q) *q = 0;
-        static const char *const libs[] = {"libmonobdwgc-2.0.dylib", "libmonoboehm-2.0.dylib", "libmono-2.0.dylib"};
-        for (int i = 0; !h && i < 3; i++) { snprintf(d, sizeof d, "%s/../Frameworks/%s", e, libs[i]); h = dlopen(d, RTLD_NOW | RTLD_GLOBAL); }
+        /* the last is the legacy runtime's (Mono 2.6, Unity 5 to 2018 with the .NET 3.5 profile) */
+        static const char *const libs[] = {"libmonobdwgc-2.0.dylib", "libmonoboehm-2.0.dylib", "libmono-2.0.dylib", "libmono.0.dylib"};
+        for (int i = 0; !h && i < 4; i++) { snprintf(d, sizeof d, "%s/../Frameworks/%s", e, libs[i]); h = dlopen(d, RTLD_NOW | RTLD_GLOBAL); }
     }
     if (!h) stop("the Mac Mono runtime is not in the app's Frameworks folder: ", dlerror());
     return h;
@@ -354,8 +355,12 @@ def bridge_c(names):
                      'if (!t) { if (logging()) fprintf(stderr, "mono_bridge: internal call %s not declared by the game, not registered\\n", n ? n : "?"); return 0; }',
                      'return f_(a0, (uint64_t)(uintptr_t)t, 0, 0, 0, 0, 0, 0);']
         elif nm == 'mono_jit_init_version':
-            body += [f'mfn m = rt("mono_jit_set_aot_mode"); if (m == (mfn)absent) stop("the runtime cannot run ahead-of-time code only (no mono_jit_set_aot_mode)", 0);',
-                     f'm({MONO_AOT_MODE_FULL}, 0, 0, 0, 0, 0, 0, 0);   /* full AOT only: every method runs as machine code compiled before shipping */',
+            body += ['/* full AOT only: every method runs as machine code compiled before shipping. The legacy runtime (Mono 2.6)',
+                     '   has no aot modes, only mono_jit_set_aot_only, and is built without its JIT (DISABLE_JIT) either way */',
+                     'mfn m = (mfn)dlsym(rt_open(), "mono_jit_set_aot_mode");',
+                     f'if (m) m({MONO_AOT_MODE_FULL}, 0, 0, 0, 0, 0, 0, 0);',
+                     'else if ((m = (mfn)dlsym(rt_open(), "mono_jit_set_aot_only"))) m(1, 0, 0, 0, 0, 0, 0, 0);',
+                     'else stop("the runtime cannot run ahead-of-time code only (no mono_jit_set_aot_mode, no mono_jit_set_aot_only)", 0);',
                      'uint64_t r = f_(P8_);',
                      'rt("mono_dl_fallback_register")((uint64_t)(uintptr_t)dl_load, (uint64_t)(uintptr_t)dl_sym, (uint64_t)(uintptr_t)dl_close, 0, 0, 0, 0, 0);',
                      '/* Marshal\'s function pointers between the scripts and Windows code (Mono patch 09, docs/UNITY.md 4.5) */',
@@ -802,6 +807,7 @@ def selftest():
     nW = len(re.findall(r'^W64\(mono_bridge, ', b, re.M))
     arm(f'the bridge has one W64 entry per name ({len(names)})', nW == len(names), nW)
     arm('mono_jit_init_version sets full AOT (no interpreter) before init', b.index('m(3, 0') < b.index('uint64_t r = f_(a0', b.index('W64(mono_bridge, mono_jit_init_version')), '')
+    arm('... and on the legacy runtime, which has only mono_jit_set_aot_only, sets that before init', b.index('mono_jit_set_aot_only"))) m(1, 0') < b.index('uint64_t r = f_(a0', b.index('W64(mono_bridge, mono_jit_init_version')), '')
     arm('mono_set_dirs translates both path arguments', 'a0 = wpath(a0);\n    a1 = wpath(a1);' in b[b.index('mono_set_dirs, '):], '')
     # compile both, for both arches, and make the arm64 entry points the way daisy64.py does
     T = tempfile.mkdtemp(prefix='unity-gen-')

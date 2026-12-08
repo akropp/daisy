@@ -64,11 +64,27 @@ J() { python3 -I -B -c 'import json,sys; v=json.load(open(sys.argv[1])); [v:=v.g
 ROUTE=$(J route); WHY=$(J why)
 [ "$ROUTE" = aot ] || die "not compiled ahead of time: route '$ROUTE': $WHY"
 VER=$(J version); MANAGED="$GAME/$(J managed)"; CANDS=$(J branches); OKARCH=$(J arches)
-for a in $ARCHES; do
-    case " $OKARCH " in *" $a "*) ;; *) die "Unity $VER has no $a route yet: $WHY" ;; esac
-done
+FLAVOUR=$(J flavour); TARGET=$(J target); TARGET=${TARGET:-mac}
+# three builds of the fork (docs/UNITY.md 7):
+#   mac, bleedingedge - the Mac runtime and Mac images, x86_64 and arm64 (the bridge joins them to the engine)
+#   mac, legacy       - the Mono 2.6-era runtime of Unity 5 to 2018 (.NET 3.5 profile), x86_64 only: no arm64 back end
+#   win32             - a 32-bit engine: the runtime as a 32-bit Windows DLL and every image a 32-bit Windows DLL
+#                       (mingw), rewritten with the engine by the 32-bit route (tools/build.py); one arch, i686
+if [ "$TARGET" = win32 ]; then
+    [ "$FLAVOUR" = legacy ] && die "a 32-bit legacy-runtime game: Mono 2.6 cannot compile for 32-bit x86 from a 64-bit Mac (it has no offsets tool for a cross compiler)"
+    ARCHES=i686
+else
+    [ "$FLAVOUR" = legacy ] && [ "$ARCH" = universal ] && ARCHES=x86_64
+    for a in $ARCHES; do
+        case " $OKARCH " in *" $a "*) ;; *) die "Unity $VER has no $a route yet: $WHY" ;; esac
+    done
+fi
 [ -d "$MANAGED" ] || die "no Managed folder at $MANAGED"
-say "Unity $VER, Mono (MonoBleedingEdge), $(ls "$MANAGED"/*.dll | wc -l | tr -d ' ') assemblies, arches: $ARCHES"
+say "Unity $VER, Mono ($FLAVOUR, for $TARGET), $(ls "$MANAGED"/*.dll | wc -l | tr -d ' ') assemblies, arches: $ARCHES"
+MINGW=i686-w64-mingw32   # the 32-bit Windows toolchain (Homebrew's mingw-w64): only the win32 build uses it
+if [ "$TARGET" = win32 ] && [ "$DRY" != 1 ]; then
+    command -v "$MINGW-gcc" >/dev/null || die "the win32 build needs $MINGW-gcc (mingw-w64), which is not installed"
+fi
 
 # ---- 2. the fork, at the matching branch ---------------------------------------------------------------------------
 if [ -z "$BRANCH" ]; then
@@ -99,7 +115,8 @@ say "fork $BRANCH at $COMMIT"
 # DAISY's changes to the runtime (the Windows-path hook on its file layer, docs/UNITY.md 5) are patch files applied
 # to the clean clone; each is checked before it is applied, and a clone with half a patch is never built
 # tools/unity_patches holds the ones every build needs (newer macOS SDKs); UNITY_MONO_PATCHES names another folder
-PATCHES="${UNITY_MONO_PATCHES:-$H/tools/unity_patches}"
+# the legacy runtime has its own (a different file layer: mono/io-layer)
+PATCHES="${UNITY_MONO_PATCHES:-$H/tools/unity_patches$( [ "$FLAVOUR" = legacy ] && echo _legacy || true )}"
 # (|| true: an empty or missing folder is an empty set, not a silent stop under set -e and pipefail)
 PSUM=$( { cat "$PATCHES"/*.patch 2>/dev/null || true; } | shasum -a 256 | cut -c1-16)
 # every patch applied to the clone is kept beside it (.daisy-applied/); when the set changes (a patch edited or
@@ -134,6 +151,7 @@ fi
 # the garbage collector: Unity's runtime is Boehm (bdwgc); the configure option for it changed name over the years
 gcflags() {
     if [ -n "${UNITY_MONO_GC_FLAGS:-}" ]; then echo "$UNITY_MONO_GC_FLAGS"; return; fi
+    [ "$FLAVOUR" = legacy ] && { echo "--with-gc=included"; return; }   # Mono 2.6: Boehm, the copy in the tree
     local h; h=$( [ "$DRY" = 1 ] && [ ! -x "$SRC/configure" ] && echo "--with-libgc" || "$SRC/configure" --help 2>/dev/null )
     if grep -q -- '--with-bdwgc' <<<"$h"; then echo "--with-bdwgc=yes --with-sgen=no"
     elif grep -q -- '--with-libgc' <<<"$h"; then echo "--with-libgc=included --with-sgen=no"
@@ -142,8 +160,10 @@ gcflags() {
 # the runtime's code generator and its interpreter, both compiled out: nothing runs that was not compiled to machine
 # code before the app shipped. With both gone the fork also leaves out its IL generator; the two places that still
 # called it (Boehm's write-barrier wrapper, the arm64 struct check) are patch 07.
-noexec_flags() { echo "--enable-minimal=com,shared_perfcounters,jit,interpreter"; }
-triple() { [ "$1" = arm64 ] && echo aarch64-apple-darwin || echo x86_64-apple-darwin; }
+# The legacy runtime (Mono 2.6) builds no interpreter unless asked (--with-interp), and its --enable-minimal=jit is
+# DISABLE_JIT, full AOT only; Unity's own macOS build left out com, logging, profiler and debug the same way.
+noexec_flags() { if [ "$FLAVOUR" = legacy ]; then echo "--enable-minimal=jit,com"; else echo "--enable-minimal=com,shared_perfcounters,jit,interpreter"; fi; }
+triple() { case $1 in arm64) echo aarch64-apple-darwin ;; i686) echo $MINGW ;; *) echo x86_64-apple-darwin ;; esac; }
 # no class libraries (the game brings its own, matched to this runtime by branch), no BoringSSL (Unity's TLS is the
 # engine's unitytls), no DTrace probes
 # the options Unity's own build passes on every platform and on macOS (external/buildscripts/build.pl): the engine
@@ -152,13 +172,15 @@ triple() { [ "$1" = arm64 ] && echo aarch64-apple-darwin || echo x86_64-apple-da
 COMMON="--disable-nls --disable-mcs-build --disable-btls --disable-dtrace --enable-no-threads-discovery=yes \
  --enable-ignore-dynamic-loading=yes --enable-dont-register-main-static-data=yes --enable-thread-local-alloc=no \
  --enable-unity-define=yes --disable-parallel-mark --enable-verify-defines"
+# the legacy runtime's configure knows none of those; Unity built it with these (external/buildscripts/build_runtime_osx.pl)
+[ "$FLAVOUR" = legacy ] && COMMON="--disable-nls --disable-mcs-build --with-glib=embedded"
 
 # configure and the Makefile.in files are generated (autogen.sh needs autoconf, automake and libtool, which a Mac does
 # not have): the output DAISY ships for this branch's pinned commit is used when it exists, autogen.sh otherwise
 if [ ! -x "$SRC/configure" ]; then
     if [ -f "$AUTOGEN" ] && [ -f "$PIN" ] && { [ "$DRY" = 1 ] || [ "$(git -C "$SRC" rev-parse HEAD)" = "$(cat "$PIN")" ]; }; then
         run tar -xzf "$AUTOGEN" -C "$SRC" || die "the shipped configure output did not unpack"
-    elif command -v autoreconf >/dev/null && command -v libtoolize >/dev/null; then
+    elif [ "$DRY" = 1 ] || { command -v autoreconf >/dev/null && command -v libtoolize >/dev/null; }; then
         ( cd "$SRC" 2>/dev/null || [ "$DRY" = 1 ]; run env NOCONFIGURE=1 ./autogen.sh ) || die "autogen failed"
     else
         die "no configure output is shipped for $BRANCH and autoconf/automake/libtool are not installed"
@@ -170,9 +192,12 @@ build() {   # build <kind compiler|runtime> <arch> <prefix>
     local cc="clang -arch $a -isysroot $SDK -mmacosx-version-min=$MINOS" flags="$COMMON $(gcflags)"
     run mkdir -p "$b"
     local extra=
+    [ "$FLAVOUR" = legacy ] && [ "$HOSTARCH" != x86_64 ] && die "the legacy runtime is built on an Intel Mac: Mono 2.6 has no offsets tool for a cross compiler"
     if [ "$kind" = runtime ]; then
         flags="$flags $(noexec_flags | tr '\n' ' ')"
         [ "$a" != "$HOSTARCH" ] && flags="$flags --host=$t"
+        # a 32-bit Windows DLL: mingw's compiler, its own C runtime and libgcc linked in (no mingw DLL beside it)
+        [ "$a" = i686 ] && cc="$MINGW-gcc -static-libgcc"
     elif [ "$a" != "$HOSTARCH" ]; then
         # a cross compiler runs here and writes $a code; Mono needs the target's structure offsets, read from the
         # target runtime's build tree by the fork's offsets tool (libclang)
@@ -180,8 +205,10 @@ build() {   # build <kind compiler|runtime> <arch> <prefix>
         if [ ! -f "$off" ]; then
             [ -f "$SRC/mono/tools/offsets-tool/offsets-tool.py" ] || [ "$DRY" = 1 ] || die "the fork has no mono/tools/offsets-tool: build the $a compiler on a $a Mac instead"
             local lc; lc=$(find "$(xcode-select -p)" -name libclang.dylib 2>/dev/null | head -1); [ -n "$lc" ] || [ "$DRY" = 1 ] || die "no libclang.dylib for the offsets tool"
+            # the 32-bit Windows target's headers are mingw's (UNITY_MINGW_SYSROOT, else what its gcc reports)
+            local sys="$SDK"; [ "$a" = i686 ] && sys="${UNITY_MINGW_SYSROOT:-$( [ "$DRY" = 1 ] && echo '<mingw sysroot>' || $MINGW-gcc -print-sysroot)}"
             run python3 "$SRC/mono/tools/offsets-tool/offsets-tool.py" --targetdir="$CACHE/build/$BRANCH/runtime-$a" --abi="$t" \
-                --monodir="$SRC" --outfile="$off" --libclang="$lc" --sysroot="$SDK"
+                --monodir="$SRC" --outfile="$off" --libclang="$lc" --sysroot="$sys"
         fi
         flags="$flags --target=$t --with-cross-offsets=$off"
         cc="clang -arch $HOSTARCH -isysroot $SDK"
@@ -193,9 +220,14 @@ build() {   # build <kind compiler|runtime> <arch> <prefix>
     local key; key="$PSUM $(printf '%s' "$flags $extra" | shasum -a 256 | cut -c1-16)"
     [ -f "$pre/.done" ] && [ "$(cat "$pre/.done")" = "$key" ] && { say "$kind $a: cached at $pre"; return; }
     OLDC="-Wno-error=int-conversion -Wno-error=incompatible-function-pointer-types"
+    # Mono 2.6 is C of 2009: clang 16 made its implicit declarations and loose pointer types errors, and it inlines
+    # the gnu89 way; the defines are Unity's own for this runtime on the Mac
+    [ "$FLAVOUR" = legacy ] && OLDC="$OLDC -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=return-type -fgnu89-inline -D_XOPEN_SOURCE=1 -DMONO_DISABLE_SHM=1 -DDISABLE_SHARED_HANDLES=1"
+    [ "$a" = i686 ] && [ "$kind" = runtime ] && OLDC="-Wno-error=int-conversion -Wno-error=incompatible-pointer-types"   # gcc, not clang
+    local cxx="${cc/clang/clang++}"; cxx="${cxx/-gcc/-g++}"   # clang -> clang++, mingw's gcc -> g++
     say "$kind $a: configure $flags"
     ( cd "$b" 2>/dev/null || [ "$DRY" = 1 ]
-      runlog "$OUT/logs/configure-$kind-$a.log" env CC="$cc" CXX="${cc/clang/clang++}" CFLAGS="-O2 -g $OLDC" "$SRC/configure" --prefix="$pre" $flags &&
+      runlog "$OUT/logs/configure-$kind-$a.log" env CC="$cc" CXX="$cxx" CFLAGS="-O2 -g $OLDC" "$SRC/configure" --prefix="$pre" $flags &&
       # Mono's own unit tests link against SGen, which this build leaves out: skipped in every sub-make
       runlog "$OUT/logs/make-$kind-$a.log" make -j"$JOBS" native_unit_test_dirs= managed_unit_test_dirs= $extra &&
       runlog "$OUT/logs/install-$kind-$a.log" make install native_unit_test_dirs= managed_unit_test_dirs= $extra ) || die "$kind $a failed: see $OUT/logs/*-$kind-$a.log"
@@ -210,7 +242,7 @@ check_nojit() {
     [ "$DRY" = 1 ] && { say "dry run: would check $lib for the JIT's code generator (mono_arch_output_basic_block)"; return; }
     # nm's list is read whole first: under pipefail, grep -q stopping at the first match kills nm with SIGPIPE and the
     # pipe reads as failed whatever grep found (the JIT check then passed and the loader check failed, both wrongly)
-    local syms; syms=$(nm -a "$lib" 2>/dev/null)
+    local syms; syms=$( [ "$TARGET" = win32 ] && $MINGW-nm -a "$lib" 2>/dev/null || nm -a "$lib" 2>/dev/null )
     if grep -q 'mono_arch_output_basic_block\|_mono_arch_emit_prolog' <<<"$syms"; then
         die "$lib still holds the JIT's code generator (mono_arch_output_basic_block): the runtime was not built with --enable-minimal=jit"
     fi
@@ -221,7 +253,9 @@ check_nojit() {
     say "$(basename "$lib"): no code generator, no interpreter, AOT loader present"
 }
 
-findlib() { ls "$1"/lib/libmonobdwgc-2.0.dylib "$1"/lib/libmonoboehm-2.0.dylib "$1"/lib/libmono-2.0.dylib 2>/dev/null | head -1 || true; }
+findlib() {   # the runtime library: the Mac dylib (Mono 2.6 calls it libmono.0.dylib), or the 32-bit Windows DLL
+    if [ "$TARGET" = win32 ]; then ls "$1"/bin/libmonobdwgc-2.0*.dll "$1"/bin/libmonoboehm-2.0*.dll "$1"/bin/libmono-2.0*.dll 2>/dev/null | head -1 || true; return; fi
+    ls "$1"/lib/libmonobdwgc-2.0.dylib "$1"/lib/libmonoboehm-2.0.dylib "$1"/lib/libmono-2.0.dylib "$1"/lib/libmono.0.dylib 2>/dev/null | head -1 || true; }
 findmono() { for x in "$1"/bin/*mono-bdwgc "$1"/bin/*mono-boehm "$1"/bin/*mono-sgen "$1"/bin/mono; do [ -x "$x" ] && file "$x" | grep -q Mach-O && { echo "$x"; return; }; done; [ "$DRY" = 1 ] && echo "$1/bin/mono" || true; }
 
 # ---- 3 + 4. per arch: runtime, compiler, AOT images ----------------------------------------------------------------
@@ -234,8 +268,8 @@ for a in $ARCHES; do
     RT="$CACHE/build/$BRANCH/prefix-runtime-$a"; CP="$CACHE/build/$BRANCH/prefix-compiler-$a"
     build runtime "$a" "$RT"
     build compiler "$a" "$CP"
-    LIB=$(findlib "$RT"); [ -n "$LIB" ] || [ "$DRY" = 1 ] || die "runtime $a: no libmono*-2.0.dylib in $RT/lib"
-    LIB=${LIB:-$RT/lib/libmonobdwgc-2.0.dylib}
+    LIB=$(findlib "$RT"); [ -n "$LIB" ] || [ "$DRY" = 1 ] || die "runtime $a: no Mono runtime library in $RT"
+    LIB=${LIB:-$( [ "$TARGET" = win32 ] && echo "$RT/bin/libmonobdwgc-2.0.dll" || echo "$RT/lib/libmonobdwgc-2.0.dylib" )}
     check_nojit "$LIB"
     MONO=$(findmono "$CP"); [ -n "$MONO" ] || die "compiler $a: no mono executable in $CP/bin"
     run mkdir -p "$OUT/obj/$a"
@@ -245,25 +279,40 @@ for a in $ARCHES; do
         # (the runtime has neither; the bridge sets MONO_AOT_MODE_FULL);
         # gsharedvt: one shared body for generic code over value types the compiler cannot see (the usual hole of
         # full AOT); the trampoline counts are sized for a large game (the defaults run out in UnityEngine)
-        if ! runlog "$log" env MONO_PATH="$MANAGED" "$MONO" -O=gsharedvt \
-              --aot=full,asmonly,print-skipped,outfile="$OUT/obj/$a/$x.s",nimt-trampolines=4096,ntrampolines=16384,nrgctx-trampolines=16384,ngsharedvt-trampolines=8192 \
-              "$MANAGED/$x"; then
+        # Mono 2.6 has neither gsharedvt nor print-skipped (what it leaves out it says in the log as it goes)
+        if [ "$FLAVOUR" = legacy ]; then opt=(); aot="full,asmonly,outfile=$OUT/obj/$a/$x.s,nimt-trampolines=4096,ntrampolines=16384,nrgctx-trampolines=16384"
+        else opt=(-O=gsharedvt); aot="full,asmonly,print-skipped,outfile=$OUT/obj/$a/$x.s,nimt-trampolines=4096,ntrampolines=16384,nrgctx-trampolines=16384,ngsharedvt-trampolines=8192"; fi
+        if ! runlog "$log" env MONO_PATH="$MANAGED" "$MONO" ${opt[@]+"${opt[@]}"} --aot="$aot" "$MANAGED/$x"; then
             say "AOT $a $x: FAILED (see $log)"; FAILED=$((FAILED + 1)); continue
+        fi
+        if [ "$TARGET" = win32 ]; then
+            # a 32-bit Windows DLL named as the runtime looks for it on Windows (<image name>.dll); the runtime finds
+            # its tables by GetProcAddress, so every symbol is exported
+            run $MINGW-gcc -c "$OUT/obj/$a/$x.s" -o "$OUT/obj/$a/$x.o"
+            run $MINGW-gcc -shared -static-libgcc -Wl,--export-all-symbols -o "$OUT/obj/$a/$x.dll" "$OUT/obj/$a/$x.o"
+            continue
         fi
         run clang -arch "$a" -isysroot "$SDK" -mmacosx-version-min="$MINOS" -c "$OUT/obj/$a/$x.s" -o "$OUT/obj/$a/$x.o"
         run clang -arch "$a" -isysroot "$SDK" -mmacosx-version-min="$MINOS" -dynamiclib -undefined dynamic_lookup \
             -install_name "@rpath/$x.dylib" -o "$OUT/obj/$a/$x.dylib" "$OUT/obj/$a/$x.o"
     done
+    # the 32-bit runtime goes under the name the engine loads; the images beside their assemblies; nothing to join
+    if [ "$TARGET" = win32 ]; then
+        run cp -p "$LIB" "$OUT/runtime/mono-2.0-bdwgc.dll"
+        for x in $ASMS; do [ -f "$OUT/obj/$a/$x.dll" ] || [ "$DRY" = 1 ] && run cp -p "$OUT/obj/$a/$x.dll" "$OUT/managed/$x.dll"; done
+        continue
+    fi
     run cp -p "$LIB" "$OUT/runtime/$(basename "$LIB").$a"
     PH=$(ls "$RT"/lib/libMonoPosixHelper.dylib 2>/dev/null || true); [ -n "$PH" ] && run cp -p "$PH" "$OUT/runtime/libMonoPosixHelper.dylib.$a"
 done
 
 # one universal file per output, beside the assembly it belongs to (the runtime opens <assembly>.dylib)
 for x in $ASMS; do
+    [ "$TARGET" = win32 ] && break
     parts=(); for a in $ARCHES; do [ -f "$OUT/obj/$a/$x.dylib" ] || [ "$DRY" = 1 ] && parts+=("$OUT/obj/$a/$x.dylib"); done
     [ ${#parts[@]} -gt 0 ] && run lipo -create -output "$OUT/managed/$x.dylib" "${parts[@]}"
 done
-for f in libmonobdwgc-2.0.dylib libmonoboehm-2.0.dylib libmono-2.0.dylib libMonoPosixHelper.dylib; do
+for f in libmonobdwgc-2.0.dylib libmonoboehm-2.0.dylib libmono-2.0.dylib libmono.0.dylib libMonoPosixHelper.dylib; do
     parts=(); for a in $ARCHES; do [ -f "$OUT/runtime/$f.$a" ] && parts+=("$OUT/runtime/$f.$a"); done
     [ ${#parts[@]} -gt 0 ] || continue
     run lipo -create -output "$OUT/runtime/$f" "${parts[@]}"
@@ -274,12 +323,14 @@ done
 if [ "$DRY" = 0 ]; then
     {
         echo "unity $VER"; echo "fork $REPO $BRANCH $COMMIT"; echo "arches $ARCHES"; echo "gc $(gcflags)"; echo "noexec $(noexec_flags | tr '\n' ' ')"
-        ( cd "$OUT" && find runtime managed -type f -name '*.dylib' -print0 | sort -z | xargs -0 shasum -a 256 )
+        echo "flavour $FLAVOUR target $TARGET"
+        ( cd "$OUT" && find runtime managed -type f \( -name '*.dylib' -o -name '*.dll.dll' -o -name 'mono-2.0-bdwgc.dll' \) -print0 | sort -z | xargs -0 shasum -a 256 )
     } > "$OUT/manifest.txt"
     # mono prints one "Compiled: N/M ... Failed: K" style line per image and, with print-skipped, each method left out
     grep -h -E 'Compiled:|Skip|FAILED|Failed' "$OUT"/logs/aot-*.log > "$OUT/skipped.txt" 2>/dev/null || true
-    say "images: $(ls "$OUT"/managed/*.dll.dylib 2>/dev/null | wc -l | tr -d ' ') of $(echo $ASMS | wc -w | tr -d ' ') assemblies; assemblies that failed: $FAILED"
+    say "images: $(ls "$OUT"/managed/*.dll.dylib "$OUT"/managed/*.dll.dll 2>/dev/null | wc -l | tr -d ' ') of $(echo $ASMS | wc -w | tr -d ' ') assemblies; assemblies that failed: $FAILED"
     say "methods not compiled ahead of time: $(grep -c -i 'skip' "$OUT/skipped.txt" || true) (list: $OUT/skipped.txt)"
 fi
 [ "$FAILED" = 0 ] || die "$FAILED assemblies did not compile; the game cannot run without every image"
-say "done: $OUT/runtime (the Mac runtime), $OUT/managed (assemblies + their images)"
+if [ "$TARGET" = win32 ]; then say "done: $OUT/runtime/mono-2.0-bdwgc.dll (the 32-bit Windows runtime) and $OUT/managed/*.dll.dll (the images): rewrite them with the engine (docs/UNITY.md 7)"
+else say "done: $OUT/runtime (the Mac runtime), $OUT/managed (assemblies + their images)"; fi

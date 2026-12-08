@@ -47,8 +47,9 @@ if UNITY:
     if _u.get('route') != 'aot': raise SystemExit(f'daisy64: --unity-aot: {_u.get("why")}')
     if os.environ.get('DAISY_HOST', 'local') != 'local': raise SystemExit('daisy64: --unity-aot builds on this Mac only (DAISY_HOST=local)')
     if not (os.path.isdir(UNITY + '/runtime') and os.path.isdir(UNITY + '/managed')): raise SystemExit(f'daisy64: --unity-aot {UNITY}: no runtime/ and managed/ (run tools/unity_aot.sh first)')
-    _rtlib = [f for f in os.listdir(UNITY + '/runtime') if f.startswith('libmono') and f.endswith('-2.0.dylib')]
-    if not _rtlib: raise SystemExit(f'daisy64: --unity-aot: no libmono*-2.0.dylib in {UNITY}/runtime')
+    # libmono*-2.0.dylib, or libmono.0.dylib for the legacy runtime (Mono 2.6, Unity 5 to 2018 with .NET 3.5)
+    _rtlib = [f for f in os.listdir(UNITY + '/runtime') if f.startswith('libmono') and f.endswith(('-2.0.dylib', '.0.dylib'))]
+    if not _rtlib: raise SystemExit(f'daisy64: --unity-aot: no libmono*-2.0.dylib or libmono.0.dylib in {UNITY}/runtime')
     _ar = subprocess.run(['lipo', '-archs', f'{UNITY}/runtime/{_rtlib[0]}'], capture_output=True, text=True).stdout.split()
     if ARCH not in _ar: raise SystemExit(f'daisy64: --unity-aot: the runtime has {_ar or "no readable"} code, not {ARCH}')
     skip |= {'mono-2.0-bdwgc.dll', 'mono-2.0-sgen.dll', 'mono.dll', 'monoposixhelper.dll'} | {f.lower() for f in os.listdir(os.path.join(folder, _u['managed']))}
