@@ -468,7 +468,9 @@ if [ $rc = 0 ] && [ -n "$j" ] && [ "$(get kind)" = linux ]; then
     case "$t" in ''|.|..|-*|*/*) t="$n";; esac   # the folder below is replaced: it must be a plain child of OUT
     D="$OUT/$t"; B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1; trap 'rm -rf "$B"' EXIT
     echo "STAGE Rewriting $(basename "$lexe")"; echo "PROGRESS 15"
-    "$PY" -I -B "$K/kit/tools/elf2mac.py" build "$lf/$lexe" "$B/o" --name "$n" --root "$lf" --arch "$larch" > "$B/build.log" 2>&1
+    # an installed Flatpak app: its runtime (what the app sees as /usr) is the second library folder
+    lkit=$(get kit); set -- ; [ -n "$lkit" ] && set -- --kit "$lkit"
+    "$PY" -I -B "$K/kit/tools/elf2mac.py" build "$lf/$lexe" "$B/o" --name "$n" --root "$lf" --arch "$larch" "$@" > "$B/build.log" 2>&1
     [ -x "$B/o/$n" ] || { grep -E "PROBLEM|elf2mac:|error|not lifted" "$B/build.log" | head -8; echo "FAILED: the Linux program did not build"; exit 1; }
     echo "PROGRESS 90"; echo "STAGE Finishing"
     A="$B/$n.app/Contents"; mkdir -p "$A/MacOS" "$A/Resources"; mv "$B/o/$n" "$A/MacOS/$n"

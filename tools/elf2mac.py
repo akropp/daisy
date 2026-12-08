@@ -297,8 +297,74 @@ def _desktop(members):
     return [n for n, _, _ in members if n.endswith('.desktop')]
 
 
+# ---------------------------------------------------------------- Flatpak (an installed app's folder)
+def _keyfile(text):
+    """a freedesktop key file (Flatpak's metadata, .flatpakref): {group: {key: value}}"""
+    out, g = {}, None
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith('#'): continue
+        if ln.startswith('[') and ln.endswith(']'): g = out.setdefault(ln[1:-1], {}); continue
+        if g is not None and '=' in ln: k, v = ln.split('=', 1); g[k.strip()] = v.strip()
+    return out
+
+
+def flatpak_app(path):
+    """an installed Flatpak app at or below path: (its deploy folder, metadata), else None. The deploy folder holds
+    `metadata` (an [Application] group: name, runtime, command) and `files/`, which the app sees as /app. Found from the
+    app's folder as Flatpak installs it (app/<id>/<arch>/<branch>/active or a commit folder), the deploy folder itself,
+    or a folder holding one of those (a copy of ~/.local/share/flatpak or /var/lib/flatpak)"""
+    if not os.path.isdir(path): return None
+    best = None
+    for top, dirs, files in os.walk(path):
+        depth = top[len(path):].count(os.sep)
+        if depth > 6: dirs[:] = []; continue
+        dirs.sort(key=lambda x: (x != 'active', x))                     # the active deploy before older commits
+        if 'metadata' in files and os.path.isdir(os.path.join(top, 'files')):
+            try: meta = _keyfile(open(os.path.join(top, 'metadata'), encoding='utf-8', errors='replace').read())
+            except OSError: continue
+            if 'Application' in meta and (best is None or depth < best[2]): best = (top, meta, depth)
+        if best and depth >= best[2]: dirs[:] = []
+    return best[:2] if best else None
+
+
+def flatpak_runtime(deploy, meta, search=()):
+    """the folder the app's runtime (metadata runtime=<id>/<arch>/<branch>) is installed in, which the app sees as
+    /usr: runtime/<id>/<arch>/<branch>/active/files of the same installation, or under one of the search folders;
+    None when it is not there"""
+    ref = (meta.get('Application') or {}).get('runtime', '')
+    parts = ref.split('/')
+    if len(parts) != 3: return None
+    rel = os.path.join('runtime', *parts)
+    roots, p = list(search), os.path.abspath(deploy)
+    while p != os.path.dirname(p):
+        if os.path.basename(p) == 'app': roots.insert(0, os.path.dirname(p))
+        p = os.path.dirname(p)
+    for r in roots:
+        for top, dirs, _ in os.walk(r):
+            if top[len(r):].count(os.sep) > 4: dirs[:] = []; continue
+            d = os.path.join(top, rel)
+            if os.path.isdir(d):
+                for sub in ['active'] + sorted(os.listdir(d)):
+                    f = os.path.join(d, sub, 'files')
+                    if os.path.isdir(os.path.join(f, 'lib')): return f
+    return None
+
+
+FLATPAK_FILE_WHY = ('a {what} is installed through OSTree, which DAISY does not unpack on a Mac yet: install it with Flatpak on '
+                    'a Linux machine and give DAISY the installed folder (~/.local/share/flatpak or /var/lib/flatpak, with the '
+                    'app under app/{name} and its runtime under runtime/)')
+
+
 def identify(path):
     """what a dropped file or folder is, as a dict (intake.py's JSON style)"""
+    if os.path.isdir(path) and flatpak_app(path):
+        deploy, meta = flatpak_app(path); a = meta['Application']
+        files = os.path.join(deploy, 'files')
+        out = identify(files); out.update(kind='flatpak-app', path=path, deploy=deploy, flatpak_id=a.get('name', ''),
+                                         runtime=a.get('runtime', ''), command=a.get('command', ''),
+                                         route='the app is files/ (/app); its libraries from files/lib, then the runtime (/usr)')
+        return out
     if os.path.isdir(path):
         found = []
         for root, _, files in os.walk(path):
@@ -371,8 +437,11 @@ def identify(path):
     if b[:4] == b'hsqs':
         return dict(kind='snap' if name.endswith('.snap') else 'squashfs', path=path, route='unpack squashfs, then meta/snap.yaml apps')
     if name.endswith('.flatpak') or name.endswith('.flatpakref'):
-        # a single-file Flatpak bundle is an OSTree static delta (GVariant); recognised by name, unpacked with ostree
-        return dict(kind='flatpak', path=path, route='unpack the OSTree delta (needs ostree), then files/bin')
+        # a single-file bundle is an OSTree static delta; a .flatpakref names a remote OSTree repository: neither is
+        # unpacked on a Mac yet (FLATPAK_FILE_WHY); an installed app's folder is (flatpak_app)
+        ref = _keyfile(b[:65536].decode('utf-8', 'replace')).get('Flatpak Ref', {}) if name.endswith('.flatpakref') else {}
+        return dict(kind='flatpak', path=path, flatpak_id=ref.get('Name', ''), url=ref.get('Url', ''),
+                    route='refused: ' + FLATPAK_FILE_WHY.format(what='.flatpakref' if ref else 'Flatpak bundle', name=ref.get('Name', '<id>')))
     if b[:2] == b'#!' and (b'makeself' in b[:20000].lower() or name.endswith('.run')):
         return dict(kind='makeself', path=path, route='the archive after the shell header (offset from its script), then tar')
     if b[257:262] == b'ustar' or b[:2] == b'\x1f\x8b' or b[:6] == b'\xfd7zXZ\0' or b[:3] == b'BZh' or b[:4] == b'\x28\xb5\x2f\xfd':
@@ -622,6 +691,22 @@ def _pkg_name(path, info):
 def unpack(path, out):
     """a package -> a folder (its Linux root) and the programs in it, best first (JSON like intake.py's)"""
     info = identify(path); kind = info['kind']
+    if kind == 'flatpak-app':
+        # an installed Flatpak app: its files/ is the package's root (the app's /app), its runtime the second library
+        # folder (kit: what the app sees as /usr); without the runtime, glibc comes from DAISY's pinned kit and any other
+        # runtime library is named as missing (build says which)
+        meta = _keyfile(open(os.path.join(info['deploy'], 'metadata'), encoding='utf-8', errors='replace').read())
+        root = os.path.join(info['deploy'], 'files')
+        rt = flatpak_runtime(info['deploy'], meta, [os.path.abspath(path)])
+        res = dict(kind=kind, path=path, root=os.path.abspath(root), kit=rt, runtime=info['runtime'], flatpak_id=info['flatpak_id'],
+                   runtime_found=bool(rt))
+        res['name'] = info['flatpak_id'].split('.')[-1] or _pkg_name(path, info)
+        res.update(rank(res['root'], res['name']))
+        cmd = info.get('command')
+        if cmd:   # metadata's command is what `flatpak run` starts: files/bin/<command>
+            c0 = next((c for c in res['candidates'] if c['path'] == os.path.join('bin', cmd)), None)
+            if c0: res['candidates'] = [dict(c0, why='the Flatpak metadata command' + (', ' + c0['why'] if c0.get('why') else ''))] + [c for c in res['candidates'] if c is not c0]
+        return res
     if os.path.isdir(path):
         res = dict(kind=kind, path=path, root=os.path.abspath(path))
     else:
@@ -675,7 +760,7 @@ def unpack(path, out):
             elif kind == 'elf':
                 R.file(os.path.basename(path), fh, 0o755)
             elif kind == 'flatpak':
-                raise SystemExit('elf2mac: a Flatpak bundle is an OSTree delta; unpacking it needs ostree, which macOS does not have')
+                raise SystemExit('elf2mac: ' + info['route'][len('refused: '):])
             else:
                 raise SystemExit(f'elf2mac: {path}: not a Linux program or package')
         R.finish()
@@ -1094,6 +1179,21 @@ BRIDGES = {
     'libpulse-simple.so.0': dict(name='pulse', headers=['usr/include/pulse/sample.h', 'usr/include/pulse/def.h', 'usr/include/pulse/simple.h'], export=r'pa_simple_\w+'),
     'libpulse.so.0': dict(name='pulse', headers=['usr/include/pulse/sample.h', 'usr/include/pulse/def.h', 'usr/include/pulse/error.h'], export=r'pa_\w+'),
 }
+
+
+def lib_sources(link, root=None, kit=None):
+    """where each library of a link came from, for the build log: the package, the second folder (a Flatpak runtime, or
+    the userland kit), a bridge to the Mac's own"""
+    out = {}
+    rr = os.path.realpath(root or link.root); kk = os.path.realpath(kit) if kit else None
+    for m in link.mods[1:]:
+        p = os.path.realpath(m.path)
+        w = ('bridged to the Mac' if getattr(m, 'bridge', False) else 'the package' if p.startswith(rr + os.sep)
+             else 'DAISY\'s pinned Debian kit' if p.startswith(os.path.realpath(KIT_DIR)) or p.startswith(os.path.realpath(KIT_DIR_A64))
+             else 'the Flatpak runtime' if kk and p.startswith(kk + os.sep) and os.path.exists(os.path.join(os.path.dirname(rr), 'metadata'))
+             else 'the second library folder' if kk and p.startswith(kk + os.sep) else 'elsewhere')
+        out.setdefault(w, []).append(m.name)
+    return out
 
 
 def eh_targets(e):
@@ -1621,8 +1721,14 @@ class Link:
             except SystemExit as ex: self.problems.setdefault('bridge not added', []).append(f'{n}: {ex}')
         if self.missing:
             kit = [n for n, _ in self.missing if n.startswith(GLIBC_SET)]
+            # a Flatpak app's files/ (its metadata beside it): what is not glibc's is its runtime's to give
+            fm = os.path.join(os.path.dirname(self.root), 'metadata')
+            rt = (_keyfile(open(fm, encoding='utf-8', errors='replace').read()).get('Application') or {}).get('runtime') if os.path.isfile(fm) else None
+            other = [n for n, _ in self.missing if not n.startswith(GLIBC_SET)]
             raise SystemExit('elf2mac: libraries not found in the package: ' + ', '.join(f'{n} (for {w})' for n, w in self.missing)
-                             + ('; ' + ', '.join(kit) + ' come from the Linux userland kit (docs/LINUX.md D2 step 3)' if kit else ''))
+                             + ('; ' + ', '.join(kit) + ' come from the Linux userland kit (docs/LINUX.md D2 step 3)' if kit else '')
+                             + (f'; {", ".join(other)} come from the Flatpak runtime {rt}: give DAISY the installation folder that holds '
+                                f'runtime/{rt}' if rt and other else ''))
         # a glibc set (docs/LINUX.md 2a): ld.so is in the closure (libc.so.6 needs it), so it is placed and lifted
         # like the others and does its own work at run time: the image keeps the files' bytes, and the relocations
         # are read only to find code. libc's private interface to ld.so (_rtld_global and the rest) is then glibc's
@@ -2279,6 +2385,7 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
         print(f'linked: {", ".join(f"{m.name} at {m.bias + m.lo:#x}" for m in link.mods)}; init order {link.init_order}; '
               f'{len(link.inits)} start-up functions, {len(link.irel)} IRELATIVE, TLS {link.tls_size} bytes in {len(link.tls)} modules')
         for n, why in link.dlopened: print(f'  dlopen: {n} ({why})')
+        for w, ns in lib_sources(link, link.root, link.roots[1] if len(link.roots) > 1 else None).items(): print(f'  from {w}: {", ".join(ns)}')
         for n, what, nfun, nref in link.bridged: print(f'  bridged: {n} -> the Mac\'s {what} ({nfun} functions, {nref} refused by name: variadic, structures by value)')
         for k, v in sorted(link.problems.items()):
             print(f'  PROBLEM {k}: {len(v)}: ' + ', '.join(map(str, v[:12])))
@@ -3147,6 +3254,7 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
               f'{len(link.inits)} start-up functions, {len(link.irel)} IRELATIVE, TLS {link.tls_size} bytes in {len(link.tls)} modules'
               + ('; ld.so does the relocations' if link.ldso else ''))
         for n, why_ in link.dlopened: print(f'  dlopen: {n} ({why_})')
+        for w, ns in lib_sources(link, link.root, link.roots[1] if len(link.roots) > 1 else None).items(): print(f'  from {w}: {", ".join(ns)}')
         for n, what, nfun, nref in link.bridged: print(f'  bridged: {n} -> the Mac\'s {what} ({nfun} functions, {nref} refused by name)')
         for k, v in sorted(link.problems.items()): print(f'  PROBLEM {k}: {len(v)}: ' + ', '.join(map(str, v[:12])))
         seeds_all = {link.base + x for x in link.seeds}
@@ -3270,6 +3378,55 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
     subprocess.run(['codesign', '-s', '-', '-f', exe], capture_output=True)
     print(f'built {exe} ({"+".join(slices)}) in {time.time() - t0:.0f} s')
     return exe
+
+
+def flatpak_arms(arm, d):
+    """an installed Flatpak app, as a copy of a Flatpak installation holds it: found from the installation, from the
+    app's folder and from its deploy folder; its files/ the root, files/bin/<command> first, its runtime the second
+    library folder; without the runtime, said; a bundle and a .flatpakref refused by name"""
+    inst = os.path.join(d, 'flatpak')
+    dep = os.path.join(inst, 'app', 'org.example.Hello', 'x86_64', 'stable', 'abc123')
+    os.makedirs(os.path.join(dep, 'files', 'bin')); os.makedirs(os.path.join(dep, 'files', 'lib'))
+    os.symlink('abc123', os.path.join(inst, 'app', 'org.example.Hello', 'x86_64', 'stable', 'active'))
+    open(os.path.join(dep, 'metadata'), 'w').write('[Application]\nname=org.example.Hello\nruntime=org.freedesktop.Platform/x86_64/24.08\n'
+                                                  'sdk=org.freedesktop.Sdk/x86_64/24.08\ncommand=hello\n')
+    prog = _elf(etype=3, interp='/lib64/ld-linux-x86-64.so.2', needed=['libhello.so.1', 'libc.so.6'], pie=True)
+    for n in ('hello', 'hello-helper'):
+        open(os.path.join(dep, 'files', 'bin', n), 'wb').write(prog); os.chmod(os.path.join(dep, 'files', 'bin', n), 0o755)
+    rtf = os.path.join(inst, 'runtime', 'org.freedesktop.Platform', 'x86_64', '24.08', 'def456', 'files')
+    os.makedirs(os.path.join(rtf, 'lib', 'x86_64-linux-gnu'))
+    os.symlink('def456', os.path.join(inst, 'runtime', 'org.freedesktop.Platform', 'x86_64', '24.08', 'active'))
+    res = {}
+    for where in (inst, os.path.join(inst, 'app', 'org.example.Hello'), dep):
+        try: res[where] = unpack(where, os.path.join(d, 'fp-out'))
+        except SystemExit as ex: res[where] = dict(error=str(ex))
+    ok = all(r.get('kind') == 'flatpak-app' and r.get('root', '').endswith(os.path.join('files'))
+             and r.get('candidates', [{}])[0].get('path') == os.path.join('bin', 'hello') and r.get('runtime') == 'org.freedesktop.Platform/x86_64/24.08'
+             and (r.get('kit') or '').endswith(os.path.join('active', 'files')) for r in res.values())
+    arm('an installed Flatpak app is found from its installation, its app folder and its deploy folder: files/ the root, the '
+        'metadata command first, the runtime the second library folder', ok,
+        {k[len(d):]: (v.get('error') or (v.get('kind'), v.get('kit'), (v.get('candidates') or [{}])[0].get('path'))) for k, v in res.items()})
+    shutil.rmtree(os.path.join(inst, 'runtime'))
+    r = unpack(dep, os.path.join(d, 'fp-out2'))
+    arm('without its runtime the app still unpacks, and says the runtime was not found (negative control)',
+        r.get('kind') == 'flatpak-app' and r.get('kit') is None and r.get('runtime_found') is False, (r.get('kit'), r.get('runtime_found')))
+    for fn, body in (('app.flatpak', b'\0' * 128), ('app.flatpakref', b'[Flatpak Ref]\nName=org.example.Hello\nUrl=https://example.invalid/repo/\n')):
+        pth = os.path.join(d, fn); open(pth, 'wb').write(body)
+        try: unpack(pth, os.path.join(d, 'fp-' + fn)); err = ''
+        except SystemExit as ex: err = str(ex)
+        arm(f'a {fn.split(".")[1]} file is refused by name, saying what to give DAISY instead',
+            'OSTree' in err and 'installed folder' in err and (fn.endswith('.flatpak') or 'org.example.Hello' in err), err[:160])
+    class _M:
+        def __init__(s, n, p, b=False): s.name, s.path, s.bridge = n, p, b
+    class _L: pass
+    L = _L(); L.root = os.path.join(dep, 'files')
+    L.mods = [_M('hello', os.path.join(dep, 'files', 'bin', 'hello')), _M('libhello.so.1', os.path.join(dep, 'files', 'lib', 'libhello.so.1')),
+              _M('libX11.so.6', os.path.join(d, 'rt', 'lib', 'libX11.so.6')), _M('libSDL2-2.0.so.0', os.path.join(d, 'w', 'x'), True)]
+    open(os.path.join(dep, 'files', 'lib', 'libhello.so.1'), 'wb').write(b'x')
+    os.makedirs(os.path.join(d, 'rt', 'lib'), exist_ok=True); open(os.path.join(d, 'rt', 'lib', 'libX11.so.6'), 'wb').write(b'x')
+    src = lib_sources(L, L.root, os.path.join(d, 'rt'))
+    arm('the build log says where each library came from: the package, the Flatpak runtime, a bridge',
+        src == {'the package': ['libhello.so.1'], 'the Flatpak runtime': ['libX11.so.6'], 'bridged to the Mac': ['libSDL2-2.0.so.0']}, src)
 
 
 def x86_bridge_arms(arm, d):
@@ -4189,6 +4346,7 @@ def selftest():
         a64_arms(arm, d)
         mmx_layout_arm(arm, d)
         x86_bridge_arms(arm, d)
+        flatpak_arms(arm, d)
     finally:
         shutil.rmtree(d, ignore_errors=True)
     print(f'{"PASS" if not fails else "FAIL"}: {len(fails)} failed')

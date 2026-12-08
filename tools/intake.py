@@ -430,6 +430,8 @@ def linux(src, out, sniff, need=True, res=None):
         res.update(elf2mac.rank(f0, res['name'])); res['candidates'].sort(key=lambda c: c['path'] != os.path.relpath(os.path.abspath(src), f0))
     elif sniff == 'package':
         res = elf2mac.unpack(src, out)
+    elif os.path.isdir(src) and getattr(elf2mac, 'flatpak_app', None) and elf2mac.flatpak_app(src):
+        res = elf2mac.unpack(src, out)    # an installed Flatpak app: files/ is the root, its runtime the library kit
     else:   # a dropped folder, or what the general tools made of an archive elf2mac did not read (zip, 7z, a zstd tarball)
         root = src if os.path.isdir(src) else out
         if not os.path.isdir(root): return None
@@ -456,6 +458,7 @@ def linux(src, out, sniff, need=True, res=None):
     return dict(kind='linux', package=res['kind'], folder=root, exe=C[0]['path'], bits=facts.get('cls') or (32 if machine == 'i386' else 64),
                 machine=machine, type=facts.get('type'), route=facts.get('route', ''), title=res.get('name', ''), top=root,
                 needed=facts.get('needed') or [], skipped=len(res.get('skipped') or []), collisions=res.get('collisions') or [],
+                kit=res.get('kit') or '', runtime=res.get('runtime') or '',
                 candidates=[dict(exe=c['path'], score=c['score'], why=c['why']) for c in C[:12]])
 def sections(f):
     try:
