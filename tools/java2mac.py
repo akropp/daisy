@@ -218,6 +218,109 @@ def jni_jdk_classes(cp, folder):
     return sorted(found)
 
 
+# AWT and Swing on macOS (Liberica NIK Full builds them into the image). Two things the java launcher does for a
+# desktop program that a native image does not:
+#  1. AppKit runs on the process's first thread. libjli (java_md_macosx.m) starts the Java main on a second thread and
+#     parks the first one in a CFRunLoop; AWT then asks that run loop to start [NSApp run] (AWTStarter). A native
+#     image runs main on the first thread, so AWT's request to the first thread waits for a run loop that never runs
+#     and no window opens. The launcher below does what libjli does, through a small JNI library beside the program.
+#     It checks pthread_main_np first: a kit that already moves main off the first thread is left alone.
+#  2. Classes the AWT/Swing natives and Swing's look-and-feel tables reach by name. Swing makes each component's UI
+#     delegate from a class name in UIDefaults (javax.swing.plaf.metal.MetalButtonUI, com.apple.laf.AquaButtonUI) and
+#     the macOS natives call back into sun.lwawt.macosx, sun.java2d, sun.font and java.awt through JNI. Those
+#     packages are read from the kit's own runtime image (bin/jimage) and registered, so the list matches the kit.
+AWT_REFLECT = ('javax/swing/plaf/basic/', 'javax/swing/plaf/metal/', 'com/apple/laf/', 'sun/swing/', 'javax/swing/border/',
+               'javax/swing/plaf/', 'sun/lwawt/', 'sun/java2d/', 'sun/font/', 'sun/awt/', 'apple/laf/', 'com/apple/eawt/')
+AWT_JNI = ('sun/lwawt/', 'sun/java2d/', 'sun/font/', 'sun/awt/', 'java/awt/', 'apple/laf/', 'com/apple/laf/', 'com/apple/eawt/')
+
+LAUNCH_C = r"""/* first-thread helper for a native-image AWT program (what libjli does for java on macOS) */
+#include <jni.h>
+#include <pthread.h>
+#include <CoreFoundation/CoreFoundation.h>
+JNIEXPORT jboolean JNICALL Java_daisy_Launch_onFirstThread(JNIEnv *e, jclass c) { (void)e; (void)c; return pthread_main_np() == 1; }
+static void idle(CFRunLoopTimerRef t, void *i) { (void)t; (void)i; }
+/* a run loop with nothing in it returns at once; a far-off timer keeps it running, as libjli's ParkEventLoop does.
+   AWT's request to start [NSApp run] arrives here and NSApp's loop then owns this thread. */
+JNIEXPORT void JNICALL Java_daisy_Launch_park(JNIEnv *e, jclass c) {
+    (void)e; (void)c;
+    CFRunLoopTimerRef t = CFRunLoopTimerCreate(NULL, 1.0e20, 0.0, 0, 0, idle, NULL);
+    CFRunLoopAddTimer(CFRunLoopGetCurrent(), t, kCFRunLoopDefaultMode); CFRelease(t);
+    for (;;) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0e20, false);
+}
+"""
+
+
+def launch_java(main_cls, awt):
+    """daisy.Launch: java.home set (a native image has none), then the program's main; for an AWT program, main on a
+    second thread named "main" while the first thread runs AppKit's run loop. When main returns the program ends the way
+    the java launcher's DestroyJavaVM ends it: once every other non-daemon thread (Swing's event thread) has ended."""
+    s = ('package daisy;\npublic final class Launch {\n'
+         '  static String dir() {\n'
+         '    String exe = ProcessHandle.current().info().command().orElse(null);\n'
+         '    java.io.File d = exe == null ? new java.io.File(".").getAbsoluteFile() : new java.io.File(exe).getAbsoluteFile().getParentFile();\n'
+         '    return d.getPath();\n  }\n')
+    if awt:
+        s += ('  static native boolean onFirstThread();\n  static native void park();\n'
+              '  static void waitOthers(Thread first) {\n'
+              '    for (;;) {\n'
+              '      ThreadGroup g = Thread.currentThread().getThreadGroup(); while (g.getParent() != null) g = g.getParent();\n'
+              '      Thread[] all = new Thread[g.activeCount() + 16]; int n = g.enumerate(all, true); Thread w = null;\n'
+              '      for (int i = 0; i < n; i++) if (all[i] != Thread.currentThread() && all[i] != first && !all[i].isDaemon() && all[i].isAlive()) { w = all[i]; break; }\n'
+              '      if (w == null) return;\n'
+              '      try { w.join(); } catch (InterruptedException x) { return; }\n    }\n  }\n')
+    s += ('  public static void main(String[] a) throws Throwable {\n'
+          '    if (System.getProperty("java.home") == null) System.setProperty("java.home", dir());\n')
+    if awt:
+        s += ('    boolean park = false;\n'
+              '    try { System.load(new java.io.File(dir(), "libdaisylaunch.dylib").getPath()); park = onFirstThread(); }\n'
+              '    catch (Throwable x) { System.err.println("daisy: no first-thread helper (" + x + "); AppKit may not start"); }\n'
+              '    if (park) {\n'
+              '      final Thread first = Thread.currentThread();\n'
+              '      Thread t = new Thread(() -> {\n'
+              '        int rc = 0;\n'
+              f'        try {{ {main_cls}.main(a); }}\n'
+              '        catch (Throwable x) { System.err.print("Exception in thread \\"main\\" "); x.printStackTrace(); rc = 1; }\n'
+              '        waitOthers(first); System.exit(rc);\n'
+              '      }, "main");\n'
+              '      t.start(); park(); return;\n    }\n')
+    s += f'    {main_cls}.main(a);\n  }}\n}}\n'
+    return s
+
+
+def awt_jdk_classes(home):
+    """(reflection, jni) class names of the kit's java.desktop packages AWT/Swing reach by name, from its runtime image;
+    None when the kit has no jimage tool or image (UNKNOWN, said by the caller, never an empty list taken as fine)"""
+    ji, mods = os.path.join(home, 'bin', 'jimage'), os.path.join(home, 'lib', 'modules')
+    if not (os.path.exists(ji) and os.path.exists(mods)): return None
+    r = subprocess.run([ji, 'list', mods], capture_output=True, text=True)
+    if r.returncode: return None
+    return split_awt(r.stdout)
+
+
+def split_awt(listing):
+    """jimage list output -> (reflection, jni) class names in java.desktop under AWT_REFLECT / AWT_JNI"""
+    refl, jni, mod = [], [], None
+    for l in listing.splitlines():
+        if l.startswith('Module: '): mod = l[8:].strip(); continue
+        n = l.strip()
+        if mod != 'java.desktop' or not n.endswith('.class') or n.endswith(('module-info.class', 'package-info.class')): continue
+        c = n[:-6].replace('/', '.')
+        if n.startswith(AWT_REFLECT): refl.append(c)
+        if n.startswith(AWT_JNI): jni.append(c)
+    return refl, jni
+
+
+def launch_lib(home, work, out):
+    """libdaisylaunch.dylib (LAUNCH_C) beside the program, built with the Mac's clang against the kit's jni.h"""
+    src = os.path.join(work, 'daisylaunch.c'); open(src, 'w').write(LAUNCH_C)
+    inc = os.path.join(home, 'include')
+    cmd = ['/usr/bin/clang', '-dynamiclib', '-O2', '-I', inc, '-I', os.path.join(inc, 'darwin'), src, '-framework', 'CoreFoundation',
+           '-install_name', '@loader_path/libdaisylaunch.dylib', '-o', os.path.join(out, 'libdaisylaunch.dylib')]
+    if os.environ.get('SDKROOT'): cmd[1:1] = ['-isysroot', os.environ['SDKROOT']]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    return None if r.returncode == 0 else (r.stderr.strip()[-400:] or f'clang {r.returncode}')
+
+
 def selftest():
     import tempfile
     T = tempfile.mkdtemp(prefix='java2mac-selftest.'); bad = []
@@ -258,6 +361,17 @@ def selftest():
         gm = os.path.join(T, 'game.jar'); jar(gm, 'Manifest-Version: 1.0\n', ['libSDL2.so'])
         with zipfile.ZipFile(gm, 'a') as z: z.writestr('game/Main.class', b'\xca\xfe\xba\xbe java/awt/Toolkit ')
         arm('a game that ships SDL stays on GraalVM even when a class names AWT (its window needs the first thread)', not uses_awt([gm]), uses_awt([gm]))
+        lst = ('jimage: x\n\nModule: java.base\n    java/awt/Fake.class\nModule: java.desktop\n    javax/swing/plaf/metal/MetalButtonUI.class\n'
+               '    sun/lwawt/macosx/CPlatformWindow.class\n    java/awt/Window.class\n    javax/swing/JButton.class\n    java/awt/package-info.class\n')
+        rf, jn = split_awt(lst)
+        arm("Swing's look-and-feel delegates are registered for reflection, the macOS window natives for JNI, other modules not",
+            rf == ['javax.swing.plaf.metal.MetalButtonUI', 'sun.lwawt.macosx.CPlatformWindow'] and jn == ['sun.lwawt.macosx.CPlatformWindow', 'java.awt.Window'], (rf, jn))
+        la, lg = launch_java('app.Main', True), launch_java('app.Main', False)
+        arm('an AWT program: main runs on a second thread named main while the first thread parks in the run loop',
+            'new Thread(' in la and '"main"' in la and 'park();' in la and 'onFirstThread()' in la and 'app.Main.main(a)' in la, la[-300:])
+        arm('a game (no AWT) keeps main on the first thread: no helper, no park (its window library wants that thread)',
+            'park' not in lg and 'System.load' not in lg and 'app.Main.main(a)' in lg, lg)
+        arm('an AWT program without its helper library still starts (said on stderr, not swallowed)', 'daisy: no first-thread helper' in la, '')
         jj = jni_jdk_classes([nl], os.path.join(T, 'empty-folder'))
         arm('the JDK classes a native library names are found for JNI; partial and non-JDK names are not', jj == ['java.lang.RuntimeException'], jj)
     finally: shutil.rmtree(T, ignore_errors=True)
@@ -301,21 +415,29 @@ def main(argv):
     jc = json.load(open(os.path.join(work, 'reflect-config.json')))
     jdk = jni_jdk_classes(cp, folder)
     jc += [dict(name=c, allDeclaredConstructors=True, allDeclaredMethods=True, allDeclaredFields=True) for c in jdk]
+    if awt:
+        ac = awt_jdk_classes(home)
+        if ac is None: print('java2mac: UNKNOWN: the kit has no jimage/lib/modules; the AWT/Swing classes reached by name are not registered')
+        else:
+            rf, jn = ac; have = {e['name'] for e in jc}
+            jc += [dict(name=c, allDeclaredConstructors=True, allDeclaredMethods=True, allDeclaredFields=True) for c in jn if c not in have]
+            rc0 = json.load(open(os.path.join(work, 'reflect-config.json'))); have = {e['name'] for e in rc0}
+            rc0 += [dict(name=c, allDeclaredConstructors=True, allDeclaredMethods=True, allDeclaredFields=True) for c in rf if c not in have]
+            json.dump(rc0, open(os.path.join(work, 'reflect-config.json'), 'w'))
+            print(f'java2mac: AWT/Swing classes of the kit: {len(rf)} for reflection, {len(jn)} for JNI')
     json.dump(jc, open(os.path.join(work, 'jni-config.json'), 'w'))
     if jdk: print(f'java2mac: JDK classes its native code names, for JNI ({len(jdk)}): ' + ', '.join(jdk[:8]) + (' ...' if len(jdk) > 8 else ''))
     # a launcher before the program's main: a native image has no java.home (System.getProperty answers null, and
     # Mindustry's Vars.init made a File of it); it is set to the program's own folder, as a JRE beside it would be
     ld = os.path.join(work, 'launch'); shutil.rmtree(ld, ignore_errors=True); os.makedirs(os.path.join(ld, 'src', 'daisy'))
-    open(os.path.join(ld, 'src', 'daisy', 'Launch.java'), 'w').write(
-        'package daisy;\npublic final class Launch {\n  public static void main(String[] a) throws Throwable {\n'
-        '    if (System.getProperty("java.home") == null) {\n'
-        '      String exe = ProcessHandle.current().info().command().orElse(null);\n'
-        '      java.io.File d = exe == null ? new java.io.File(".").getAbsoluteFile() : new java.io.File(exe).getAbsoluteFile().getParentFile();\n'
-        '      System.setProperty("java.home", d.getPath());\n    }\n'
-        f'    {main_cls}.main(a);\n  }}\n}}\n')
+    open(os.path.join(ld, 'src', 'daisy', 'Launch.java'), 'w').write(launch_java(main_cls, awt))
+    if awt:
+        err = launch_lib(home, work, a.out)
+        if err: print('java2mac: the first-thread helper did not build (AppKit may not start): ' + err)
     rl = subprocess.run([os.path.join(home, 'bin/javac'), '-nowarn', '-cp', ':'.join(cp), '-d', os.path.join(ld, 'cls'), os.path.join(ld, 'src', 'daisy', 'Launch.java')], capture_output=True, text=True)
     entry = main_cls
     if rl.returncode == 0: cp = cp + [os.path.join(ld, 'cls')]; entry = 'daisy.Launch'
+    elif awt: sys.stderr.write(rl.stderr[-2000:]); sys.exit('java2mac: the AWT launcher did not compile; without it no window opens')
     else: print('java2mac: no launcher (java.home stays unset): ' + rl.stderr.strip()[-300:])
     cmd = [os.path.join(home, 'bin/native-image'), '-cp', ':'.join(cp), entry, '-o', os.path.join(a.out, name),
            '--no-fallback', '-H:+UnlockExperimentalVMOptions', '-H:+ReportExceptionStackTraces',
