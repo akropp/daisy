@@ -23,7 +23,7 @@ OPENAL_TAG="${OPENAL_TAG:-1.23.1}"
 # and the build says it was not pinned.
 NETSTUB_REF="${NETSTUB_REF:-master}"
 MONOGAME_VERSIONS="${MONOGAME_VERSIONS:-3.8.0.1641 3.8.1.303 3.8.2.1105}"
-JOBS="${JOBS:-4}"   # the test PC has 32 GB; four compilers at once stay well inside it
+JOBS="${JOBS:-4}"   # a build Mac has 32 GB; four compilers at once stay well inside it
 MIN="${MACOSX_DEPLOYMENT_TARGET:-11.0}"   # 11.0: the first macOS on Apple silicon
 ARCHS="x86_64;arm64"
 

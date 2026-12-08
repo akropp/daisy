@@ -13,7 +13,7 @@
 #   the exit status                                 1 (something failed)
 #   a run interrupted by TERM                       exit 130, the conversion it was running and its child stopped
 # the self-test writes a few small files: the free-space guard for real conversions (30 GB) must not turn its
-# verdicts into UNKNOWN on a Mac with less free than that (the M6 at 28 GB did)
+# verdicts into UNKNOWN on a Mac with less free than that (an Apple-silicon Mac at 28 GB did)
 export REGRESS_MIN_FREE_GB="${REGRESS_SELFTEST_MIN_FREE_GB:-1}"
 RUN="${1:?run.sh}"
 H=$(cd "$(dirname "$RUN")/../.." && pwd); mkdir -p "$H/.scratch"

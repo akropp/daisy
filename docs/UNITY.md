@@ -267,7 +267,7 @@ The oracle is the corpus game, run once on the candidate, with arms that must fa
 - **Unity 2017.1-2020.1 MonoBleedingEdge on arm64**: the fork has no arm64 macOS port before 2020.2. Intel works; arm64
   waits for a back-port of the port.
 
-## 8. Commands (build machine: the Intel test PC)
+## 8. Commands (build machine: an Intel Mac)
 
 ```
 python3 tools/unity.py --selftest
@@ -317,7 +317,7 @@ clone before the new one goes on, and a patch that does not apply stops the buil
 The legacy runtime has its own set (`tools/unity_patches_legacy`, 01: Windows paths in `mono/io-layer`).
 
 **Legacy runtime and 32-bit engines: written, not yet built** (section 7). Both need a first build of their Mono on
-the Intel build Mac (Mono 2.6 builds only on Intel; the 32-bit runtime needs the mingw cross compiler and the fork's
+an Intel build Mac (Mono 2.6 builds only on Intel; the 32-bit runtime needs the mingw cross compiler and the fork's
 offsets tool), which is waiting for the owner's go. What they need from DAISY itself is done: the converter routes
 them (a legacy game is refused by name on Apple silicon, a 32-bit legacy game everywhere), the 32-bit layer stops
 threads for the collector by handshake with exact registers on both arches, and exception records reach the program

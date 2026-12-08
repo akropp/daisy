@@ -395,7 +395,7 @@ def kit_static_jni(home):
 def awt_linkable(home, classes, work):
     """(kept, dropped): of these java.desktop classes, the ones native-image can link once they are registered: no
     native method, or every one defined in the kit's static libraries. Registering a class makes its native methods
-    reachable, and a JDK library's natives are linked statically (the Mac Pro's link stopped on SplashScreen and
+    reachable, and a JDK library's natives are linked statically (an Intel Mac's link stopped on SplashScreen and
     CInputMethod, whose libraries the kit does not link). None when the kit's archives or classes cannot be read."""
     syms = kit_static_jni(home)
     if syms is None: return None

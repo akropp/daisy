@@ -236,7 +236,7 @@ NaN operands: the quiet one, else the larger significand, where SSE takes the fi
 cmpxchg, cmpxchg8b writing edx:eax on success, fprem/fprem1's quotient bits and partial remainder, fxtract of 0, infinity
 and NaN, fxam's classes, and rcpss/rsqrtss on tiny inputs.
 
-`tests/arm64/speed.py` (Apple M4, seconds, medians of 5):
+`tests/arm64/speed.py` (an Apple-silicon Mac, seconds, medians of 5):
 
 | program | native arm64 | native x86-64 (Rosetta) | DAISY x86-64 | DAISY arm64 |
 |---|---|---|---|---|

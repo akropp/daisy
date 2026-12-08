@@ -190,7 +190,7 @@ float and integer members is carried in x registers (both AAPCS64s agree), no lo
 
 **The processor features offered (AT_HWCAP, `la64.HWCAP_ON`).** FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS (LSE),
 FPHP, ASIMDHP, JSCVT, LRCPC, DCPOP, SHA3, ASIMDDP, SHA512, ASIMDFHM, ILRCPC, FLAGM, SB; AT_HWCAP2: DCPODP, FLAGM2, RNG.
-Each one but RNG is proved by `tests/linux-a64/featdiff.py` against the processor (an M1 Pro, 2026-12-08): its
+Each one but RNG is proved by `tests/linux-a64/featdiff.py` against the processor (an Apple-silicon Mac, 2026-12-08): its
 instructions run natively and lifted, 300 random register, flag and memory states each, every result compared, on the
 arm64 slice and the x86_64 slice. Found and fixed by it: the semantics' x86 lowering of `pmull .8h` and their
 `axflag`/`xaflag` (rewritten in la64), and FlagM's operands, which Apple's disassembly syntax does not print (read from
@@ -470,7 +470,7 @@ ff2080c0 and ffff1000 back, float scale arguments and float results through poin
   its library). With no Vulkan on the Mac, VkResult functions answer VK_ERROR_INITIALIZATION_FAILED and the
   GetProcAddr calls NULL, as a Linux box without a driver does. Integer arguments past the eighth go on the Mac's
   stack packed at their natural size (Apple's rule; glTexImage2D has nine), and stub libraries get the symbol
-  versions the program asks for (ALSA_0.9, PULSE_0). Proven: `sdlgl.c` (GL 2.1 Metal on Apple M1 Pro) clears a
+  versions the program asks for (ALSA_0.9, PULSE_0). Proven: `sdlgl.c` (GL 2.1 Metal on an Apple-silicon Mac) clears a
   framebuffer object to (0.2, 0.4, 0.6) and draws a red triangle; glReadPixels reads 336699ff and ff0000ff; the
   framebuffer functions came only from SDL_GL_GetProcAddress, glClearColor from glXGetProcAddressARB, glGetString from
   eglGetProcAddress. `vkprog.c` on this Mac (no MoltenVK installed): told "no driver", not stopped; the MoltenVK path is
@@ -674,7 +674,7 @@ lifted ahead of time to C and compiled for this Mac. Nothing interprets, transla
 - **To run on a build Mac** (none of this can run on a Mac without capstone): `tests/linux/build.sh <work>` builds
   `hello32.c` fixed-address and static-pie with clang `-target i386-unknown-linux-gnu` + ld.lld, lifts them with
   `elf2mac.py build`, runs them (exit 42, last line `done`); `python3 tools/elf2mac.py --selftest` with capstone
-  installed runs the two lifter arms the laptop reports UNKNOWN (a GOT-relative jump table read from a pc thunk, and
+  installed runs the two lifter arms a development Mac reports UNKNOWN (a GOT-relative jump table read from a pc thunk, and
   `int 0x80`/`gs:`/`%gs` in the emitted C, MMX on `c->mm[]`, a computed goto). The glibc arm needs `DAISY_DEBROOT32`: an unpacked Debian i386 root with
   libc6-dev:i386 (or the kit plus crt files) to compile `tests/linux/glibc/cprog.c` with `-m32`.
 
@@ -749,7 +749,7 @@ AArch32 state), so the code is lifted, A32 and Thumb-2, by `tools/a32lift/la32.p
   0xe0000000). The armhf kit (`USERLAND_ARMHF`: libc6 2.41-12+deb13u5, libgcc-s1 and libstdc++6 14.2.0-19, SHA-256 as
   Debian's armhf index lists them, SHA-1 for snapshot.debian.org).
 
-Proof so far (2026-12-08, an M1 Pro under memory pressure, so the small parts only):
+Proof so far (2026-12-08, an Apple-silicon Mac under memory pressure, so the small parts only):
 - `tests/linux-arm32/a32probe.c`, built as Thumb-2 and as A32 (`build.sh`: clang + ld.lld, no C library), lifted and
   run: every line equal to the same source compiled for the Mac itself (`a32probe.expect`, -DHOST), exit 42, on the
   arm64 slice and on the x86_64 slice (under Rosetta here, the Intel check only). Its lines cover 64-bit arithmetic,
@@ -793,9 +793,9 @@ stays while it can still be scheduled; emitted into the generated header only in
 `DAISY_A64_PRECISE=0` is unchanged). `tests/linux/sig.c` gains a dead `mov` and a dead `test` that must each deliver
 SIGSEGV at their rip, and its no-handler control now uses a dead load. Not covered: accesses through a raw `MEM()`
 pointer (string fast paths, x87 80-bit, 32-byte vectors). This also applies to every 64-bit Windows lift.
-D3 code: (1) a real gcc `-static` glibc program and a Go program through `build` (no Linux toolchain on the laptop:
-build them on the PC or take distro binaries); (2) jump tables of absolute 8-byte entries in fixed-address code;
+D3 code: (1) a real gcc `-static` glibc program and a Go program through `build` (no Linux toolchain on a development Mac:
+build them on an Intel Mac or take distro binaries); (2) jump tables of absolute 8-byte entries in fixed-address code;
 (3) Intel: guard the arm-only builtins in `runtime/arm64/x86cpu.h` (`__builtin_arm_yield`, crc32c) and build
 universal from one lift; (4) run the arm64 glibc proof (section 1) and an arm64 Debian package end to end.
 D4: corpus of Linux-only programs (static busybox, a Go tool, SDL2 games' Linux builds, AppImages, .debs), one round
-on the PC (x86_64) and the M4 (arm64), results in DAISY-1.3.md.
+on an Intel Mac (x86_64) and an Apple-silicon Mac (arm64), results in DAISY-1.3.md.

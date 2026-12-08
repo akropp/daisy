@@ -2,7 +2,7 @@
 
 Owner 2026-12-06: ".NET and Mono for 1.3, full coverage, as many apps as we can get" and "I don't want translation,
 that's the entire point: rewrite it for Mac, recompile it for Mac, and strip translation from DAISY entirely."
-Build/install machine for this: the test PC (Tahoe 26.7.1, Intel) ONLY (Owner's pick 12-06). Nothing else gets installs.
+Build/install machine for this: one Intel Mac ONLY (Owner's pick 12-06). Nothing else gets installs.
 
 ## Scope (Owner 2026-12-06, later the same day)
 "Every single 32-bit and 64-bit Windows app works for both Intel and arm natively, plus every 32/64-bit Mac app working
@@ -41,23 +41,23 @@ most libraries take their non-Emit path. A program that only Emits is refused by
 Not translation, stays: a program's own script interpreters (LuaJIT interpreter mode, Qt QML, id Tech 3 VM).
 
 ## Order (one piece finished entirely before the next, Owner 12-05)
-1. .NET 8 SDK on the PC (user folder, no sudo). Proof: an IL console exe → NativeAOT → Mac binary, x86_64 + arm64.
+1. .NET 8 SDK on an Intel Mac (user folder, no sudo). Proof: an IL console exe → NativeAOT → Mac binary, x86_64 + arm64.
 2. intake.py: .NET detection → managed route instead of refusal (Framework / Core / bundle / XNA / Unity Mono / WPF).
 3. WinForms on w64. 4. XNA→FNA, MonoGame. 5. Unity Mono full AOT. 6. WPF. 7. Section B items 1-5.
 Each step: corpus of real Windows-only programs, one test round, results in this file.
 
 ## Results
-- 12-06 step 1 DONE: .NET 8.0.428 SDK in the PC's ~/.dotnet (dotnet-install.sh, no sudo). A real .NET Framework 4.8 exe
+- 12-06 step 1 DONE: .NET 8.0.428 SDK in an Intel Mac's ~/.dotnet (dotnet-install.sh, no sudo). A real .NET Framework 4.8 exe
   (net48 reference assemblies: generics, LINQ, Dictionary, reflection, exceptions) compiled by NativeAOT into Mach-O
-  x86_64 AND arm64 (cross-compiled on the Intel PC). Both run with the exe removed; IsDynamicCodeSupported = False (no JIT).
-  arm64 run on the laptop M1 natively; x86_64 on the PC. Rig: PC ~/daisy13/p1 (fw = the IL exe, host = AOT project
+  x86_64 AND arm64 (cross-compiled on an Intel Mac). Both run with the exe removed; IsDynamicCodeSupported = False (no JIT).
+  arm64 run on an Apple-silicon Mac natively; x86_64 on an Intel Mac. Rig: ~/daisy13/p1 (fw = the IL exe, host = AOT project
   that roots fw and calls its entry point). 2.6 MB binary.
 - 12-06 tools/daisynet.py: DAISY drives ilc DIRECTLY on the program's own exe (no SDK, no MSBuild, no stand-in project):
   every program assembly rooted whole, framework copies win over a program's old System.*, mixed-mode C++/CLI named and
-  left out, clang link, lipo. fw.exe -> universal Mach-O; runs on the PC (x86_64, de_DE prints 31,5753) and the M1
+  left out, clang link, lipo. fw.exe -> universal Mach-O; runs on an Intel Mac (x86_64, de_DE prints 31,5753) and an Apple-silicon Mac
   (arm64, 31.5753). Kit = 4 NuGet packages (ilcompiler host + per-target ilcompiler + netcore runtime pack), 8.0.34.
   NEXT: intake.py managed route; WinForms (P/Invokes to user32/gdi32 -> DAISY's Win32 layer, built with the Mac ABI).
-- 12-06 WinForms on DAISY's own Windows layer, x86_64 (PC): tools/clrmeta.py reads P/Invokes and references from
+- 12-06 WinForms on DAISY's own Windows layer, x86_64 (an Intel Mac): tools/clrmeta.py reads P/Invokes and references from
   ECMA-335 metadata in Python (matches a C# reader 1021/1021, all 60 WindowsDesktop assemblies parse). w64 builds with
   -DDAISY_MANAGED (w64.h: no ms_abi, weak global natives, native va_list; loader.c: lazy TEB per thread, no SEH - the
   .NET runtime owns faults; w64/managed.c: main -> w64_init -> __managed__Main with a stand-in PE image for
@@ -70,7 +70,7 @@ Each step: corpus of real Windows-only programs, one test round, results in this
   RESULT: wf.exe (net48 WinForms: Form, Label, TextBox, Button, OnPaint) -> 60 MB x86_64 Mach-O; runs, WinForms
   constructs its controls, then stops: GdiplusStartup = 18 (64-bit DAISY has no GDI+; font.m's is the 32-bit one).
   NEXT: GDI+ for 64-bit and managed programs on CoreGraphics + CoreText (one file), then arm64 managed build.
-- 12-06 WinForms RUNS END TO END on the PC (x86_64): form shown, OnPaint through the new GDI+, Button click reads the
+- 12-06 WinForms RUNS END TO END on an Intel Mac (x86_64): form shown, OnPaint through the new GDI+, Button click reads the
   TextBox, Close -> FormClosing/FormClosed -> HandleDestroyed -> Application.Run returns -> exit 0.
   * w64/gdip.m (new): GDI+ on CoreGraphics + CoreText for 64-bit and .NET programs - Graphics (HDC via per-call layers
     blended with w64_argb, image graphics on its own pixels), half-pixel offset rule, clip regions as path trees with
@@ -87,8 +87,7 @@ Each step: corpus of real Windows-only programs, one test round, results in this
     UiaReturnRawElementProvider threw MarshalDirectiveException and HandleDestroyed never ran. -no_deduplicate keeps
     method names in samples.
   NEXT: arm64 managed build of w64; real Windows-only WinForms apps (corpus); then XNA/FNA, Unity Mono, WPF, strip.
-- 12-06 arm64 managed: the same wf.exe -> native arm64 Mach-O (cross-built on the Intel PC), runs END TO END on the M4
-  mini (exit 0, no Rosetta, no JIT). w64.h W64_LIFTED (= arm64 and not managed) marks code for lifted programs only;
+- 12-06 arm64 managed: the same wf.exe -> native arm64 Mach-O (cross-built on an Intel Mac), runs END TO END on an Apple-silicon Mac (exit 0, no Rosetta, no JIT). w64.h W64_LIFTED (= arm64 and not managed) marks code for lifted programs only;
   crt.c keeps a per-thread SSE status on managed arm64; gap.c gets an arm64 host fiber switch (x19-x30, d8-d15, sp);
   managed.c names the SEH entry points a .NET program never reaches (abort with a message if it does).
 - 12-06 intake + DAISY.app route: intake.py no longer refuses .NET. An IL-only exe (Framework), a .NET Core apphost
@@ -111,7 +110,7 @@ Each step: corpus of real Windows-only programs, one test round, results in this
   Still to add the same way: StatusBar, ToolBar, DataGrid (Framework-only controls); Windows builds of Registry and the
   other Windows-only framework parts (the osx ones throw PlatformNotSupported; the win ones call advapi32 -> w64);
   BinaryFormatter feature switch; backslash paths.
-- 12-06 KeePass, SEEN on the PC: database open (Windows paths through the drive mapping: C:\daisy = the program's folder,
+- 12-06 KeePass, SEEN on an Intel Mac: database open (Windows paths through the drive mapping: C:\daisy = the program's folder,
   C:\<path> = the Mac's /<path>), tree, list, selection, and the entry panel with bold labels and word wrap. RichEdit
   keeps its formatted text in a TextKit store that follows the edit buffer (EM_SETCHARFORMAT, RTF in and out, caret and
   clicks on the laid-out lines). The panel was blank because RichTextBox's OnHandleCreated threw in its OLE callback
@@ -122,7 +121,7 @@ Each step: corpus of real Windows-only programs, one test round, results in this
   Marshal's COM members and P/Invokes taking COM interfaces go through them. Conversions with no rule (VARIANT,
   SAFEARRAY) throw NotSupportedException by name. netfix re-reads what it writes the way ilc does (net/fix/Verify.cs).
   w64: TaskbarList (progress on the Dock icon). KeePass's taskbar object now comes from DAISY instead of failing.
-- 12-06 Apple silicon: KeePass built arm64 on the Intel PC runs NATIVELY on the M4 mini: database, selection, rich
+- 12-06 Apple silicon: KeePass built arm64 on an Intel Mac runs NATIVELY on an Apple-silicon Mac: database, selection, rich
   entry panel (picture from the window's own pixels: W64_TEST_KEYS "#path"). The arm64 link needed one-jump entries
   for the C functions .NET calls directly (every kept method is reflection-invokable; the table holds offsets to them).
 - 12-06 identity: WindowsIdentity/NTAccount/LSA answer for MAC\Player (Users; Administrators deny-only, not elevated).
@@ -156,7 +155,7 @@ Status key: DONE seen on screen · WIP · OPEN.
 - D1 DONE intake: ELF, AppImage, .deb/.rpm/.tar, snap, makeself, Flatpak (installed, bundles, .flatpakref). D2 OPEN the Linux layer: glibc/libstdc++ calls onto
   libSystem, X11/Wayland onto AppKit, ALSA/Pulse onto CoreAudio, GL/Vulkan onto Metal, /proc and /sys facts.
   D3 DONE x86-64, i386, arm64 ELF lifted (both slices); armhf written. D4 OPEN corpus + one round.
-**E. Release**: corpus round on the PC (x86_64) and the M4 (arm64), DAISY.app rebuilt, notes, identity scan — Owner's go.
+**E. Release**: corpus round on an Intel Mac (x86_64) and an Apple-silicon Mac (arm64), DAISY.app rebuilt, notes, identity scan — Owner's go.
 
 ## Review and research, 12-07 (code review of the whole app, prior-art research)
 Fixed the same day: picker helper-word overrides, import signal, 64-bit pairs, helper-only folders, nested installers,
@@ -198,14 +197,14 @@ WRITTEN = built with its selftests, the run on a build Mac pending; BLOCKED = th
 |---|---|
 | Java (java -jar) | WRITTEN: tools/java2mac.py, the jar compiled ahead of time (GraalVM native-image), LWJGL natives swapped for the Mac's; AWT/Swing programs get main on a second thread (called by reflection) with the first parked in a CFRunLoop, as the java launcher does, and the kit's java.desktop classes registered. Mindustry's run was cut by a reboot and is to run again; tests/java/build.sh (Swing window, button, Java2D) not yet run on a build Mac |
 | SteamStub (.bind) | BLOCKED: parked by the owner until "resume steam" (plan: strip the stub statically, the unpacked .text is in the file, then lift the result) |
-| Unity Mono, legacy runtime (Unity 5 to 2018) | WRITTEN (docs/UNITY.md 7, 9): Unity's Mono 2.6 fork full AOT, its own path patch; convert.sh routes it on Intel and refuses it by name on Apple silicon (Mono 2.6 has no arm64 code generator). BLOCKED: its first build needs the Intel build Mac's Mono 2.6 toolchain, not yet okayed by the owner |
-| Unity Mono, 32-bit engines | WRITTEN: the fork built as a 32-bit Windows runtime and every image as a 32-bit DLL, rewritten with the engine by the 32-bit route. The 32-bit layer's part is DONE in code with selftests: the collector's SuspendThread/GetThreadContext by handshake with exact registers on both arches (runtime/tstate.h selftest PASS as arm64 and x86_64), safepoints in lifted code, SEH records in the program's memory on arm64, MMX on the Windows route (tests/arm64/mmxdiff.py: 167 forms equal to the processor). BLOCKED: the runtime's first build needs the mingw cross compiler on the Intel build Mac, not yet okayed. A 32-bit game on the legacy runtime is refused by name (Mono 2.6 cannot cross-compile to 32-bit x86) |
+| Unity Mono, legacy runtime (Unity 5 to 2018) | WRITTEN (docs/UNITY.md 7, 9): Unity's Mono 2.6 fork full AOT, its own path patch; convert.sh routes it on Intel and refuses it by name on Apple silicon (Mono 2.6 has no arm64 code generator). BLOCKED: its first build needs an Intel build Mac's Mono 2.6 toolchain, not yet okayed by the owner |
+| Unity Mono, 32-bit engines | WRITTEN: the fork built as a 32-bit Windows runtime and every image as a 32-bit DLL, rewritten with the engine by the 32-bit route. The 32-bit layer's part is DONE in code with selftests: the collector's SuspendThread/GetThreadContext by handshake with exact registers on both arches (runtime/tstate.h selftest PASS as arm64 and x86_64), safepoints in lifted code, SEH records in the program's memory on arm64, MMX on the Windows route (tests/arm64/mmxdiff.py: 167 forms equal to the processor). BLOCKED: the runtime's first build needs the mingw cross compiler on an Intel build Mac, not yet okayed. A 32-bit game on the legacy runtime is refused by name (Mono 2.6 cannot cross-compile to 32-bit x86) |
 | programs that write machine code at run time (--jit) | WRITTEN: --jit / W64_JIT removed (daisy64.py refuses it); tools/codegen.py decides per library ("Run-time code generators" below): LuaJIT 2.1 swapped for the Mac's LuaJIT without its JIT, CEF bridged to the Mac's Chromium Embedded Framework, PCRE2/SLJIT/hooking libraries refused code memory, V8/LLVM/Mono/HotSpot/dynarecs stopped by name; selftests pass (codegen 20 arms, cefgen 22); not yet run on a game |
 | ELF of other machines | 32-bit ARM (armhf/armel, A32 + Thumb-2 + VFPv3): WRITTEN, tools/a32lift/la32.py, route lift-arm, docs/LINUX.md 8d; the static probe runs on both slices with the Mac's own output; the glibc set lifts and its run waits for a build Mac; NEON stops by name. riscv64 and ppc64le: in progress. mips: next |
 | installers no reader unpacks | DONE 12-07: converted themselves, then the installed folder converted in the same run |
 | MonoGame before 3.7, WindowsGL, WindowsDX + SharpDX, XNA 3.x | DONE 12-07: nearest DesktopGL swap; SharpDX kept onto DAISY's Direct3D 11; XNA 3 onto FNA with netfix listing removed members (XNA 3 shims next) |
-| Linux: arm64 ELF with glibc, i386 ELF | DONE 12-08: i386 glibc program (libc, libm, pthreads, TLS) lifted and run, PASS on the M4; arm64 glibc program (libm, a dlopen'd library) lifted and run, PASS on the M6 |
-| Linux programs on Intel Macs | DONE 12-07: the lifted C compiled for x86-64; tests/linux static suite PASS on the Mac Pro (the dynamic/glibc suite on Intel next) |
+| Linux: arm64 ELF with glibc, i386 ELF | DONE 12-08: i386 glibc program (libc, libm, pthreads, TLS) lifted and run, PASS on an Apple-silicon Mac; arm64 glibc program (libm, a dlopen'd library) lifted and run, PASS on an Apple-silicon Mac |
+| Linux programs on Intel Macs | DONE 12-07: the lifted C compiled for x86-64; tests/linux static suite PASS on an Intel Mac (the dynamic/glibc suite on Intel next) |
 | packed programs | UPX DONE 12-07 (upx -d in a clone). Every other packer and protector is named and stopped before the rewrite (pe2mac/packers.py: MPRESS, ASPack, PECompact, Petite, NsPack, FSG...; Themida, VMProtect, SteamStub, SecuROM, SafeDisc... never unpacked). BLOCKED: a static unpacker for each packer needs real samples to prove it on; none are in the corpus yet |
 | Flatpak bundles | WRITTEN 12-08: installed apps, .flatpak bundles and .flatpakref repositories read in Python (tools/ostree.py: no ostree tool); every object checked against its SHA-256; signatures checked (tools/openpgp.py: exact RSA PKCS#1 v1.5 and Ed25519, subkey back-signatures, revocation and expiry), summaries checked against replay and expiry, every download size-capped; selftests and GLib's own reading of the test data pass. A real Flathub app not yet converted |
 | anti-cheat kernels | stays a named stop: the anti-cheat's kernel half has no Mac side to talk to (no Mac driver exists for it), and its servers refuse the user-mode half alone |
@@ -234,10 +233,10 @@ LuaJIT; then the game through tools/daisy64.py), a CEF program through the bridg
 headers made in its own image; the pinned distribution is fetched on first use), Linux LuaJIT's interpreter fallback.
 
 ## Closed 12-07 evening (each with its proof)
-- Linux on Intel Macs: lifted C compiled for x86-64, fault handler on x86-64 state; static suite PASS on the Mac Pro.
+- Linux on Intel Macs: lifted C compiled for x86-64, fault handler on x86-64 state; static suite PASS on an Intel Mac.
 - Linux bridge: variadic/va_list calls with a libc meaning go to the program's own libc (SDL_sscanf...); structures by
   value from clang's layouts (integer, up to 16 bytes; SDL2: none refused now); Vulkan through MoltenVK directly;
-  converted Linux apps carry SDL 2.32.10 and MoltenVK 1.4.2 (were Homebrew-only). Full suite on the M4: all PASS but
+  converted Linux apps carry SDL 2.32.10 and MoltenVK 1.4.2 (were Homebrew-only). Full suite on an Apple-silicon Mac: all PASS but
   Vulkan (fixed after, rerun pending).
 - GOG Linux .sh (appended zip), MSI tables (pymsi), UPX (upx -d), launch arguments (GOG/Epic/MSI shortcuts) on
   both 32- and 64-bit routes, plug-ins whatever their number, .NET and 32-bit programs in a sub-folder of their game.
@@ -250,36 +249,36 @@ in the Linux bridge (x86-64 bridges take every SysV case since 12-08, 396570a); 
 - No interpreter anywhere: the Unity Mono runtime is built --enable-minimal=jit,interpreter, images --aot=full, the
   bridge sets MONO_AOT_MODE_FULL, and the build refuses a runtime holding interpreter code (checked: only the stub
   table that aborts remains). Patch 07 lets it link without the IL generator.
-- Unity Mono on Intel: x86_64 runtime and compiler from Unity's fork, Jenga 140 of 140 images (Mac Pro).
+- Unity Mono on Intel: x86_64 runtime and compiler from Unity's fork, Jenga 140 of 140 images on an Intel Mac.
 - Unity paths: Mono's file layer maps C:\daisy and other drives (patch 06), and <cwd>/C:/... from GetFullPath (08);
   module names and argv[0] keep their real case (Mono loaded one assembly twice under two cases).
 - Unity network and TLS: curl's loopback socket pair (Winsock completes loopback as Windows does: 0 of 300 failed),
   crypt32 chains and the SSL policy on the Security framework, unitytls table bridged; Marshal function pointers
   both ways (patches 09, 10).
-- Linux i386 ELF (lift-i386): dynamic glibc program with libc, libm, pthreads and TLS lifted and run (PASS, M4).
-- Linux arm64 ELF (lift-arm64, -dynamic): glibc program with libm and a dlopen'd library lifted and run (PASS, M6),
+- Linux i386 ELF (lift-i386): dynamic glibc program with libc, libm, pthreads and TLS lifted and run (PASS, Apple silicon).
+- Linux arm64 ELF (lift-arm64, -dynamic): glibc program with libm and a dlopen'd library lifted and run (PASS, Apple silicon),
   thread-directed signals, precise fault frames, sigaltstack, signals in loops and blocking calls.
 - Microphone: waveIn and WASAPI capture on Core Audio; apps that call capture get the entitlement, every app the
   usage text. Greenshot: every plug-in loads (WebRequestHandler, Newtonsoft without dynamic code, LoadFrom, GetType
   ignoring case, WinRT ApiInformation and OCR answered no, assemblies rooted by their real name).
-- Host chip from the CPU (hw.optional.arm64), not uname -m (an older Mac on macOS 27 answers MacPro6,1).
+- Host chip from the CPU (hw.optional.arm64), not uname -m (an older Intel Mac on a newer macOS answers its model name there).
 - Code review of every 12-08 commit by a second reader: 11 bugs found and fixed (see git log 12-08).
 
 ## Malware guard (Owner 12-07): built
 Scan before converting (tools/malscan.py), quarantine carried, App Sandbox by default with a Full access checkbox,
 forbidden cross-process/driver calls checked (tools/security_check.py). docs/SECURITY.md. Proof in a rebuilt DAISY.app pending.
 
-Proved end to end 12-07 in a DAISY.app built on the M4 (55029df): EICAR in a real PE stops with file and rule; 7-Zip MSI
+Proved end to end 12-07 in a DAISY.app built on an Apple-silicon Mac (55029df): EICAR in a real PE stops with file and rule; 7-Zip MSI
 (quarantined) converts in 40 s, sandboxed without network, quarantine kept, 7zFM draws its window inside the sandbox.
 All bundled selftests pass with the app's own Python 3.12 (zstd through the shipped zstd program).
 
 ## Plug-ins (Owner 12-07: better VST and AU on Intel and arm)
 Every converted plug-in is now VST 3 + VST 2 + AU (m32/shim/vst3shim.c, Steinberg VST 3 C API). GClip (Windows VST 2)
-converted end to end: VST 3 validator 47/47 and auval SUCCEEDED on the M4 (arm64 helper) and on the Mac Pro
+converted end to end: VST 3 validator 47/47 and auval SUCCEEDED on an Apple-silicon Mac (arm64 helper) and on an Intel Mac
 (x86_64 helper). Fixed on the way: 32-bit Windows plug-ins on arm64 (plughost addresses), three post-1.2
 regressions in the 32-bit window layer (W64_LINK, menu.h err -> libc err(3) exit, w64_test_list).
 Windows VST 3 as input (tests/w64/vst3host.h): Airwindows Consolidated (64-bit) converts to VST 3 + VST 2 + AU on the
 M4: validator 47/47, auval SUCCEEDED, audio processed (its reverb). Fixed on the way: a 64-bit plug-in DLL's
 default base 0x180000000 is in Apple silicon's shared-cache range (daisy64 moves it), plug-in names with spaces.
-CLAP output too (clapshim.c): clap-validator 0 failed on the M4. Open: the Intel run of all four formats (running);
+CLAP output too (clapshim.c): clap-validator 0 failed on an Apple-silicon Mac. Open: the Intel run of all four formats (running);
 old Mac .component (i386 AU) input; editors of VST 3 inputs seen on screen.

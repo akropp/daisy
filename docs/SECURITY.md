@@ -27,7 +27,7 @@ A Windows path such as `C:\Users\...` reaches the real `/Users` in DAISY's 64-bi
 there. A game the user marks for full access (a `full-access` file in its DAISY folder) and a game converted from a
 Steam library run without the sandbox.
 
-Proved on an M4: a probe app without the sandbox writes `~/Documents` and connects out; sandboxed it writes only its
+Proved on an Apple-silicon Mac: a probe app without the sandbox writes `~/Documents` and connects out; sandboxed it writes only its
 own folder, and connects only with the network entitlement.
 
 ## 4. No way out of its own process

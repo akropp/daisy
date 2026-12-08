@@ -13,7 +13,7 @@ native DLLs shipped beside it (`runtimes/win-x64/native`), and the PE import tab
 (DirectWriteForwarder). Each import is tagged with the path a simple window (Window + Grid + Button + TextBlock +
 Image) takes through it: `window`, `text`, `image`, `focus`, `stylus` or `-`. `--json` writes the full table.
 
-The kit is not on the development laptop, so the numbers below come from two sources until the tool has run on the
+The kit is not on the development Mac, so the numbers below come from two sources until the tool has run on the
 kit: the Greenshot build's own report (the binary truth for that program) and the dotnet/wpf release/8.0 sources
 (declarations, which over-count: a declaration the linker trims never reaches ImplMap).
 
@@ -255,7 +255,7 @@ and the font's FontFaceLayoutInfo (computed in managed code from the GSUB/GPOS t
 reports no default typographic features on those characters. The simple path needs exactly three native things:
 the classification tables, glyph indices and design glyph metrics from DirectWrite, and glyph runs in the
 compositor. Those are what this step provides. Whether the Mac's system font passes the GSUB check is the first thing
-the recorded run on the PC answers; if it does not, line services come first in the next step.
+the recorded run on an Intel Mac answers; if it does not, line services come first in the next step.
 
 **Classification** (`w64/wpfclass.c`, `MILGetClassificationTables`). PresentationNative's tables are not public, but
 the managed side reads only Script, ItemClass, Flags and BiDi per class (LineBreak and BreakType are for line
@@ -336,7 +336,7 @@ paragraph with ligatures, Hebrew and Arabic: same line breaks, same glyphs, same
 GetGlyphPositions, DrawGlyphs, EnumText, the break-record and penalty-module calls, the installed object handlers for
 inline objects and reversed runs) and reads back `LsLInfo`, `LsLineWidths`, `LsQSubInfo` and `LsTextCell`. The engine
 above does the layout; the binding maps those callbacks onto it. It is written against LineServices.cs and
-LineServicesCallbacks.cs and checked against a FullTextLine trace from a real run (the PC), because the callbacks'
+LineServicesCallbacks.cs and checked against a FullTextLine trace from a real run (an Intel Mac), because the callbacks'
 order and units can only be confirmed there.
 
 **DirectWriteForwarder's machine-code bodies.** `docs/netfix-cppcli-native.patch` (for the main session to apply to

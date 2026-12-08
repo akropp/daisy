@@ -140,7 +140,7 @@ only Apple's own libraries linked. Control: the build before this audit fails it
   rewritten to the address of the new code: 123,971 in BF2.exe alone. Indirect calls are direct jumps. BF2 to the spawn
   screen, 150 s, no crash, 0 missing shaders. Export and entry lookups happen only while binding imports at load.
 
-## 10. D3D11 (2026-11-24) PROVEN on the test Mac, RTX 5060
+## 10. D3D11 (2026-11-24) PROVEN on an Intel Mac
 - pe2mac/dxbc.py (build tool): DXBC shader models 4-5 to Metal. 14/14 samples decode to exactly the reference disassembly and compile.
 - w64/d3d11.m: our own D3D11 calls on Metal, method tables generated from the public headers (gen_vtbl.py).
 - tests/d3d11/run.sh: a 64-bit Windows D3D11 program, pixels and words read back and compared. Shaders only from the library.
@@ -199,6 +199,6 @@ TODO: Vulkan for Windows programs (needs a Vulkan-on-Metal layer and build-time 
 
 ## Geometry shaders and tessellation (Direct3D 12)
 `tools/stagemerge.py` joins vertex + geometry, or vertex + hull + domain, into one vertex shader at build; it reads its own vertices.
-Test: `tests/gstess` (Windows program; want geometry 768, tessellation 564 pixels, same on M1 and RTX 5060).
+Test: `tests/gstess` (Windows program; want geometry 768, tessellation 564 pixels, the same on Apple silicon and on an Intel Mac).
 Limits: tessellation uses a fixed grid of 16 per edge with edges snapped to whole factors (no smooth fractional steps, no isolines); quad patches assemble
 but are untested; not handled: tessellation + geometry together, indirect draws into these, strips with adjacency, stream output, Direct3D 11.
