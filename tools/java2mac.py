@@ -220,14 +220,34 @@ def main(argv):
     # A class that keeps an Unsafe offset in a field (a buffer's address field) has to be initialized while the
     # image is built, where native-image recomputes the offset for the image; it names each such field, so the
     # build is run again with those classes (Mindustry's arc.util.UnsafeBuffers), at most three times
-    early = []
+    # An offset computed at run time (Unsafe.objectFieldOffset of a field found by name: Mindustry's
+    # arc.util.UnsafeBuffers takes java.nio.Buffer.address in a method, not a static initializer) is right in the
+    # image when that field is registered for unsafe access; the class native-image names is read with javap for
+    # each (class constant, field name) pair it passes to getDeclaredField, and the build is run again (at most 3 times)
+    done_cls, unsafe_fields = set(), []
+    def unsafe_pairs(cls):
+        jar_of = next((j for j in cp if cls.replace('.', '/') + '.class' in (zipfile.ZipFile(j).namelist() if zipfile.is_zipfile(j) else [])), None)
+        if not jar_of: return []
+        r2 = subprocess.run([os.path.join(home, 'bin/javap'), '-c', '-p', '-constants', '-cp', jar_of, cls], capture_output=True, text=True)
+        out, lines = [], r2.stdout.splitlines()
+        for i, l in enumerate(lines):
+            if 'Class.getDeclaredField' not in l: continue
+            win = ' '.join(lines[max(0, i - 3):i])
+            mc, mn = re.findall(r'// class ([\w/$]+)', win), re.findall(r'// String (\w+)', win)
+            if mc and mn and any('objectFieldOffset' in x for x in lines[i + 1:i + 8]): out.append((mc[-1].replace('/', '.'), mn[-1]))
+        return out
     for attempt in range(4):
-        full = cmd + ([f'--initialize-at-build-time={",".join(early)}'] if early else [])
-        r = subprocess.run(full, cwd=work, capture_output=True, text=True); sys.stdout.write(r.stdout[-6000:]); sys.stdout.flush()
+        r = subprocess.run(cmd, cwd=work, capture_output=True, text=True); sys.stdout.write(r.stdout[-6000:]); sys.stdout.flush()
         if r.returncode == 0: break
-        more = sorted(set(re.findall(r'Wrapped field: HotSpotResolvedJavaFieldImpl<([\w.$]+)\.\w+ ', r.stdout + r.stderr)) - set(early))
-        if not more or 'used as an offset in an unsafe operation' not in r.stdout + r.stderr: break
-        print(f'java2mac: initialized while building (Unsafe offsets): {", ".join(more)}'); early += more
+        if 'used as an offset in an unsafe operation' not in r.stdout + r.stderr: break
+        named = sorted(set(re.findall(r'Wrapped field: HotSpotResolvedJavaFieldImpl<([\w.$]+)\.\w+ ', r.stdout + r.stderr)) - done_cls)
+        new = [pr for c in named for pr in unsafe_pairs(c) if pr not in unsafe_fields]; done_cls |= set(named)
+        if not new: break
+        unsafe_fields += new
+        print('java2mac: fields registered for unsafe access: ' + ', '.join(f'{c}.{f}' for c, f in new))
+        rc = json.load(open(os.path.join(work, 'reflect-config.json')))
+        for c, f in new: rc.append({'name': c, 'fields': [{'name': f, 'allowUnsafeAccess': True}]})
+        json.dump(rc, open(os.path.join(work, 'reflect-config.json'), 'w'))
     if r.returncode or not os.path.exists(os.path.join(a.out, name)):
         sys.stderr.write(r.stderr[-3000:]); sys.exit(f'java2mac: native-image failed ({r.returncode})')
     print(f'java2mac: -> {os.path.join(a.out, name)}'); return 0
