@@ -3288,65 +3288,7 @@ def lift_classes32():
                 return [self.SYNC, f'if (lx32_int80(c, {self.gaddr(rva + i.size)})) {{ MUSTTAIL return a64_go(c); }}', self.RELOAD], False
             if i.mnemonic == 'mov' and i.operands[1].type == X.X86_OP_REG and self.rname(i.operands[1]) == 'gs':
                 return [self.wr(i.operands[0], 'LX32_GS_SEL')], False
-            if i.mnemonic in ('emms', 'femms'):
-                return [], False
-            if any(self.is_mm(op) for op in i.operands):
-                return self.mmx(i, list(i.operands)), False
             return super().insn(rva, i)
-
-        def is_mm(self, op):
-            return op.type == X.X86_OP_REG and self.rname(op).startswith('mm')
-
-        def mmx(self, i, o):
-            """MMX: the 64-bit integer SIMD i386 code still uses (glibc's i386 string and memory functions). An mm register
-            is c->mm[n] (kept apart from x87, as cpu_t says). A move is done here; every other instruction is the SSE2
-            instruction of the same name on a temporary xmm_t holding the 64 bits (lane operations give the same low
-            half), with two layouts fixed up: punpckh* reads the high half of 64 bits (the data goes in q[1] and the
-            result comes from q[1]), and pack* packs the destination then the source (the source goes into the
-            destination's q[1] first). pshufw is pshuflw on the low half."""
-            m = i.mnemonic
-            mm = lambda op: f'c->mm[{self.rname(op)[2:]}]'
-            def v64(op):
-                if self.is_mm(op): return mm(op)
-                if op.type == X.X86_OP_MEM: return f'LD64(M, {self.ea(op)})'
-                return f'{self.xr(op)}.q[0]'                                  # movdq2q
-            if m in ('movq', 'movntq', 'movdq2q', 'movq2dq'):
-                d, s_ = o
-                if self.is_mm(d): return [f'{mm(d)} = {v64(s_)};']
-                if d.type == X.X86_OP_MEM: return [f'ST64(M, {self.ea(d)}, {mm(s_)});']
-                return [f'{{ xmm_t v = {{0}}; v.q[0] = {mm(s_)}; {self.xr(d)} = v; }}']   # movq2dq
-            if m == 'movd':
-                d, s_ = o
-                if self.is_mm(d): return [f'{mm(d)} = (uint32_t){self.rd(s_, 4)};']
-                return [self.wr(d, f'(uint32_t){mm(s_)}')]
-            h = getattr(self, 'i_' + {'pshufw': 'pshuflw'}.get(m, m), None)
-            if h is None: raise L.Unlifted(f'{m}: MMX')
-            q = 1 if m.startswith('punpckh') else 0
-            pre, new = ['{ xmm_t mx0_ = {0}, mx1_ = {0};'], []
-            for k, op in enumerate(o):
-                if self.is_mm(op) or (op.type == X.X86_OP_MEM and op.size == 8):
-                    pre.append(f'mx{k}_.q[{q}] = {v64(op)};'); new.append(L.XV(f'mx{k}_'))
-                else: new.append(op)
-            if m.startswith('pack') or m.startswith(('phadd', 'phsub')):
-                # the 64-bit result is made from the destination, then the source: pack* saturates the destination's
-                # elements then the source's; phadd*/phsub* add or subtract the destination's pairs then the source's.
-                # With the source in the destination's high half, the 128-bit instruction's low half is exactly that
-                pre.append('mx0_.q[1] = mx1_.q[0];'); new[1] = L.XV('mx0_')
-            elif m == 'palignr':
-                # MMX palignr shifts the 16 bytes destination:source right; the 128-bit one shifts 32. With source:
-                # destination as the 128-bit source and a zero destination, the low 8 bytes are the MMX result (and
-                # zero past 16 bytes, as MMX gives)
-                pre.append('mx1_.q[1] = mx0_.q[0]; mx0_.q[0] = 0;')
-            elif m == 'pshufb':
-                # MMX pshufb picks from 8 bytes (index & 7, bit 7 zeroes); the 128-bit one from 16 (index & 15): bit 3
-                # of an index must not reach the zero high half
-                pre.append('mx1_.q[0] &= 0x8787878787878787ull;')
-            elif m in ('pextrw', 'pinsrw'):
-                # MMX takes the word number & 3 (the 128-bit form & 7, which would read or write the zero high half)
-                new[2] = _Imm32(new[2], new[2].imm & 3)
-            body = h(i, new)
-            if body is None: raise L.Unlifted(f'{m}: MMX')
-            return pre + body + ([f'{mm(o[0])} = mx0_.q[{q}];'] if self.is_mm(o[0]) else []) + ['}']
 
         def i_xsavec(self, i, o):
             # the compacted form: x87 and SSE (all a64_cpuid offers) sit where the standard form puts them; XCOMP_BV
@@ -3359,10 +3301,6 @@ def lift_classes32():
             with open(os.path.join(outdir, f'{prefix}.h'), 'a') as f:
                 f.write('#include "lx32_cpu.h"\n')
             return files
-
-    class _Imm32:
-        def __init__(self, op, imm): self._op, self.imm = op, imm
-        def __getattr__(self, k): return getattr(self._op, k)
 
     class _Mem32:
         def __init__(self, m, **kw): self._m, self._kw = m, kw
@@ -4221,6 +4159,18 @@ def mmx_layout_arm(arm, d):
     r = subprocess.run(run, capture_output=True, text=True, timeout=60)
     arm('MMX phadd/phsub, palignr, pshufb and pextrw run as their 128-bit twins give the MMX results (and the old layouts are caught)',
         r.returncode == 0 and r.stdout.startswith('PASS'), r.stdout.strip()[-300:])
+
+
+def mmx_lifted_arm(arm, d):
+    """the shared 32-bit lifter's MMX (pe2mac/lift_a64.py Lifter.mmx: the Windows route and Linux i386) run as lifted C
+    on arm64 against the processor's own MMX under Rosetta, every form (tests/arm64/mmxdiff.py)"""
+    if os.uname().machine != 'arm64' or subprocess.run(['arch', '-x86_64', '/usr/bin/true'], capture_output=True).returncode:
+        print('UNKNOWN the lifted MMX differential did not run (it needs Apple silicon with Rosetta)'); return
+    w = os.path.join(d, 'mmxdiff'); os.makedirs(w, exist_ok=True)
+    r = subprocess.run([sys.executable, '-B', os.path.join(H, 'tests', 'arm64', 'mmxdiff.py'), w], capture_output=True, text=True, timeout=600)
+    if r.returncode == 2: print('UNKNOWN the lifted MMX differential could not run: ' + r.stdout.strip()[-200:]); return
+    arm('every MMX form the 32-bit lifter takes, lifted to C and run on arm64, gives the processor\'s results; 3DNow! stops by name',
+        r.returncode == 0 and r.stdout.startswith('PASS'), (r.stdout + r.stderr).strip()[-400:])
 
 
 def arm32_arms(arm, d):
@@ -5159,6 +5109,7 @@ def selftest():
         a64_arms(arm, d)
         arm32_arms(arm, d)
         mmx_layout_arm(arm, d)
+        mmx_lifted_arm(arm, d)
         x86_bridge_arms(arm, d)
         flatpak_arms(arm, d)
         absent_arms(arm, d)

@@ -698,19 +698,32 @@ NATIVE(kernel32, RemoveVectoredExceptionHandler, 1) {
 NATIVE(kernel32, AddVectoredContinueHandler, 2) { return a[1]; }
 NATIVE(kernel32, RemoveVectoredContinueHandler, 1) { return 1; }
 NATIVE(user32, DisableProcessWindowsGhosting, 0) { return 0; }
+/* The records a raise hands to the program's handlers (EXCEPTION_RECORD, CONTEXT, the dispatcher context and
+   EXCEPTION_POINTERS) must be at addresses the program can read. On x86-64 a native runs on the program's own stack,
+   so its locals are. On arm64 a native runs on the host stack, outside the program's 4 GB: the records are carved
+   below the program's stack pointer, where Windows puts them (runtime/arm64/glue.c a64_guest_alloca: the handlers
+   then run below them, and the native's return gives the stack pointer back). Before this the arm64 handlers were
+   handed host addresses cut to 32 bits. */
+typedef struct { uint32_t rec[20], ctx[180], disp, ptrs[2]; } seh32;
+#if defined(__aarch64__)
+uint32_t a64_guest_alloca(uint32_t n);
+#define SEH32(name) seh32 *name = P(a64_guest_alloca(sizeof(seh32))); memset(name, 0, sizeof(seh32))
+#else
+#define SEH32(name) seh32 name##_ = {{0}}, *name = &name##_
+#endif
 NATIVE(kernel32, RaiseException, 4) {
-    uint32_t rec[20] = {0}, ctx[180] = {0}, disp = 0;
+    SEH32(S); uint32_t *rec = S->rec, *ctx = S->ctx, *disp = &S->disp;
     rec[0] = a[0]; rec[1] = a[1] & 1; rec[4] = a[2] > 15 ? 15 : a[2];
     for (uint32_t i = 0; i < rec[4]; i++) rec[5 + i] = ((uint32_t *)P(a[3]))[i];
     ctx[0] = 0x10007;
     if (trace()) fprintf(stderr, "pe2: RaiseException %#x\n", a[0]);
     uint32_t veh[16]; pthread_mutex_lock(&g_veh32_m); int nv = g_nveh32; memcpy(veh, g_veh32, sizeof veh); pthread_mutex_unlock(&g_veh32_m);
     for (int i = 0; i < nv; i++) {   /* EXCEPTION_POINTERS; -1 = EXCEPTION_CONTINUE_EXECUTION */
-        uint32_t ptrs[2] = {A32(rec), A32(ctx)}, arg = A32(ptrs);
+        S->ptrs[0] = A32(rec); S->ptrs[1] = A32(ctx); uint32_t arg = A32(S->ptrs);
         if ((int32_t)(uint32_t)pe2_callback(veh[i], &arg, 1) == -1) return 0;
     }
     for (uint32_t f = *teb32(TEB_SEH); f != 0xffffffff && f; f = ((uint32_t *)P(f))[0]) {
-        uint32_t args[4] = {A32(rec), f, A32(ctx), A32(&disp)};
+        uint32_t args[4] = {A32(rec), f, A32(ctx), A32(disp)};
         uint32_t r = (uint32_t)pe2_callback(((uint32_t *)P(f))[1], args, 4);
         if (r == 0) return 0;           /* ExceptionContinueExecution */
         if (r != 1) break;              /* nested / collided: give up */
@@ -719,13 +732,13 @@ NATIVE(kernel32, RaiseException, 4) {
     fflush(0); _exit(74);
 }
 NATIVE(kernel32, RtlUnwind, 4) {
-    uint32_t rec_local[20] = {0}, ctx[180] = {0}, disp = 0;
-    uint32_t *rec = a[2] ? P(a[2]) : rec_local;
+    SEH32(S); uint32_t *ctx = S->ctx, *disp = &S->disp;
+    uint32_t *rec = a[2] ? P(a[2]) : S->rec;
     if (!a[2]) rec[0] = 0xc0000027;
     rec[1] |= a[0] ? 2 : 6;            /* EXCEPTION_UNWINDING (| EXIT_UNWIND) */
     uint32_t f = *teb32(TEB_SEH);
     while (f != 0xffffffff && f && f != a[0]) {
-        uint32_t args[4] = {A32(rec), f, A32(ctx), A32(&disp)};
+        uint32_t args[4] = {A32(rec), f, A32(ctx), A32(disp)};
         pe2_callback(((uint32_t *)P(f))[1], args, 4);
         f = ((uint32_t *)P(f))[0];
         *teb32(TEB_SEH) = f;

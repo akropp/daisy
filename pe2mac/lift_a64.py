@@ -77,6 +77,22 @@ class XV(Reg):
         self.reg = ('xv', c)   # equal only for the same C value: a zero idiom (pxor x, x) stays valid
 
 
+class ImmV:
+    """an immediate operand with another value (MMX pextrw/pinsrw: the word number & 3)"""
+    def __init__(self, op, imm): self._op, self.imm = op, imm
+    def __getattr__(self, k): return getattr(self._op, k)
+
+
+# 3DNow! (AMD, 1998-2010): a64_cpuid offers none and no Intel processor has it, so a program reaches it only past a
+# check that said yes elsewhere. Stopped by name (Unlifted '3DNow! <mnemonic>'), never lifted as something else.
+THREEDNOW = {'pavgusb', 'pf2id', 'pf2iw', 'pfacc', 'pfadd', 'pfcmpeq', 'pfcmpge', 'pfcmpgt', 'pfmax', 'pfmin', 'pfmul',
+             'pfnacc', 'pfpnacc', 'pfrcp', 'pfrcpit1', 'pfrcpit2', 'pfrsqit1', 'pfrsqrt', 'pfsub', 'pfsubr', 'pi2fd',
+             'pi2fw', 'pmulhrw', 'pswapd', 'pfrcpv', 'pfrsqrtv'}
+# MMX forms whose 128-bit twin, run on a temporary holding the 64 bits, gives the MMX result (Lifter.mmx)
+MMX_TWIN = {'pshufw': 'pshuflw', 'cvtps2pi': 'cvtps2dq', 'cvttps2pi': 'cvttps2dq', 'cvtpd2pi': 'cvtpd2dq',
+            'cvttpd2pi': 'cvttpd2dq', 'cvtpi2pd': 'cvtdq2pd'}
+
+
 class Imm:
     type = X.X86_OP_IMM
     def __init__(self, v):
@@ -360,6 +376,11 @@ class Lifter:
             return self.trap(rva, 0), True
         if self.bits == 32 and i.prefix[3] == 0x67:
             raise Unlifted('16-bit addressing')
+        if self.bits == 32:
+            # MMX and 3DNow! (32-bit programs: the Windows route and Linux i386 share this)
+            if m in THREEDNOW: raise Unlifted(f'3DNow! {m}')
+            if m in ('emms', 'femms'): return [], False   # the mm registers are kept apart from x87: nothing to free
+            if any(self.is_mm(op) for op in i.operands): return self.mmx(i, list(i.operands)), False
         W, SP, CX = self.W, self.SP, self.CX
         # control flow
         if m in JCC or m in ('jecxz', 'jrcxz') or m in LOOPS:
@@ -418,6 +439,72 @@ class Lifter:
             out = [f'if (__builtin_expect(({self.A})({self.ea(mo)}) & {mo.size - 1}u, 0)) {{ a64_ulock();'] + plain + \
                   ['a64_uunlock(); } else {'] + out + ['}']
         return out, False
+
+    def is_mm(self, op):
+        return op.type == X.X86_OP_REG and self.rname(op).startswith('mm')
+
+    def mmx(self, i, o):
+        """MMX: the 64-bit integer SIMD 32-bit code uses (glibc's i386 string and memory functions; games and codecs of
+        the 1990s and 2000s). An mm register is c->mm[n] (kept apart from x87, as cpu_t says). A move is done here;
+        every other instruction is its 128-bit twin (the SSE2 instruction of the same name, or MMX_TWIN) on a temporary
+        xmm_t holding the 64 bits (lane operations give the same low half), with the layouts fixed up below: punpckh*
+        reads the high half of 64 bits (the data goes in q[1] and the result comes from q[1]); pack*, phadd* and
+        phsub* take the destination then the source; palignr, pshufb, pextrw/pinsrw as said there. pshufw is pshuflw
+        on the low half; the SSE conversions with an mm operand (cvtps2pi, cvtpi2pd, ...) are the dq forms' low half."""
+        m = i.mnemonic
+        mm = lambda op: f'c->mm[{self.rname(op)[2:]}]'
+        def v64(op):
+            if self.is_mm(op): return mm(op)
+            if op.type == X.X86_OP_MEM: return f'LD64(M, {self.ea(op)})'
+            return f'{self.xr(op)}.q[0]'                                  # movdq2q
+        if m in ('movq', 'movntq', 'movdq2q', 'movq2dq'):
+            d, s_ = o
+            if self.is_mm(d): return [f'{mm(d)} = {v64(s_)};']
+            if d.type == X.X86_OP_MEM: return [f'ST64(M, {self.ea(d)}, {mm(s_)});']
+            return [f'{{ xmm_t v = {{0}}; v.q[0] = {mm(s_)}; {self.xr(d)} = v; }}']   # movq2dq
+        if m == 'movd':
+            d, s_ = o
+            if self.is_mm(d): return [f'{mm(d)} = (uint32_t){self.rd(s_, 4)};']
+            return [self.wr(d, f'(uint32_t){mm(s_)}')]
+        if m == 'maskmovq':
+            # the bytes of the first whose mask byte (the second) has its top bit set, stored at ds:edi
+            return [f'{{ uint64_t v_ = {mm(o[0])}, k_ = {mm(o[1])}; for (int b_ = 0; b_ < 8; b_++) '
+                    f'if ((k_ >> (8 * b_ + 7)) & 1) ST8(M, {self.DI} + b_, (uint8_t)(v_ >> (8 * b_))); }}']
+        if m == 'cvtpi2ps':
+            # two int32 into the destination's low two floats; its high two stay (no 128-bit twin does that)
+            d = self.xr(o[0])
+            return [f'{{ uint64_t s_ = {v64(o[1])}; {d}.f[0] = (float)(int32_t)s_; {d}.f[1] = (float)(int32_t)(s_ >> 32); }}']
+        h = getattr(self, 'i_' + MMX_TWIN.get(m, m), None)
+        if h is None: raise Unlifted(f'{m}: MMX')
+        q = 1 if m.startswith('punpckh') else 0
+        pre, new = ['{ xmm_t mx0_ = {0}, mx1_ = {0};'], []
+        for k, op in enumerate(o):
+            if self.is_mm(op) or (op.type == X.X86_OP_MEM and op.size == 8):
+                pre.append(f'mx{k}_.q[{q}] = {v64(op)};'); new.append(XV(f'mx{k}_'))
+            elif op.type == X.X86_OP_MEM and op.size == 4 and k == 1:
+                # punpckl* mm, m32 reads 4 bytes: loaded as they are, never 16 (a read past them could fault)
+                pre.append(f'mx{k}_.d[{2 * q}] = LD32(M, {self.ea(op)});'); new.append(XV(f'mx{k}_'))
+            else: new.append(op)
+        if m.startswith('pack') or m.startswith(('phadd', 'phsub')):
+            # the 64-bit result is made from the destination, then the source: pack* saturates the destination's
+            # elements then the source's; phadd*/phsub* add or subtract the destination's pairs then the source's.
+            # With the source in the destination's high half, the 128-bit instruction's low half is exactly that
+            pre.append('mx0_.q[1] = mx1_.q[0];'); new[1] = XV('mx0_')
+        elif m == 'palignr':
+            # MMX palignr shifts the 16 bytes destination:source right; the 128-bit one shifts 32. With source:
+            # destination as the 128-bit source and a zero destination, the low 8 bytes are the MMX result (and
+            # zero past 16 bytes, as MMX gives)
+            pre.append('mx1_.q[1] = mx0_.q[0]; mx0_.q[0] = 0;')
+        elif m == 'pshufb':
+            # MMX pshufb picks from 8 bytes (index & 7, bit 7 zeroes); the 128-bit one from 16 (index & 15): bit 3
+            # of an index must not reach the zero high half
+            pre.append('mx1_.q[0] &= 0x8787878787878787ull;')
+        elif m in ('pextrw', 'pinsrw'):
+            # MMX takes the word number & 3 (the 128-bit form & 7, which would read or write the zero high half)
+            new[2] = ImmV(new[2], new[2].imm & 3)
+        body = h(i, new)
+        if body is None: raise Unlifted(f'{m}: MMX')
+        return pre + body + ([f'{mm(o[0])} = mx0_.q[{q}];'] if self.is_mm(o[0]) else []) + ['}']
 
     # ---------- memory order ----------
     def stack_only(self, i):

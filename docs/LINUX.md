@@ -624,8 +624,11 @@ lifted ahead of time to C and compiled for this Mac. Nothing interprets, transla
   instructions (Debian's libc: 373 undecodable and 43 `cli`). An indirect `jmp reg` no table explains (gcc's computed
   goto in glibc's vfprintf, a tail call through a pointer) makes every instruction of its function a block start. A
   GOT-relative `lea` of code (callbacks, ld.so's `_dl_runtime_resolve`) is an entry.
-- **MMX** (`Lifter32.mmx`): moves on `c->mm[n]`; every other MMX instruction is the SSE2 one of the same name on a
-  temporary holding the 64 bits (punpckh* and pack* with their layouts fixed up, pshufw as pshuflw). `xsavec` is
+- **MMX** (`Lifter.mmx` in `pe2mac/lift_a64.py`, shared with the 32-bit Windows route): moves on `c->mm[n]`; every
+  other MMX instruction is its 128-bit twin on a temporary holding the 64 bits (punpckh*, pack*, phadd/phsub, palignr,
+  pshufb, pextrw/pinsrw with their layouts fixed up; pshufw as pshuflw; the SSE conversions with an mm operand as the
+  dq forms' low half; maskmovq and cvtpi2ps written out). 3DNow! stops by name. `tests/arm64/mmxdiff.py` runs every
+  form lifted on arm64 against the processor's own under Rosetta. `xsavec` is
   lifted as xsave with the compacted header.
 - **Layout.** A fixed-address program (ET_EXEC, usual for i386) sits at its own addresses: nothing in it moves, no
   pointer guessing. A PIE or static-pie goes to 0x56555000 (where Linux puts one); a static-pie's REL words are left

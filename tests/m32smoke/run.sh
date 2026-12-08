@@ -26,9 +26,8 @@
 #              a vectored handler and by a frame handler on the fs:[0] chain. Checked: every line "ok", "thr32: 0 failed",
 #              exit 0, on each slice
 #   mmx32      tests/m32smoke/mmx32.c: MMX (paddb, paddsb, punpcklbw, pmaddwd, emms) against values worked by hand.
-#              Checked: every line "ok", exit 0. KNOWN GAP on arm64: the 32-bit Windows lifter (pe2mac/lift_a64.py)
-#              refuses MMX (Linux's Lifter32 in tools/elf2mac.py has it), so an arm64 failure here is reported as GAP,
-#              not counted; x86-64 must pass
+#              Checked: every line "ok", exit 0, on each slice (arm64: the shared 32-bit lifter's MMX, whose every form
+#              tests/arm64/mmxdiff.py also checks against the processor)
 #   win32      tests/arm64/win.c, only with --windowed: a window and its procedure (callbacks from the window layer),
 #              GDI into a memory bitmap read back, Direct3D 9 (clear, a triangle, the render target read back).
 #              Checked: the same text on both slices
@@ -74,7 +73,7 @@ if [ $DRY = 1 ]; then
         case $p in
             con32_*) echo "  check:   $p: the same text on every slice, equal to the native oracle";;
             thr32) echo "  check:   thr32: every line ok, 'thr32: 0 failed', exit 0, on every slice";;
-            mmx32) echo "  check:   mmx32: every line ok, exit 0 (arm64: a failure is GAP, the lifter has no MMX)";;
+            mmx32) echo "  check:   mmx32: every line ok, 'mmx32: 0 failed', exit 0, on every slice";;
             win32) echo "  check:   win32: exit 0 and the same text on every slice";;
         esac
     done
@@ -139,7 +138,6 @@ verdict() {
     case $p in
         thr32|mmx32)
             if [ "$rc" = 0 ] && ! grep -qv '^ok ' <(grep -v "^$p: " "$d/out.txt") && grep -qx "$p: 0 failed" "$d/out.txt"; then echo PASS
-            elif [ $p = mmx32 ] && [ $a = arm64 ]; then echo "GAP: the 32-bit Windows lifter has no MMX (exit $rc)"
             else echo "FAIL: exit $rc; $(grep -m3 -v '^ok ' "$d/out.txt" | tr '\n' ' ')$(tail -2 "$d/err.txt" | tr '\n' ' ')"; fi;;
         con32_*)
             if [ "$rc" != 0 ]; then echo "FAIL: exit $rc; $(tail -2 "$d/err.txt" | tr '\n' ' ')"

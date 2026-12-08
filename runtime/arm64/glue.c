@@ -147,6 +147,17 @@ CDECL(msvcrt, longjmp) {
     c->r[EBP] = v[0]; c->r[EBX] = v[1]; c->r[EDI] = v[2]; c->r[ESI] = v[3]; c->r[ESP] = v[4] + 4;
     t_jump = v[5]; return a[1] ? a[1] : 1;
 }
+/* n bytes (16-aligned) in the program's address space for a native to hand to the program, below its stack pointer
+   (where Windows itself puts exception records): the stack pointer is lowered so a callback the native makes runs
+   below them, and call_native sets it again from its own copy when the native returns. A thread that runs no program
+   code gets low-heap memory (a few hundred bytes, kept). */
+uint32_t a64_guest_alloca(uint32_t n) {
+    cpu_t *c = t_cpu;
+    if (!c || !c->depth) { void *lo_alloc(uint32_t, int); return A32(lo_alloc(n, 1)); }
+    uint32_t sp = ((uint32_t)c->r[ESP] - n) & ~15u;
+    c->r[ESP] = sp;
+    return sp;
+}
 /* a call to an import stub: the native runs with the arguments above the return address, then the stub's stack
    adjustment is made (stdcall pops its arguments) and the return address is the next target */
 static uint32_t call_native(cpu_t *c, uint32_t t) {
