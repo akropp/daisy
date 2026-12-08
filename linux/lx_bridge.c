@@ -153,8 +153,14 @@ static uint64_t proc_address(const char *name, const char *want_lib) {
     if (!f || !f->stub || *f->why || (want_lib && strcmp(f->lib, want_lib))) return 0;
     return host_sym(f->lib, f->name, 0) ? f->stub : 0;
 }
+uint64_t lx_guest_redirect(uint64_t fn, uint64_t *fret);
 static int special(const lx_bridge_fn *f, cpu_t *c, int64_t *r) {
     const char *n = f->name;
+    if (f->guest) {   /* the program's own C library function of the same meaning (elf2mac LIBC_SAME) */
+        uint64_t fr = 0; *r = (int64_t)lx_guest_redirect(f->guest, &fr);
+        if (f->sig[0] == 'f' || f->sig[0] == 'd') c->x[0].q[0] = fr;   /* a floating-point result (SDL_atof, SDL_strtod) */
+        return 1;
+    }
     if (!strcmp(n, "SDL_GL_GetProcAddress") || !strcmp(n, "glXGetProcAddress") || !strcmp(n, "glXGetProcAddressARB")) {
         *r = (int64_t)proc_address((const char *)(uintptr_t)c->r[7], "gl"); return 1;
     }

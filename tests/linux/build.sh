@@ -135,10 +135,14 @@ else
     export DAISY_AUDIO_MUTE=1
     gbuild sdlprog "$W/glibc/sdl/usr/bin/sdlprog" "$W/glibc/sdl"
     run glibc-sdlprog "$W/mac-glibc-sdlprog/sdlprog"
-    # negative control: a call the bridge cannot carry (SDL_sscanf, scanf-like) stops the program and names it
+    # a variadic call (SDL_sscanf) goes to the program's own sscanf with its arguments as they are
     set +e; "$W/mac-glibc-sdlprog/sdlprog" scanf > "$W/out-sdlvar.txt" 2>&1; st=$?; set -e
-    if [ "$st" = 79 ] && grep -q "SDL_sscanf is not carried to the Mac's sdl2 (variadic)" "$W/out-sdlvar.txt"; then echo "PASS negative control (an uncarried bridged call is named)"
-    else cat "$W/out-sdlvar.txt"; echo "FAIL negative control (scanf, exit $st)"; rc=1; fi
+    if [ "$st" = 42 ] && grep -qx "scanf ok" "$W/out-sdlvar.txt"; then echo "PASS glibc SDL_sscanf (variadic) carried to the program's sscanf"
+    else cat "$W/out-sdlvar.txt"; echo "FAIL SDL_sscanf (exit $st)"; rc=1; fi
+    # negative control: a call the bridge cannot carry yet (a structure by value) stops the program and names it
+    set +e; "$W/mac-glibc-sdlprog/sdlprog" guid > "$W/out-sdlguid.txt" 2>&1; st=$?; set -e
+    if [ "$st" = 79 ] && grep -q "SDL_JoystickGetGUIDString is not carried to the Mac's sdl2" "$W/out-sdlguid.txt"; then echo "PASS negative control (an uncarried bridged call is named)"
+    else cat "$W/out-sdlguid.txt"; echo "FAIL negative control (guid, exit $st)"; rc=1; fi
     # SDL2 + OpenGL: Apple's OpenGL through the stub tables SDL_GL_GetProcAddress, glXGetProcAddressARB and
     # eglGetProcAddress hand out; a triangle in a framebuffer object, read back with glReadPixels
     gbuild sdlgl "$W/glibc/sdl/usr/bin/sdlgl" "$W/glibc/sdl"

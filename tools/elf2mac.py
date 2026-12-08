@@ -1157,6 +1157,14 @@ def c_api(paths, export, decl='extern'):
     return out
 
 
+# Bridged functions that mean exactly what a C library function means: the call goes to the program's own (lifted)
+# libc function, registers and stack as they are, so variadic and va_list forms are carried (they were refused)
+LIBC_SAME = {'SDL_sscanf': 'sscanf', 'SDL_vsscanf': 'vsscanf', 'SDL_snprintf': 'snprintf', 'SDL_vsnprintf': 'vsnprintf',
+             'SDL_asprintf': 'asprintf', 'SDL_vasprintf': 'vasprintf', 'SDL_strtol': 'strtol', 'SDL_strtoul': 'strtoul',
+             'SDL_strtoll': 'strtoll', 'SDL_strtoull': 'strtoull', 'SDL_strtod': 'strtod', 'SDL_atoi': 'atoi', 'SDL_atof': 'atof',
+             'SDL_qsort': 'qsort', 'SDL_bsearch': 'bsearch', 'SDL_setenv': 'setenv', 'SDL_getenv': 'getenv'}
+
+
 def make_bridge(soname, spec, kit, ids, work, versions=None):
     """the stub library for a bridged soname: one exported function per name in the headers, each a system call the
     layer answers (LX_BRIDGE_NR + id). ids: the running list of (name, signature, why, library) it appends to."""
@@ -1533,8 +1541,9 @@ class Link:
                # the bridged functions by id (LX_BRIDGE_NR + id): name, argument classes, why one cannot be carried
                # and each one's stub address, which the GetProcAddress calls hand out
                'static const lx_bridge_fn lx_bridge_fns[] = {' + ', '.join(
-                   f'{{{json.dumps(n)}, {json.dumps(sig)}, {json.dumps(why)}, {json.dumps(lib)}, {q(self.stub_at().get(n, 0))}}}' for n, sig, why, lib in self.bridge_ids)
-               + ('{0, 0, 0, 0, 0}' if not self.bridge_ids else '') + '};',
+                   f'{{{json.dumps(n)}, {json.dumps(sig)}, {json.dumps(why)}, {json.dumps(lib)}, {q(self.stub_at().get(n, 0))}, {q(self.guest_fn(LIBC_SAME[n]) if n in LIBC_SAME else 0)}}}'
+                   for n, sig, why, lib in self.bridge_ids)
+               + ('{0, 0, 0, 0, 0, 0}' if not self.bridge_ids else '') + '};',
                f'static const lx_link lx_link_desc = {{{len(self.inits)}, lx_inits, {len(self.irel)}, lx_irels, {len(self.tls)}, lx_tlsmods, {self.tls_size}ull, '
                f'{q(self.ldso.bias) if self.ldso else 0}, {q(self.start + self.base)}, {len(self.mods)}, lx_mods, {len(self.bridge_ids)}, lx_bridge_fns, {q(self.guest_fn('vsnprintf'))}, {q(self.guest_fn('_dl_allocate_tls'))}, {q(self.guest_fn('malloc'))}}};']
         return '\n'.join(out) + '\n'

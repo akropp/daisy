@@ -24,7 +24,9 @@ typedef struct {
 typedef struct lx_chunk { uint64_t off, size; const uint8_t *bytes; } lx_chunk;   /* off: from base */
 /* a function of a library the Mac's own answers (tools/elf2mac.py BRIDGES): its name, the argument classes (return
    first; linux/lx_bridge.c), why it cannot be carried ("" when it can), and which Mac library */
-typedef struct lx_bridge_fn { const char *name, *sig, *why, *lib; uint64_t stub; } lx_bridge_fn;   /* stub: its guest address */
+/* guest: when not 0, the program's own C library function with the same meaning (SDL_sscanf is sscanf): the call
+   goes there with its registers and stack arguments as they are, which carries variadic and va_list calls */
+typedef struct lx_bridge_fn { const char *name, *sig, *why, *lib; uint64_t stub, guest; } lx_bridge_fn;   /* stub: its guest address */
 #define LX_BRIDGE_NR 0x4c580000ull
 
 /* a program linked with its libraries at build time (tools/elf2mac.py link): what ld.so would do at start-up, done

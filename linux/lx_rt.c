@@ -201,6 +201,25 @@ uint64_t lx_guest_call2(uint64_t fn, const uint64_t *args, int n, const uint64_t
     return r;
 }
 uint64_t lx_guest_call(uint64_t fn, const uint64_t *args, int n) { return lx_guest_call2(fn, args, n, 0, 0, 0); }
+/* A guest call with the registers as the program set them (a bridged stub was called; the call goes on to the program's
+   own function of the same meaning): every argument register, al (vector registers used by a variadic call) and the
+   stack arguments above the return address, copied below so the callee finds them where its caller put them. */
+uint64_t lx_guest_redirect(uint64_t fn, uint64_t *fret) {
+    lx_thread *t = lx_self;
+    if (!t) t = foreign_thread();
+    cpu_t *c = t->c; cpu_t save; memcpy(&save, c, sizeof save);
+    enum { ARGS = 512 };                                         /* stack-argument area carried: 64 eight-byte arguments */
+    uint64_t old = c->r[4], nsp = ((old - 1024 - ARGS) & ~15ull) - 8;   /* - 8: as if just called (16-byte frame + return) */
+    memcpy((void *)(uintptr_t)(nsp + 8), (const void *)(uintptr_t)(old + 8), ARGS);
+    c->r[4] = nsp + 8; push(c, LX_STUB(LX_STUB_HOST_RET)); c->eip = fn;
+    jmp_buf jb, *prev = t->host_ret; t->host_ret = &jb;
+    if (!_setjmp(jb)) a64_go(c);
+    t->host_ret = prev;
+    uint64_t r = c->r[0];
+    if (fret) *fret = c->x[0].q[0];
+    memcpy(c, &save, sizeof save);
+    return r;
+}
 void *lx_guest_malloc(uint64_t n) {
     const lx_link *L = lx_img_desc.link;
     if (!L || !L->malloc_fn) return malloc(n);

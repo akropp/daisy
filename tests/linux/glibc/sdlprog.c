@@ -6,7 +6,8 @@
    (SDL_OpenAudioDevice, the callback inside SDL_AudioSpec) on SDL's audio thread and a timer on its timer thread, each
    given a guest thread with TLS by the layer (the callback uses errno and the stack guard, both TLS). SDL_SetError and
    SDL_Log are printf-like: the layer formats them with the program's own vsnprintf. With "scanf" it calls SDL_sscanf,
-   which the bridge cannot carry: the program must stop and name it (the negative control). BAD on a wrong value;
+   a variadic call carried to the program's own sscanf; with "guid" SDL_JoystickGetGUIDString, a structure by value the
+   bridge does not carry yet: the program must stop and name it (the negative control). BAD on a wrong value;
    "done", status 42. */
 #include <errno.h>
 #include <SDL.h>
@@ -36,7 +37,15 @@ static int SDLCALL watch(void *userdata, SDL_Event *ev) {
 
 int main(int argc, char **argv) {
     int show = argc > 1 && !strcmp(argv[1], "show");
-    if (argc > 1 && !strcmp(argv[1], "scanf")) { int v; SDL_sscanf("5", "%d", &v); printf("BAD scanf call returned\n"); return 1; }
+    if (argc > 1 && !strcmp(argv[1], "scanf")) {   /* variadic: carried to the program's own sscanf (elf2mac LIBC_SAME) */
+        int v = 0, w = 0; char s[8] = {0}; int n = SDL_sscanf("5 7 ab", "%d %d %7s", &v, &w, s);
+        if (n != 3 || v != 5 || w != 7 || strcmp(s, "ab")) { printf("BAD scanf %d %d %d %s\n", n, v, w, s); return 1; }
+        printf("scanf ok\ndone\n"); return 42;
+    }
+    if (argc > 1 && !strcmp(argv[1], "guid")) {   /* a structure by value: still not carried, the negative control */
+        SDL_JoystickGUID g; memset(&g, 0, sizeof g); char t[40]; SDL_JoystickGetGUIDString(g, t, sizeof t);
+        printf("BAD guid call returned\n"); return 1;
+    }
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) { printf("BAD SDL_Init: %s\n", SDL_GetError()); return 1; }
     SDL_version v; SDL_GetVersion(&v);
     printf("SDL %d.%d.%d\n", v.major, v.minor, v.patch);
