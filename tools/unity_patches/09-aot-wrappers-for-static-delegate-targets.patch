@@ -1,0 +1,86 @@
+--- a/mono/mini/aot-compiler.c
++++ b/mono/mini/aot-compiler.c
+@@ -5140,7 +5140,83 @@
+ 		if ((method->flags & METHOD_ATTRIBUTE_PINVOKE_IMPL) ||
+ 			(method->iflags & METHOD_IMPL_ATTRIBUTE_INTERNAL_CALL)) {
+ 			add_method (acfg, mono_marshal_get_native_wrapper (method, TRUE, TRUE));
++		}
++	}
++
++	/*
++	 * Native-to-managed wrappers for the static methods this image turns into delegates (ldftn M; newobj D::.ctor)
++	 * without [MonoPInvokeCallback]. A program written for a runtime with a code generator hands such delegates to
++	 * native code (a delegate argument of a P/Invoke, Marshal.GetFunctionPointerForDelegate, a delegate field of a
++	 * marshalled struct) and never needed the attribute; with no code generator at run time the wrapper must already
++	 * be here. Only the pairs the IL makes are compiled, a method of another image or a generic one is left out, and a
++	 * method whose wrapper cannot be made (a signature that does not marshal) is skipped: it then fails at run time by
++	 * name, as before. A delegate over an instance method needs a wrapper per target object, which only a code
++	 * generator can make: those stay unsupported.
++	 */
++	for (i = 0; i < acfg->image->tables [MONO_TABLE_METHOD].rows; ++i) {
++		ERROR_DECL (error);
++		MonoMethod *method = mono_get_method_checked (acfg->image, MONO_TOKEN_METHOD_DEF | (i + 1), NULL, NULL, error);
++		if (!method) {
++			mono_error_cleanup (error);
++			continue;
++		}
++		if ((method->flags & (METHOD_ATTRIBUTE_ABSTRACT | METHOD_ATTRIBUTE_PINVOKE_IMPL)) || (method->iflags & (METHOD_IMPL_ATTRIBUTE_INTERNAL_CALL | METHOD_IMPL_ATTRIBUTE_RUNTIME)))
++			continue;
++		MonoMethodHeader *header = mono_method_get_header_checked (method, error);
++		if (!header) {
++			mono_error_cleanup (error);
++			continue;
++		}
++		const unsigned char *ip = header->code, *end = header->code + header->code_size;
++		guint32 ldftn_token = 0;
++		while (ip < end) {
++			MonoOpcodeEnum op = mono_opcode_value (&ip, end);
++			if (op == MonoOpcodeEnum_Invalid)
++				break;
++			ip++;
++			if (op == MONO_CEE_NEWOBJ && ldftn_token && ip + 4 <= end) {
++				ERROR_DECL (error2);
++				MonoMethod *target = mono_get_method_checked (acfg->image, ldftn_token, NULL, NULL, error2);
++				MonoMethod *ctor = target ? mono_get_method_checked (acfg->image, read32 (ip), NULL, NULL, error2) : NULL;
++				MonoClass *dklass = ctor ? ctor->klass : NULL;
++				if (target && dklass && (target->flags & METHOD_ATTRIBUTE_STATIC) && !target->is_generic && !target->is_inflated &&
++					m_class_get_image (target->klass) == acfg->image && !mono_class_is_gtd (target->klass) &&
++					m_class_is_delegate (dklass) && !mono_class_is_ginst (dklass) && !mono_class_is_gtd (dklass) &&
++					dklass != mono_defaults.multicastdelegate_class && dklass != mono_defaults.delegate_class) {
++					MonoMethod *wrapper = mono_marshal_get_managed_wrapper (target, dklass, 0, error2);
++					if (wrapper && is_ok (error2))
++						add_method (acfg, wrapper);
++				}
++				mono_error_cleanup (error2);
++			}
++			ldftn_token = (op == MONO_CEE_LDFTN && ip + 4 <= end) ? read32 (ip) : 0;
++			switch (mono_opcodes [op].argument) {
++			case MonoInlineNone:
++				break;
++			case MonoShortInlineVar:
++			case MonoShortInlineI:
++			case MonoShortInlineBrTarget:
++				ip += 1;
++				break;
++			case MonoInlineVar:
++				ip += 2;
++				break;
++			case MonoInlineI8:
++			case MonoInlineR:
++				ip += 8;
++				break;
++			case MonoInlineSwitch:
++				if (ip + 4 > end)
++					ip = end;
++				else
++					ip += 4 + 4 * (gsize) read32 (ip);
++				break;
++			default:
++				ip += 4;
++				break;
++			}
+ 		}
++		mono_metadata_free_mh (header);
+ 	}
+ 
+ 	/* StructureToPtr/PtrToStructure wrappers */

@@ -425,6 +425,25 @@ class Census:
             else: hi = mid - 1
         return lo
 
+    def delegates(self, skip):
+        """[(assembly, 'Ns.Outer/D', Invoke shape)] for every non-generic delegate type of the assemblies skip() does not
+        name, and {assembly: number of references} to Marshal.GetFunctionPointerForDelegate / GetDelegateForFunctionPointer
+        (the calls whose pointers the runtime hands to the bridge, docs/UNITY.md 4.5)"""
+        out, users = [], {}
+        for an, m in self.metas.items():
+            if skip(an): continue
+            for asm, tn, mem in m.memberrefs():
+                if tn == 'System.Runtime.InteropServices.Marshal' and mem in ('GetFunctionPointerForDelegate', 'GetDelegateForFunctionPointer'):
+                    users[an] = users.get(an, 0) + 1
+            for ti in range(1, m.rows.get(0x02, 0) + 1):
+                tn = m.typename(0, ti)
+                if '`' in tn: continue   # generic: Mono marshals no generic delegate
+                try:
+                    if not self.is_delegate(m, ti): continue
+                except (Unknown, IndexError): continue
+                out.append((an, tn, self.delegate_shape(m, ti) or '?'))
+        return out, users
+
     def run(self):
         icalls, pinv, emit, unknown = [], [], {}, []
         for an, m in self.metas.items():
@@ -450,7 +469,9 @@ class Census:
 FRAMEWORK = re.compile(r'^(mscorlib|netstandard|System(\..*)?|Mono\..*|Microsoft\..*|I18N(\..*)?|Novell\..*|Accessibility|SMDiagnostics)$')
 
 def boundary(managed, engine=None):
-    icalls, pinv, emit, unknown = Census(managed).run()
+    cen = Census(managed)
+    icalls, pinv, emit, unknown = cen.run()
+    dels, ftn_users = cen.delegates(lambda a: bool(FRAMEWORK.match(a)))
     # the internal calls the engine registers (mono_add_internal_call with a name string in UnityPlayer.dll): these
     # are the Windows-convention ones that get a thunk. The rest belong to the runtime itself.
     reg = None
@@ -475,6 +496,7 @@ def boundary(managed, engine=None):
             'shapes': len(shapes), 'top_shapes': sorted(shapes.items(), key=lambda kv: -kv[1])[:25],
             'undecided': len(unknown), 'undecided_examples': unknown[:20],
             'delegate_pinvokes': sum(1 for x in pinv if '@' in x[4]),
+            'delegate_types_outside_framework': len(dels), 'marshal_function_pointer_users': ftn_users, '_delegates': dels,
             'emit_users': emit, '_icalls': icalls, '_pinvokes': pinv}
 
 # ---------------------------------------------------------------------------------------------------------------

@@ -61,9 +61,9 @@ int main(int argc, char **argv) {
     uint32_t e1 = ssl(leaf, mem, "daisy.test", 0);
     arm("negative: a self-signed server certificate is an untrusted root under the SSL policy", added && e1 == 0x800b0109u, "added %ld, policy %#lx", added, (long)e1);
     uint32_t e2 = ssl(leaf, mem, "daisy.test", 0x100);
-    arm("with unknown roots allowed it passes for its own name", e2 == 0, "policy %#lx%s", (long)e2, "");
+    arm("with unknown roots allowed it passes for its own name", e2 == 0, "policy %#lx", (long)e2, 0);
     uint32_t e3 = ssl(leaf, mem, "other.test", 0x100);
-    arm("... and still fails for another name (the name is checked after the root is accepted)", e3 == 0x800b010fu, "policy %#lx%s", (long)e3, "");
+    arm("... and still fails for another name (the name is checked after the root is accepted)", e3 == 0x800b010fu, "policy %#lx", (long)e3, 0);
     uint8_t h[20]; uint32_t hn = sizeof h; w_crypt32_CertGetCertificateContextProperty(leaf, 3, h, &hn);
     struct { uint32_t cb; const uint8_t *pb; } blob = {20, h};
     wctx *f = w_crypt32_CertFindCertificateInStore(mem, 1, 0, 1 << 16, &blob, 0);

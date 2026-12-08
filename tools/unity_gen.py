@@ -105,6 +105,7 @@ int w64_hpath(const char *w, char *o, int n);
 void w64_thread_attach(void);
 const void *unity_icall_bind(const char *name, const void *engine_fn);
 const void *unity_pinvoke_bind(const char *module, const char *entry, const void *target);
+const void *unity_ftnptr_to_native(const char *type, const void *mac), *unity_ftnptr_from_native(const char *type, const void *fn);
 typedef uint64_t (*mfn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
 static void stop(const char *m, const char *n) { fprintf(stderr, "mono_bridge: %s%s\n", m, n ? n : ""); _exit(70); }
@@ -356,6 +357,10 @@ def bridge_c(names):
                      f'm({MONO_AOT_MODE_FULL}, 0, 0, 0, 0, 0, 0, 0);   /* full AOT only: every method runs as machine code compiled before shipping */',
                      'uint64_t r = f_(P8_);',
                      'rt("mono_dl_fallback_register")((uint64_t)(uintptr_t)dl_load, (uint64_t)(uintptr_t)dl_sym, (uint64_t)(uintptr_t)dl_close, 0, 0, 0, 0, 0);',
+                     '/* Marshal\'s function pointers between the scripts and Windows code (Mono patch 08, docs/UNITY.md 4.5) */',
+                     'mfn fh = (mfn)dlsym(rt_open(), "mono_unity_set_ftnptr_hooks");',
+                     'if (fh) fh((uint64_t)(uintptr_t)unity_ftnptr_to_native, (uint64_t)(uintptr_t)unity_ftnptr_from_native, 0, 0, 0, 0, 0, 0);',
+                     'else fprintf(stderr, "mono_bridge: the runtime has no mono_unity_set_ftnptr_hooks (patch 08): pointers from Marshal keep the Mac convention\\n");',
                      'return r;']
         elif nm == 'mono_dl_fallback_register':
             body = ['return (uint64_t)(uintptr_t)&g_fallback_handle;   /* the bridge registered its own at init */']
@@ -529,6 +534,51 @@ class Gen:
         x += (f'static uint64_t dpool_{i}(uint64_t mac) {{ return dpool_take(g_dp{i}, dp{i}_tab, {n}, mac, {cstr(key)}); }}\n')
         return x
 
+    def rpool(self, s, n):
+        """a fixed pool of Mac entries for one shape: the runtime calls one, it calls the Windows function it was bound
+        to with the Windows convention (call_N)"""
+        i = self.shapes[s]; ret, args = parse_shape(s); R = tname(ret)
+        ps = ', '.join(f'{tname(a)} a{j}' for j, a in enumerate(args)) or 'void'
+        av = ', '.join([f'g_rp{i}[k]'] + [f'a{j}' for j in range(len(args))])
+        x = f'/* Windows function {s} */\nstatic const void *g_rp{i}[{n}];\n'
+        x += f'#define RP{i}(k) static {R} rp{i}_##k({ps}) {{ {"" if R == "void" else "return "}call_{i}({av}); }}\n'
+        x += ' '.join(f'RP{i}({k})' for k in range(n)) + '\n'
+        x += f'static const void *const rp{i}_tab[{n}] = {{' + ', '.join(f'(const void *)rp{i}_{k}' for k in range(n)) + '};\n'
+        x += f'static uint64_t rpool_{i}(uint64_t win) {{ return dpool_take(g_rp{i}, rp{i}_tab, {n}, win, {cstr(s)}); }}\n'
+        return x
+
+def fp_c(g, dok, pool):
+    """Marshal.GetFunctionPointerForDelegate / GetDelegateForFunctionPointer in the scripts (the runtime's hooks, Mono
+    patch 08): by delegate type name, the Windows-convention entry for a Mac wrapper and the Mac entry for a Windows
+    function; a pointer the scripts made here goes back to the Mac function it was bound to"""
+    ents = [f'{{{cstr(tn)}, dpool_{d}, rpool_{g.shapes[s]}}}' for tn, (d, s) in sorted(dok.items())]
+    pools = [f'{{g_dp{i}, dp{i}_tab}}' for i in g.dshapes.values()]
+    return (f'static const struct {{ const char *name; uint64_t (*out)(uint64_t); uint64_t (*in)(uint64_t); }} fp_tab[] = {{\n    '
+            + ',\n    '.join(ents or ['{0, 0, 0}']) + '\n};\n'
+            + f'static const struct {{ const void **slots; const void *const *tab; }} dp_all[] = {{' + ', '.join(pools or ['{0, 0}']) + '};\n'
+            + f'#define FP_POOL {pool}\n' + r'''
+static int fp_find(const char *type) {   /* the runtime joins nested types with '+', the census with '/' */
+    char k[512]; size_t j = 0; for (; type[j] && j < sizeof k - 1; j++) k[j] = type[j] == '+' ? '/' : type[j]; k[j] = 0;
+    int lo = 0, hi = (int)(sizeof fp_tab / sizeof *fp_tab) - 1; if (!fp_tab[0].name) return -1;
+    while (lo <= hi) { int m = (lo + hi) / 2, c = strcmp(fp_tab[m].name, k); if (!c) return m; if (c < 0) lo = m + 1; else hi = m - 1; }
+    return -1;
+}
+/* GetFunctionPointerForDelegate: the runtime's wrapper (Mac convention) becomes a Windows-convention entry, because a
+   pointer the scripts make goes to the engine or a plug-in. A framework type is not here and stays as it is. */
+const void *unity_ftnptr_to_native(const char *type, const void *mac) {
+    int i = type && mac ? fp_find(type) : -1; if (i < 0) return mac;
+    return (const void *)(uintptr_t)fp_tab[i].out((uint64_t)(uintptr_t)mac);
+}
+/* GetDelegateForFunctionPointer: a Windows function (Windows convention) becomes a Mac entry the runtime can call */
+const void *unity_ftnptr_from_native(const char *type, const void *fn) {
+    if (!fn) return fn;
+    for (size_t p = 0; p < sizeof dp_all / sizeof *dp_all; p++)
+        for (int k = 0; dp_all[p].tab && k < FP_POOL; k++) if (dp_all[p].tab[k] == fn && dp_all[p].slots[k]) return dp_all[p].slots[k];
+    int i = type ? fp_find(type) : -1; if (i < 0) return fn;
+    return (const void *)(uintptr_t)fp_tab[i].in((uint64_t)(uintptr_t)fn);
+}
+''')
+
 THUNK_HEAD = r'''/* generated by tools/unity_gen.py - do not edit. The scripts' native edges (docs/UNITY.md 4.3-4.5): a thunk per
    internal call and per P/Invoke, each calling the engine's or a plug-in's function with the Windows convention, and
    pools of Windows-convention entries for delegates handed to native code. */
@@ -567,9 +617,11 @@ def pkey(module, entry):
     if m.endswith('.dll'): m = m[:-4]
     return m + '!' + entry
 
-def thunks_c(icalls, pinvokes, pool=64):
-    """icalls: [(name, shape)], pinvokes: [(module, entry, shape)]. Returns (C text, report)."""
-    g = Gen(); rep = {'icalls': 0, 'icalls_undecidable': [], 'icall_conflicts': [], 'pinvokes': 0, 'pinvokes_undecidable': [], 'pinvoke_conflicts': []}
+def thunks_c(icalls, pinvokes, pool=64, delegates=()):
+    """icalls: [(name, shape)], pinvokes: [(module, entry, shape)], delegates: [(type name, Invoke shape)] (the scripts'
+    own delegate types, for Marshal's function pointers). Returns (C text, report)."""
+    g = Gen(); rep = {'icalls': 0, 'icalls_undecidable': [], 'icall_conflicts': [], 'pinvokes': 0, 'pinvokes_undecidable': [], 'pinvoke_conflicts': [],
+                      'delegate_types': 0, 'delegate_types_undecidable': [], 'delegate_type_conflicts': []}
     ic = {}
     for n, s in icalls:
         if n in ic and ic[n] != s: rep['icall_conflicts'].append(n); continue
@@ -582,9 +634,24 @@ def thunks_c(icalls, pinvokes, pool=64):
     ok = lambda s: s != '?' and decidable(parse_shape(s))
     for s in list(ic.values()) + list(pi.values()):
         if ok(s): g.sid(s)
+    # a delegate type of the scripts: a Windows-convention pool for the pointers they hand out, a Mac pool for the
+    # Windows pointers they turn into delegates (its shape takes no delegate itself: those are left to the runtime)
+    dl = {}
+    for tn, s in delegates:
+        if tn in dl and dl[tn] != s: rep['delegate_type_conflicts'].append(tn); continue
+        dl[tn] = s
+    for tn in [t for t in rep['delegate_type_conflicts'] if t in dl]: del dl[tn]
+    dok = {}
+    for tn, s in sorted(dl.items()):
+        if ok(s) and '@' not in s: g.sid(s); dok[tn] = (g.did(parse_shape(s)), s)
+        else: rep['delegate_types_undecidable'].append(tn)
+    rep['delegate_types'] = len(dok)
     out = [THUNK_HEAD, ''.join(g.types.values())]
     for key, i in g.dshapes.items(): out.append(g.dpool(key, pool))
     for s in g.shapes: out.append(g.caller(s))
+    rshapes = sorted({s for _, s in dok.values()}, key=lambda s: g.shapes[s])
+    for s in rshapes: out.append(g.rpool(s, pool))
+    out.append(fp_c(g, dok, pool))
     # one entry per name: the runtime calls it with the Mac convention, it calls the bound engine function
     for kind, tab, slot in (('ic', ic, 'g_ic'), ('pi', pi, 'g_pi')):
         names = sorted(tab); out.append(f'static const void *{slot}[{max(1, len(names))}];\n')
@@ -631,6 +698,12 @@ const void *unity_pinvoke_bind(const char *module, const char *entry, const void
 ''')
     rep['shapes'] = len(g.shapes); rep['delegate_shapes'] = len(g.dshapes)
     return ''.join(out), rep
+
+def delegates_from_boundary(b):
+    """(type name, Invoke shape) of the scripts' own delegate types; none unless a script calls Marshal's
+    function-pointer methods (nothing else hands the runtime's pointers across)"""
+    if not b.get('marshal_function_pointer_users'): return []
+    return [(x[1], x[2]) for x in b.get('_delegates', [])]
 
 def from_boundary(b):
     import unity
@@ -683,7 +756,7 @@ def gen_all(game, outdir):
     os.makedirs(outdir, exist_ok=True)
     for fn, text in (('mono_bridge.c', bridge_c(names)),):
         open(os.path.join(outdir, fn + '.tmp'), 'w').write(text); os.replace(os.path.join(outdir, fn + '.tmp'), os.path.join(outdir, fn))
-    t, rep = thunks_c(icalls, pinv)
+    t, rep = thunks_c(icalls, pinv, delegates=delegates_from_boundary(b))
     open(os.path.join(outdir, 'mono_thunks.c.tmp'), 'w').write(t); os.replace(os.path.join(outdir, 'mono_thunks.c.tmp'), os.path.join(outdir, 'mono_thunks.c'))
     rep.update(functions=len(names), unity=r['version'], managed=r['managed'])
     json.dump(rep, open(os.path.join(outdir, 'unity_gen.json'), 'w'), indent=1)
@@ -704,7 +777,12 @@ def selftest():
               ('UnityEngine.A::Bad', '?'), ('UnityEngine.A::Dup', 'v(i)'), ('UnityEngine.A::Dup', 'v(ii)')]
     pinv = [('Steam_API64.dll', 'SteamAPI_Init', 'i()'), ('lib_burst_generated', 'burst.initialize', 'v(@[i(i)])'),
             ('fmod', 'FMOD_System_SetCallback', 'i(i@[i(iiiii)]u)'.replace('u', 'i')), ('x', 'y', 'v(@[?])')]
-    t, rep = thunks_c(icalls, pinv)
+    dels = [('Game.Native/Callback', 'i(ii)'), ('Game.Log', 'v(ii)'), ('Game.Nested', 'v(@[v()])'), ('Game.Dup', 'v()'), ('Game.Dup', 'i()'), ('Game.Unknown', '?')]
+    t, rep = thunks_c(icalls, pinv, delegates=dels)
+    arm('script delegate types: decidable ones get an entry, one taking a delegate or unreadable is named, a name with two shapes is dropped',
+        rep['delegate_types'] == 2 and rep['delegate_types_undecidable'] == ['Game.Nested', 'Game.Unknown'] and rep['delegate_type_conflicts'] == ['Game.Dup'], rep)
+    fp = re.findall(r'^    \{"([^"]+)", dpool_', t, re.M)
+    arm('the delegate type table is sorted (it is searched by halves)', fp == sorted(fp) and len(fp) == 2, fp)
     arm('a name declared twice with different shapes is reported, not guessed', rep['icall_conflicts'] == ['UnityEngine.A::Dup'], rep['icall_conflicts'])
     arm('undecidable internal calls and P/Invokes get a stop-by-name entry', rep['icalls_undecidable'] == ['UnityEngine.A::Bad'] and rep['pinvokes_undecidable'] == ['x!y'], rep)
     arm('P/Invoke keys are module (lower case, no .dll) + entry point', '"steam_api64!SteamAPI_Init"' in t, '')
@@ -753,8 +831,8 @@ def main(a):
     if a[0] == 'bridge' and len(a) == 3:
         open(a[2], 'w').write(bridge_c(names_from(a[1]))); return 0
     if a[0] == 'thunks' and len(a) == 3:
-        icalls, pinv = from_boundary(json.load(open(a[1])))
-        t, rep = thunks_c(icalls, pinv); open(a[2], 'w').write(t)
+        b = json.load(open(a[1])); icalls, pinv = from_boundary(b)
+        t, rep = thunks_c(icalls, pinv, delegates=delegates_from_boundary(b)); open(a[2], 'w').write(t)
         print(json.dumps({k: (v if not isinstance(v, list) else len(v)) for k, v in rep.items()})); return 0
     if a[0] == 'check-headers' and len(a) == 3:
         names = names_from(a[2]); protos, bad, missing = check_headers(a[1], names)
