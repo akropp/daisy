@@ -50,7 +50,7 @@ static void *watch(void *x) { w64_thread_attach(); WINAPI64 int (*set)(uint64_t)
             if (g & 0x20 && !(p[k].revents & (POLLHUP | POLLERR))) { char c; if (g_s[i].lis || recv(p[k].fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) != 0) g &= ~0x20; } if (!g_s[i].lis) g &= ~8; else g &= ~1; g &= g_s[i].armed; if (g) { g_s[i].got |= g; g_s[i].armed &= ~g; if (g & 0x10) g_s[i].conn = 0;
                 if (g_s[i].hw && np < 64) { int x = 0; socklen_t xl = 4; if (g & 0x30) getsockopt(p[k].fd, SOL_SOCKET, SO_ERROR, &x, &xl);
                     for (uint32_t b = 1; b <= 0x20; b <<= 1) if (g & b && np < 64) { pq[np].hw = g_s[i].hw; pq[np].msg = g_s[i].msg; pq[np].s = (uint64_t)p[k].fd + 0x100; pq[np++].lp = b | (b & 0x30 && x ? (uint32_t)mape(x) << 16 : 0); } }
-                else if (g_s[i].ev) set(g_s[i].ev); } } pthread_mutex_unlock(&g_m);
+                else if (g_s[i].ev) { NT("event for socket %#x: %#x, signalled\n", p[k].fd + 0x100, g); set(g_s[i].ev); } } } pthread_mutex_unlock(&g_m);
         /* WSAAsyncSelect: one message per event, posted outside the lock (the window's thread may be in a socket call) */
         for (int q = 0; q < np; q++) post(pq[q].hw, pq[q].msg, pq[q].s, pq[q].lp); np = 0; }
     return 0; }
@@ -137,8 +137,9 @@ WS(WSACreateEvent, uint64_t, void) { return K1("CreateEventW", 0, 1, 0, 0, 0); }
 WS(WSACloseEvent, int, uint64_t e) { return (int)K1("CloseHandle", e, 0, 0, 0, 0); }
 WS(WSASetEvent, int, uint64_t e) { return (int)K1("SetEvent", e, 0, 0, 0, 0); }
 WS(WSAResetEvent, int, uint64_t e) { return (int)K1("ResetEvent", e, 0, 0, 0, 0); }
-WS(WSAWaitForMultipleEvents, uint32_t, uint32_t n, void *h, int all, uint32_t ms, int al) { return (uint32_t)K1("WaitForMultipleObjects", n, (uint64_t)h, all, ms, 0); }
-WS(WSAEventSelect, int, uint64_t s, uint64_t ev, uint32_t mask) { static int on; pthread_mutex_lock(&g_m); if (!on) { on = 1; pthread_t t; pthread_create(&t, 0, watch, 0); } int i = slot(FD(s), 1); if (i >= 0) { g_s[i].ev = mask ? ev : 0; g_s[i].want = mask; g_s[i].armed = mask & ~(g_s[i].conn ? 0 : 0x10); g_s[i].got = 0; } pthread_mutex_unlock(&g_m); int f = fcntl(FD(s), F_GETFL); fcntl(FD(s), F_SETFL, f | O_NONBLOCK); return i < 0 ? -1 : 0; }
+WS(WSAWaitForMultipleEvents, uint32_t, uint32_t n, void *h, int all, uint32_t ms, int al) { uint64_t t0 = nt2() ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0; uint32_t r = (uint32_t)K1("WaitForMultipleObjects", n, (uint64_t)h, all, ms, 0);
+    NT("WSAWaitForMultipleEvents(%u events, %u ms) = %#x after %llu ms\n", n, ms, r, (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000)); return r; }
+WS(WSAEventSelect, int, uint64_t s, uint64_t ev, uint32_t mask) { static int on; pthread_mutex_lock(&g_m); if (!on) { on = 1; pthread_t t; pthread_create(&t, 0, watch, 0); } int i = slot(FD(s), 1); if (i >= 0) { g_s[i].ev = mask ? ev : 0; g_s[i].want = mask; g_s[i].armed = mask & ~(g_s[i].conn ? 0 : 0x10); g_s[i].got = 0; } pthread_mutex_unlock(&g_m); int f = fcntl(FD(s), F_GETFL); fcntl(FD(s), F_SETFL, f | O_NONBLOCK); NT("WSAEventSelect(%#llx, %#llx, %#x) = %d\n", (unsigned long long)s, (unsigned long long)ev, mask, i < 0 ? -1 : 0); return i < 0 ? -1 : 0; }
 /* Qt's socket notifiers (and older programs): the same watcher, a window message for each event instead of an event
    object. The socket becomes non-blocking, as on Windows. */
 WS(WSAAsyncSelect, int, uint64_t s, uint64_t hw, uint32_t msg, int32_t mask) { static int on; pthread_mutex_lock(&g_m); if (!on) { on = 1; pthread_t t; pthread_create(&t, 0, watch, 0); }
@@ -196,7 +197,16 @@ WS(WSACancelAsyncRequest, int, uint64_t id) { g_e = 10037; return -1; }   /* WSA
 WS(gethostbyaddr, whost *, const void *a, int n, int t) { if (w64_offline) { g_e = 11001; return 0; } return hst(gethostbyaddr(a, n, t == 23 ? AF_INET6 : t)); }
 typedef struct wai { int fl, fam, ty, pr; uint64_t len; char *cn; uint8_t *ad; struct wai *next; } wai;
 static int eai(int r) { return !r ? 0 : r == EAI_AGAIN ? 11002 : r == EAI_FAMILY ? 10047 : r == EAI_SERVICE ? 10109 : r == EAI_BADFLAGS ? 10022 : 11001; }
-WS(getaddrinfo, int, const char *n, const char *s, const wai *h, wai **o) { if (w64_offline && n && strcmp(n, "localhost")) { struct in_addr i4; struct in6_addr i6; if (!(inet_pton(AF_INET, n, &i4) == 1 && (ntohl(i4.s_addr) >> 24) == 127) && !(inet_pton(AF_INET6, n, &i6) == 1 && IN6_IS_ADDR_LOOPBACK(&i6))) return 11001; } struct addrinfo q = {0}, *r = 0; if (h) { q.ai_flags = h->fl & 7; q.ai_family = h->fam == 23 ? AF_INET6 : h->fam; q.ai_socktype = h->ty; q.ai_protocol = h->pr; } *o = 0; int e = getaddrinfo(n, s, h ? &q : 0, &r); if (e) return g_e = eai(e); wai **t = o; for (struct addrinfo *a = r; a; a = a->ai_next) { if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue; wai *w = calloc(1, sizeof *w + 128); w->fam = a->ai_family == AF_INET6 ? 23 : 2; w->ty = a->ai_socktype; w->pr = a->ai_protocol; w->ad = (uint8_t *)(w + 1); int k = 128; toW((void *)a->ai_addr, a->ai_addrlen, w->ad, &k); w->len = k; if (a->ai_canonname) w->cn = strdup(a->ai_canonname); *t = w; t = &w->next; } freeaddrinfo(r); return 0; }
+static int gai(const char *n, const char *s, const wai *h, wai **o);
+/* W64_NTRACE=2: each lookup with its host, service, family, result and time (curl's resolver thread: a lookup that
+   never returns and a wake-up that never arrives both end as "Resolving timed out") */
+WS(getaddrinfo, int, const char *n, const char *s, const wai *h, wai **o) {
+    uint64_t t0 = nt2() ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+    NT("getaddrinfo(%s, %s, family %d) ...\n", n ? n : "(null)", s ? s : "(null)", h ? h->fam : -1);
+    int r = gai(n, s, h, o);
+    NT("getaddrinfo(%s) = %d after %llu ms\n", n ? n : "(null)", r, (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000));
+    return r; }
+static int gai(const char *n, const char *s, const wai *h, wai **o) { if (w64_offline && n && strcmp(n, "localhost")) { struct in_addr i4; struct in6_addr i6; if (!(inet_pton(AF_INET, n, &i4) == 1 && (ntohl(i4.s_addr) >> 24) == 127) && !(inet_pton(AF_INET6, n, &i6) == 1 && IN6_IS_ADDR_LOOPBACK(&i6))) return 11001; } struct addrinfo q = {0}, *r = 0; if (h) { q.ai_flags = h->fl & 7; q.ai_family = h->fam == 23 ? AF_INET6 : h->fam; q.ai_socktype = h->ty; q.ai_protocol = h->pr; } *o = 0; int e = getaddrinfo(n, s, h ? &q : 0, &r); if (e) return g_e = eai(e); wai **t = o; for (struct addrinfo *a = r; a; a = a->ai_next) { if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue; wai *w = calloc(1, sizeof *w + 128); w->fam = a->ai_family == AF_INET6 ? 23 : 2; w->ty = a->ai_socktype; w->pr = a->ai_protocol; w->ad = (uint8_t *)(w + 1); int k = 128; toW((void *)a->ai_addr, a->ai_addrlen, w->ad, &k); w->len = k; if (a->ai_canonname) w->cn = strdup(a->ai_canonname); *t = w; t = &w->next; } freeaddrinfo(r); return 0; }
 WS(freeaddrinfo, void, wai *a) { while (a) { wai *n = a->next; free(a->cn); free(a); a = n; } }
 WS(getnameinfo, int, const uint8_t *a, int n, char *h, uint32_t hn, char *s, uint32_t sn, int f) { if (w64_offline && away(a)) f |= 2; struct sockaddr_storage m; int l = toM(a, n, &m); int g = (f & 1 ? NI_NOFQDN : 0) | (f & 2 ? NI_NUMERICHOST : 0) | (f & 4 ? NI_NAMEREQD : 0) | (f & 8 ? NI_NUMERICSERV : 0) | (f & 16 ? NI_DGRAM : 0); return eai(getnameinfo((void *)&m, l, h, hn, s, sn, g)); }
 typedef struct { char *n, **al, *pr; int16_t port; } wserv;   /* 64-bit order: name, aliases, proto, port */
