@@ -22,6 +22,7 @@
                                                 (linux/lx32_*.c, docs/LINUX.md 8b)
   elf2mac.py gen-header                         rewrite linux/lx_sysnr.h from SYSCALLS below
   elf2mac.py gen-header32                       rewrite linux/lx32_sysnr.h from I386_SYSCALLS below
+  elf2mac.py gen-header-arm                     rewrite linux/lr32_sysnr.h from ARM_SYSCALLS below
   elf2mac.py --selftest                         named arms: every format identified from tiny files made here, the
                                                 system call table, the header in step with it
 
@@ -212,6 +213,7 @@ def route(f):
         if f['type'] in ('static', 'static-pie'): return 'lift-arm64'
         return 'lift-arm64-dynamic'
     if f['cls'] == 32 and f['machine'] == 'i386': return 'lift-i386'                # the 1.2 32-bit lifter, Linux ABI
+    if f['cls'] == 32 and f['machine'] == 'arm': return 'lift-arm'                  # A32/Thumb-2 lifted to C (la32)
     return 'refused: ' + f['machine'] + ' ' + str(f['cls']) + '-bit has no route'
 
 
@@ -1052,7 +1054,7 @@ def rank(root, name=''):
         # the 64-bit build of a pair (game.x86 and game.x86_64 beside each other)
         if mach in ('x86_64', 'arm64'): pts += 200
         if fn == 'apprun': pts -= 500; why.insert(0, "the AppImage's launcher (it runs the .desktop program)")
-        if mach not in ('x86_64', 'arm64', 'i386'): pts -= 2000; why.insert(0, f'{mach}: no route')
+        if mach not in ('x86_64', 'arm64', 'i386', 'arm'): pts -= 2000; why.insert(0, f'{mach}: no route')
         sz = os.path.getsize(rp); pts += min(60, sz.bit_length() * 2)
         why.append(f'{mach} {kind}, {sz / 1048576:.1f} MB')
         out.append(dict(path=rel, score=pts, why=', '.join(why), machine=mach, type=kind))
@@ -1188,6 +1190,69 @@ def gen_header32():
             'enum {' + ''.join(f'\n    LX32_{nm} = {n},' for nm, n, _ in I386_SYSCALLS) + f'\n    LX32_NR_COUNT = {top}\n}};\n'
             'static const char *const lx32_names[LX32_NR_COUNT] __attribute__((unused)) = {' +
             ''.join(('\n    ' if k % 8 == 0 else ' ') + v + ',' for k, v in enumerate(names)) + '\n};\n')
+
+
+# The ARM EABI numbers (arch/arm/tools/syscall.tbl) of the calls the 32-bit layer answers, by name: linux/lr32_rt.c turns
+# each into the layer's (i386) number for the same name, so the two tables meet only through names. Four ARM calls
+# carry another's meaning (the right-hand name): accept, send and recv are accept4, sendto and recvfrom with zeros, and
+# arm_fadvise64_64 is fadvise64_64 with the advice moved; lr32_svc reshapes their arguments (and the 64-bit ones the
+# EABI starts at an even register: pread64, pwrite64, truncate64, ftruncate64). Calls the EABI dropped (time, alarm,
+# mmap, socketcall, ipc, getrlimit, select) have no number here; set_tls, cacheflush and get_tls (0xf0000 + n) are
+# answered in lr32_rt.c.
+ARM_SYSCALLS = [
+    ('exit', 1), ('fork', 2), ('read', 3), ('write', 4), ('open', 5), ('close', 6), ('creat', 8), ('link', 9),
+    ('unlink', 10), ('execve', 11), ('chdir', 12), ('chmod', 15), ('lseek', 19), ('getpid', 20), ('getuid', 24),
+    ('pause', 29), ('access', 33), ('kill', 37), ('rename', 38), ('mkdir', 39), ('rmdir', 40), ('dup', 41), ('pipe', 42),
+    ('times', 43), ('brk', 45), ('getgid', 47), ('geteuid', 49), ('getegid', 50), ('ioctl', 54), ('fcntl', 55),
+    ('setpgid', 57), ('umask', 60), ('dup2', 63), ('getppid', 64), ('getpgrp', 65), ('setsid', 66), ('sigaction', 67),
+    ('sigsuspend', 72), ('getrusage', 77), ('gettimeofday', 78), ('symlink', 83), ('readlink', 85), ('munmap', 91),
+    ('truncate', 92), ('ftruncate', 93), ('fchmod', 94), ('setitimer', 104), ('stat', 106), ('lstat', 107), ('fstat', 108),
+    ('wait4', 114), ('sysinfo', 116), ('fsync', 118), ('sigreturn', 119), ('clone', 120), ('uname', 122),
+    ('mprotect', 125), ('sigprocmask', 126), ('getpgid', 132), ('fchdir', 133), ('personality', 136), ('_llseek', 140),
+    ('getdents', 141), ('_newselect', 142), ('flock', 143), ('msync', 144), ('readv', 145), ('writev', 146),
+    ('getsid', 147), ('fdatasync', 148), ('mlock', 150), ('munlock', 151), ('sched_getparam', 155),
+    ('sched_getscheduler', 157), ('sched_yield', 158), ('sched_get_priority_max', 159), ('sched_get_priority_min', 160),
+    ('nanosleep', 162), ('mremap', 163), ('getresuid', 165), ('poll', 168), ('getresgid', 171), ('prctl', 172),
+    ('rt_sigreturn', 173), ('rt_sigaction', 174), ('rt_sigprocmask', 175), ('rt_sigpending', 176),
+    ('rt_sigtimedwait', 177), ('rt_sigsuspend', 179), ('pread64', 180), ('pwrite64', 181), ('chown', 182),
+    ('getcwd', 183), ('sigaltstack', 186), ('sendfile', 187), ('vfork', 190), ('ugetrlimit', 191), ('mmap2', 192),
+    ('truncate64', 193), ('ftruncate64', 194), ('stat64', 195), ('lstat64', 196), ('fstat64', 197), ('lchown32', 198),
+    ('getuid32', 199), ('getgid32', 200), ('geteuid32', 201), ('getegid32', 202), ('getgroups32', 205),
+    ('fchown32', 207), ('getresuid32', 209), ('getresgid32', 211), ('chown32', 212), ('getdents64', 217),
+    ('madvise', 220), ('fcntl64', 221), ('gettid', 224), ('tkill', 238), ('futex', 240), ('sched_setaffinity', 241),
+    ('sched_getaffinity', 242), ('exit_group', 248), ('epoll_create', 250), ('set_tid_address', 256),
+    ('timer_create', 257), ('timer_settime', 258), ('timer_gettime', 259), ('timer_getoverrun', 260),
+    ('timer_delete', 261), ('clock_gettime', 263), ('clock_getres', 264), ('clock_nanosleep', 265), ('statfs64', 266),
+    ('fstatfs64', 267), ('tgkill', 268), ('utimes', 269), ('arm_fadvise64_64', 270, 'fadvise64_64'), ('waitid', 280),
+    ('socket', 281), ('bind', 282), ('connect', 283), ('listen', 284), ('accept', 285, 'accept4'), ('getsockname', 286),
+    ('getpeername', 287), ('socketpair', 288), ('send', 289, 'sendto'), ('sendto', 290), ('recv', 291, 'recvfrom'),
+    ('recvfrom', 292), ('shutdown', 293), ('setsockopt', 294), ('getsockopt', 295), ('sendmsg', 296), ('recvmsg', 297),
+    ('inotify_init', 316), ('openat', 322), ('mkdirat', 323), ('fchownat', 325), ('fstatat64', 327), ('unlinkat', 328),
+    ('renameat', 329), ('linkat', 330), ('symlinkat', 331), ('readlinkat', 332), ('fchmodat', 333), ('faccessat', 334),
+    ('pselect6', 335), ('ppoll', 336), ('set_robust_list', 338), ('get_robust_list', 339), ('getcpu', 345),
+    ('utimensat', 348), ('timerfd_create', 350), ('eventfd', 351), ('fallocate', 352), ('timerfd_settime', 353),
+    ('timerfd_gettime', 354), ('eventfd2', 356), ('epoll_create1', 357), ('dup3', 358), ('pipe2', 359), ('accept4', 366),
+    ('prlimit64', 369), ('renameat2', 382), ('getrandom', 384), ('memfd_create', 385), ('membarrier', 389),
+    ('statx', 397), ('rseq', 398), ('clock_gettime64', 403), ('clock_getres_time64', 406),
+    ('clock_nanosleep_time64', 407), ('timer_gettime64', 408), ('timer_settime64', 409), ('timerfd_gettime64', 410),
+    ('timerfd_settime64', 411), ('utimensat_time64', 412), ('pselect6_time64', 413), ('ppoll_time64', 414),
+    ('rt_sigtimedwait_time64', 421), ('futex_time64', 422), ('clone3', 435), ('close_range', 436), ('faccessat2', 439),
+]
+
+
+def gen_header_arm():
+    """linux/lr32_sysnr.h: the ARM EABI numbers by name, each one's name, and the layer's (i386) number for it"""
+    i386 = {nm: n for nm, n, _ in I386_SYSCALLS}
+    top = max(e[1] for e in ARM_SYSCALLS) + 1
+    names, ids = ['0'] * top, ['0'] * top
+    for e in ARM_SYSCALLS:
+        names[e[1]] = f'"{e[0]}"'; ids[e[1]] = str(i386[e[2] if len(e) > 2 else e[0]])
+    rows = lambda v: ''.join(('\n    ' if k % 12 == 0 else ' ') + x + ',' for k, x in enumerate(v))
+    return ('/* generated by tools/elf2mac.py gen-header-arm from its ARM_SYSCALLS table - do not edit */\n#pragma once\n'
+            'enum {' + ''.join(f'\n    LR32_{e[0]} = {e[1]},' for e in ARM_SYSCALLS) + f'\n    LR32_COUNT = {top}\n}};\n'
+            'static const char *const lr32_names[LR32_COUNT] __attribute__((unused)) = {' + rows(names) + '\n};\n'
+            '/* the layer\'s own (i386, linux/lx32_sysnr.h) number for each ARM number; 0: not in the layer */\n'
+            'static const short lr32_ids[LR32_COUNT] __attribute__((unused)) = {' + rows(ids) + '\n};\n')
 
 
 # ================================================================ the lift (x86-64 ELF -> C for arm64)
@@ -1730,8 +1795,8 @@ class Module:
     def __init__(self, path, data):
         self.path, self.e = path, Elf(data, path)
         e = self.e
-        if (e.cls, e.machine) not in ((64, 62), (64, 183), (32, 3)):
-            raise SystemExit(f'{path}: not x86-64, arm64 or i386 ({EM.get(e.machine, e.machine)}, {e.cls}-bit)')
+        if (e.cls, e.machine) not in ((64, 62), (64, 183), (32, 3), (32, 40)):
+            raise SystemExit(f'{path}: not x86-64, arm64, i386 or 32-bit ARM ({EM.get(e.machine, e.machine)}, {e.cls}-bit)')
         # the 64-bit machines' relocation numbers by meaning (MACH); an i386 module's are read by rel32 and Link32
         self.mach = MACH_OF.get(e.machine, 'i386'); self.R = MACH[self.mach]['rel'] if self.mach in MACH else {}
         loads = [p for p in e.phdrs if p['type'] == PT_LOAD]
@@ -2552,6 +2617,8 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
     with open(elf, 'rb') as h: h0 = h.read(20)
     if h0[:4] == b'\x7fELF' and h0[4] == 1 and struct.unpack_from('<H', h0, 18)[0] == 3:
         return build32(elf, out, name, arch, root, kit, dlopen, cache)   # i386: the 32-bit lifter (docs/LINUX.md 8b)
+    if h0[:4] == b'\x7fELF' and h0[4] == 1 and struct.unpack_from('<H', h0, 18)[0] == 40:
+        return build_arm(elf, out, name, arch, root, kit, dlopen, cache)   # 32-bit ARM: la32 (docs/LINUX.md 8d)
     name = name or os.path.basename(elf)
     out = os.path.abspath(out); src = os.path.join(out, 'src'); shutil.rmtree(src, ignore_errors=True); os.makedirs(src)
     DiscElf, LinuxLifter = lift_classes()
@@ -2811,12 +2878,18 @@ class Link32(Link):
     """an i386 program and its libraries in the 32-bit window, as a glibc set (docs/LINUX.md 2a): ld.so is lifted with
     them and links them at run time through the layer's open/read/mmap, so nothing is relocated here; the relocations
     are read only to find code. The program sits at its own address (fixed-address) or at I386_PIE_AT, the package's
-    libraries from I386_LIB_AT, the kit's in their slots from I386_KIT_AT."""
+    libraries from I386_LIB_AT, the kit's in their slots from I386_KIT_AT. LinkArm is the same for a 32-bit ARM
+    program: the class attributes below are what differs."""
+    EM, ARCH, LIBDIRS, SLOTS, GLIBC_SET = 3, 'i386', LIBDIRS32, KIT_SLOTS32, GLIBC_SET32
+    PIE_AT, LIB_AT, KIT_AT, TOP = I386_PIE_AT, I386_LIB_AT, I386_KIT_AT, I386_TOP
+
+    def seeds_of(self, m, b, code, lookup):
+        return _seeds32(m.e, b, m.lo, m.bias, code, lookup)
 
     def __init__(self, exe, root=None, kit=None, dlopen=(), work=None):
         data = open(exe, 'rb').read()
         self.exe = Module(exe, data); self.elf = e = self.exe.e; self.path = exe
-        if (e.cls, e.machine) != (32, 3): raise SystemExit(f'{exe}: not an i386 ELF')
+        if (e.cls, e.machine) != (32, self.EM): raise SystemExit(f'{exe}: not an {self.ARCH} ELF')
         self.root = os.path.realpath(root or os.path.dirname(exe))
         self.roots = [self.root] + ([os.path.realpath(kit)] if kit else [])
         self.problems, self.missing, self.unbridged = {}, [], []
@@ -2832,7 +2905,7 @@ class Link32(Link):
             p = self._find(n, by)
             if not p: return None
             lib = Module(p, open(p, 'rb').read()); lib.dlopened = dl; lib.bridge = False
-            if (lib.e.cls, lib.e.machine) != (32, 3): raise SystemExit(f'{p}: not an i386 library, needed by {by.name}')
+            if (lib.e.cls, lib.e.machine) != (32, self.EM): raise SystemExit(f'{p}: not an {self.ARCH} library, needed by {by.name}')
             byname[n] = lib; byname[lib.name] = lib; self.mods.append(lib)
             return lib
 
@@ -2855,34 +2928,35 @@ class Link32(Link):
         if self.missing:
             unb = [n for n, _ in self.missing if n in self.unbridged]
             if unb: raise SystemExit('elf2mac: ' + '; '.join(BRIDGE32_WHY.format(lib=n) for n in unb))
-            kit_ = [n for n, _ in self.missing if n.startswith(GLIBC_SET32)]
+            kit_ = [n for n, _ in self.missing if n.startswith(self.GLIBC_SET)]
             raise SystemExit('elf2mac: libraries not found in the package: ' + ', '.join(f'{n} (for {w})' for n, w in self.missing)
                              + ('; ' + ', '.join(kit_) + ' come from the Linux userland kit (docs/LINUX.md D2 step 3)' if kit_ else ''))
         self.ldso = next((m for m in self.mods if m.name.startswith('ld-linux')), None)
         if self.ldso is self.exe: raise SystemExit(f'{exe}: this is ld.so itself, not a program')
         if self.ldso is None:
-            raise SystemExit(f'{exe}: an i386 program whose libraries do not include glibc\'s ld.so: only a glibc set is '
+            raise SystemExit(f'{exe}: an {self.ARCH} program whose libraries do not include glibc\'s ld.so: only a glibc set is '
                              'linked for 32-bit programs (docs/LINUX.md 8b)')
         # layout
-        slots, sa = {}, I386_KIT_AT
-        for nm, mb in KIT_SLOTS32: slots[nm] = (sa, mb << 20); sa += mb << 20
-        at, used = I386_LIB_AT, []
+        slots, sa = {}, self.KIT_AT
+        for nm, mb in self.SLOTS: slots[nm] = (sa, mb << 20); sa += mb << 20
+        at, used = self.LIB_AT, []
         for m in self.mods:
             m.slot = None
             if m is self.exe:
-                m.bias = 0 if e.type == 2 else I386_PIE_AT - m.lo
+                m.bias = 0 if e.type == 2 else self.PIE_AT - m.lo
             elif m.name in slots and m.hi - m.lo <= slots[m.name][1]:
                 m.slot = slots[m.name][0]; m.bias = m.slot - m.lo
             else:
                 m.bias = at - m.lo; at = (at + (m.hi - m.lo) + 0xfffff) & ~0xfffff
             a, z = m.lo + m.bias, m.hi + m.bias
-            if a < 0x10000 or z > I386_TOP: raise SystemExit(f'{m.path}: placed at {a:#x}-{z:#x}, outside the 32-bit window the runtime gives a program')
+            if a < 0x10000 or z > self.TOP: raise SystemExit(f'{m.path}: placed at {a:#x}-{z:#x}, outside the 32-bit window the runtime gives a program')
             clash = next((n for n, x, y in used if x < z and a < y), None)
             if clash: raise SystemExit(f'{m.name} ({a:#x}-{z:#x}) overlaps {clash}: the package\'s libraries run into the program or the kit slots')
             used.append((m.name, a, z))
         self.base, self.is64 = 0, False
         self.chunks = [(m.lo + m.bias, _mod_bytes(m.e, m.loads, m.lo, m.hi)) for m in self.mods]
         self.code, self.seeds, self.funcs, self.got = [], set(), [], []
+        self.loose, self.maps = set(), []      # ARM: .ARM.exidx starts (no mode) and mapping symbols
         for m, (_, b) in zip(self.mods, self.chunks):
             mc = _code_ranges(m.e, m.loads, m.bias)
             def lookup(si, m=m):
@@ -2892,7 +2966,9 @@ class Link32(Link):
                 hit = self.lookup(nm, need)
                 if hit is None and shn and styp != 6: hit = (m, val, ssz, styp)
                 return hit[1] + hit[0].bias if hit and hit[3] != 6 else None
-            s_, f_ = _seeds32(m.e, b, m.lo, m.bias, mc, lookup)
+            got_ = self.seeds_of(m, b, mc, lookup)
+            s_, f_ = got_[:2]
+            if len(got_) > 2: self.loose |= got_[2]; self.maps += got_[3]
             self.code += mc; self.seeds |= s_; self.funcs += f_
             g = _got32(m.e)
             self.got.append((m.lo + m.bias, m.hi + m.bias, g + m.bias if g is not None else None))
@@ -2908,24 +2984,28 @@ class Link32(Link):
         for rp in by.e.runpath:
             for d in (rp or '').split(':'):
                 if d: dirs.append(d.replace('$ORIGIN', os.path.dirname(by.path)).replace('${ORIGIN}', os.path.dirname(by.path)))
-        dirs += [os.path.dirname(by.path), os.path.dirname(self.path)] + [os.path.join(r, d) for r in self.roots for d in LIBDIRS32]
+        dirs += [os.path.dirname(by.path), os.path.dirname(self.path)] + [os.path.join(r, d) for r in self.roots for d in self.LIBDIRS]
         for d in dirs:
             if not d.startswith('/'): d = os.path.join(self.root, d)
             p = os.path.join(d, name)
-            if os.path.isfile(p) and any(os.path.realpath(p).startswith(r) for r in self.roots) and _is_i386(p): return p
-        hits = [p for p in self.files.get(name, []) if os.path.isfile(p) and _is_i386(p)]
+            if os.path.isfile(p) and any(os.path.realpath(p).startswith(r) for r in self.roots) and _is_elf32(p, self.EM): return p
+        hits = [p for p in self.files.get(name, []) if os.path.isfile(p) and _is_elf32(p, self.EM)]
         return hits[0] if hits else None
 
     def shipped(self, m):
         return m is not self.exe and m is not self.ldso
 
 
-def _is_i386(p):
-    """a package can hold both a 32-bit and a 64-bit copy of a library (lib/ and lib64/): only an i386 one links"""
+def _is_elf32(p, em=3):
+    """a package can hold both a 32-bit and a 64-bit copy of a library (lib/ and lib64/), or an i386 and an ARM one:
+    only one of the program's machine links"""
     try:
         with open(p, 'rb') as f: h = f.read(20)
-        return h[:4] == b'\x7fELF' and h[4] == 1 and struct.unpack_from('<H', h, 18)[0] == 3
+        return h[:4] == b'\x7fELF' and h[4] == 1 and struct.unpack_from('<H', h, 18)[0] == em
     except OSError: return False
+
+
+def _is_i386(p): return _is_elf32(p, 3)
 
 
 def lift_classes32():
@@ -3383,6 +3463,232 @@ def c_image32(img, name, prefixes):
                f'{json.dumps(name)}, {q(ld.bias) if ld else "0u"}, {q(img.end)}, {len(img.chunks)}u, chunks, {len(prefixes)}u, maps, '
                f'{len(mods)}u, mods}};')
     return '\n'.join(out) + '\n'
+
+
+# ================================================================ the 32-bit ARM route (docs/LINUX.md 8d)
+# A 32-bit ARM Linux program (armhf: ARMv7 with VFPv3 and the hard-float ABI; armel too, it is the same code with soft
+# float) has no processor to run on in any Mac: Apple silicon has no AArch32 state. Its code, A32 and Thumb-2, is lifted
+# to C (tools/a32lift/la32.py) and compiled for this Mac, into the same 4 GB guest window and the same 32-bit Linux layer
+# as an i386 program (linux/lx32_*.c built with LX32_ARM): svc with the EABI numbers (linux/lr32_rt.c), TPIDRURO as the
+# thread pointer, ARM signal frames. Placement is the i386 route's.
+ARM_LIBDIRS = ('lib/arm-linux-gnueabihf', 'usr/lib/arm-linux-gnueabihf', 'lib/arm-linux-gnueabi', 'usr/lib/arm-linux-gnueabi',
+               'lib', 'usr/lib', 'usr/local/lib')
+ARM_GLIBC_SET = ('libc.so', 'libm.so', 'libpthread.so', 'libdl.so', 'librt.so', 'ld-linux-armhf.so', 'ld-linux.so.3',
+                 'libstdc++.so', 'libgcc_s.so')
+# (name, MB): Debian 13's armhf libraries with room to grow (libc 1.5 MB, libstdc++ 1.9 MB of segments)
+ARM_KIT_SLOTS = (('ld-linux-armhf.so.3', 1), ('libc.so.6', 4), ('libm.so.6', 2), ('libgcc_s.so.1', 1), ('libstdc++.so.6', 4),
+                 ('libpthread.so.0', 1), ('libdl.so.2', 1), ('librt.so.1', 1), ('libresolv.so.2', 1), ('libutil.so.1', 1),
+                 ('libanl.so.1', 1), ('libnss_files.so.2', 1), ('libnss_dns.so.2', 1))
+# the armhf userland kit: the same Debian 13 versions as the others, armhf builds, pinned the same way: SHA-256 as Debian's
+# armhf index (dists/trixie/main/binary-armhf/Packages) lists it, SHA-1 of the same file for snapshot.debian.org
+USERLAND_ARMHF = (
+    ('libc6_2.41-12+deb13u5_armhf.deb', 'pool/main/g/glibc/', '2061abc005d078226a3be33e11e2e422f712827833eedd81fae55b203f792604', 'a76f90875bdb733ae850c9734d9bc1c56863bc4f'),
+    ('libgcc-s1_14.2.0-19_armhf.deb', 'pool/main/g/gcc-14/', '25910c3a0bce3985e388de445244578b7922dc670c9bba1c8673779b89447873', 'd9b2688af92ff6f5545328a6887bad6a0c85fea3'),
+    ('libstdc++6_14.2.0-19_armhf.deb', 'pool/main/g/gcc-14/', '9c82eecc30961a3da3e062c0dba8ce076736059f4b8e7794c803985e75aea48b', '6ac233e7cf347245e37c04c29777b4ebf3f6824d'),
+)
+KIT_DIR_ARM = os.environ.get('DAISY_LINUX_KIT_ARM') or os.path.expanduser('~/Library/Caches/DAISY/linux-kit/debian13-armhf')
+R_ARM_ABS32, R_ARM_GLOB_DAT, R_ARM_JUMP_SLOT, R_ARM_RELATIVE, R_ARM_IRELATIVE = 2, 21, 22, 23, 160
+SHT_ARM_EXIDX = PT_ARM_EXIDX = 0x70000001
+CFLAGS_LIFT_ARM = CFLAGS_LIFT + ['-ffp-contract=off']   # VMLA rounds its product: never fused by the compiler
+
+
+def arm_kit(where=None, fetch=None):
+    return userland_kit(where or KIT_DIR_ARM, fetch, 'armhf', USERLAND_ARMHF)
+
+
+def _seeds_arm(e, b, lo, bias, code, lookup=None):
+    """(seeds, functions, loose, maps) of one ARM module, guest addresses. seeds are la32 keys (bit 0: Thumb): function
+    symbols (their value carries the bit), init/fini arrays and DT_INIT/DT_FINI, the entry, relocation targets and with
+    lookup what a symbol reference binds to. loose: .ARM.exidx function starts, whose mode the table does not say. maps:
+    the mapping symbols ($a ARM, $t Thumb, $d data) when the file keeps .symtab. functions: sized symbols, and each
+    exidx start to the next (what la32 sweeps when a function jumps through a register no table explains)."""
+    inside = lambda a: any(x <= (a & ~1) < y for x, y in code)
+    word = lambda va: struct.unpack_from('<I', b, va - lo)[0] if 0 <= va - lo <= len(b) - 4 else None
+    seeds, funcs, maps, loose = set(), [], [], set()
+    for nm, val, sz, typ, bind, shn in list(e.symbols('.symtab')) + list(e.symbols('.dynsym')):
+        if typ == 0 and nm[:2] in ('$a', '$t', '$d') and (len(nm) == 2 or nm[2] == '.') and shn:
+            maps.append((val + bias, nm[1])); continue
+        if typ in (2, 10) and val and shn:
+            seeds.add(val + bias)
+            if sz: funcs.append(((val & ~1) + bias, (val & ~1) + bias + sz))
+    ex = next((s for s in e.shdrs if s['type'] == SHT_ARM_EXIDX), None)
+    ex_at, ex_sz = (ex['addr'], ex['size']) if ex else next(((p['vaddr'], p['memsz']) for p in e.phdrs if p['type'] == PT_ARM_EXIDX), (0, 0))
+    starts = []
+    for k in range(ex_sz // 8):
+        at = ex_at + 8 * k; w = word(at)
+        if w is None: break
+        off = w & 0x7fffffff
+        if off & 0x40000000: off -= 0x80000000
+        starts.append((at + off) & 0xffffffff)
+    starts = sorted(set(starts))
+    for k, f0 in enumerate(starts):
+        loose.add(f0 + bias)
+        if k + 1 < len(starts): funcs.append((f0 + bias, starts[k + 1] + bias))
+    for t, s_ in ((DT_INIT_ARRAY, DT_INIT_ARRAYSZ), (DT_FINI_ARRAY, DT_FINI_ARRAYSZ), (DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ)):
+        if t in e.dyn and s_ in e.dyn:
+            for k in range(e.dyn[s_][0] // 4):
+                v = word(e.dyn[t][0] + 4 * k)
+                if v not in (None, 0, 0xffffffff): seeds.add(v + (bias if e.type == 3 else 0))
+    for t in (DT_INIT, DT_FINI):
+        if t in e.dyn: seeds.add(e.dyn[t][0] + bias)
+    if e.entry: seeds.add(e.entry + bias)
+    m = Module.__new__(Module); m.e = e
+    for off, t, si, _ in Module.rel32(m):
+        # RELR comes back as R_386_RELATIVE (8): no ARM dynamic relocation has that number
+        if t in (R_ARM_RELATIVE, R_ARM_IRELATIVE, R_ARM_JUMP_SLOT, R_386_RELATIVE):
+            v = word(off)
+            if v is not None: seeds.add(v + bias)
+        elif t in (R_ARM_ABS32, R_ARM_GLOB_DAT) and si and lookup:
+            hit = lookup(si)
+            if hit: seeds.add(hit)
+    return {s for s in seeds if inside(s)}, [(a, z) for a, z in funcs if inside(a)], {s for s in loose if inside(s)}, maps
+
+
+class ArmImage:
+    """a static 32-bit ARM program (fixed-address or static-pie) in the window, placed as ElfImage32 places an i386 one"""
+
+    def __init__(self, path):
+        data = open(path, 'rb').read()
+        self.elf = e = Elf(data, path); self.path = path
+        if (e.cls, e.machine) != (32, 40): raise SystemExit(f'{path}: not a 32-bit ARM ELF ({EM.get(e.machine, e.machine)}, {e.cls}-bit)')
+        if e.interp: raise SystemExit(f'{path}: dynamically linked ({e.interp}): LinkArm')
+        if e.type not in (2, 3): raise SystemExit(f'{path}: not a program ({e.kind()})')
+        loads, lo, hi = _span(e)
+        self.bias = 0 if e.type == 2 else I386_PIE_AT - lo
+        if hi + self.bias > I386_TOP or lo + self.bias < 0x10000:
+            raise SystemExit(f'{path}: its segments ({lo + self.bias:#x}-{hi + self.bias:#x}) are outside the 32-bit window the runtime gives a program')
+        self.chunks = [(lo + self.bias, _mod_bytes(e, loads, lo, hi))]
+        self.code = _code_ranges(e, loads, self.bias)
+        self.seeds, self.funcs, self.loose, self.maps = _seeds_arm(e, self.chunks[0][1], lo, self.bias, self.code)
+        self.entry = self.start = e.entry + self.bias
+        ph = next((p for p in e.phdrs if p['type'] == PT_PHDR), None)
+        self.phdr = ph['vaddr'] + self.bias if ph else (e.phoff + loads[0]['vaddr'] - loads[0]['offset'] + self.bias
+                                                         if loads[0]['offset'] <= e.phoff else 0)
+        self.end = hi + self.bias
+        self.mods, self.ldso = [], None
+
+
+class LinkArm(Link32):
+    """a 32-bit ARM program and its libraries as a glibc set: Link32 with ARM's machine, library folders and kit slots"""
+    EM, ARCH, LIBDIRS, SLOTS, GLIBC_SET = 40, 'ARM', ARM_LIBDIRS, ARM_KIT_SLOTS, ARM_GLIBC_SET
+
+    def seeds_of(self, m, b, code, lookup):
+        return _seeds_arm(m.e, b, m.lo, m.bias, code, lookup)
+
+
+def arm_fingerprint():
+    """what a cached ARM unit's compiled code depends on besides the library's bytes and slot"""
+    import inspect
+    h = hashlib.sha256()
+    for f in ('tools/a32lift/la32.py', 'linux/lr32_cpu.h', 'linux/lr32_lift.h'):
+        h.update(open(os.path.join(H, f), 'rb').read())
+    for f in (Elf, Module, Link, Link32, LinkArm, _seeds_arm, ArmImage):
+        h.update(inspect.getsource(f).encode())
+    h.update(subprocess.run(['clang', '--version'], capture_output=True, text=True).stdout.encode())
+    return h.hexdigest()
+
+
+def build_arm(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cache=True):
+    """a 32-bit ARM Linux program -> a native Mac program at <out>/<name> (docs/LINUX.md 8d): static as it is, dynamic as
+    a glibc set with Debian's armhf ld.so, libc and the GCC runtime from the armhf userland kit when the package lacks them"""
+    if arch not in ('arm64', 'x86_64'):
+        raise SystemExit(f'elf2mac: --arch {arch}: arm64 or x86_64')
+    sys.path.insert(0, os.path.join(H, 'tools', 'a32lift'))
+    import la32
+    name = name or os.path.basename(elf)
+    out = os.path.abspath(out); src = os.path.join(out, 'src'); shutil.rmtree(src, ignore_errors=True); os.makedirs(src)
+    with open(elf, 'rb') as h: hd = h.read(1 << 20)
+    hdr = Elf(hd, elf, end_only=True)
+    if not struct.unpack_from('<I', hd, 36)[0] & 0x400:          # EF_ARM_ABI_FLOAT_HARD
+        print('elf2mac: an armel (soft-float) program: its floating point is the program\'s own code, lifted the same way')
+    dyn = any(p['type'] == PT_INTERP for p in hdr.phdrs)
+    if dyn:
+        try: img = LinkArm(elf, root, kit, dlopen, work=os.path.join(src, 'work'))
+        except SystemExit as ex:
+            if kit or 'come from the Linux userland kit' not in str(ex): raise
+            kit = arm_kit(); print(f'elf2mac: armhf glibc from the userland kit ({kit})')
+            img = LinkArm(elf, root, kit, dlopen, work=os.path.join(src, 'work'))
+        print(f'linked (ARM): {", ".join(f"{m.name} at {m.bias + m.lo:#x}" for m in img.mods)}')
+        for n, why in img.dlopened: print(f'  dlopen: {n} ({why})')
+        units = [('lra', [m for m in img.mods if m.slot is None], False)] + \
+                [(f'lk_arm_{hashlib.sha256(m.e.b).hexdigest()[:16]}', [m], True) for m in img.mods if m.slot is not None]
+    else:
+        img = ArmImage(elf)
+        units = [('lra', None, False)]
+    lin = os.path.join(H, 'linux')
+    pm = [f'-ffile-prefix-map={out}=.', f'-ffile-prefix-map={H}=daisy']
+    cc = ['clang', '-arch', arch, '-mmacosx-version-min=14.4', '-c', '-Wno-everything', '-DLX32_ARM'] + pm + ['-I', lin]
+
+    def compile_(f, opt, extra=()):
+        o = f[:-2] + '.o'
+        r = subprocess.run(cc + list(extra) + opt + [f, '-o', o], capture_output=True, text=True)
+        if r.returncode: raise SystemExit(f'elf2mac: compile {os.path.basename(f)}:\n{r.stderr[-2000:]}')
+        return o
+
+    fp = arm_fingerprint() if dyn and cache else None
+    lifted, prefixes = [], []
+    for prefix, mods, cacheable in units:
+        prefixes.append(prefix)
+        udir = os.path.join(src, prefix); os.makedirs(udir)
+        cdir = None
+        if cacheable and fp:
+            m = mods[0]
+            cdir = os.path.join(LIFT_CACHE, hashlib.sha256(f'{fp} arm {arch} {hashlib.sha256(m.e.b).hexdigest()} {m.slot:#x}'.encode()).hexdigest()[:32])
+            meta = os.path.join(cdir, 'unit.json')
+            if os.path.isfile(meta):
+                info = json.load(open(meta))
+                lifted += [os.path.join(cdir, f) for f in info['objects']]
+                print(f'{m.name}: lifted code from the cache ({info["instructions"]} instructions in {info["blocks"]} blocks)')
+                continue
+        t0 = time.time()
+        only = [(m.lo + m.bias, m.hi + m.bias) for m in mods] if mods else None
+        mine = (lambda a: any(x <= (a & ~1) < y for x, y in only)) if only else (lambda a: True)
+        srcu = la32.Src(img.chunks, [c for c in img.code if mine(c[0])], {k for k in img.seeds if mine(k)},
+                        {a for a in img.loose if mine(a)}, [m_ for m_ in img.maps if mine(m_[0])], [f for f in img.funcs if mine(f[0])])
+        rw = la32.Disc(srcu); rw.discover()
+        lf = la32.Lifter(rw)
+        files = lf.emit(prefix, udir)
+        bad = sum(len(v) for v in lf.unimpl.values())
+        what = ', '.join(m.name for m in mods) if mods else os.path.basename(elf)
+        print(f'{what}: ARM {img.elf.kind() if not mods else "unit " + prefix}, {lf.stats["instructions"]} instructions in {lf.stats["blocks"]} blocks, '
+              f'{rw.stats["computed"]} computed jumps, {rw.stats["candidates"]} computed code addresses'
+              + (f', {bad} not lifted: ' + ', '.join(f'{k} x{len(v)}' for k, v in sorted(lf.unimpl.items(), key=lambda kv: -len(kv[1]))[:8]) if bad else ''))
+        for k, v in sorted(rw.problems.items()): print(f'  PROBLEM {k}: {len(v)} (first at {v[0]:#x})')
+        objs = [compile_(f, CFLAGS_LIFT_ARM, ['-I', udir]) for f in files]
+        print(f'  {prefix}: lifted and compiled in {time.time() - t0:.0f} s')
+        if cdir:
+            tmp = cdir + f'.tmp{os.getpid()}'; shutil.rmtree(tmp, ignore_errors=True); os.makedirs(tmp)
+            for o in objs: shutil.copyfile(o, os.path.join(tmp, os.path.basename(o)))
+            json.dump(dict(module=mods[0].name, objects=[os.path.basename(o) for o in objs], instructions=lf.stats['instructions'],
+                           blocks=lf.stats['blocks']), open(os.path.join(tmp, 'unit.json'), 'w'))
+            shutil.rmtree(cdir, ignore_errors=True); os.makedirs(os.path.dirname(cdir), exist_ok=True); os.replace(tmp, cdir)
+        lifted += objs
+    with open(os.path.join(src, 'lx32_image.c'), 'w') as f:
+        f.write(c_image32(img, name, prefixes))
+    with open(os.path.join(src, 'image.s'), 'w') as f:
+        for k, (lo, b) in enumerate(img.chunks):
+            open(os.path.join(src, f'image{k}.bin'), 'wb').write(bytes(b))
+            f.write(f'.section __DATA,__lximg\n.p2align 14\n.globl _lx32_chunk_{k}\n_lx32_chunk_{k}:\n.incbin "image{k}.bin"\n')
+        for k, m in enumerate(img.mods):
+            if not img.shipped(m): continue
+            shutil.copyfile(m.path, os.path.join(src, f'file{k}.so'))
+            f.write(f'.section __TEXT,__lxfiles\n.p2align 4\n.globl _lx32_file_{k}\n_lx32_file_{k}:\n.incbin "file{k}.so"\n')
+    objs = list(lifted)
+    rt = os.path.join(src, 'rt'); os.makedirs(rt)
+    for n in ('lx32_rt.c', 'lx32_sys.c', 'lx32_sig.c', 'lx_common.c', 'lr32_rt.c', 'lr32_excl.c'):
+        shutil.copyfile(os.path.join(lin, n), os.path.join(rt, n))
+        objs.append(compile_(os.path.join(rt, n), ['-O1']))
+    objs.append(compile_(os.path.join(src, 'lx32_image.c'), ['-O1']))
+    o = os.path.join(src, 'image.o')
+    r = subprocess.run(['clang', '-arch', arch, '-c', 'image.s', '-o', o], cwd=src, capture_output=True, text=True)
+    if r.returncode: raise SystemExit('elf2mac: image: ' + r.stderr[-1000:])
+    objs.append(o)
+    exe = os.path.join(out, name)
+    r = subprocess.run(['clang', '-arch', arch, '-mmacosx-version-min=14.4', '-o', exe] + objs, capture_output=True, text=True)
+    if r.returncode: raise SystemExit('elf2mac: link: ' + r.stderr[-2000:])
+    subprocess.run(['codesign', '-s', '-', '-f', exe], capture_output=True)
+    print('built', exe)
+    return exe
 
 
 # ---------------------------------------------------------------- arm64 Linux programs (tools/a64lift/la64.py)
@@ -3846,6 +4152,67 @@ def mmx_layout_arm(arm, d):
     r = subprocess.run(run, capture_output=True, text=True, timeout=60)
     arm('MMX phadd/phsub, palignr, pshufb and pextrw run as their 128-bit twins give the MMX results (and the old layouts are caught)',
         r.returncode == 0 and r.stdout.startswith('PASS'), r.stdout.strip()[-300:])
+
+
+def arm32_arms(arm, d):
+    """the 32-bit ARM route (tools/a32lift/la32.py, docs/LINUX.md 8d): the lifter's own arms, the system call table held to
+    its header and to the layer, the kit pins, the shared layer built both ways, and the prebuilt probes lifted with
+    every block's C type-checked. The run itself is tests/linux-arm32/proof.sh."""
+    import contextlib
+    sys.path.insert(0, os.path.join(H, 'tools', 'a32lift'))
+    import la32
+    with contextlib.redirect_stdout(io.StringIO()) as so: rc = la32.selftest()
+    out_ = so.getvalue()
+    arm('la32 passes its own arms (lift shapes, and every semantic arm run on this Mac when clang is here)',
+        rc == 0 and out_.count('ok    ') >= 9, [ln for ln in out_.splitlines() if ln.startswith('FAIL')] or out_[-200:])
+    hp = os.path.join(H, 'linux', 'lr32_sysnr.h')
+    arm('linux/lr32_sysnr.h is the header ARM_SYSCALLS makes (gen-header-arm)', os.path.exists(hp) and open(hp).read() == gen_header_arm())
+    an = {e[0]: e[1] for e in ARM_SYSCALLS}
+    want = dict(write=4, mmap2=192, exit_group=248, set_tid_address=256, openat=322, statx=397, clock_gettime64=403)
+    arm('the ARM table holds EABI numbers (write 4, mmap2 192, exit_group 248, set_tid_address 256, openat 322, statx 397, clock_gettime64 403)',
+        all(an[k] == v for k, v in want.items()) and len(an) == len(set(an.values())), {k: an[k] for k in want})
+    i386 = {n for n, _, _ in I386_SYSCALLS}
+    unmapped = [e[0] for e in ARM_SYSCALLS if (e[2] if len(e) > 2 else e[0]) not in i386]
+    arm('every ARM call is named the way the 32-bit layer names it (or names the call it stands for)', not unmapped, unmapped)
+    saved = list(ARM_SYSCALLS)
+    try:
+        ARM_SYSCALLS.append(('no_such_call', 999))
+        try: gen_header_arm(); caught = False
+        except KeyError: caught = True
+    finally: ARM_SYSCALLS[:] = saved
+    arm('a name the layer does not have stops the header (negative control)', caught)
+    rt = open(os.path.join(H, 'linux', 'lr32_rt.c')).read()
+    reshaped = ('pread64', 'pwrite64', 'truncate64', 'ftruncate64', 'arm_fadvise64_64', 'accept', 'send', 'recv')
+    arm('lr32_svc reshapes the calls whose EABI arguments differ (64-bit pairs, the ARM-only names)',
+        all(f'case LR32_{n}:' in rt for n in reshaped), [n for n in reshaped if f'case LR32_{n}:' not in rt])
+    arm('the ARM-only calls are answered: set_tls, get_tls, cacheflush', all(x in rt for x in ('0xf0005', '0xf0006', '0xf0002')))
+    arm('a 32-bit ARM ELF takes the ARM lift route', route(dict(cls=32, machine='arm', type='static')) == 'lift-arm'
+        and route(dict(cls=32, machine='arm', type='pie')) == 'lift-arm')
+    arm('the armhf userland kit is pinned apart from the others (three armhf packages, SHA-256 and SHA-1 each)',
+        len(USERLAND_ARMHF) == 3 and all(f.endswith('_armhf.deb') and len(h2) == 64 and len(h1) == 40 for f, _, h2, h1 in USERLAND_ARMHF)
+        and len({KIT_DIR_ARM, KIT_DIR32, KIT_DIR, KIT_DIR_A64}) == 4, [f for f, *_ in USERLAND_ARMHF])
+    lin = os.path.join(H, 'linux'); errs = []
+    for f_ in ('lx32_rt.c', 'lx32_sys.c', 'lx32_sig.c', 'lr32_rt.c'):
+        for flags in ((['-DLX32_ARM'],) + (([],) if f_ != 'lr32_rt.c' else ())):
+            r = subprocess.run(['clang', '-fsyntax-only', '-Wno-everything', '-I', lin, '-I', os.path.join(H, 'runtime'),
+                                '-I', os.path.join(H, 'runtime', 'arm64')] + flags + [os.path.join(lin, f_)], capture_output=True, text=True)
+            if r.returncode: errs.append(f'{f_} {" ".join(flags) or "i386"}: {r.stderr.strip()[-200:]}')
+    arm('the shared 32-bit layer compiles for i386 and for ARM (LX32_ARM)', not errs, errs)
+    pre = os.path.join(H, 'tests', 'linux-arm32', 'prebuilt')
+    for nm in ('a32probe-thumb', 'a32probe-arm'):
+        p_ = os.path.join(pre, nm)
+        if not os.path.exists(p_): arm(f'tests/linux-arm32/prebuilt/{nm} is there', False); continue
+        img = ArmImage(p_)
+        rw = la32.Disc(la32.Src(img.chunks, img.code, img.seeds, img.loose, img.maps, img.funcs)); rw.discover()
+        lf = la32.Lifter(rw); od = os.path.join(d, nm + '.lift'); os.makedirs(od, exist_ok=True)
+        files = lf.emit('lra', od)
+        errs = []
+        for f_ in files:
+            r = subprocess.run(['clang', '-fsyntax-only', '-Wno-everything', '-DLX32_ARM', '-I', lin, '-I', od, f_], capture_output=True, text=True)
+            if r.returncode: errs.append(r.stderr.strip()[-300:])
+        arm(f'the {nm.split("-")[1]} probe lifts whole: nothing unlifted, no problem, every block\'s C type-checks',
+            not lf.unimpl and not rw.problems and not errs and lf.stats['blocks'] > 100,
+            (dict(lf.unimpl), dict(rw.problems), errs[:1], lf.stats))
 
 
 def a64_arms(arm, d):
@@ -4706,6 +5073,7 @@ def selftest():
         e = Elf(static, 'static')
         arm('ElfImage-style facts: entry and loads read back', e.entry == 0x1000 and e.phdrs[0]['type'] == PT_LOAD)
         a64_arms(arm, d)
+        arm32_arms(arm, d)
         mmx_layout_arm(arm, d)
         x86_bridge_arms(arm, d)
         flatpak_arms(arm, d)
@@ -4724,6 +5092,8 @@ def main():
         open(os.path.join(H, 'linux', 'lx_sysnr.h'), 'w').write(gen_header()); print('wrote linux/lx_sysnr.h'); return 0
     if a[0] == 'gen-header32':
         open(os.path.join(H, 'linux', 'lx32_sysnr.h'), 'w').write(gen_header32()); print('wrote linux/lx32_sysnr.h'); return 0
+    if a[0] == 'gen-header-arm':
+        open(os.path.join(H, 'linux', 'lr32_sysnr.h'), 'w').write(gen_header_arm()); print('wrote linux/lr32_sysnr.h'); return 0
     if a[0] == 'unpack' and len(a) == 3:
         print(json.dumps(unpack(a[1], a[2]))); return 0
     if a[0] == 'rank' and len(a) >= 2:

@@ -23,6 +23,7 @@ emulated, never translated while it runs. This note is the design and the state 
 | intake hook: Linux drops routed to elf2mac, `kind: linux` | `tools/intake.py` `linux()`, `app/convert.sh` | written with selftest arms (section 8), not yet run |
 | dead loads keep their fault (precise mode) | `pe2mac/lift_a64.py` `Lifter.kept` | written with a test (`tests/linux/sig.c`), not yet run |
 | libraries onto native Mac ones, display, sound | - | designed below, not built |
+| 32-bit ARM programs (armhf, armel): static and glibc sets, A32 and Thumb-2 with VFPv3 | `tools/a32lift/la32.py`, `tools/elf2mac.py` `build_arm`, `ArmImage`, `LinkArm`, `ARM_SYSCALLS` -> `linux/lr32_sysnr.h`; `linux/lr32_*.{h,c}` with the i386 layer built `LX32_ARM` | written 2026-12-08 (section 8d): the static probe runs, Thumb-2 and A32, both slices, output equal to the Mac's own; the glibc set lifts (ld.so, libc, libm) and is not yet compiled and run (`tests/linux-arm32/proof.sh`) |
 | i386 (32-bit x86) programs: static and glibc sets, the i386 layer | `tools/elf2mac.py` `build32`, `ElfImage32`, `Link32`, `Disc32`/`Lifter32`; `linux/lx32*.{h,c}`; `I386_SYSCALLS` -> `linux/lx32_sysnr.h` | written 2026-12-08 (section 8b): selftest arms pass for the ELF32 reading, the layout, the kit, the table and the layer's cases; the lift, the compiled program and its run are not yet run (`tests/linux/build.sh`, `hello32`) |
 
 Proof (`tests/linux/build.sh <work>`, Apple silicon, all PASS 2026-12-07), Linux programs with no C library built by
@@ -698,6 +699,63 @@ host pointers and the guest's own layouts (a 32-bit msghdr, a 32-bit timeval) fr
 - **futex** (all layers): WAIT, WAKE, the BITSET pair, REQUEUE/CMP_REQUEUE and WAKE_OP, whose oparg and cmparg are
   12-bit signed fields (sign-extended as the kernel does: the i386 layer read them zero-extended). Linux's
   CLOCK_MONOTONIC is the Mac's CLOCK_UPTIME_RAW in every layer (the i386 one used CLOCK_MONOTONIC).
+
+## 8d. 32-bit ARM programs (written 2026-12-08)
+
+armhf (ARMv7, VFPv3, hard-float) and armel Linux programs, EM_ARM. No Mac can run AArch32 code (Apple silicon has no
+AArch32 state), so the code is lifted, A32 and Thumb-2, by `tools/a32lift/la32.py` to C over a register file
+(`linux/lr32_cpu.h`), compiled by clang for the Mac's processor (both slices from one lift). Route `lift-arm`.
+
+- **The lift.** Blocks run from one entry to the next control transfer; a block loads the registers it uses, stores
+  the ones it wrote and leaves by `musttail` to the next block or to `lr32_go` (the dispatcher), so the host stack
+  never grows with the guest's calls. A block key is the address with bit 0 set for Thumb, exactly what an
+  interworking branch (bx, blx, ldr pc, pop {pc}) carries. Entries: the entry point, function symbols (their value
+  carries the Thumb bit), mapping symbols ($a $t $d) when .symtab is kept, `.ARM.exidx` starts (no mode: the mapping
+  symbols say it, else the mode most functions have, else the other one when only that decodes as code), relocation
+  targets, return addresses (only where code follows: a call to a function that never returns is often followed by a
+  literal pool), branch targets, switch tables (tbb/tbh, `ldr pc, [pc, rI, lsl #2]`, `add pc, pc, rI, lsl #2`, bounded
+  by the `cmp` before them), code addresses made in code (`ldr [pc]` + `add rX, pc`, PIC `movw/movt` + `add rX, pc`,
+  `adr`), and every instruction of a function holding a jump no table explains (literal words it loads skipped).
+  Conditional execution and IT blocks become `if`; an instruction inside an IT block is never a block start.
+  Carried: the whole ARMv7-A integer set with its flags (shifter carry-out, AddWithCarry), multiplies and divides,
+  bit-field and extend instructions, saturation and Q, the ARMv6 byte/halfword SIMD and GE with sel, the DSP
+  multiplies, loads and stores in every addressing mode, ldm/stm in all four directions, ldrex/strex (byte, halfword,
+  word, doubleword: a per-thread monitor and a compare-and-swap, `linux/lr32_excl.c`), barriers, VFPv3 (arithmetic,
+  VMLA's rounded product, fused VFMA, compares into FPSCR, vmrs/vmsr, conversions that saturate and give 0 for NaN,
+  vldm/vstm/vpush/vpop, every vmov form). Not carried: NEON (Advanced SIMD) stops by name (`lr32_unlifted`); AT_HWCAP
+  does not offer NEON, so glibc takes its VFP and integer string functions.
+- **What leaves the program** (`linux/lr32_rt.c`): `svc #0` with the EABI number in r7 (`lr32_svc`: the number turned
+  into the shared layer's by name, `ARM_SYSCALLS` -> `linux/lr32_sysnr.h`; pread64/pwrite64/truncate64/ftruncate64
+  lose the EABI's padding word, arm_fadvise64_64 moves its advice, accept/send/recv are accept4/sendto/recvfrom),
+  set_tls/get_tls/cacheflush, the thread pointer (`mrc p15, 0, rN, c13, c0, 3` reads `cpu_t.tp`), and the kernel's user
+  helpers at 0xffff0f60-0xffff0fe0 (get_tls, cmpxchg, cmpxchg64, the barrier; the version word 5 at 0xffff0ffc).
+- **The layer** is the i386 one (`linux/lx32_*.c`, `lx_common.c`) built with `LX32_ARM`: the same 4 GB window, start-up,
+  files, sockets, timers, futex, threads and signals; what differs is in `#ifdef LX32_ARM` blocks: struct stat64 (104
+  bytes, 64-bit fields 8-aligned), the four open flags ARM numbers differently, uname `armv7l`, /proc/cpuinfo, clone's
+  TLS (the pointer itself), the ARM signal frames (rt_sigframe: siginfo, ucontext with sigcontext, the sigmask and the
+  VFP block in uc_regspace; r0-r2 the handler's arguments, lr the restorer), and a restarted call gets r0 back.
+- **glibc**: as for i386 (section 2a), ld.so is lifted with the program and links at run time; `LinkArm` places the
+  set (the program at its own address, the package's libraries from 0x60000000, the armhf kit's in slots from
+  0xe0000000). The armhf kit (`USERLAND_ARMHF`: libc6 2.41-12+deb13u5, libgcc-s1 and libstdc++6 14.2.0-19, SHA-256 as
+  Debian's armhf index lists them, SHA-1 for snapshot.debian.org).
+
+Proof so far (2026-12-08, an M1 Pro under memory pressure, so the small parts only):
+- `tests/linux-arm32/a32probe.c`, built as Thumb-2 and as A32 (`build.sh`: clang + ld.lld, no C library), lifted and
+  run: every line equal to the same source compiled for the Mac itself (`a32probe.expect`, -DHOST), exit 42, on the
+  arm64 slice and on the x86_64 slice (under Rosetta here, the Intel check only). Its lines cover 64-bit arithmetic,
+  shifts and rotates by register, clz/rev/rbit, division, saturation, bit fields, a switch, recursion, a function
+  table, signed loads, unaligned words, a structure copy, atomics (32- and 64-bit), double and float arithmetic and
+  conversions, NaN compares, the thread pointer three ways, and a signal handler through rt_sigaction, kill and
+  rt_sigreturn with SA_RESTORER. The first run hung in the 64-bit atomic: `strexd` was lifted as a 32-bit strex (fixed,
+  with arms for strexb and strexd).
+- `la32.py --selftest`: 49 arms; 39 of them run single instructions lifted and compiled against the values the
+  architecture defines (flags, shifts by 32 and 40, rrx, multiply-accumulate, saturation, GE/sel, ldm/stm, exclusives,
+  VFP saturation, NaN, sign), each encoding first checked against capstone.
+- glibc, measured without running it: `tests/linux-arm32/dyn` (the i386 dyn32 program with an ARM `_start`, linked
+  against the kit's libc and libm) is placed by `LinkArm` with ld.so, libc and libm in their slots. Lifted in Python
+  without compiling: ld.so 30,399 instructions, libm 41,284, libc 307,596 (99,888 blocks, 52 s, 320 MB); nothing real
+  left unlifted (NEON in glibc's NEON-only variants, and data decoded as code, which no path reaches). Compiling and
+  running it is `tests/linux-arm32/proof.sh <work> arm64 glibc` on a build Mac.
 
 ## 9. What remains, in order
 

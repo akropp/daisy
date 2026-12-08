@@ -22,6 +22,8 @@ for t in a64thunks.py apiargs.json.gz anticheat.py build.py build_dx11lib.py bui
 done
 # the arm64 Linux route (elf2mac.py build_a64): its lifter and the vendored arm64 semantics
 rsync -a --exclude __pycache__ --exclude '*.pyc' --exclude vendor.py "$H/tools/a64lift" "$C/Resources/kit/tools/"
+# the 32-bit ARM Linux lifter (docs/LINUX.md 8d)
+rsync -a --exclude __pycache__ --exclude '*.pyc' "$H/tools/a32lift" "$C/Resources/kit/tools/"
 # MSI reading (msi.py): pymsi (MIT) and olefile (BSD), with their licences
 rsync -a --exclude __pycache__ --exclude '*.pyc' "$H/tools/vendor" "$C/Resources/kit/tools/"
 # Unity Mono route (tools/unity_aot.sh): the fork patches, and the configure output for each pinned fork commit

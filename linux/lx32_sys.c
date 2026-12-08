@@ -9,6 +9,11 @@
 #include "lx32.h"
 #include "lx32_sysnr.h"
 #include "lx_common.h"
+#ifdef LX32_ARM
+#define LX32_MACHINE "armv7l"
+#else
+#define LX32_MACHINE "i686"
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
@@ -67,7 +72,19 @@ static inline uint32_t r32(const uint8_t *o) { uint32_t v; memcpy(&v, o, 4); ret
 static inline int64_t r64(const uint8_t *o) { int64_t v; memcpy(&v, o, 8); return v; }
 
 static int dfd(uint32_t v) { return (int)v == LX_AT_FDCWD ? AT_FDCWD : (int)v; }
+#ifdef LX32_ARM
+/* ARM numbers four open flags differently from i386 (asm/fcntl.h): DIRECTORY 040000, NOFOLLOW 0100000, DIRECT
+   0200000, LARGEFILE 0400000. They are moved to i386's bits here, so everything below reads one set. */
+static uint32_t arm_flags(uint32_t l) {
+    uint32_t r = l & ~0x3c000u;
+    if (l & 0x4000) r |= 0x10000;  if (l & 0x8000) r |= 0x20000;  if (l & 0x10000) r |= 0x4000;  if (l & 0x20000) r |= 0x8000;
+    return r;
+}
+#endif
 static int open_flags(uint32_t l) {
+#ifdef LX32_ARM
+    l = arm_flags(l);
+#endif
     int f = (int)(l & 3);
     if (l & 0x40) f |= O_CREAT;      if (l & 0x80) f |= O_EXCL;      if (l & 0x100) f |= O_NOCTTY;
     if (l & 0x200) f |= O_TRUNC;     if (l & 0x400) f |= O_APPEND;   if (l & 0x800) f |= O_NONBLOCK;
@@ -76,7 +93,11 @@ static int open_flags(uint32_t l) {
     return f;   /* O_LARGEFILE (0x8000, which i386 glibc always sets) means nothing here: offsets are 64-bit already */
 }
 static uint32_t lx_open_flags(int f) {
+#ifdef LX32_ARM
+    uint32_t l = (uint32_t)(f & 3) | 0x20000;     /* ARM's O_LARGEFILE */
+#else
     uint32_t l = (uint32_t)(f & 3) | 0x8000;
+#endif
     if (f & O_APPEND) l |= 0x400; if (f & O_NONBLOCK) l |= 0x800; if (f & O_DSYNC) l |= 0x1000;
     return l;
 }
@@ -87,6 +108,19 @@ static int at_flags(uint32_t l) {
 }
 
 /* ---------------------------------------------------------------- structures */
+#ifdef LX32_ARM
+/* struct stat64, ARM EABI: 104 bytes, 64-bit fields at 8-byte alignment (st_size at 48, st_blocks at 64) */
+static void put_stat64(uint8_t *o, const struct stat *s) {
+    memset(o, 0, 104);
+    w64(o + 0, (uint64_t)s->st_dev); w32(o + 12, (uint32_t)s->st_ino); w32(o + 16, s->st_mode); w32(o + 20, s->st_nlink);
+    w32(o + 24, s->st_uid); w32(o + 28, s->st_gid); w64(o + 32, (uint64_t)s->st_rdev); w64(o + 48, (uint64_t)s->st_size);
+    w32(o + 56, (uint32_t)s->st_blksize); w64(o + 64, (uint64_t)s->st_blocks);
+    w32(o + 72, (uint32_t)s->st_atimespec.tv_sec); w32(o + 76, (uint32_t)s->st_atimespec.tv_nsec);
+    w32(o + 80, (uint32_t)s->st_mtimespec.tv_sec); w32(o + 84, (uint32_t)s->st_mtimespec.tv_nsec);
+    w32(o + 88, (uint32_t)s->st_ctimespec.tv_sec); w32(o + 92, (uint32_t)s->st_ctimespec.tv_nsec);
+    w64(o + 96, s->st_ino);
+}
+#else
 /* struct stat64, i386: 96 bytes, 64-bit fields at 4-byte alignment (st_size at 44) */
 static void put_stat64(uint8_t *o, const struct stat *s) {
     memset(o, 0, 96);
@@ -98,6 +132,7 @@ static void put_stat64(uint8_t *o, const struct stat *s) {
     w32(o + 80, (uint32_t)s->st_ctimespec.tv_sec); w32(o + 84, (uint32_t)s->st_ctimespec.tv_nsec);
     w64(o + 88, s->st_ino);
 }
+#endif
 /* struct statx: the same on every architecture, 256 bytes (glibc 2.33+ on i386 stats with it first) */
 static void put_statx(uint8_t *o, const struct stat *s) {
     memset(o, 0, 256);
@@ -162,8 +197,13 @@ static int special(const char *p) {
     if (!strcmp(p, "/proc/cpuinfo")) {
         f = open_memstream(&s, &n);
         for (int k = 0; k < ncpu; k++)
+#ifdef LX32_ARM
+            fprintf(f, "processor\t: %d\nmodel name\t: ARMv7 Processor rev 0 (v7l)\nBogoMIPS\t: 48.00\n"
+                       "Features\t: half thumb fastmult vfp edsp vfpv3 tls idiva idivt vfpd32\nCPU architecture: 7\n\n", k);
+#else
             fprintf(f, "processor\t: %d\nvendor_id\t: GenuineIntel\nmodel name\t: i686 (lifted)\ncpu MHz\t\t: 3000.000\n"
                        "cpu cores\t: %d\nflags\t\t: fpu tsc cx8 cmov mmx fxsr sse sse2 pni ssse3 sse4_1 popcnt\n\n", k, ncpu);
+#endif
     } else if (!strcmp(p, "/proc/meminfo")) {
         f = open_memstream(&s, &n);
         fprintf(f, "MemTotal:       %llu kB\nMemFree:        %llu kB\nMemAvailable:   %llu kB\n",
@@ -733,7 +773,7 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
     /* the system */
     case LX32_uname: {
         char *o = P(0); memset(o, 0, 6 * 65);
-        strcpy(o, "Linux"); gethostname(o + 65, 64); strcpy(o + 130, "6.8.0"); strcpy(o + 195, "#1 SMP"); strcpy(o + 260, "i686");
+        strcpy(o, "Linux"); gethostname(o + 65, 64); strcpy(o + 130, "6.8.0"); strcpy(o + 195, "#1 SMP"); strcpy(o + 260, LX32_MACHINE);
         return 0;
     }
     case LX32_sysinfo: {   /* struct sysinfo, i386: 32-bit longs, sizes in mem_unit (4 KB here) */
@@ -814,6 +854,10 @@ static int restartable(uint32_t nr) {
 }
 int lx32_restartable(uint32_t nr) { return restartable(nr); }
 
+/* the calls an ARM program makes, after linux/lr32_rt.c turned its number into this layer's */
+int64_t lx32_sys_call(uint32_t nr, const uint32_t *a, cpu_t *c) { return sys(nr, a, c); }
+
+#ifndef LX32_ARM
 int lx32_int80(cpu_t *c, uint32_t next) {
     uint32_t nr = c->r[EAX];
     const uint32_t a[6] = {c->r[EBX], c->r[ECX], c->r[EDX], c->r[ESI], c->r[EDI], c->r[EBP]};
@@ -837,3 +881,4 @@ int lx32_int80(cpu_t *c, uint32_t next) {
         return lx32_deliver_restart(c, t, next, nr, r, next - 2);
     return 0;
 }
+#endif

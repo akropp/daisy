@@ -29,6 +29,9 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <os/os_sync_wait_on_address.h>
+#ifdef LX32_ARM
+#include "lr32_lift.h"
+#endif
 
 enum { LX_EINTR = 4, LX_ECHILD = 10, LX_EAGAIN = 11, LX_ENOMEM = 12, LX_EINVAL = 22, LX_ENOSYS = 38, LX_ESRCH = 3 };
 enum { SA_NOCLDSTOP_L = 1, SA_SIGINFO_L = 4, SA_RESTORER_L = 0x04000000, SA_ONSTACK_L = 0x08000000,
@@ -109,7 +112,11 @@ lx32_thread *lx32_thread_main(cpu_t *c) {
 void lx32_run(lx32_thread *t) {
     lx32_self = t;
     setjmp(t->base);              /* a synchronous signal comes back here with a fresh host stack */
+#ifdef LX32_ARM
+    lr32_go(t->c);
+#else
     a64_go(t->c);
+#endif
     fprintf(stderr, "linux: lifted code returned to the runtime\n"); fflush(0); _exit(75);
 }
 static void *thread_start(void *p) {
@@ -137,7 +144,7 @@ static int64_t do_clone(cpu_t *c, uint32_t fl, uint32_t stack, uint32_t ptid, ui
             threads = me; me->next = 0; nthreads = 1; me->tid = getpid();
             if (fl & CLONE_CHILD_SETTID_L) w32(G2H(ctid), (uint32_t)me->tid);
             if (fl & CLONE_CHILD_CLEARTID_L) me->clear_tid = ctid;
-            if (stack) c->r[ESP] = stack;
+            if (stack) LX32_SP(c) = stack;
             return 0;
         }
         if (fl & CLONE_PARENT_SETTID_L) w32(G2H(ptid), (uint32_t)pid);
@@ -147,9 +154,13 @@ static int64_t do_clone(cpu_t *c, uint32_t fl, uint32_t stack, uint32_t ptid, ui
     cpu_t *nc = aligned_alloc(64, (sizeof(cpu_t) + 63) & ~(size_t)63);
     if (!t || !nc) { free(t); free(nc); return -LX_ENOMEM; }
     memcpy(nc, c, sizeof *nc);
-    nc->r[EAX] = 0; nc->eip = next; nc->depth = 0;
-    if (stack) nc->r[ESP] = stack;
+    LX32_RET(nc) = 0; LX32_PC(nc) = next; nc->depth = 0;
+    if (stack) LX32_SP(nc) = stack;
+#ifdef LX32_ARM
+    if (fl & CLONE_SETTLS_L) nc->tp = tls;                                         /* ARM: the thread pointer itself */
+#else
     if (fl & CLONE_SETTLS_L) nc->fsbase = r32((const uint8_t *)G2H(tls) + 4);   /* struct user_desc: base_addr */
+#endif
     t->c = nc; t->mask = me ? me->mask : 0;
     pthread_mutex_lock(&thr_mu); t->tid = 0x40000000 | next_tid++; pthread_mutex_unlock(&thr_mu);
     if (fl & CLONE_PARENT_SETTID_L) w32(G2H(ptid), (uint32_t)t->tid);
@@ -226,6 +237,41 @@ static int64_t send_self(lx32_thread *t, int s) {
 }
 
 /* ---------------------------------------------------------------- delivery */
+#ifdef LX32_ARM
+/* The ARM frames (arch/arm/kernel/signal.c). rt_sigframe: siginfo (128), then a sigframe: ucontext (744) and retcode (8).
+   ucontext: uc_flags, uc_link, uc_stack (12), sigcontext at 20 (trap_no, error_code, oldmask, r0-r10, fp, ip, sp, lr, pc,
+   cpsr, fault_address: 21 words), uc_sigmask at 104 (8 bytes and 120 unused), uc_regspace at 232: the VFP block (magic
+   0x56465001, size 280, d0-d31, fpscr, fpexc, fpinst, fpinst2). The handler gets r0 = signal, r1 = &info, r2 = &uc
+   (SA_SIGINFO), sp = the frame, lr = the restorer, pc = the handler (bit 0: Thumb). */
+#define UC_SIZE 744u
+#define FRAME_RT (128u + UC_SIZE + 8u)
+#define FRAME_L (UC_SIZE + 8u)
+static uint32_t cpsr_of(const cpu_t *c, uint32_t k) {
+    return c->n << 31 | c->z << 30 | c->c << 29 | c->v << 28 | c->q << 27 | c->ge << 16 | (k & 1u) << 5 | 0x10u;   /* USR mode */
+}
+static void put_uc(uint8_t *uc, cpu_t *c, lx32_thread *t, int on, uint32_t k, uint64_t oldmask, uint32_t addr) {
+    memset(uc, 0, UC_SIZE);
+    w32(uc + 8, t->ss_sp); w32(uc + 12, t->ss_size ? (on ? 1u : 0u) : 2u); w32(uc + 16, t->ss_size);
+    uint8_t *sc = uc + 20;
+    w32(sc + 8, (uint32_t)oldmask);
+    for (int r = 0; r < 15; r++) w32(sc + 12 + 4 * r, c->r[r]);
+    w32(sc + 72, k & ~1u); w32(sc + 76, cpsr_of(c, k)); w32(sc + 80, addr);
+    memcpy(uc + 104, &oldmask, 8);
+    uint8_t *vf = uc + 232;
+    w32(vf, 0x56465001u); w32(vf + 4, 280u); memcpy(vf + 8, c->vf.d, 256); w32(vf + 264, c->fpscr); w32(vf + 268, 0x40000000u);   /* FPEXC.EN */
+}
+static void get_uc(const uint8_t *uc, cpu_t *c, uint64_t *mask) {
+    const uint8_t *sc = uc + 20;
+    for (int r = 0; r < 15; r++) c->r[r] = r32(sc + 12 + 4 * r);
+    uint32_t cpsr = r32(sc + 76);
+    c->r[15] = r32(sc + 72) | ((cpsr >> 5) & 1u);
+    c->n = cpsr >> 31; c->z = (cpsr >> 30) & 1u; c->c = (cpsr >> 29) & 1u; c->v = (cpsr >> 28) & 1u; c->q = (cpsr >> 27) & 1u;
+    c->ge = (cpsr >> 16) & 15u;
+    memcpy(mask, uc + 104, 8);
+    const uint8_t *vf = uc + 232;
+    if (r32(vf) == 0x56465001u) { memcpy(c->vf.d, vf + 8, 256); c->fpscr = r32(vf + 264); }
+}
+#else
 static uint32_t eflags_of(cpu_t *c) { return f_all(c->fop, c->fres, c->fa, c->fb, c->fcf) | 0x202u | (c->df << 10) | c->idf; }
 #define FRAME_RT 268u   /* pretcode, sig, pinfo, puc, siginfo (128), ucontext (116), retcode (8) */
 #define FRAME_L 108u    /* pretcode, sig, sigcontext (88), extramask, retcode (8) */
@@ -252,6 +298,7 @@ static void get_sc(const uint8_t *sc, cpu_t *c) {
         memcpy(c->mm, s->mm, sizeof c->mm); memcpy(c->yh, s->yh, sizeof c->yh);
     }
 }
+#endif
 static int take(lx32_thread *t) {   /* the lowest pending signal this thread does not block, taken off pending */
     uint64_t p = __atomic_load_n(&t->pending, __ATOMIC_SEQ_CST) & ~t->mask;
     if (!p) return 0;
@@ -266,9 +313,31 @@ static int frame(cpu_t *c, lx32_thread *t, int s, uint32_t eip, uint64_t oldmask
     pthread_mutex_unlock(&act_mu);
     if (h == 1 || (h == 0 && ignored_by_default(s))) return 0;
     if (h == 0) { send_self(t, s); return 0; }    /* the default: terminate (or stop) as Linux would */
-    uint32_t sp = c->r[ESP];
+    uint32_t sp = LX32_SP(c);
     int on = t->ss_size && sp - t->ss_sp < t->ss_size;
     if ((fl & SA_ONSTACK_L) && t->ss_size && !on) sp = t->ss_sp + t->ss_size;
+#ifdef LX32_ARM
+    {
+        int rt = (fl & SA_SIGINFO_L) != 0;
+        uint32_t f = (sp - (rt ? FRAME_RT : FRAME_L)) & ~7u;
+        if (f < 0x10000 || !lx32_mapped(f, rt ? FRAME_RT : FRAME_L)) {
+            fprintf(stderr, "linux: no room for signal %d's frame on the stack at %#x\n", s, sp); fflush(0); _exit(128 + 11);
+        }
+        uint8_t *F = G2H(f), *uc = rt ? F + 128 : F;
+        lx32_siginfo *si = &t->info[s];
+        if (rt) {
+            memset(F, 0, 128); w32(F, (uint32_t)s); w32(F + 8, (uint32_t)si->code);
+            if (s == 4 || s == 5 || s == 7 || s == 8 || s == 11) w32(F + 12, si->addr);
+            else if (si->code == -2) { w32(F + 12, (uint32_t)si->timerid); w32(F + 16, (uint32_t)si->overrun); w32(F + 20, si->value); }
+            else { w32(F + 12, (uint32_t)si->pid); w32(F + 16, getuid()); }
+        }
+        put_uc(uc, c, t, on, eip, oldmask, si->addr);
+        w32(uc + UC_SIZE, 0xe3a070adu); w32(uc + UC_SIZE + 4, 0xef000000u);   /* mov r7, #173; svc 0 (never run) */
+        c->r[0] = (uint32_t)s; c->r[1] = rt ? f : 0; c->r[2] = rt ? f + 128 : 0;
+        c->r[13] = f; c->r[14] = (fl & SA_RESTORER_L) ? rest : LX32_STUB(rt ? LX32_STUB_RT_SIGRETURN : LX32_STUB_SIGRETURN);
+        c->r[15] = h;
+    }
+#else
     uint32_t blob = (sp - (uint32_t)sizeof(cpu_t)) & ~63u;
     memcpy(G2H(blob), c, sizeof(cpu_t));
     int rt = (fl & SA_SIGINFO_L) != 0;
@@ -302,6 +371,7 @@ static int frame(cpu_t *c, lx32_thread *t, int s, uint32_t eip, uint64_t oldmask
         c->r[EAX] = (uint32_t)s; c->r[EDX] = 0; c->r[ECX] = 0;
     }
     c->r[ESP] = f; c->eip = h; c->df = 0;
+#endif
     t->mask |= am | ((fl & SA_NODEFER_L) ? 0 : BIT(s));
     t->mask &= ~UNBLOCKABLE;
     return 1;
@@ -318,12 +388,16 @@ int lx32_deliver_restart(cpu_t *c, lx32_thread *t, uint32_t next, uint32_t nr, i
     if (!p) return 0;
     int s = __builtin_ctzll(p) + 1;
     uint32_t eip = next;
+#ifdef LX32_ARM
+    if (r == -LX_EINTR && lx32_restartable(nr) && act[s].handler > 1 && (act[s].flags & SA_RESTART_L)) { c->r[0] = c->orig_r0; eip = at; }
+#else
     if (r == -LX_EINTR && lx32_restartable(nr) && act[s].handler > 1 && (act[s].flags & SA_RESTART_L)) { c->r[EAX] = nr; eip = at; }
+#endif
     return lx32_deliver(c, t, eip);
 }
 void lx32_check(cpu_t *c) {
     lx32_thread *t = lx32_self;
-    if (t && t->c == c) lx32_deliver(c, t, c->eip);
+    if (t && t->c == c) lx32_deliver(c, t, LX32_PC(c));
     else recompute_flag();
 }
 void lx32_sync_signal(cpu_t *c, int s, const lx32_siginfo *si, uint32_t eip) {
@@ -337,7 +411,10 @@ void lx32_sync_signal(cpu_t *c, int s, const lx32_siginfo *si, uint32_t eip) {
 }
 int lx32_sigreturn(cpu_t *c, int rt) {
     lx32_thread *t = lx32_self;
-    uint32_t sp = c->r[ESP]; uint64_t mask;
+    uint32_t sp = LX32_SP(c); uint64_t mask;
+#ifdef LX32_ARM
+    get_uc(G2H(rt ? sp + 128 : sp), c, &mask);      /* the frame is at sp: the restorer runs with the handler's sp back */
+#else
     if (rt) {
         const uint8_t *uc = G2H(sp - 4 + 144);
         get_sc(uc + 20, c); memcpy(&mask, uc + 108, 8);
@@ -345,6 +422,7 @@ int lx32_sigreturn(cpu_t *c, int rt) {
         const uint8_t *F = G2H(sp - 8);
         get_sc(F + 8, c); mask = (uint64_t)r32(F + 88) | (uint64_t)r32(F + 96) << 32;
     }
+#endif
     if (t) { t->mask = mask & ~UNBLOCKABLE; recompute_flag(); }
     return 1;
 }
@@ -390,6 +468,7 @@ int64_t lx32_sig_call(uint32_t nr, const uint32_t *a, cpu_t *c, uint32_t next, i
     case LX32_clone3: return -LX_ENOSYS;          /* glibc falls back to clone */
     case LX32_gettid: return t->tid;
     case LX32_set_tid_address: t->clear_tid = a[0]; return t->tid;
+#ifndef LX32_ARM
     case LX32_set_thread_area: {
         /* struct user_desc: entry_number, base_addr, limit, flags. One TLS entry per thread: GDT 12 */
         uint8_t *u = G2H(a[0]);
@@ -402,6 +481,7 @@ int64_t lx32_sig_call(uint32_t nr, const uint32_t *a, cpu_t *c, uint32_t next, i
         w32(u, 12); w32(u + 4, c->fsbase); w32(u + 8, 0xfffff); w32(u + 12, 0x51);   /* seg_32bit, limit_in_pages, useable */
         return 0;
     }
+#endif
     case LX32_waitpid: case LX32_wait4: {
         int st = 0; pid_t r = wait4((pid_t)(int32_t)a[0], &st, (int)(a[2] & 3), 0);
         if (r < 0) return -lx32_errno(errno);
@@ -482,7 +562,7 @@ int64_t lx32_sig_call(uint32_t nr, const uint32_t *a, cpu_t *c, uint32_t next, i
             if (p & ~t->mask) break;
             os_sync_wait_on_address(&t->pending, p, 8, OS_SYNC_WAIT_ON_ADDRESS_NONE);
         }
-        c->r[EAX] = (uint32_t)-LX_EINTR;
+        LX32_RET(c) = (uint32_t)-LX_EINTR;
         int s = take(t);
         t->mask = old;
         if (s && frame(c, t, s, next, old)) { recompute_flag(); *moved = 1; return 0; }
@@ -490,11 +570,11 @@ int64_t lx32_sig_call(uint32_t nr, const uint32_t *a, cpu_t *c, uint32_t next, i
         return -LX_EINTR;
     }
     case LX32_sigaltstack: {
-        if (a[1]) { uint8_t *o = G2H(a[1]); int on = t->ss_size && c->r[ESP] - t->ss_sp < t->ss_size;
+        if (a[1]) { uint8_t *o = G2H(a[1]); int on = t->ss_size && LX32_SP(c) - t->ss_sp < t->ss_size;
                     w32(o, t->ss_sp); w32(o + 4, t->ss_size ? (on ? 1u : 0u) : 2u); w32(o + 8, t->ss_size); }
         if (a[0]) {
             const uint8_t *n = G2H(a[0]); uint32_t fl = r32(n + 4);
-            if (t->ss_size && c->r[ESP] - t->ss_sp < t->ss_size) return -1;   /* EPERM: on it now */
+            if (t->ss_size && LX32_SP(c) - t->ss_sp < t->ss_size) return -1;   /* EPERM: on it now */
             if (fl & 2) { t->ss_sp = t->ss_size = 0; }
             else { if (r32(n + 8) < 2048) return -LX_ENOMEM; t->ss_sp = r32(n); t->ss_size = r32(n + 8); }
         }

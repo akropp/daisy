@@ -6,15 +6,27 @@
    stack). Every system call is int 0x80 with the i386 numbers (linux/lx32_sysnr.h) and the i386 structure layouts,
    answered with the macOS call of the same meaning (linux/lx32_sys.c). Threads and signals: linux/lx32_sig.c. */
 #pragma once
+#ifdef LX32_ARM
+/* the same layer for a 32-bit ARM program (docs/LINUX.md 8d): its register file and block maps (lr32_cpu.h) */
+#include "lr32_cpu.h"
+typedef lr32_moddesc lx32_moddesc;
+#define LX32_RET(c) ((c)->r[0])
+#else
 #include "lx32_cpu.h"
+#define LX32_PC(c) ((c)->eip)
+#define LX32_SP(c) ((c)->r[ESP])
+#define LX32_RET(c) ((c)->r[EAX])
+#endif
 #include <stdint.h>
 #include <setjmp.h>
 #include <pthread.h>
 
 /* the block map of a lifted unit, as pe2mac/lift_a64.py emits it for 32-bit code (the layout of pe2.h's
    pe2_entry/pe2_moddesc, named apart so pe2.h's Windows macros stay out of the Linux layer) */
+#ifndef LX32_ARM
 typedef struct { uint32_t orig, pad; uint64_t neu; } lx32_entry;
 typedef struct { uint32_t base, count; const lx32_entry *map, *fix; uint64_t nfix; const lx32_entry *ret; uint64_t nret; } lx32_moddesc;
+#endif
 
 typedef struct lx32_chunk { uint32_t at, size; const uint8_t *bytes; } lx32_chunk;    /* at: guest address */
 /* a module of a glibc set: where it is placed, and for the libraries ld.so maps itself, the file's bytes */

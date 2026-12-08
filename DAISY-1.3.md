@@ -199,7 +199,7 @@ Each stop that was left in the code is a route to build, in this order:
 | Unity Mono, legacy runtime | the game's IL through Unity's newest Mono fork that loads the 3.5 profile, full ahead-of-time |
 | Unity Mono, 32-bit | 32-bit player lifted with a 32-bit-pointer Mono build (ILP32 on arm64) |
 | programs that write machine code at run time (--jit) | their generators re-targeted: the emitter's output lifted at build time where it is fixed, the engine's own JIT swapped for its interpreter/AOT mode; decision table: "Run-time code generators" below (written 12-08) |
-| ELF of other machines (arm 32, ppc, mips) | the lifter's front ends for those machines |
+| ELF of other machines (arm 32, ppc, mips) | arm 32 (armhf/armel, A32 + Thumb-2 + VFPv3) written 12-08: tools/a32lift/la32.py, route lift-arm, docs/LINUX.md 8d; the static probe runs on both slices, the glibc set lifts and waits for its run on a build Mac; NEON stops by name. ppc, mips: next |
 | installers no reader unpacks | converted themselves (done 12-07); then the installed folder converted in the same run (installer stage) |
 | MonoGame before 3.7, WindowsGL, WindowsDX + SharpDX, XNA 3.x | done 12-07: nearest DesktopGL swap; SharpDX kept onto DAISY's Direct3D 11; XNA 3 onto FNA with netfix listing removed members (XNA 3 shims next) |
 | Linux: arm64 ELF with glibc (lift-arm64-dynamic), 32-bit (lift-i386), statically linked arm | static and dynamic arm64 convert (docs/LINUX.md 1); the glibc run is written and not yet run; lift-i386 is refused by name |

@@ -27,8 +27,19 @@ uint32_t lx32_stack_size = 8u << 20;   /* Linux's default RLIMIT_STACK */
 enum { AT_NULL = 0, AT_PHDR = 3, AT_PHENT = 4, AT_PHNUM = 5, AT_PAGESZ = 6, AT_BASE = 7, AT_FLAGS = 8, AT_ENTRY = 9,
        AT_UID = 11, AT_EUID = 12, AT_GID = 13, AT_EGID = 14, AT_PLATFORM = 15, AT_HWCAP = 16, AT_CLKTCK = 17,
        AT_SECURE = 23, AT_RANDOM = 25, AT_HWCAP2 = 26, AT_EXECFN = 31 };
+#ifdef LX32_ARM
+#include "lr32_lift.h"
+/* AT_HWCAP for an ARM program (arch/arm/include/uapi/asm/hwcap.h): what tools/a32lift/la32.py carries. HALF THUMB
+   FAST_MULT VFP EDSP TLS VFPv3 IDIVA IDIVT VFPD32. Not offered: NEON (la32 stops on Advanced SIMD; glibc then takes
+   its VFP string functions), IWMMXT, CRUNCH, THUMBEE, VFPv4 (fused multiply-add is carried, but offering it would ask
+   for nothing else glibc picks by it), LPAE, EVTSTRM. */
+#define LX32_HWCAP (1u << 1 | 1u << 2 | 1u << 4 | 1u << 6 | 1u << 7 | 1u << 15 | 1u << 13 | 1u << 17 | 1u << 18 | 1u << 19)
+#define LX32_PLATFORM "v7l"
+#else
 /* leaf 1 edx as a64_cpuid answers it: fpu tsc cx8 cmov mmx fxsr sse sse2 (AT_HWCAP on i386 is this word) */
 #define LX32_HWCAP (1u << 0 | 1u << 4 | 1u << 8 | 1u << 15 | 1u << 23 | 1u << 24 | 1u << 25 | 1u << 26)
+#define LX32_PLATFORM "i686"
+#endif
 
 static __attribute__((noreturn)) void die(const char *m) { fprintf(stderr, "linux: %s\n", m); fflush(0); _exit(70); }
 
@@ -127,6 +138,7 @@ static void window_init(void) {
     claim(LX32_STUB_BASE, 0xffffffffu);
 }
 
+#ifndef LX32_ARM   /* the i386 lifter's runtime calls; an ARM program's are linux/lr32_rt.c */
 /* ---------------------------------------------------------------- the dispatcher */
 static __attribute__((noreturn)) void no_code(cpu_t *c, uint32_t a) {
     uint32_t sp = c->r[ESP];
@@ -194,6 +206,7 @@ void a64_cpuid(cpu_t *c) {
 }
 uint64_t a64_rdtsc(void) { return mach_absolute_time(); }
 void a64_fx(cpu_t *c, int op) { (void)op; a64_unimpl(c, c->eip, "x87 operation"); }
+#endif
 
 /* ---------------------------------------------------------------- XDG folders onto ~/Library (as linux/lx_rt.c) */
 static void xdg(const char *name) {
@@ -244,7 +257,7 @@ int main(int argc, char **argv) {
     if (!av || !ev) die("no memory");
     for (int k = argc - 1; k >= 0; k--) av[k] = push_bytes(&sp, argv[k], strlen(argv[k]) + 1);
     for (int k = envc - 1; k >= 0; k--) ev[k] = push_bytes(&sp, environ[k], strlen(environ[k]) + 1);
-    uint32_t plat = push_bytes(&sp, "i686", 5);
+    uint32_t plat = push_bytes(&sp, LX32_PLATFORM, sizeof LX32_PLATFORM);
     uint8_t rnd[16]; arc4random_buf(rnd, sizeof rnd); uint32_t rp = push_bytes(&sp, rnd, 16);
     uint32_t aux[][2] = {
         {AT_PHDR, d->phdr}, {AT_PHENT, d->phent}, {AT_PHNUM, d->phnum}, {AT_PAGESZ, 4096},
@@ -266,10 +279,18 @@ int main(int argc, char **argv) {
     cpu_t *c = aligned_alloc(64, (sizeof(cpu_t) + 63) & ~(size_t)63);
     if (!c) die("no memory");
     memset(c, 0, sizeof *c);
+#ifdef LX32_ARM
+    /* r0: an atexit function from a dynamic linker, 0 = none (ELF_PLAT_INIT); pc the entry, bit 0 = Thumb as e_entry
+       says; the kernel user helpers' version word (five helpers) at the top of the vector page */
+    c->r[13] = sp; c->r[0] = 0; c->r[15] = d->start;
+    *(uint32_t *)G2H(0xffff0ffcu) = 5;
+    lx32_run(lx32_thread_main(c));
+#else
     c->r[ESP] = sp; c->r[EDX] = 0;                   /* edx: an atexit function from a dynamic linker, 0 = none */
     c->mxcsr = 0x1f80; c->fcw = 0x37f;               /* Linux's initial x87 control word: 64-bit precision */
     for (int k = 0; k < 8; k++) c->ftag[k] = 1;
     c->fop = FOP(F_RAW, 2); c->fres = 0x202 & FL_ARITH;
     c->eip = d->start;
     lx32_run(lx32_thread_main(c));
+#endif
 }
