@@ -139,10 +139,14 @@ else
     set +e; "$W/mac-glibc-sdlprog/sdlprog" scanf > "$W/out-sdlvar.txt" 2>&1; st=$?; set -e
     if [ "$st" = 42 ] && grep -qx "scanf ok" "$W/out-sdlvar.txt"; then echo "PASS glibc SDL_sscanf (variadic) carried to the program's sscanf"
     else cat "$W/out-sdlvar.txt"; echo "FAIL SDL_sscanf (exit $st)"; rc=1; fi
-    # negative control: a call the bridge cannot carry yet (a structure by value) stops the program and names it
+    # a 16-byte structure by value, as an argument and as a result (SDL_JoystickGUID)
     set +e; "$W/mac-glibc-sdlprog/sdlprog" guid > "$W/out-sdlguid.txt" 2>&1; st=$?; set -e
-    if [ "$st" = 79 ] && grep -q "SDL_JoystickGetGUIDString is not carried to the Mac's sdl2" "$W/out-sdlguid.txt"; then echo "PASS negative control (an uncarried bridged call is named)"
-    else cat "$W/out-sdlguid.txt"; echo "FAIL negative control (guid, exit $st)"; rc=1; fi
+    if [ "$st" = 42 ] && grep -qx "guid ok" "$W/out-sdlguid.txt"; then echo "PASS glibc SDL_JoystickGUID by value (in and out)"
+    else cat "$W/out-sdlguid.txt"; echo "FAIL SDL_JoystickGUID by value (exit $st)"; rc=1; fi
+    # negative control: a Mac library without the function (DAISY_SDL2 aimed at libz): the program stops and names it
+    set +e; DAISY_SDL2=/usr/lib/libz.dylib "$W/mac-glibc-sdlprog/sdlprog" > "$W/out-sdlneg.txt" 2>&1; st=$?; set -e
+    if [ "$st" = 79 ] && grep -q "has no SDL_" "$W/out-sdlneg.txt"; then echo "PASS negative control (a function the Mac library lacks is named)"
+    else cat "$W/out-sdlneg.txt"; echo "FAIL negative control (missing Mac function, exit $st)"; rc=1; fi
     # SDL2 + OpenGL: Apple's OpenGL through the stub tables SDL_GL_GetProcAddress, glXGetProcAddressARB and
     # eglGetProcAddress hand out; a triangle in a framebuffer object, read back with glReadPixels
     gbuild sdlgl "$W/glibc/sdl/usr/bin/sdlgl" "$W/glibc/sdl"

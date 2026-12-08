@@ -1069,6 +1069,41 @@ C_TYPES = {'Uint8': 'b', 'Sint8': 'B', 'char': 'B', 'signed char': 'B', 'unsigne
            'Bool': 'i', 'Status': 'i'}   # (Xlib.h #defines these two, and preprocessor lines are not read)
 
 
+def struct_layouts(paths, names):
+    """{struct name: (size, has floating-point member)} from clang's own record layouts, read against the program's
+    Linux headers (x86-64 Linux target): how a structure passed by value travels depends on both"""
+    import tempfile
+    if not names: return {}
+    hdr = []; inc = []
+    for p in paths:
+        d = p if os.path.isdir(p) else os.path.dirname(p)
+        inc += ['-I', d]
+        k = d.find('/usr/include')
+        if k >= 0: inc += ['-I', d[:k] + '/usr/include', '-I', d[:k] + '/usr/include/x86_64-linux-gnu']
+        if os.path.isdir(p):
+            main = [f for f in ('SDL.h', os.path.basename(p) + '.h') if os.path.isfile(os.path.join(p, f))]
+            hdr += [os.path.join(p, main[0])] if main else [os.path.join(p, f) for f in sorted(os.listdir(p)) if f.endswith('.h')]
+        else: hdr.append(p)
+    out = {}
+    with tempfile.TemporaryDirectory() as t:
+        pr = os.path.join(t, 'probe.c')
+        body = ''.join(f'#include "{h}"\n' for h in hdr)
+        body += ''.join(f'struct __daisy_{n} {{ {n} v; }};\nint __daisy_sz_{n} = sizeof(struct __daisy_{n});\n' for n in sorted(names))
+        open(pr, 'w').write(body)
+        r = subprocess.run(['clang', '-target', 'x86_64-linux-gnu', '-fsyntax-only', '-ferror-limit=0', '-w', '-D_REENTRANT',
+                            '-Xclang', '-fdump-record-layouts-complete'] + inc + [pr], capture_output=True, text=True)
+        cur = None; flt = False
+        for ln in r.stdout.splitlines():
+            m = re.search(r'\|\s*struct __daisy_(\w+)\s*$', ln)
+            if m: cur, flt = m.group(1), False; continue
+            if cur is None: continue
+            if re.search(r'\|\s+(const\s+)?(float|double|long double)(\[\d+\])?\s+\w+\s*$', ln): flt = True
+            sz = re.search(r'\[sizeof=(\d+)', ln)
+            if sz and ln.strip().startswith('|'):
+                out[cur] = (int(sz.group(1)), flt); cur = None
+    return out
+
+
 def c_api(paths, export, decl='extern'):
     """{name: (signature, why)} for every function the headers declare (paths: header files or folders of them) whose
     name matches export: signature is the return class then one class per argument; why says what the bridge cannot
@@ -1097,6 +1132,7 @@ def c_api(paths, export, decl='extern'):
     for decl in re.findall(r'\}([^;{}()]*);', text) + re.findall(r'typedef\s+[^;{}()]*;', text):
         for n in re.findall(r'\*\s*(\w+)', decl): handles.add(n)
     alias = {}
+    layouts = struct_layouts(paths, {n for n in structs if re.fullmatch(r'\w+', n)}) if structs else {}
     for t, n in re.findall(r'typedef\s+([\w\s]+?\**)\s*(?<=[\s*])(\w+)\s*;', text):
         alias.setdefault(n, t.strip())   # the first: X.h's client branch (XID is unsigned long) comes before the server's
 
@@ -1116,7 +1152,15 @@ def c_api(paths, export, decl='extern'):
                 r, _ = cls(cbs[t]) if cbs[t].strip() != t else ('p', '')
                 return ('C' if r in ('f', 'd') else 'c'), ''
             if t in enums: return 'i', ''
-            if t in structs: return None, f'{t} by value'
+            if t in structs:
+                # a structure of integers up to 16 bytes travels in one or two integer registers on both sides (x86-64
+                # Linux and the Mac); larger ones and ones holding floats are classified differently by the two ABIs
+                sz, fl = layouts.get(t, (0, True))
+                if not sz: return None, f'{t} by value (its layout was not read)'
+                if fl: return None, f'{t} by value (floating-point members)'
+                if sz <= 8: return 'p', ''
+                if sz <= 16: return 'Q', ''
+                return None, f'{t} by value ({sz} bytes)'
             if t in alias:
                 a = alias[t]
                 if '*' in a: return 'p', ''

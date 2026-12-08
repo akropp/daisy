@@ -6,8 +6,7 @@
    (SDL_OpenAudioDevice, the callback inside SDL_AudioSpec) on SDL's audio thread and a timer on its timer thread, each
    given a guest thread with TLS by the layer (the callback uses errno and the stack guard, both TLS). SDL_SetError and
    SDL_Log are printf-like: the layer formats them with the program's own vsnprintf. With "scanf" it calls SDL_sscanf,
-   a variadic call carried to the program's own sscanf; with "guid" SDL_JoystickGetGUIDString, a structure by value the
-   bridge does not carry yet: the program must stop and name it (the negative control). BAD on a wrong value;
+   a variadic call carried to the program's own sscanf; with "guid" a 16-byte structure by value both ways. BAD on a wrong value;
    "done", status 42. */
 #include <errno.h>
 #include <SDL.h>
@@ -42,9 +41,12 @@ int main(int argc, char **argv) {
         if (n != 3 || v != 5 || w != 7 || strcmp(s, "ab")) { printf("BAD scanf %d %d %d %s\n", n, v, w, s); return 1; }
         printf("scanf ok\ndone\n"); return 42;
     }
-    if (argc > 1 && !strcmp(argv[1], "guid")) {   /* a structure by value: still not carried, the negative control */
-        SDL_JoystickGUID g; memset(&g, 0, sizeof g); char t[40]; SDL_JoystickGetGUIDString(g, t, sizeof t);
-        printf("BAD guid call returned\n"); return 1;
+    if (argc > 1 && !strcmp(argv[1], "guid")) {   /* a 16-byte structure by value, in and out (elf2mac struct_layouts) */
+        SDL_JoystickGUID g; memset(&g, 0, sizeof g); g.data[0] = 0x03; g.data[15] = 0xab; char t[40] = {0};
+        SDL_JoystickGetGUIDString(g, t, sizeof t);
+        SDL_JoystickGUID b = SDL_JoystickGetGUIDFromString(t);
+        if (strcmp(t, "030000000000000000000000000000ab") || memcmp(&b, &g, sizeof g)) { printf("BAD guid %s\n", t); return 1; }
+        printf("guid ok\ndone\n"); return 42;
     }
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) { printf("BAD SDL_Init: %s\n", SDL_GetError()); return 1; }
     SDL_version v; SDL_GetVersion(&v);
