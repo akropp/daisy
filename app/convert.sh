@@ -146,6 +146,7 @@ plugins_run() {   # converts and installs everything in PLUGS, then ends the run
             echo "STAGE Rewriting $t"; echo "PROGRESS $((5 + 85 * (k - 1) / total))"
             case "$ar" in i386) cp "$x" "$B/thin";; *) lipo -thin i386 "$x" -o "$B/thin" || { rm -rf "$B"; continue; };; esac
             if ! MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" --arch "$HOSTARCH" --plugin "$B/thin" "$B/o" > "$B/build.log" 2>&1 || [ ! -x "$B/o/program" ]; then
+                cp "$B/build.log" "$K/last-build.log" 2>/dev/null   # the reason, for Send logs
                 echo "SKIP $t: could not be rewritten ($(grep -m1 -E 'error|not supported' "$B/build.log"))"; rm -rf "$B"; continue
             fi
             HELPER="$B/o/program"; RES="$V/Contents/Resources"

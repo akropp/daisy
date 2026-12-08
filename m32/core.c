@@ -108,6 +108,11 @@ typedef struct { uint64_t target, ecx; } fixres;
 /* the glue looks an indirect branch up here first ((orig << 32) | new, by orig >> 2); a Mac program fills nothing in,
    so every lookup misses and asks pe2_fix_target. It must exist: glue.s refers to it (the link failed without it). */
 uint64_t pe2_fixcache[65536] __attribute__((aligned(64)));
+#ifndef __aarch64__
+/* runtime/glue.s calls this before a Windows exception unwinds (return addresses made original for SEH); a Mac
+   program has no SEH, so there is nothing to do (the link failed without it: no old-Mac program built on Intel) */
+void pe2_guestify_c(uint32_t esp) { (void)esp; }
+#endif
 #ifdef __aarch64__
 /* an import stub's original address -> what it is bound to (a native's stub address, or another image's function) */
 static struct { uint32_t at, to; } *g_alias; static uint32_t g_nalias;
