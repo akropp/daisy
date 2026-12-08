@@ -273,7 +273,11 @@ __attribute__((weak)) __thread char a64_ulock_me;
 static inline void a64_ulock(void) {
     uintptr_t me = (uintptr_t)&a64_ulock_me;
     while (__atomic_exchange_n(&a64_ulock_v, me, __ATOMIC_ACQUIRE))
+#if defined(__aarch64__)
         while (__atomic_load_n(&a64_ulock_v, __ATOMIC_RELAXED)) __builtin_arm_yield();
+#else   /* the same lifted C compiled for an Intel Mac (Linux programs on x86-64) */
+        while (__atomic_load_n(&a64_ulock_v, __ATOMIC_RELAXED)) __builtin_ia32_pause();
+#endif
 }
 static inline void a64_uunlock(void) { __atomic_store_n(&a64_ulock_v, 0, __ATOMIC_RELEASE); }
 /* a memory fault inside the plain operation leaves the lock held by this thread: the fault path drops it, or the
