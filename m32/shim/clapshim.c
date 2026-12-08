@@ -54,7 +54,11 @@ static bool p_info(const clap_plugin_t *p, uint32_t i, clap_param_info_t *info) 
     cl *o = CL(p); if ((int32_t)i >= o->in.numParams) return false;
     memset(info, 0, sizeof *info); info->id = i; info->flags = CLAP_PARAM_IS_AUTOMATABLE; info->min_value = 0; info->max_value = 1; info->default_value = o->def[i];
     char nm[PIPC_DATA]; pstring(o, PV_GETPARAMNAME, (int)i, nm, sizeof nm); if (!nm[0]) snprintf(nm, sizeof nm, "Parameter %u", i + 1);
-    snprintf(info->name, sizeof info->name, "%s", nm); return true;
+    snprintf(info->name, sizeof info->name, "%s", nm);
+    /* a slot the plug-in does not use names itself "-" (VST 2's convention: Airwindows Consolidated's unused slots,
+       which it resets): hidden and read-only, as the plug-in's own CLAP marks them */
+    if (!strcmp(nm, "-")) info->flags = CLAP_PARAM_IS_HIDDEN | CLAP_PARAM_IS_READONLY;
+    return true;
 }
 static bool p_value(const clap_plugin_t *p, clap_id id, double *v) { cl *o = CL(p); if ((int32_t)id >= o->in.numParams) return false; *v = getparam(o, (int)id); return true; }
 static bool p_totext(const clap_plugin_t *p, clap_id id, double v, char *out, uint32_t n) {

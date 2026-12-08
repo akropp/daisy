@@ -277,7 +277,8 @@ static tres API e_info(void *t, int32_t i, struct Steinberg_Vst_ParameterInfo *p
     pstring(o, PV_GETPARAMNAME, i, name, sizeof name); pstring(o, PV_GETPARAMLABEL, i, unit, sizeof unit);
     if (!name[0]) snprintf(name, sizeof name, "Parameter %d", i + 1);
     memset(p, 0, sizeof *p); p->id = (uint32_t)i; u16(p->title, name); u16(p->shortTitle, name); u16(p->units, unit);
-    p->stepCount = 0; p->defaultNormalizedValue = o->def[i]; p->unitId = 0; p->flags = Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate;
+    p->stepCount = 0; p->defaultNormalizedValue = o->def[i]; p->unitId = 0; p->flags = strcmp(name, "-") ? Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate   /* "-": a slot the plug-in does not use */
+             : Steinberg_Vst_ParameterInfo_ParameterFlags_kIsReadOnly | Steinberg_Vst_ParameterInfo_ParameterFlags_kIsHidden;
     return OK;
 }
 static tres API e_tostring(void *t, uint32_t id, double v, Steinberg_Vst_String128 s) {
