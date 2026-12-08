@@ -5,7 +5,10 @@
 # its own (HOME, DAISY_APPS and DAISY_TMP under the work folder, a clean environment), bounded in time and killed by
 # pid when it overruns. A converted program is then run, bounded too, and checked with what its route offers. One line
 # per input: PASS, FAIL, STOP-BY-NAME (an input that must stop, stopped, and convert.sh named why), UNKNOWN (a check
-# that could not run: never counted as a pass) or SKIP (not for this Mac). A summary table and an exit status end it:
+# that could not run: never counted as a pass) or SKIP (not for this Mac). A PASS needs positive evidence: a frame
+# dump that is not flat, a d3d11 swap chain line, a sidecar evidence line that matched, a plug-in checker that said
+# ok; a program that only ran without an error line is UNKNOWN. A suite passes on exit 0 with its own pass line
+# ("0 failed", "all passed", "PASS", "SWING OK"). A summary table and an exit status end it:
 # 0 all passed, 1 anything failed or a category has no control that stopped by name, 2 nothing failed but something
 # is UNKNOWN, 3 bad arguments.
 #
@@ -41,13 +44,19 @@
 #   --only <ERE>           only inputs whose "<category>/<name>" matches
 #   --convert-timeout <s>  per conversion (default 3600)        --run-timeout <s>  per program run (default 60)
 #   --no-suites            skip the suites   --heavy  also the arm64 glibc proof (minutes, several GB)
-#   --keep                 keep converted apps and their DAISY folders (default: removed after the checks, logs kept)
+#   --keep                 keep converted apps and their DAISY folders (default: removed after the checks, logs kept;
+#                          the EICAR test file is removed either way)
+#   --selftest             run this script on a made-up app and corpus (a stub convert.sh) and check its verdicts,
+#                          its timeouts and orphan cleanup, the EICAR clean-up: nothing of the real Mac is touched
 # Suites (from this checkout): every kit tool's --selftest with the app's own Python, tests/linux/build.sh,
 # tests/java/build.sh, tests/unity/*_test.sh. A suite whose tools are missing is UNKNOWN, never PASS.
 # Environment: DAISY_ARCH (passed to convert.sh), REGRESS_VST3_VALIDATOR / REGRESS_CLAP_VALIDATOR (paths, else
 # PATH), REGRESS_AU_REAL=1 (auval reads the account's real Components folder, not $HOME: this lets the run copy a
 # converted component there for the check and remove it after; one already there under that name is never touched),
-# REGRESS_MIN_FREE_GB (default 30: an input is not started with less free space on the work disk).
+# REGRESS_MIN_FREE_GB (default 30: an input or a suite is not started with less free space on the work disk).
+# Every bounded command runs in a process group of its own with no terminal input; when it ends or is stopped, what
+# it left running in that group (children that outlived it, reparented to launchd) is stopped too, and named in its
+# log. An interrupt (Ctrl-C, TERM) stops the running group and removes what the run put outside the work folder.
 # Outside the work folder the run reads crash reports in the account's DiagnosticReports, and a sandboxed app gets
 # its container under the account's Library/Containers, as any app does.
 
@@ -60,6 +69,7 @@ export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 DRY=""; WORK=""; ONLY=""; CT=3600; RT=60; SUITES=1; HEAVY=""; KEEP=""
 while [ $# -gt 0 ]; do
     case "$1" in
+    --selftest) exec /bin/bash "$H/tests/regress13/selftest.sh" "$0";;
     --dry-run) DRY=1;;
     --work) WORK="$2"; shift;;
     --only) ONLY="$2"; shift;;
@@ -97,24 +107,37 @@ RES="$WORK/results.tsv"
 WINCATS=" win64 win32 windows d3d9 d3d11 d3d12 wpf winforms dotnet unity "
 EICARCATS="$WINCATS java linux linux-a64 flatpak "
 
-# ---- bounded runs: <secs> <log> <command...>; sets BRC (exit status), BT (1 when killed), BS (seconds) ----
+# ---- bounded runs: <secs> <log> <command...>; sets BRC (exit status), BT (1 when killed), BS (seconds), BO (the
+# processes it left running, stopped) ----
+# The command runs as a job of its own (set -m: its own process group) with no terminal input (a job that read the
+# terminal would stop, and a converted program reading stdin would hang). Its tree is gathered by parent before the
+# first signal, and its process group is signalled too: a child that outlived its parent was reparented to launchd and
+# no longer descends from it, but it keeps the group (a program that made its own session with setsid is not reached).
 descendants() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do echo "$c"; descendants "$c"; done; }
-killtree() {   # the whole tree, gathered before the first signal (a killed parent's children move to launchd)
-    local all="$1 $(descendants "$1" | tr '\n' ' ')" p
-    for p in $all; do kill -TERM "$p" 2>/dev/null; done
-    sleep 3
-    for p in $all; do kill -KILL "$p" 2>/dev/null; done
+killtree() {   # killtree <pid> (the leader of its group)
+    local all="$1 $(descendants "$1" | tr '\n' ' ')" p k=0
+    kill -TERM -- "-$1" 2>/dev/null; for p in $all; do kill -TERM "$p" 2>/dev/null; done
+    while [ $k -lt 3 ] && { kill -0 -- "-$1" 2>/dev/null || kill -0 "$1" 2>/dev/null; }; do sleep 1; k=$((k + 1)); done
+    kill -KILL -- "-$1" 2>/dev/null; for p in $all; do kill -KILL "$p" 2>/dev/null; done
 }
+CUR=""   # the running bounded command's group, for the interrupt trap
 bounded() {
     local secs="$1" log="$2"; shift 2
-    exec 3>&2 2>/dev/null   # the shell's own "Terminated" notice for a killed run stays out of the table
-    "$@" > "$log" 2>&1 &
-    local p=$! t=0; BT=0
+    exec 3>&2 2>/dev/null   # the shell's own "Terminated" and job notices stay out of the table
+    set -m; "$@" < /dev/null > "$log" 2>&1 & local p=$!; set +m
+    CUR="$p"; local t=0; BT=0; BO=0
     while kill -0 "$p" 2>/dev/null; do
         if [ "$t" -ge "$secs" ]; then BT=1; killtree "$p"; break; fi
         sleep 1; t=$((t + 1))
     done
     wait "$p"; BRC=$?; BS=$t
+    # what the command left running in its group (it ended, or was stopped): stopped now, and named in its log
+    if kill -0 -- "-$p" 2>/dev/null; then
+        BO=$(ps -axo pgid=,pid= | awk -v g="$p" '$1 == g' | wc -l | tr -d ' ')
+        echo "regress: ${BO} process(es) it left running were stopped: $(ps -axo pgid=,command= | awk -v g="$p" '$1 == g {$1 = ""; print}' | cut -c1-80 | tr '\n' ';')" >> "$log"
+        killtree "$p"
+    fi
+    CUR=""
     exec 2>&3 3>&-
 }
 
@@ -133,7 +156,15 @@ sizek() { du -sk "$1" 2>/dev/null | awk '{print $1}'; }
 # "-" for an empty field (tab is whitespace to read, so an empty field would merge with the next)
 [ -n "$TMPDIR" ] || mkdir -p "$H/.scratch"
 PLAN=$(mktemp "${TMPDIR:-$H/.scratch}/regress13-plan.XXXXXX") || exit 3
-trap 'rm -f "$PLAN"' EXIT
+AUSET=""   # components this run copied into the account's real Components folder (removed by the trap too)
+cleanup() {
+    [ -n "$CUR" ] && killtree "$CUR" 2>/dev/null
+    [ -n "$AUSET" ] && [ -f "$AUSET" ] && while IFS= read -r d; do [ -n "$d" ] && rm -rf "$d"; done < "$AUSET"
+    [ -d "$WORK" ] && find "$WORK" -name regress-eicar.pak -delete 2>/dev/null
+    rm -f "$PLAN"
+}
+trap cleanup EXIT
+trap 'echo "run.sh: interrupted" >&2; exit 130' INT TERM
 for cdir in "$CORPUS"/*/; do
     cat=$(basename "$cdir"); case "$cat" in .*|_*) continue;; esac
     best=""; bestk=""
@@ -202,7 +233,10 @@ if [ -n "$DRY" ]; then
             case "$p" in GEN:eicar:*) n="$cat/(EICAR in a copy of ${p#GEN:eicar:"$CORPUS"/})";; GEN:*) n="$cat/(${p#GEN:})";; esac
             printf 'PLAN  must STOP    %-40s reason ~ /%s/ (convert <= %ss)\n' "$n" "$re" "$ct"
         else
-            printf 'PLAN  must PASS    %-40s convert <= %ss, run <= %ss; %s%s\n' "$n" "$ct" "$rt" "$(checks_for "$cat")" "$extra"
+            pos=""
+            if [ "$cat" != plugin ] && ! incat "$cat" "$WINCATS" && ! { [ -n "$sc" ] && grep -qE '^evidence[[:space:]]' "$sc"; }; then
+                pos=" (no positive check: UNKNOWN unless its sidecar gives an evidence line)"; fi
+            printf 'PLAN  must PASS    %-40s convert <= %ss, run <= %ss; %s%s%s\n' "$n" "$ct" "$rt" "$(checks_for "$cat")" "$extra" "$pos"
         fi
     done < "$PLAN"
     for cat in $(cut -f1 "$PLAN" | sort -u); do
@@ -259,24 +293,24 @@ check_plugins() {   # check_plugins <item folder> -> sets F (failures), U (unkno
             if [ "$ARCH" != "$HOSTARCH" ] && [ "$ARCH" != universal ]; then U="$U; $k sound: plug-ins for $ARCH are checked on that Mac"
             elif [ -x "$WORK/bin/plugcheck" ]; then
                 bounded 120 "$IT/plugcheck-$k.log" "$WORK/bin/plugcheck" "$fmt" "$b"
-                if [ "$BRC" = 0 ] && [ "$BT" = 0 ]; then N="$N; $k sound ok"; else F="$F; $k sound: $(tail -1 "$IT/plugcheck-$k.log" | cut -c1-100)"; fi
+                if [ "$BRC" = 0 ] && [ "$BT" = 0 ]; then N="$N; $k sound ok"; P=$((P + 1)); else F="$F; $k sound: $(tail -1 "$IT/plugcheck-$k.log" | cut -c1-100)"; fi
             else U="$U; $k sound: plugcheck did not build"; fi
             if [ "$fmt" = vst2 ] && { [ "$ARCH" = "$HOSTARCH" ] || [ "$ARCH" = universal ]; }; then
                 if [ -x "$WORK/bin/editcheck" ]; then
                     bounded 120 "$IT/editcheck-$k.log" "$WORK/bin/editcheck" "$b" "$IT/editor-$k.png"
-                    if [ "$BRC" = 0 ] && [ "$BT" = 0 ]; then N="$N; $k editor ok"; else F="$F; $k editor: $(tail -1 "$IT/editcheck-$k.log" | cut -c1-100)"; fi
+                    if [ "$BRC" = 0 ] && [ "$BT" = 0 ]; then N="$N; $k editor ok"; P=$((P + 1)); else F="$F; $k editor: $(tail -1 "$IT/editcheck-$k.log" | cut -c1-100)"; fi
                 else U="$U; $k editor: editcheck did not build"; fi
             fi
             if [ "$fmt" = clap ]; then
                 tool="${REGRESS_CLAP_VALIDATOR:-$(command -v clap-validator)}"
                 if [ -x "$tool" ]; then bounded 300 "$IT/clapval-$k.log" "$tool" validate "$b"
-                    if [ "$BRC" = 0 ] && [ "$BT" = 0 ]; then N="$N; $k clap-validator ok"; else F="$F; $k clap-validator rc $BRC"; fi
+                    if [ "$BRC" = 0 ] && [ "$BT" = 0 ]; then N="$N; $k clap-validator ok"; P=$((P + 1)); else F="$F; $k clap-validator rc $BRC"; fi
                 else U="$U; $k: no clap-validator"; fi
             fi;;
         *.vst3)
             tool="${REGRESS_VST3_VALIDATOR:-$(command -v validator)}"
             if [ -x "$tool" ]; then bounded 300 "$IT/validator-$k.log" "$tool" "$b"
-                if [ "$BRC" = 0 ] && [ "$BT" = 0 ]; then N="$N; $k validator ok"; else F="$F; $k validator rc $BRC: $(grep -iE 'passed|failed' "$IT/validator-$k.log" | tail -1 | cut -c1-80)"; fi
+                if [ "$BRC" = 0 ] && [ "$BT" = 0 ]; then N="$N; $k validator ok"; P=$((P + 1)); else F="$F; $k validator rc $BRC: $(grep -iE 'passed|failed' "$IT/validator-$k.log" | tail -1 | cut -c1-80)"; fi
             else U="$U; $k: no VST 3 validator (REGRESS_VST3_VALIDATOR)"; fi;;
         *.component)
             t=$(/usr/libexec/PlistBuddy -c 'Print :AudioComponents:0:type' "$b/Contents/Info.plist" 2>/dev/null)
@@ -285,12 +319,18 @@ check_plugins() {   # check_plugins <item folder> -> sets F (failures), U (unkno
             dest="$REAL_HOME/Library/Audio/Plug-Ins/Components/$k"
             if [ -z "$t" ] || [ -z "$s" ] || [ -z "$m" ]; then F="$F; $k: no AudioComponents entry (macOS will not list it)"
             elif [ "$REGRESS_AU_REAL" != 1 ]; then U="$U; $k auval: needs REGRESS_AU_REAL=1 (auval reads the account's own Components folder)"
-            elif [ -e "$dest" ]; then U="$U; $k auval: a component of that name is already installed (left alone)"
+            elif [ -e "$dest" ] || [ -L "$dest" ]; then U="$U; $k auval: a component of that name is already installed (left alone)"
+            elif auval -a 2>/dev/null | awk -v t="$t" -v s="$s" -v m="$m" '$1 == t && $2 == s && $3 == m {f = 1} END {exit !f}'; then
+                # auval -v picks a component by its codes: with one already registered under these, it could validate
+                # that one and pass for the converted one
+                U="$U; $k auval: a component with the codes $t $s $m is already registered (left alone)"
             else
+                AUSET="$WORK/au-installed"; echo "$dest" >> "$AUSET"   # the trap removes it if the run is stopped here
                 mkdir -p "$(dirname "$dest")" && cp -R "$b" "$dest" && killall -9 AudioComponentRegistrar >/dev/null 2>&1
                 bounded 300 "$IT/auval-$k.log" auval -v "$t" "$s" "$m"
                 rm -rf "$dest"; killall -9 AudioComponentRegistrar >/dev/null 2>&1
-                if [ "$BRC" = 0 ] && [ "$BT" = 0 ] && grep -q "AU VALIDATION SUCCEEDED" "$IT/auval-$k.log"; then N="$N; $k auval ok"
+                grep -vxF "$dest" "$AUSET" > "$AUSET.n"; mv "$AUSET.n" "$AUSET"
+                if [ "$BRC" = 0 ] && [ "$BT" = 0 ] && grep -q "AU VALIDATION SUCCEEDED" "$IT/auval-$k.log"; then N="$N; $k auval ok"; P=$((P + 1))
                 else F="$F; $k auval: $(grep -E 'FAIL|ERROR' "$IT/auval-$k.log" | head -1 | cut -c1-80)"; fi
             fi;;
         esac
@@ -310,8 +350,10 @@ check_program() {   # check_program <item folder> <category> <app> <sidecar> -> 
     [ -n "$keys" ] && E+=(W64_TEST_KEYS="$keys")
     [ -f "$sc" ] && while IFS= read -r n; do E+=("$n"); done < <(grep -E '^env[[:space:]]' "$sc" | sed -E 's/^env[[:space:]]+//')
     local rt; rt=$(side "$sc" timeout); rt="${rt:-$RT}"
-    (cd "$IT/tmp" && bounded "$rt" "$IT/run.log" /usr/bin/env -i "${E[@]}" "$bin"; echo "$BRC $BT $BS" > "$IT/run.rc")
-    read -r BRC BT BS < "$IT/run.rc"
+    # in this shell, not a subshell: the interrupt trap must see the running group (CUR); the folder is set by sh
+    bounded "$rt" "$IT/run.log" /usr/bin/env -i "${E[@]}" /bin/sh -c 'cd "$0" && exec "$@"' "$IT/tmp" "$bin"
+    echo "$BRC $BT $BS $BO" > "$IT/run.rc"
+    [ "${BO:-0}" -gt 0 ] && N="$N; left ${BO} process(es) running (stopped)"
     if [ "$BT" = 1 ]; then N="$N; ran ${rt}s and was stopped"
     elif [ "$BRC" = 0 ]; then N="$N; exited 0 after ${BS}s"
     elif [ "$BRC" -gt 128 ]; then F="$F; died by signal $((BRC - 128)) after ${BS}s"
@@ -320,11 +362,11 @@ check_program() {   # check_program <item folder> <category> <app> <sidecar> -> 
     [ -n "$n" ] && { cp "$n" "$IT/" 2>/dev/null; F="$F; crash report $(basename "$n")"; }
     while IFS= read -r ev; do
         [ -n "$ev" ] || continue
-        grep -Eq -- "$ev" "$IT/run.log" && N="$N; evidence /$ev/" || F="$F; no output line matches /$ev/"
+        if grep -Eq -- "$ev" "$IT/run.log"; then N="$N; evidence /$ev/"; P=$((P + 1)); else F="$F; no output line matches /$ev/"; fi
     done < <([ -f "$sc" ] && grep -E '^evidence[[:space:]]' "$sc" | sed -E 's/^evidence[[:space:]]+//')
     n=$(grep -m1 'daisy: exception' "$IT/run.log"); [ -n "$n" ] && F="$F; $(echo "$n" | cut -c1-120)"
     if grep -q 'd3d11: swap chain .*view MISSING' "$IT/run.log"; then F="$F; d3d11 swap chain has no view"
-    elif grep -q 'd3d11: swap chain' "$IT/run.log"; then N="$N; $(grep -m1 -o 'd3d11: swap chain [0-9]*x[0-9]*' "$IT/run.log")"
+    elif grep -q 'd3d11: swap chain' "$IT/run.log"; then N="$N; $(grep -m1 -o 'd3d11: swap chain [0-9]*x[0-9]*' "$IT/run.log")"; P=$((P + 1))
     elif [ "$cat" = d3d11 ]; then F="$F; no d3d11 swap chain line"; fi
     if [ "$cat" = unity ]; then
         n=$(find "$root" -name Player.log -newer "$IT/start" 2>/dev/null | head -1)
@@ -337,12 +379,14 @@ check_program() {   # check_program <item folder> <category> <app> <sidecar> -> 
         n=$("$APY" -I -B -c 'import sys
 b = open(sys.argv[1], "rb").read(64 << 20)
 print(len({b[i:i + 3] for i in range(0, len(b) - 3, 4 * 7)}))' "$shot" 2>/dev/null)
-        if [ "${n:-0}" -ge 8 ]; then N="$N; frame $n colours"; else F="$F; frame flat (${n:-?} colours)"; fi
+        if [ "${n:-0}" -ge 8 ]; then N="$N; frame $n colours"; P=$((P + 1)); else F="$F; frame flat (${n:-?} colours)"; fi
     elif [ "$(side "$sc" shot)" = 1 ]; then F="$F; no frame dump written"
     elif [ -n "$shot" ]; then N="$N; no frame dump (console program, or no frame drawn)"; fi
 }
 
-clean_item() {   # the big parts go; logs, frames and checker output stay
+clean_item() {   # the big parts go; logs, frames and checker output stay. The EICAR file goes in every case (--keep
+                 # too): it must not stay on disk, wherever convert.sh copied the input inside the sandbox
+    find "$1" -name regress-eicar.pak -delete 2>/dev/null
     [ -n "$KEEP" ] && return
     local p; for p in "$1/apps" "$1/tmp" "$1/home/Library/Application Support/DAISY/Games" "$1/home/Library/Audio" "$1/input"; do
         case "$p" in "$WORK"/items/*|"$WORK"/controls/*) rm -rf "$p";; esac
@@ -366,11 +410,14 @@ while IFS=$'\t' read -r cat p exp re ct rt sc origin oa; do
         [ -n "$input" ] || { say UNKNOWN "$name" 0 "the control could not be made (copy of ${p#GEN:eicar:})"; continue; }
     fi
     : > "$IT/start"; sleep 1   # crash reports, Player.log and plug-ins are judged newer than this
-    E=(HOME="$IT/home" PATH="$PATH0" USER="$(id -un)" LOGNAME="$(id -un)" LANG=en_US.UTF-8 DAISY_APPS="$IT/apps" DAISY_TMP="$IT/tmp")
+    # TMPDIR too: DAISY.app gets a per-user one from launchd; without it, tools' temporary copies (an unpacked archive,
+    # the EICAR control's copy) would go to /tmp, outside the sandbox
+    E=(HOME="$IT/home" PATH="$PATH0" USER="$(id -un)" LOGNAME="$(id -un)" LANG=en_US.UTF-8 DAISY_APPS="$IT/apps" DAISY_TMP="$IT/tmp" TMPDIR="$IT/tmp/")
     [ -n "$DAISY_ARCH" ] && E+=(DAISY_ARCH="$DAISY_ARCH")
     [ -f "$sc" ] && while IFS= read -r n; do E+=("$n"); done < <(grep -E '^env[[:space:]]' "$sc" | sed -E 's/^env[[:space:]]+//')
     bounded "$ct" "$IT/convert.log" /usr/bin/env -i "${E[@]}" /bin/bash "$CONV" "$input"
     cs=$BS; last=$(grep -E '^(DONE |FAILED: )' "$IT/convert.log" | tail -1)
+    [ "${BO:-0}" -gt 0 ] && echo "note: $name: the conversion left ${BO} process(es) running (stopped; $IT/convert.log)"
     if [ "$BT" = 1 ]; then say FAIL "$name" "$cs" "conversion did not finish in ${ct}s (killed)"; clean_item "$IT"; continue; fi
     if [ "$exp" = stop ]; then
         case "$last" in
@@ -386,7 +433,7 @@ while IFS=$'\t' read -r cat p exp re ct rt sc origin oa; do
     "DONE "*) ;;
     *) say FAIL "$name" "$cs" "convert.sh ended $BRC with no DONE or FAILED line"; clean_item "$IT"; continue;;
     esac
-    F=""; U=""; N=""
+    F=""; U=""; N=""; P=0
     if [ "$cat" = plugin ]; then check_plugins "$IT"
     else
         app="${last#DONE }"
@@ -394,6 +441,7 @@ while IFS=$'\t' read -r cat p exp re ct rt sc origin oa; do
     fi
     if [ -n "$F" ]; then say FAIL "$name" "$cs" "${F#; }${U:+ | unknown: ${U#; }}"
     elif [ -n "$U" ]; then say UNKNOWN "$name" "$cs" "${U#; }${N:+ | ${N#; }}"
+    elif [ "$P" -eq 0 ]; then say UNKNOWN "$name" "$cs" "no positive evidence (no frame, no evidence line matched, no checker ok): ${N#; }"
     else say PASS "$name" "$cs" "${N#; }"; fi
     clean_item "$IT"
 done < "$PLAN"
@@ -402,16 +450,22 @@ done < "$PLAN"
 run_suite() {   # run_suite <name> <secs> <command...>, in its own folder
     local n="$1" secs="$2" S="$WORK/suites/$1"; shift 2
     mkdir -p "$S/tmp"
-    (cd "$S" && export TMPDIR="$S/tmp/" DAISY_PY="$APY" && bounded "$secs" "$S/out.log" "$@"; echo "$BRC $BT $BS" > "$S/rc")
-    read -r BRC BT BS < "$S/rc"
+    bounded "$secs" "$S/out.log" /usr/bin/env TMPDIR="$S/tmp/" DAISY_PY="$APY" /bin/sh -c 'cd "$0" && exec "$@"' "$S" "$@"   # in this shell (the trap)
+    echo "$BRC $BT $BS" > "$S/rc"
     if [ "$BT" = 1 ]; then say FAIL "suite/$n" "$BS" "did not finish in ${secs}s (killed)"
     elif [ "$BRC" != 0 ]; then say FAIL "suite/$n" "$BS" "exit $BRC: $(grep -E 'FAIL|BAD|rror' "$S/out.log" | head -1 | cut -c1-100)"
+    elif grep -qE '^ *FAIL' "$S/out.log"; then say FAIL "suite/$n" "$BS" "exit 0 with a FAIL line: $(grep -m1 -E '^ *FAIL' "$S/out.log" | cut -c1-100)"
     elif grep -q '^UNKNOWN' "$S/out.log"; then say UNKNOWN "suite/$n" "$BS" "$(grep -m1 '^UNKNOWN' "$S/out.log" | cut -c1-100)"
-    else say PASS "suite/$n" "$BS" "$(tail -1 "$S/out.log" | cut -c1-100)"; fi
+    elif ! grep -qE "$SUITE_PASS" "$S/out.log"; then say UNKNOWN "suite/$n" "$BS" "exit 0 but no pass line: $(tail -1 "$S/out.log" | cut -c1-80)"
+    else say PASS "suite/$n" "$BS" "$(grep -E "$SUITE_PASS" "$S/out.log" | tail -1 | cut -c1-100)"; fi
 }
+# a suite's own pass line: a summary with 0 failed, "all passed", a PASS line, the Java test's SWING OK
+SUITE_PASS='(^|[^0-9])0 (of [0-9]+ )?failed|all passed|(^|[^A-Za-z-])PASS([^A-Za-z]|$)|^SWING OK'
 if [ -n "$SUITES" ]; then
     while IFS=$'\t' read -r n st; do
         case "$st" in UNKNOWN*) say UNKNOWN "suite/$n" 0 "${st#UNKNOWN: }"; continue;; SKIP*) say SKIP "suite/$n" 0 "${st#SKIP: }"; continue;; esac
+        freeg=$(df -k "$WORK" | awk 'NR == 2 {print int($4 / 1048576)}')
+        [ "${freeg:-0}" -ge "${REGRESS_MIN_FREE_GB:-30}" ] || { say UNKNOWN "suite/$n" 0 "not started: ${freeg} GB free on the work disk"; continue; }
         case "$n" in
         selftest-*) run_suite "$n" 900 "$APY" -I -B "$KIT/tools/${n#selftest-}.py" --selftest;;
         linux) run_suite linux 1800 /bin/sh "$H/tests/linux/build.sh" "$WORK/suites/linux/w";;
