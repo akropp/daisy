@@ -82,7 +82,7 @@ def winlayer(arch, work, exe, imports):
     open(f'{od}/netexe.c', 'w').write('const char *daisy_net_exe = "%s";\n' % os.path.basename(exe).replace('"', ''))
     srcs.append(f'{od}/netexe.c')
     cc = ['/usr/bin/clang', '-arch', arch, '-O1', '-g', '-DDAISY_MANAGED', '-Wno-everything', '-fno-strict-aliasing',
-          '-I', f'{H}/w64', '-I', H, f'-Wa,-I{H}/w64', '-c']
+          '-I', f'{H}/w64', '-I', H, '-I', f'{H}/runtime/arm64', f'-Wa,-I{H}/w64', '-c']   # runtime/arm64: x86cpu.h, which a64.h includes
     def one(f):
         o = f'{od}/' + os.path.basename(f).replace('.', '_') + '.o'
         return o, subprocess.run(cc + [f, '-o', o], capture_output=True, text=True)
