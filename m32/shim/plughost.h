@@ -42,6 +42,9 @@ typedef struct {
     float (*get64)(uint64_t ae, int32_t i);
     void (*set64)(uint64_t ae, int32_t i, float v);
     void (*process64)(uint64_t ae, uint64_t fn, uint64_t ins, uint64_t outs, int32_t n);
+    /* where a 32-bit plug-in's address 0 is in this process: NULL where its memory is the real low 4 GB (Intel), the
+       base of its 4 GB window where the plug-in's code was lifted to arm64 (runtime/pe2.h P()) */
+    uint8_t *base;
 } ph_platform;
 
 static ph_platform ph;
@@ -57,14 +60,17 @@ static uint64_t ph_timeinfo;                    /* the VstTimeInfo handed to the
 enum { PH_MAGIC, PH_DISPATCHER, PH_PROCESS, PH_SETPARAM, PH_GETPARAM, PH_NPROGRAMS, PH_NPARAMS, PH_NIN, PH_NOUT, PH_FLAGS, PH_DELAY,
        PH_UNIQUEID, PH_VERSION, PH_PROCREPL };
 static const uint8_t ph_off32[] = {0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 48, 72, 76, 80}, ph_off64[] = {0, 8, 16, 24, 32, 40, 44, 48, 52, 56, 80, 112, 116, 120};
+static void *ph_p(uint64_t a);
 static uint64_t ph_field(int f) {
-    const uint8_t *p = (const uint8_t *)(uintptr_t)ph_ae + (ph.wide ? ph_off64 : ph_off32)[f];
+    const uint8_t *p = (const uint8_t *)ph_p(ph_ae) + (ph.wide ? ph_off64 : ph_off32)[f];
     int fn = f == PH_DISPATCHER || f == PH_PROCESS || f == PH_SETPARAM || f == PH_GETPARAM || f == PH_PROCREPL;
     return ph.wide && fn ? *(const uint64_t *)p : *(const uint32_t *)p;
 }
 static uint32_t ph_f32(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
-static void *ph_p(uint64_t a) { return (void *)(uintptr_t)a; }
-static uint64_t ph_a(const void *p) { return (uint64_t)(uintptr_t)p; }
+/* a plug-in address as a pointer here, and back: the same number on Intel; on arm64 a 32-bit plug-in's addresses are
+   offsets in its 4 GB window (strings written to its buffers faulted at the bare address in audioMaster) */
+static void *ph_p(uint64_t a) { return ph.wide || !ph.base ? (void *)(uintptr_t)a : (void *)(ph.base + (uint32_t)a); }
+static uint64_t ph_a(const void *p) { return ph.wide || !ph.base || !p ? (uint64_t)(uintptr_t)p : (uint64_t)(uint32_t)((const uint8_t *)p - ph.base); }
 static int ph_psize(void) { return ph.wide ? 8 : 4; }
 static uint64_t ph_getptr(const void *at) { return ph.wide ? *(const uint64_t *)at : *(const uint32_t *)at; }
 static void ph_putptr(void *at, uint64_t v) { if (ph.wide) *(uint64_t *)at = v; else *(uint32_t *)at = (uint32_t)v; }
