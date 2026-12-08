@@ -54,6 +54,8 @@ cp "$X/sdl2/libSDL2-2.0.0.dylib" "$C/Frameworks/"; cp "$X/sdl2/LICENSE.txt" "$C/
 # (ReversingLabs, MIT, + DAISY's EICAR test rule; tools/rules/build.sh makes them with this same yr)
 cp "$X/yarax/yr" "$C/Resources/bin/"; cp "$X/yarax/LICENSE" "$C/Resources/bin/yr-LICENSE"
 mkdir -p "$C/Resources/kit/rules"; cp "$X/yararules/daisy.yarc" "$C/Resources/kit/rules/"; cp "$X/yararules/LICENSE" "$C/Resources/kit/rules/ReversingLabs-LICENSE"
+# zstd 1.5.7 (BSD): Ubuntu/Debian packages (data.tar.zst) and .tar.zst, which the bundled Python 3.12 cannot read
+cp "$X/zstd/zstd" "$C/Resources/bin/"; cp "$X/zstd/LICENSE" "$C/Resources/bin/zstd-LICENSE"
 # UPX 4.2.4 (GPL-2.0+ with the UPX exception, a separate program run at build time): unpacks UPX-packed programs
 cp "$X/upx/upx" "$C/Resources/bin/"; cp "$X/upx/LICENSE" "$C/Resources/bin/upx-LICENSE"; cp "$X/upx/COPYING" "$C/Resources/bin/upx-COPYING"
 # the HLSL compiler a converted program uses for D3DCompile (vkd3d-shader 1.19, LGPL; convert.sh copies it into the app)
@@ -74,7 +76,7 @@ P
 # unsigned or whose signature no longer matches (Rosetta lets an x86_64 one run): the interpreters were edited above,
 # 7zz comes unsigned, and capstone's library is copied from a wheel
 strip -x "$C/MacOS/DAISY" "$C/Resources/bin/hlslc"   # no local symbol names in what ships (as release builds do)
-for f in "$C"/Resources/py/*/bin/python3.12 "$C"/Resources/py/*/lib/python3.12/site-packages/capstone/lib/libcapstone.dylib "$C/Resources/bin/7zz" "$C/Resources/bin/upx" "$C/Resources/bin/yr" "$C/Resources/bin/hlslc"; do
+for f in "$C"/Resources/py/*/bin/python3.12 "$C"/Resources/py/*/lib/python3.12/site-packages/capstone/lib/libcapstone.dylib "$C/Resources/bin/7zz" "$C/Resources/bin/upx" "$C/Resources/bin/yr" "$C/Resources/bin/zstd" "$C/Resources/bin/hlslc"; do
     codesign -s - -f "$f" || { echo "could not sign $f" >&2; exit 1; }
 done
 codesign -s - -f --deep "$O" 2>/dev/null

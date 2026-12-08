@@ -374,7 +374,9 @@ def identify(path):
 # an AppImage's AppRun, a start script, and only then the ELF files themselves. Archives are untrusted input: no
 # member is written outside the folder, an absolute symbolic link is re-aimed inside it (the folder IS "/" for the
 # package), and a link that still leaves the folder is removed and listed.
-SEVENZ = shutil.which('7zz') or '/opt/homebrew/bin/7zz'   # 7-Zip, which intake.py already uses: squashfs and ISO 9660
+_KITBIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'bin')   # DAISY.app's Resources/bin
+SEVENZ = shutil.which('7zz') or next((p for p in (os.path.join(_KITBIN, '7zz'), '/opt/homebrew/bin/7zz') if os.path.isfile(p)), '/opt/homebrew/bin/7zz')   # 7-Zip, which intake.py already uses: squashfs and ISO 9660
+ZSTD = next((p for p in (os.path.join(_KITBIN, 'zstd'), shutil.which('zstd') or '', '/opt/homebrew/bin/zstd') if p and os.path.isfile(p)), '')
 # names of programs a package ships beside the one to run (crash reporters, sandboxes, updaters, launchers' helpers)
 HELPER = ('crash', 'reporter', 'helper', 'sandbox', 'updater', 'update', 'uninstall', 'unins', 'minidump', 'breakpad',
           'crashpad', 'bwrap', 'zsync', 'xdg-', 'desktop-file', 'gdb', 'chrome_crashpad', 'test', 'bench', 'debug',
@@ -411,7 +413,23 @@ def _stream(fobj, name=''):
             from compression import zstd
             return zstd.ZstdFile(fobj)
         except ImportError:
-            return None
+            # Python before 3.14 (DAISY.app ships 3.12): the zstd program DAISY ships decompresses it as a stream.
+            # Ubuntu and Debian packages hold data.tar.zst, so this is the common case, not a rare one.
+            if not ZSTD: return None
+            import threading
+            pr = subprocess.Popen([ZSTD, '-dc', '-q'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            def feed():
+                try:
+                    while True:
+                        b = fobj.read(1 << 20)
+                        if not b: break
+                        pr.stdin.write(b)
+                except (BrokenPipeError, OSError): pass
+                finally:
+                    try: pr.stdin.close()
+                    except OSError: pass
+            threading.Thread(target=feed, daemon=True).start()
+            return pr.stdout
     return io.BufferedReader(fobj) if isinstance(fobj, io.RawIOBase) else fobj
 
 
@@ -2333,11 +2351,16 @@ def selftest():
             and {s_[0] for s_ in f['skipped']} == {'../evil', 'game/escape'} and not os.path.exists(os.path.join(d, 'evil'))
             and f['collisions'] == [['game/data/a', 'game/Data/a']], json.dumps(f))
         try:
-            from compression import zstd as _z
-            f, o = un('tool.tar.zst', _z.compress(_tar_pack([('tool/bin/tool', exe_, 0o755)])))
-            arm('a .tar.zst unpacks (Python 3.14 zstd)', f['program'] == 'tool/bin/tool', json.dumps(f))
+            _raw = _tar_pack([('tool/bin/tool', exe_, 0o755)])
+            try:
+                from compression import zstd as _z; _zb = _z.compress(_raw); _how = 'Python 3.14 zstd'
+            except ImportError:   # the zstd program DAISY ships (Python before 3.14)
+                if not ZSTD: raise
+                _zb = subprocess.run([ZSTD, '-q', '-c'], input=_raw, capture_output=True).stdout; _how = 'the zstd program'
+            f, o = un('tool.tar.zst', _zb)
+            arm(f'a .tar.zst unpacks ({_how})', f['program'] == 'tool/bin/tool', json.dumps(f))
         except ImportError:
-            arm('a .tar.zst arm needs Python 3.14 (compression.zstd)', False)
+            arm('a .tar.zst arm needs Python 3.14 or the zstd program', False)
         payload = _tar_pack([('./installer/game', exe_, 0o755), ('./installer/uninstall', big(), 0o755)], 'gz')
         head_ = b'#!/bin/sh\n# This script was generated using Makeself 2.4.5\nskip="5"\noffset=`head -n "$skip" "$0" | wc -c`\nexit 0\n'
         f, o = un('game-setup.run', head_ + payload)
