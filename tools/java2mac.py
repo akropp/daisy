@@ -238,7 +238,21 @@ def main(argv):
     jc += [dict(name=c, allDeclaredConstructors=True, allDeclaredMethods=True, allDeclaredFields=True) for c in jdk]
     json.dump(jc, open(os.path.join(work, 'jni-config.json'), 'w'))
     if jdk: print(f'java2mac: JDK classes its native code names, for JNI ({len(jdk)}): ' + ', '.join(jdk[:8]) + (' ...' if len(jdk) > 8 else ''))
-    cmd = [os.path.join(home, 'bin/native-image'), '-cp', ':'.join(cp), main_cls, '-o', os.path.join(a.out, name),
+    # a launcher before the program's main: a native image has no java.home (System.getProperty answers null, and
+    # Mindustry's Vars.init made a File of it); it is set to the program's own folder, as a JRE beside it would be
+    ld = os.path.join(work, 'launch'); shutil.rmtree(ld, ignore_errors=True); os.makedirs(os.path.join(ld, 'src', 'daisy'))
+    open(os.path.join(ld, 'src', 'daisy', 'Launch.java'), 'w').write(
+        'package daisy;\npublic final class Launch {\n  public static void main(String[] a) throws Throwable {\n'
+        '    if (System.getProperty("java.home") == null) {\n'
+        '      String exe = ProcessHandle.current().info().command().orElse(null);\n'
+        '      java.io.File d = exe == null ? new java.io.File(".").getAbsoluteFile() : new java.io.File(exe).getAbsoluteFile().getParentFile();\n'
+        '      System.setProperty("java.home", d.getPath());\n    }\n'
+        f'    {main_cls}.main(a);\n  }}\n}}\n')
+    rl = subprocess.run([os.path.join(home, 'bin/javac'), '-nowarn', '-cp', ':'.join(cp), '-d', os.path.join(ld, 'cls'), os.path.join(ld, 'src', 'daisy', 'Launch.java')], capture_output=True, text=True)
+    entry = main_cls
+    if rl.returncode == 0: cp = cp + [os.path.join(ld, 'cls')]; entry = 'daisy.Launch'
+    else: print('java2mac: no launcher (java.home stays unset): ' + rl.stderr.strip()[-300:])
+    cmd = [os.path.join(home, 'bin/native-image'), '-cp', ':'.join(cp), entry, '-o', os.path.join(a.out, name),
            '--no-fallback', '-H:+UnlockExperimentalVMOptions', '-H:+ReportExceptionStackTraces',
            f'-H:ReflectionConfigurationFiles={work}/reflect-config.json', f'-H:JNIConfigurationFiles={work}/jni-config.json',
            # every resource of the program's jars (sprites, sounds, maps, the native libraries a game library unpacks
