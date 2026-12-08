@@ -51,6 +51,13 @@ FEATURES = ['System.Diagnostics.Tracing.EventSource.IsSupported=false',
             'System.Diagnostics.Debugger.IsSupported=false']
 # C runtime DLLs a program may import: these names are the Mac's own libc functions, so they are never taken over
 CRT = re.compile(r'^(msvcr\w*|msvcrt|ucrtbase|vcruntime\w*|api-ms-win-crt-.*|libc)$')
+# CRT functions whose Mac libc namesake takes and returns the same thing (no wchar_t, no long, no FILE layout)
+CRT_LIBC = {'malloc', 'calloc', 'realloc', 'free', 'memcpy', 'memmove', 'memset', 'memcmp', 'memchr', 'strlen', 'strcmp',
+            'strncmp', 'strcpy', 'strncpy', 'strcat', 'strchr', 'strrchr', 'strstr', 'abs', 'qsort', 'bsearch', 'floor',
+            'ceil', 'sqrt', 'sin', 'cos', 'tan', 'atan', 'atan2', 'exp', 'log', 'log10', 'pow', 'fabs', 'fmod', 'floorf',
+            'ceilf', 'sqrtf', 'sinf', 'cosf', 'atan2f', 'powf', 'fmodf', 'abort'}
+# underscore names libc itself defines: never given a forwarder of that name
+LIBC_UNDERSCORE = {'_exit', '_Exit', '_setjmp', '_longjmp', '_tolower', '_toupper'}
 WINFW = 'microsoft.windowsdesktop.app.runtime.win-x64'   # WinForms, WPF, System.Drawing: IL, built for Windows
 # Framework parts whose Mac build is a stand-in and whose Windows build asks Windows, which here is DAISY: system colors
 # (the Mac build hard-codes Windows XP's beige for SystemColors.Control; the Windows one calls GetSysColor) and the
@@ -113,7 +120,25 @@ def winlayer(arch, work, exe, imports):
     alias, direct, missing, taken = [], [], {}, set()
     for mod, nm, fl in sorted(set(imports)):
         k = modkey(mod)
-        if CRT.match(k): continue
+        if CRT.match(k):
+            # C++/CLI parts (WPF's DirectWriteForwarder, System.Printing) P/Invoke the CRT by its api-ms-win-crt-*
+            # names. Functions that mean exactly what libc's do bind to libc's (no forwarder: one named malloc would
+            # take over the whole program's allocator); the Microsoft-only ones go to DAISY's msvcrt as a native
+            # program's do (loader.c maps api-ms-win-crt-* there), or answer as missing. Wide-character and long-sized
+            # ones are not libc's: Windows' wchar_t is 2 bytes and its long 4.
+            if k == 'libc': continue
+            if nm in CRT_LIBC:
+                direct.append(f'{mod}!{nm}')
+                if k != mod: direct.append(f'{k}!{nm}')
+                continue
+            sym = have_get('msvcrt', nm) if nm.startswith('_') and nm not in LIBC_UNDERSCORE else None
+            if not sym:
+                if nm.startswith('_') and nm not in LIBC_UNDERSCORE: missing.setdefault(k, set()).add((mod, nm))
+                continue
+            direct.append(f'{mod}!{nm}')
+            if k != mod: direct.append(f'{k}!{nm}')
+            if nm not in taken: taken.add(nm); alias.append((nm, sym))
+            continue
         sym = have_get(k, nm)
         # ExactSpelling off (no NoMangle): Windows takes the A or W function for the P/Invoke's character set.
         # Strings go as UTF-16 for Unicode, as UTF-8 for Ansi and for Auto (Auto is Ansi on a Mac target), and DAISY's
@@ -140,7 +165,7 @@ def winlayer(arch, work, exe, imports):
              'winspool', 'imm32', 'oleacc', 'propsys', 'wevtapi', 'msi', 'netapi32', 'powrprof', 'wininet', 'winhttp'}
     stubs = []
     for k in sorted(missing):
-        if k not in known: continue
+        if k not in known and not CRT.match(k): continue
         for mod, nm in sorted(missing[k]):
             if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', nm): continue
             direct.append(f'{mod}!{nm}')
@@ -810,9 +835,11 @@ def build(a, arch, out):
     # WPF loads its theme by name when the first window is made (PresentationFramework.<theme>: classic when the
     # system has no visual styles, Aero2 and the rest otherwise); a compiled program has only what was compiled in
     if 'presentationframework' in named or any('presentationframework.dll' == os.path.basename(m).lower() for m in mine):
-        themes = [k for k in refs if k.startswith('presentationframework.') and k.endswith('.dll')]
-        rsp += [f'--root:{os.path.splitext(os.path.basename(refs[k]))[0]}' for k in sorted(themes)]
-        if themes: print('daisynet: WPF themes compiled in: ' + ', '.join(os.path.basename(refs[k])[22:-4] for k in sorted(themes)))
+        # nothing references a theme assembly, so the closure never brings one in: they come from the Windows pack
+        themes = sorted(x for n, x in wnames.items() if n.startswith('presentationframework.'))
+        rsp += [f'-r:{x}' for x in themes if x not in refs.values()]
+        rsp += [f'--root:{os.path.splitext(os.path.basename(x))[0]}' for x in themes]
+        if themes: print('daisynet: WPF themes compiled in: ' + ', '.join(os.path.basename(x)[22:-4] for x in themes))
     open(f'{work}/{name}.{arch}.rsp', 'w').write('\n'.join(rsp) + '\n')
     r = subprocess.run([ilc, f'@{work}/{name}.{arch}.rsp'], capture_output=True, text=True)
     if r.returncode and 'IL1013' in r.stdout + r.stderr and any('comstubs.xml' in x for x in rsp):

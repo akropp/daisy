@@ -56,7 +56,14 @@ W64(uxtheme, GetThemeTextExtent, uint32_t, void *t, void *dc, int p, int s, cons
     typedef WINAPI64 int (*F)(void *, const uint16_t *, int, int32_t *, uint32_t); NB("user32.dll", DrawTextW, F); if (!DrawTextW_p || !o) return E_FAIL_;
     o[0] = b ? b[0] : 0; o[1] = b ? b[1] : 0; o[2] = b ? b[2] : 0; o[3] = b ? b[3] : 0; DrawTextW_p(dc, x, n, o, f | 0x400); return 0; }   /* DT_CALCRECT */
 W64(uxtheme, GetThemeTextMetrics, uint32_t, void *t, void *dc, int p, int s, void *tm) { typedef WINAPI64 int (*F)(void *, void *); NB("gdi32.dll", GetTextMetricsW, F); return GetTextMetricsW_p && GetTextMetricsW_p(dc, tm) ? 0 : E_FAIL_; }
-W64(uxtheme, GetCurrentThemeName, uint32_t, uint16_t *f, int nf, uint16_t *c, int nc, uint16_t *s, int ns) { if (f && nf) f[0] = 0; if (c && nc) c[0] = 0; if (s && ns) s[0] = 0; return E_FAIL_; }
+/* Visual styles are on, with Windows 10/11's theme file: WPF reads these two to pick its theme assembly (aero.msstyles
+   on Windows 8 and later is Aero2; with styles off it wants PresentationFramework.classic). GetThemeAppProperties
+   still answers 0, so WinForms and common controls keep drawing their classic look (OpenThemeData has no themes). */
+W64(uxtheme, IsThemeActive, int, void) { return 1; }
+static void thm_put(uint16_t *d, int n, const char *s) { if (!d || n <= 0) return; int i = 0; for (; s[i] && i < n - 1; i++) d[i] = (uint8_t)s[i]; d[i] = 0; }
+W64(uxtheme, GetCurrentThemeName, uint32_t, uint16_t *f, int nf, uint16_t *c, int nc, uint16_t *s, int ns) {
+    thm_put(f, nf, "C:\\Windows\\resources\\Themes\\aero\\aero.msstyles"); thm_put(c, nc, "NormalColor"); thm_put(s, ns, "NormalSize"); return 0;
+}
 W64(uxtheme, GetThemeAppProperties, uint32_t, void) { return 0; }
 W64(uxtheme, SetThemeAppProperties, void, uint32_t f) {}
 W64(uxtheme, IsThemePartDefined, int, void *t, int p, int s) { return 0; }

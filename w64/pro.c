@@ -182,7 +182,7 @@ B(BCryptFinishHash, bch *x, uint8_t *o, uint32_t n, uint32_t f) { if (n < (uint3
 B(BCryptDestroyHash, bch *x) { free(x); return 0; }
 B(BCryptSetProperty, void *h, void *p, void *v, uint32_t n, uint32_t f) { return 0xc00000bbu; }
 /* ---- desktop pieces: no theme engine, no printers, no sessions */
-NO(uxtheme, IsThemeActive, 0, 0) NO(uxtheme, OpenThemeData, 0, 0) NO(uxtheme, SetWindowTheme, 0, 0) NO(uxtheme, SetWindowThemeAttribute, 0, 0) NO(uxtheme, GetThemeSysFont, 0, 0x80004005) NO(uxtheme, GetThemeColor, 0, 0x80004005) NO(uxtheme, IsAppThemed, 0, 0)
+NO(uxtheme, OpenThemeData, 0, 0) NO(uxtheme, SetWindowTheme, 0, 0) NO(uxtheme, SetWindowThemeAttribute, 0, 0) NO(uxtheme, GetThemeSysFont, 0, 0x80004005) NO(uxtheme, GetThemeColor, 0, 0x80004005) NO(uxtheme, IsAppThemed, 0, 0)
 NO(dwmapi, DwmDefWindowProc, 0, 0) NO(dwmapi, DwmEnableBlurBehindWindow, 0, 0x80004005) NO(dwmapi, DwmExtendFrameIntoClientArea, 0, 0x80004005) NO(dwmapi, DwmGetWindowAttribute, 0, 0x80004005) NO(dwmapi, DwmSetWindowAttribute, 0, 0x80004005)
 /* composition reads as off, as on the 32-bit layer: a program that sees it on removes the Windows caption and draws
    its own title bar in the client area (WinMerge 64 drew a second title row under the Mac one) */
