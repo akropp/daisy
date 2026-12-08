@@ -156,7 +156,7 @@ pointer with a fixed slot of a Windows-convention entry for that delegate shape 
 build time, never code made at run time; on arm64 a registered a64 thunk, because lifted code can only call native
 addresses that have one).
 
-Function pointers the scripts take through `Marshal` are converted by the runtime itself (patch 08): in
+Function pointers the scripts take through `Marshal` are converted by the runtime itself (patch 09): in
 `GetFunctionPointerForDelegate` it hands the bridge the delegate type's name and its wrapper, and the bridge answers
 with an entry of that type's Windows-convention pool; in `GetDelegateForFunctionPointer` it hands over the Windows
 function and gets an entry of a Mac pool that calls it with the Windows convention (an entry the scripts made
@@ -164,7 +164,7 @@ themselves goes back to its wrapper). The pools are per shape, for the scripts' 
 script calls those methods (the census: `marshal_function_pointer_users`; in the corpus game Unity.Burst and
 UnityEngine.AudioModule do). A framework delegate type is left alone: its pointers go to Mac libraries.
 
-Wrappers exist only for methods the compiler saw: `[MonoPInvokeCallback]` methods, and (patch 09) every static method
+Wrappers exist only for methods the compiler saw: `[MonoPInvokeCallback]` methods, and (patch 10) every static method
 an image turns into a delegate with `ldftn` + `newobj`, which a program written for a runtime with a JIT never
 marked. A delegate over an instance method (a lambda that captures, or one the C# compiler places on its `<>c`
 singleton) needs a wrapper per target object, which only a code generator can make: it fails at the call by name.
@@ -267,7 +267,7 @@ assembly, stops naming any assembly without an image).
 4. unitytls: done offline (tests/unity/tls_bridge_test.sh against a Windows-convention fake engine,
    tests/unity/cert_test.sh for crypt32); the oracle is an HTTPS request from a script (UnityWebRequest and
    System.Net.WebClient) in the corpus game.
-5. `Marshal.GetFunctionPointerForDelegate` / `GetDelegateForFunctionPointer`: done offline (patches 08 and 09, the
+5. `Marshal.GetFunctionPointerForDelegate` / `GetDelegateForFunctionPointer`: done offline (patches 09 and 10, the
    bridge's hooks; tests/unity/ftnptr_test.sh). The patches are checked to apply on the pinned fork commit, not yet
    compiled; the oracle is a plug-in callback set through an `IntPtr` and a Burst function pointer in the corpus game.
 6. The fork patch for paths (4.7) and the arm64 root-scanning accessor in a64glue (4.8).

@@ -357,10 +357,10 @@ def bridge_c(names):
                      f'm({MONO_AOT_MODE_FULL}, 0, 0, 0, 0, 0, 0, 0);   /* full AOT only: every method runs as machine code compiled before shipping */',
                      'uint64_t r = f_(P8_);',
                      'rt("mono_dl_fallback_register")((uint64_t)(uintptr_t)dl_load, (uint64_t)(uintptr_t)dl_sym, (uint64_t)(uintptr_t)dl_close, 0, 0, 0, 0, 0);',
-                     '/* Marshal\'s function pointers between the scripts and Windows code (Mono patch 08, docs/UNITY.md 4.5) */',
+                     '/* Marshal\'s function pointers between the scripts and Windows code (Mono patch 09, docs/UNITY.md 4.5) */',
                      'mfn fh = (mfn)dlsym(rt_open(), "mono_unity_set_ftnptr_hooks");',
                      'if (fh) fh((uint64_t)(uintptr_t)unity_ftnptr_to_native, (uint64_t)(uintptr_t)unity_ftnptr_from_native, 0, 0, 0, 0, 0, 0);',
-                     'else fprintf(stderr, "mono_bridge: the runtime has no mono_unity_set_ftnptr_hooks (patch 08): pointers from Marshal keep the Mac convention\\n");',
+                     'else fprintf(stderr, "mono_bridge: the runtime has no mono_unity_set_ftnptr_hooks (patch 09): pointers from Marshal keep the Mac convention\\n");',
                      'return r;']
         elif nm == 'mono_dl_fallback_register':
             body = ['return (uint64_t)(uintptr_t)&g_fallback_handle;   /* the bridge registered its own at init */']
@@ -549,7 +549,7 @@ class Gen:
 
 def fp_c(g, dok, pool):
     """Marshal.GetFunctionPointerForDelegate / GetDelegateForFunctionPointer in the scripts (the runtime's hooks, Mono
-    patch 08): by delegate type name, the Windows-convention entry for a Mac wrapper and the Mac entry for a Windows
+    patch 09): by delegate type name, the Windows-convention entry for a Mac wrapper and the Mac entry for a Windows
     function; a pointer the scripts made here goes back to the Mac function it was bound to"""
     ents = [f'{{{cstr(tn)}, dpool_{d}, rpool_{g.shapes[s]}}}' for tn, (d, s) in sorted(dok.items())]
     pools = [f'{{g_dp{i}, dp{i}_tab}}' for i in g.dshapes.values()]

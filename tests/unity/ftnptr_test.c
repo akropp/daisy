@@ -1,5 +1,5 @@
 /* Marshal's function pointers between the scripts and Windows code: the hooks the bridge gives the runtime (Mono patch
-   08), from tools/unity_gen.py's thunks for a census with one script delegate type. x86_64 only (the Windows side is
+   09), from tools/unity_gen.py's thunks for a census with one script delegate type. x86_64 only (the Windows side is
    real ms_abi code); ftnptr_test.sh generates and builds it. Arms:
      GetFunctionPointerForDelegate: the Mac wrapper becomes an entry Windows code calls with its own convention
      the same wrapper twice gives the same entry (no pool slot per call)
