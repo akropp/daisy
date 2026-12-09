@@ -13,7 +13,7 @@ ARCH = opt('--arch', os.environ.get('DAISY_ARCH64', 'x86_64'))
 if ARCH not in ('x86_64', 'arm64', 'universal'): raise SystemExit(f'daisy64: --arch {ARCH}: x86_64, arm64 or universal')
 # --jit (W64_JIT) used to give a program writable, executable memory so its engine (Unity with Mono) could make machine code
 # while it runs. That is translation at run time, which DAISY does not do: such a program is refused by name here, and its
-# managed code takes the ahead-of-time route (DAISY-1.3.md, section A) instead.
+# managed code takes the ahead-of-time route (docs/MANAGED.md) instead.
 if '--jit' in sys.argv: raise SystemExit('daisy64: refused: this program needs a run-time code generator (its engine writes machine code while it runs), which DAISY does not ship')
 if ARCH == 'universal':
     # both builds into the same output folder (the program's files are copied once; the second copy has nothing
@@ -57,7 +57,7 @@ if UNITY:
 DATA = os.environ.get('DAISY_DATA') or os.path.join(os.path.dirname(H), 'pe2mac-data')
 SYS = os.environ.get('DAISY_SYS') or os.path.join(DATA, 'z64/sys'); NATIVE = ('api-ms-', 'ext-ms-', 'ucrtbase', 'msvcrt.', 'dbghelp', 'd3dcompiler', 'xinput', 'libgcc_s_seh-1.dll_')
 files = {f.lower(): os.path.join(SYS, f) for f in os.listdir(SYS)}; files.update({f.lower(): os.path.join(folder, f) for f in os.listdir(folder)}); order, seen = [], set()
-# run-time code generators (tools/codegen.py, DAISY-1.3.md): LuaJIT 2.1 swapped for the Mac build with its JIT compiled
+# run-time code generators (tools/codegen.py, docs/CODEGEN.md): LuaJIT 2.1 swapped for the Mac build with its JIT compiled
 # out (its DLL is not built; tools/luajit_bridge.c answers it), CEF named with its version, any other generator named
 # here and stopped by name if it asks for executable memory while running (w64/codegen.c)
 sys.path.insert(0, H + '/tools'); import codegen as _codegen

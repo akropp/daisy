@@ -369,8 +369,7 @@ open(sys.argv[1], "wb").write(ar([("debian-binary", b"2.0\n"), ("control.tar.gz"
         # an APFS clone costs nothing; a real copy only for a small input (the control must not fill the disk)
         cp -cR "$src" "$dst" 2>/dev/null || { [ "$(sizek "$src")" -lt 2097152 ] && cp -R "$src" "$dst"; } || return
         # the EICAR test string, assembled here so this script is not itself a match
-        # in a library (MZ, .dll): the malware scan reads programs and libraries, never data files, so EICAR in a .pak
-        # was never seen and the control converted (the M4 final run: unity/(EICAR control) converted)
+        # in a library (MZ, .dll): the malware scan reads programs and libraries, not data files such as .pak
         { printf 'MZ\0\0'; printf '%s%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$' 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*'; } > "$dst/regress-eicar.dll" && echo "$dst";;
     esac
 }

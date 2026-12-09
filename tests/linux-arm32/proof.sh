@@ -7,7 +7,7 @@
 #           libm (dyn/prebuilt/dynarm; DAISY_ARM_REBUILD=1 relinks it against the kit), placed with ld.so, libc and libm
 #           from the pinned armhf userland kit (tools/elf2mac.py USERLAND_ARMHF, fetched once, SHA-256 checked), every unit
 #           lifted (about 380,000 instructions: libc alone is 307,596 in 99,888 blocks) and compiled, run, compared
-#           with dyn/want.txt (what Linux prints), exit 42. Minutes and about a gigabyte: a build Mac, not a laptop.
+#           with dyn/want.txt (what Linux prints), exit 42. It takes minutes and about a gigabyte of memory.
 # DAISY_PY: the Python with capstone (3.9 or newer; default python3). Stops first when the machine is short of memory
 # (swap over 85% used, or under 10% free). x86_64 on Apple silicon runs under Rosetta (the Intel slice's check only).
 set -e

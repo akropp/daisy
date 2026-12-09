@@ -1,4 +1,4 @@
-/* Run-time code generators (DAISY-1.3.md "Run-time code generators", tools/codegen.py): a program that asks for memory
+/* Run-time code generators (docs/CODEGEN.md, tools/codegen.py): a program that asks for memory
    it can write machine code into and then run. DAISY runs only code it rewrote ahead of time, so such a request is
    answered here, by the library that made it:
    - a generator that goes on when it gets no code memory (LuaJIT, PCRE2's JIT, SLJIT fall back to their interpreters;
@@ -84,8 +84,8 @@ int w64_codegen(uint64_t addr, uint64_t n, uint32_t prot, const char *call, uint
     }
     char b[500];
     snprintf(b, sizeof b, "%s makes machine code while it runs (%s, %s with an execute protection %#x on memory outside every "
-             "library). DAISY runs only code it rewrote ahead of time, and this generator has no route yet (DAISY-1.3.md, "
-             "run-time code generators).", m ? m->name : "a part of the program", g >= 0 ? GEN[g].name : "a generator DAISY does not name",
+             "library). DAISY runs only code it rewrote ahead of time, and this generator has no route yet (docs/CODEGEN.md).",
+             m ? m->name : "a part of the program", g >= 0 ? GEN[g].name : "a generator DAISY does not name",
              call, prot);
     fprintf(stderr, "w64: %s\n", b); fflush(0);
     alert(b);

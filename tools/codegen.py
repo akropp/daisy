@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""codegen.py: programs that make machine code while they run (DAISY-1.3.md "No refusals", --jit row).
+"""codegen.py: programs that make machine code while they run (docs/CODEGEN.md).
 
 DAISY runs only code it rewrote ahead of time. A program that writes machine code at run time (a JIT) either gets its
 generator swapped for one that runs on the Mac, keeps a generator that falls back to an interpreter when it gets no
@@ -10,7 +10,7 @@ code memory, or stops by name. This tool decides which, per program folder, and 
   codegen.py build-luajit <arch> <dir>     the Mac LuaJIT (pinned source, JIT compiled out) as <dir>/libluajit-daisy.dylib
   codegen.py --selftest                    named arms
 
-The decision table (DAISY-1.3.md, "Run-time code generators"):
+The decision table (docs/CODEGEN.md):
   LuaJIT 2.1 DLL, the game's bytecode (if any) loadable by the Mac's 2.1 (GC64), no FFI binding Windows functions
       -> swap: the Mac build of LuaJIT 2.1 with LUAJIT_DISABLE_JIT, the game's Lua C API calls bridged to it
   LuaJIT 2.0, or bytecode the Mac build cannot load, or FFI on Windows functions

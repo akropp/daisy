@@ -44,8 +44,7 @@ def code_files(path):
 
 def meta_of(rule):
     """a matched rule's metadata as a dict, whatever shape yr prints it in: a dict, [key, value] pairs, or objects with
-    an identifier (or key, name) and a value (one yr release printed these; read as pairs, each became {"identifier":
-    "value"} and the family fell back to the rule's name, so the M4's selftest failed)"""
+    an identifier (or key, name) and a value (some yr releases print these)"""
     meta = rule.get('meta') or rule.get('metadata') or []
     def val(v): return v.get('value', v.get('string', v)) if isinstance(v, dict) else v   # a typed value: {"type": ..., "value": ...}
     if isinstance(meta, dict): return {k: val(v) for k, v in meta.items() if isinstance(k, str)}

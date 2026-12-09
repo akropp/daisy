@@ -27,7 +27,7 @@ D="$(cd "$(dirname "$0")/../.." && pwd)"; cd "$D" || exit 2
 W="${1:-$D/build/linux-intel}"; mkdir -p "$W"; W="$(cd "$W" && pwd)"
 PY="${DAISY_PY:-python3}"; export DAISY_PY="$PY"; APP_SECS="${APP_SECS:-30}"; ONLY="${ONLY:-}"
 if [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then echo "run.sh: this is Apple silicon; run it on the Intel Mac"; exit 2; fi
-# ld.lld: the first of DAISY_LLVM, ~/toolchains/llvm-22.1.8, ~/toolchains/llvm-mingw-20261202 (what the Mac Pro has),
+# ld.lld: the first of DAISY_LLVM, ~/toolchains/llvm-22.1.8, ~/toolchains/llvm-mingw-20261202,
 # Homebrew's. Only ld.lld is put on PATH, through a folder of its own (a toolchain's clang - llvm-mingw's targets
 # Windows - must not replace the Mac's), and DAISY_LLVM names that folder for preflight and the scripts below.
 for b in ${DAISY_LLVM:+"$DAISY_LLVM/bin"} "$HOME/toolchains/llvm-22.1.8/bin" "$HOME/toolchains/llvm-mingw-20261202/bin" /usr/local/opt/llvm/bin /usr/local/opt/lld/bin; do

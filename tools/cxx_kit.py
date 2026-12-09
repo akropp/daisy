@@ -236,8 +236,8 @@ def analyze(dylib):
         if not s.startswith('__ZTV'): continue
         end = syms[n + 1][0] if n + 1 < len(syms) else a + 4096
         # every slot to the vtable's end: one bound elsewhere (a pure virtual's __cxa_pure_virtual) is skipped, not the end.
-        # Stopping there left out error_category::message (after the pure virtual name()), so a program's override of
-        # it was called untyped and wrote the std::string it returns over the category object (cx2 on the M4)
+        # Stopping there would leave out error_category::message (after the pure virtual name()): an override called
+        # untyped writes the std::string it returns over the category object.
         for slot, at in enumerate(range(a + 16, end, 8)):
             if at not in fix: break
             f = fix[at]

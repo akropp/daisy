@@ -206,7 +206,7 @@ medians of 5 runs, every variant must print the same.
    Registers across blocks go through `cpu_t`; passing them as arguments with `preserve_none` would keep them in arm64
    registers across tail calls, and block merging would remove most dispatches.
 3. **Self-modifying and run-time-made code** (Delphi window procedure thunks are handled by pattern, as on x86-64):
-   anything else is decided by its generator (DAISY-1.3.md "Run-time code generators": swapped, refused code memory, or
+   anything else is decided by its generator (docs/CODEGEN.md: swapped, refused code memory, or
    stopped by name). DAISY never interprets or translates machine code at run time.
 4. Running the certifier against an Intel Mac.
 5. **x87 range**: `fsin`, `fcos`, `fsincos` and `fptan` of a finite value of 2^63 or more leave it unchanged and set C2

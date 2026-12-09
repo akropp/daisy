@@ -565,7 +565,7 @@ def awt_linkable(home, classes, work):
     return kept, dropped
 
 
-# JDK natives the kit does not link, but its own AWT support makes reachable (the Mac Pro's link: SplashScreen's and
+# JDK natives the kit does not link, but its own AWT support makes reachable (SplashScreen's and
 # Cursor.finalizeImpl). (class, method) -> what the stub does: 'zero' returns 0 / null / false of the method's type (the
 # SplashScreen natives: _getInstance gives 0, so SplashScreen.getSplashScreen() says there is no splash screen, as on a
 # system with no splash image, and nothing else of it is ever called), 'noop' returns nothing (Cursor.finalizeImpl frees

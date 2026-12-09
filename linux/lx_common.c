@@ -890,7 +890,7 @@ int lxc_code_explain(uint64_t a, const void *lib, size_t lib_len, const char *li
     if (!how) return 0;
     const char *g = lxc_generator(lib, lib_len, 0);
     snprintf(out, cap, "%s made machine code while it runs and jumped into it (%s, memory it asked to be executable with %s). "
-             "DAISY runs only code it rewrote ahead of time, and this generator has no route yet (DAISY-1.3.md, run-time code generators)",
+             "DAISY runs only code it rewrote ahead of time, and this generator has no route yet (docs/CODEGEN.md)",
              lib_name && *lib_name ? lib_name : "the program", g ? g : "a generator DAISY does not name", how);
     return 1;
 }

@@ -403,7 +403,7 @@ static int64_t futex(const uint64_t *a) {
                      (cmd == 3 || cmd == 4 || cmd == 5) ? (uint32_t)a[3] : 0, (uint32_t)a[5]);
 }
 
-/* ---------------------------------------------------------------- LuaJIT's code memory (DAISY-1.3.md) */
+/* ---------------------------------------------------------------- LuaJIT's code memory (docs/CODEGEN.md) */
 /* a hint within 2 GB of a module holding LuaJIT (x86-64 and arm64 LuaJIT place their code within jump range of their
    own: ±2 GB, ±128 MB), whether the program links it or carries it in its own image */
 static int luajit_near(uint64_t hint) {
@@ -878,8 +878,7 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
         int fd = (lf & 0x20) ? -1 : I(4);
         void *hint = P(0);
         /* LuaJIT asks for its code memory near its own code (a hint within its jump range, never MAP_FIXED) and stays in
-           its interpreter when it gets none there: the hint is not honoured, so its JIT never starts (DAISY-1.3.md,
-           run-time code generators). Other mappings keep their hint. */
+           its interpreter when it gets none there: the hint is not honoured, so its JIT never starts (docs/CODEGEN.md). Other mappings keep their hint. */
         if (hint && !(lf & 0x10) && (lf & 0x20) && luajit_near(a[0])) hint = 0;
         /* Linux pages are 4 KB, Apple silicon's 16 KB: a file offset or a fixed address that is not on a host page
            cannot be mapped as asked. Such a mapping is made of whole host pages and filled with the file's bytes (a

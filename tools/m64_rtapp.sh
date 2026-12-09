@@ -13,8 +13,7 @@ APP=${1:?app copy}; W=${2:?work dir}; PY=${PY:-python3}
 T=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$W"
 # the Python that lifts needs capstone. DAISY.app's own has it in its isolated (-I) path; a Mac's python3 with
-# capstone installed for the user (pip3 install --user) has it only outside -I, and every build failed there
-# ("could not be rewritten") while rt_swap, which needs no capstone, went through (the M4's rt_test)
+# capstone installed for the user (pip3 install --user) has it only outside -I, where every lift would fail
 if "$PY" -I -c 'import capstone' 2>/dev/null; then BPY=("$PY" -I -B)
 elif "$PY" -c 'import capstone' 2>/dev/null; then BPY=("$PY" -B); echo "m64_rtapp: capstone is in $PY's user site only: builds run without -I" >&2
 else echo "m64_rtapp: $PY has no capstone (pip3 install capstone, or set PY to DAISY.app's python): nothing can be rewritten" >&2; exit 1; fi

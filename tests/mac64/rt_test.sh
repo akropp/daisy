@@ -1,6 +1,6 @@
 #!/bin/bash
 # tests/mac64/rt_test.sh [work dir]: Intel Mac apps on a language runtime made native (docs/MAC64.md, batch 6), end to
-# end on an Apple silicon Mac (the M4). Downloads (pinned in tools/rt_swap.py, kept in DAISY_RT_CACHE): Electron
+# end on an Apple silicon Mac. Downloads (pinned in tools/rt_swap.py, kept in DAISY_RT_CACHE): Electron
 # 28.3.3 for both arches, Temurin JRE 17.0.11+9 for both, the arm64 JDK (javac and jni.h, to build the test app).
 #
 #   electron  an Intel Electron app (x86_64 Electron, the app's main.js and an x86_64 N-API module, addon.node) goes

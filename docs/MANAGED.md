@@ -1,6 +1,6 @@
 # DAISY for .NET games: XNA 4.0, FNA and MonoGame
 
-DAISY-1.3.md map item A5. A game built on XNA 4.0 or MonoGame goes through the same managed route as every .NET
+A game built on XNA 4.0 or MonoGame goes through the same managed route as every .NET
 program (tools/daisynet.py: netfix rewrites the IL, NativeAOT compiles it, w64 is linked in), with one extra step:
 the game framework it was built on, which is Windows-only, is swapped for its Mac-capable twin before compiling.
 Nothing is translated or interpreted while the game runs.

@@ -1,4 +1,4 @@
-/* The LuaJIT bridge (tools/codegen.py, DAISY-1.3.md "Run-time code generators"): a Windows game's lua51.dll answered
+/* The LuaJIT bridge (tools/codegen.py, docs/CODEGEN.md): a Windows game's lua51.dll answered
    by the Mac build of LuaJIT 2.1 with its JIT compiled out (LUAJIT_DISABLE_JIT): Lua runs in LuaJIT's own interpreter,
    compiled native for the Mac. The game's calls arrive here with the Windows convention (a W64 native per export,
    registered under the DLL's own name by the generated part below); each goes to the Mac function of the same name.

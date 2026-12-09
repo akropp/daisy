@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """cefgen.py: the CEF bridge - a Windows program's libcef.dll answered by the Mac's Chromium Embedded Framework of the
-same major version (DAISY-1.3.md "Run-time code generators": CEF's V8 is the browser's own JIT, as Safari's is).
+same major version (docs/CODEGEN.md: CEF's V8 is the browser's own JIT, as Safari's is).
 
   cefgen.py pinned <major>                    the pin for that major (tools/cef.pin), or a named refusal
   cefgen.py fetch <major> <arch>              the pinned macOS minimal distribution, fetched and checked once, unpacked

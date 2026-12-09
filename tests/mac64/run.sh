@@ -1,7 +1,7 @@
 #!/bin/bash
 # tests/mac64/run.sh: 64-bit Intel Mac programs rewritten for Apple silicon (docs/MAC64.md), end to end.
 #
-#   tests/mac64/run.sh [work dir]          on an Apple silicon Mac (the M4); needs Xcode's clang and Python's capstone
+#   tests/mac64/run.sh [work dir]          on an Apple silicon Mac; needs Xcode's clang and Python's capstone
 #
 # Each test program is built twice from the same source: for x86_64 (the "Intel Mac program") and for arm64 natively
 # (the oracle). The x86_64 build is rewritten by tools/build_m64.py, and the rewritten program must print exactly what
@@ -95,8 +95,7 @@ app_via_open() {   # app_via_open <name> <source> <frameworks>
         codesign -s - -f "$d/$b.app" >/dev/null 2>&1
         rm -f "$d/$b.out" "$d/$b.err"
         bounded 60 /usr/bin/open -W -n --stdout "$d/$b.out" --stderr "$d/$b.err" "$d/$b.app" > "$d/$b.open.log" 2>&1
-        # an empty answer is LaunchServices' as often as the program's (the M4: the arm64 reference itself came back
-        # empty once while the rewritten one printed): once more, then the program directly, and say which it was
+        # LaunchServices sometimes returns no output for a healthy program: try once more, then run it directly
         if [ ! -s "$d/$b.out" ]; then
             bounded 60 /usr/bin/open -W -n --stdout "$d/$b.out" --stderr "$d/$b.err" "$d/$b.app" >> "$d/$b.open.log" 2>&1
             [ -s "$d/$b.out" ] || { bounded 60 "$A/MacOS/$n" > "$d/$b.out" 2> "$d/$b.err"; echo "$n: the $b build printed nothing through LaunchServices twice ($(head -c 200 "$d/$b.open.log" | tr '\n' ' ')); run directly instead"; }

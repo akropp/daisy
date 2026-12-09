@@ -113,7 +113,7 @@ void lxc_epoll_forget(int fd);
 struct rusage;
 void lxc_put_rusage64(void *out, const struct rusage *ru);   /* 64-bit Linux struct rusage (ru_maxrss in KB) */
 
-/* ---------------------------------------------------------------- run-time code (DAISY-1.3.md, tools/codegen.py) */
+/* ---------------------------------------------------------------- run-time code (docs/CODEGEN.md, tools/codegen.py) */
 /* memory the program asked to be executable outside its libraries (mmap/mprotect with PROT_EXEC): noted here (the
    layers never make it executable), and named when the program jumps into it: the generator, read from the bytes of
    the library that jumped there */

@@ -1,6 +1,6 @@
 # DAISY for Linux programs: ELF onto Intel and Apple-silicon Macs
 
-DAISY-1.3.md section D. A Linux program (ELF x86-64 or arm64, loose or inside an AppImage, .deb, .rpm, tarball, snap
+A Linux program (ELF x86-64 or arm64, loose or inside an AppImage, .deb, .rpm, tarball, snap
 or Flatpak) becomes a native Mac program. As with Windows programs: the code is rewritten ahead of time, never
 emulated, never translated while it runs. This note is the design and the state of what is built.
 
@@ -938,7 +938,7 @@ so what matters is what they ask of the layer:
   memory a program maps or protects as executable outside every module is never made executable; it is noted
   (`linux/lx_common.c` `lxc_code_note`), and if the program jumps into it the stop names the library and its generator
   (exit 77). LuaJIT in a Linux package gets no code memory in its jump range, so it stays in its interpreter
-  (`lx_sys.c` `luajit_near`). Java packages go to the Java route (`tools/java2mac.py`). DAISY-1.3.md "Run-time code
+  (`lx_sys.c` `luajit_near`). Java packages go to the Java route (`tools/java2mac.py`). docs/CODEGEN.md "Run-time code
   generators".
 - **x86-64-v2/v3 builds** (RHEL 9 glibc needs SSE4.2; v3 needs AVX2): the lifter's cpuid offers neither yet.
 - **Case-insensitive Mac disks:** two package files differing only in case collide; intake must find and refuse them.
@@ -1162,10 +1162,10 @@ build them on an Intel Mac or take distro binaries); (2) jump tables of absolute
 (3) Intel: guard the arm-only builtins in `runtime/arm64/x86cpu.h` (`__builtin_arm_yield`, crc32c) and build
 universal from one lift; (4) run the arm64 glibc proof (section 1) and an arm64 Debian package end to end.
 D3b riscv64 and ppc64le (section 1b): (1) run `tests/linux-glift/glibc/proof.sh` for both machines, static then
-dynamic, on a build Mac (and the x86_64 slice on the Mac Pro); (2) threads in the probes (`clone` with a TLS register
+dynamic, on a build Mac (and the x86_64 slice on an Intel Mac); (2) threads in the probes (`clone` with a TLS register
 the program sets itself); (3) done 2026-12-08: bridges, absent stand-ins, libraries without glibc (tests/linux-glift/dyn),
 big-endian ppc64 named and refused; left: callbacks with floating-point arguments, the refused by-value forms above, a
 real SDL2/GL program end to end; (4) the vector extension (RVV) and
 POWER9 (ISA 3.0) if a real program needs them, each told to the program only once it is lifted.
 D4: corpus of Linux-only programs (static busybox, a Go tool, SDL2 games' Linux builds, AppImages, .debs), one round
-on an Intel Mac (x86_64) and an Apple-silicon Mac (arm64), results in DAISY-1.3.md.
+on an Intel Mac (x86_64) and an Apple-silicon Mac (arm64).

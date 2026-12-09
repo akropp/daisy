@@ -387,7 +387,7 @@ classlibs() {
     # on arm64 it would cut a returned pointer to an int (CLRELAX, above)
     # Boehm configured as Unity configures it (COMMON: no thread-local allocation, no parallel marking, no thread
     # discovery). Without them this runtime - the one that runs mcs - crashed in GC_unregister_my_thread_inner as each
-    # of mcs's threads ended (arm64, the M4); the runtime and compiler builds, which have them, run. Only
+    # of mcs's threads ended on arm64; the runtime and compiler builds, which have them, run. Only
     # --disable-mcs-build is left out: this build is the one that makes mcs
     ( cd "$cs" 2>/dev/null || [ "$DRY" = 1 ]
       runlog "$OUT/logs/configure-classlibs.log" env CC="$cc" CXX="${cc/#$CLANG/$CLANGXX}" CFLAGS="-O1 -g $CLRELAX" \
