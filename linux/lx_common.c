@@ -434,6 +434,37 @@ static int contents_of(const char *self, char *out, size_t n) {
    with the library's placed span) only when it is not fixed, PROT_NONE (_dl_map_segment reserves so; ld.so's own minimal
    malloc maps read-write) and about the span's length (within 64 KB below it: the span is rounded to 64 KB pages, ld.so's
    length to 4 KB; at most 64 MB above it: an alignment gap). Shared by the 64-bit and 32-bit layers. */
+/* the XCB reply ring (lx_common.h): each buffer carries its size in front of it */
+static struct { void *r; unsigned ck; } xr[LXC_REPLY_RING];
+static pthread_mutex_t xr_mu = PTHREAD_MUTEX_INITIALIZER; static int xr_live;
+void *lxc_reply_new(size_t n) {
+    if (n < 32) n = 32;
+    size_t *b = calloc(1, n + 16); if (!b) return 0;
+    b[0] = n; pthread_mutex_lock(&xr_mu); xr_live++; pthread_mutex_unlock(&xr_mu);
+    return (char *)b + 16;
+}
+static void xr_free(void *r) { if (r) { free((char *)r - 16); xr_live--; } }   /* under xr_mu */
+void lxc_reply_keep(unsigned ck, void *r) {
+    pthread_mutex_lock(&xr_mu);
+    unsigned k = ck % LXC_REPLY_RING; xr_free(xr[k].r);         /* the reply this slot held was never asked for */
+    xr[k].r = r; xr[k].ck = ck;
+    pthread_mutex_unlock(&xr_mu);
+}
+static void *xr_unhook(unsigned ck) {                          /* under xr_mu */
+    unsigned k = ck % LXC_REPLY_RING;
+    if (xr[k].ck != ck || !xr[k].r) return 0;
+    void *r = xr[k].r; xr[k].r = 0; return r;
+}
+void *lxc_reply_take(unsigned ck, void *(*alloc)(uint64_t)) {
+    pthread_mutex_lock(&xr_mu); void *r = xr_unhook(ck); pthread_mutex_unlock(&xr_mu);
+    if (!r) return 0;
+    size_t n = *(size_t *)((char *)r - 16); void *g = alloc(n);
+    if (g) memcpy(g, r, n);
+    pthread_mutex_lock(&xr_mu); xr_free(r); pthread_mutex_unlock(&xr_mu);
+    return g;
+}
+void lxc_reply_drop(unsigned ck) { pthread_mutex_lock(&xr_mu); xr_free(xr_unhook(ck)); pthread_mutex_unlock(&xr_mu); }
+int lxc_reply_live(void) { pthread_mutex_lock(&xr_mu); int n = xr_live; pthread_mutex_unlock(&xr_mu); return n; }
 int lxc_is_reservation(uint64_t len, uint64_t flags, uint64_t prot, uint64_t span) {
     return !(flags & 0x10) && (flags & 0x20) && prot == 0 && len + 0x10000 >= span && len <= span + (64ull << 20);
 }
@@ -836,6 +867,18 @@ int main(int argc, char **argv) {
     arm_("a jump into memory the program made executable is explained: the library, its generator, how it asked",
          lxc_code_explain(0x7000000100ull, v8, strlen(v8), "libnode.so.72", why, sizeof why) && strstr(why, "libnode.so.72") && strstr(why, "V8") && strstr(why, "mprotect PROT_EXEC"));
     arm_("a jump anywhere else is not taken for run-time code (negative control)", !lxc_code_explain(0x7000010000ull, v8, strlen(v8), "x", why, sizeof why));
+    {   /* the XCB reply ring */
+        unsigned *a = lxc_reply_new(8); a[0] = 0xabc; lxc_reply_keep(5, a);
+        unsigned *g = lxc_reply_take(5, (void *(*)(uint64_t))malloc);
+        arm_("an X reply is handed over as a copy in the program's memory (32 bytes at least) and the host buffer is freed",
+             g && g[0] == 0xabc && lxc_reply_live() == 0 && !lxc_reply_take(5, (void *(*)(uint64_t))malloc));
+        free(g);
+        for (unsigned k = 0; k < 10 * LXC_REPLY_RING; k++) lxc_reply_keep(1000 + k, lxc_reply_new(64));
+        arm_("10 x 256 replies never asked for hold at most one ring of buffers: a reused slot frees what it held", lxc_reply_live() == LXC_REPLY_RING);
+        arm_("an overwritten cookie answers nothing (its reply was freed, not handed out)", !lxc_reply_take(1000, (void *(*)(uint64_t))malloc));
+        lxc_reply_drop(1000 + 10 * LXC_REPLY_RING - 1);
+        arm_("xcb_discard_reply frees the reply at once", lxc_reply_live() == LXC_REPLY_RING - 1);
+    }
     (void)argv;
     printf("%s: %d failed\n", fails ? "FAIL" : "PASS", fails);
     return fails != 0;

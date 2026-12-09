@@ -68,6 +68,15 @@ int64_t lxc_execve(const char *path, char *const argv[], char *const envp[], con
 /* the decision alone: the Mac file to run in out, or a negative Linux errno */
 int lxc_exec_target(const char *path, const char *self, char *out, size_t n);
 const char *lxc_pkg_path(const char *p, const char *self, char *buf, size_t n);
+/* X replies made when the request is (linux/lx_x11.c's XCB), kept by cookie in a ring of LXC_REPLY_RING host buffers
+   until the program asks: take copies one into memory from alloc (the program's malloc: it frees the reply itself) and
+   frees the host buffer; a reply never asked for is freed when its slot is reused, or by drop (xcb_discard_reply) */
+#define LXC_REPLY_RING 256
+void *lxc_reply_new(size_t n);                                /* zeroed, n bytes (32 at least) */
+void lxc_reply_keep(unsigned cookie, void *r);
+void *lxc_reply_take(unsigned cookie, void *(*alloc)(uint64_t));   /* 0: no reply under that cookie */
+void lxc_reply_drop(unsigned cookie);
+int lxc_reply_live(void);                                     /* host buffers held (the selftest's count) */
 int lxc_is_reservation(uint64_t len, uint64_t flags, uint64_t prot, uint64_t span);   /* ld.so's reservation for the library it opened */   /* a package path the Mac lacks -> the app's copy */
 
 /* ---------------------------------------------------------------- timers */

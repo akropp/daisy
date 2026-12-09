@@ -12,6 +12,7 @@
    own XSendEvent go into one queue per display; a pipe holds a byte while the queue is not empty, so ConnectionNumber
    is a descriptor poll() and select() wake on (the layer's poll pumps the Mac's events while it waits on it). */
 #include "lx_x11.h"
+#include "lx_common.h"
 #if __has_include(<X11/Xlib.h>)
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -1127,21 +1128,18 @@ static unsigned xc_send_event(xcb_connection_t *c, uint8_t prop_, xcb_window_t w
    asks for it (a ring of 256: a reply never asked for is dropped when its slot comes round). No X extension is
    present to XCB (xcb_get_extension_data answers "not present" for every one: their libraries are absent stand-ins,
    tools/elf2mac.py ABSENT_LIBS), so Qt takes core requests for everything: core keyboard map, no XInput2, no SHM. */
-static void *xpend[256]; static unsigned xpend_ck[256];
+/* the ring is lx_common.c's (lxc_reply_*): host buffers until asked, copied into the program's malloc then (it frees
+   them); one never asked for is freed when its slot is reused, or by xcb_discard_reply */
 static unsigned xc_with(void *r) {
     unsigned k = cookie();
     ((xcb_generic_reply_t *)r)->response_type = 1; ((xcb_generic_reply_t *)r)->sequence = (uint16_t)k;
-    xpend[k & 255] = r; xpend_ck[k & 255] = k;
+    lxc_reply_keep(k, r);
     return k;
 }
-static void *xc_take(unsigned ck, xcb_generic_error_t **e) {
-    if (e) *e = 0;
-    if (xpend_ck[ck & 255] != ck || !xpend[ck & 255]) return 0;
-    void *r = xpend[ck & 255]; xpend[ck & 255] = 0; return r;
-}
-static void *xc_reply(size_t n) { void *r = lx_guest_malloc(n ? n : 32); memset(r, 0, n ? n : 32); return r; }
+static void *xc_take(unsigned ck, xcb_generic_error_t **e) { if (e) *e = 0; return lxc_reply_take(ck, lx_guest_malloc); }
+static void *xc_reply(size_t n) { return lxc_reply_new(n); }
 static unsigned xc_void(void) { return cookie(); }
-static void xc_discard(xcb_connection_t *c, unsigned ck) { (void)c; (void)xc_take(ck, 0); }   /* the program's malloc: left, not freed here */
+static void xc_discard(xcb_connection_t *c, unsigned ck) { (void)c; lxc_reply_drop(ck); }
 static unsigned xc_no_op(xcb_connection_t *c) { (void)c; return cookie(); }
 static int xc_popcount(uint32_t m) { return __builtin_popcount(m); }
 static int xc_str_sizeof(const void *s) { return 1 + ((const uint8_t *)s)[0]; }   /* xcb_str_t: a length byte, then the bytes */
