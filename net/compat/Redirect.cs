@@ -53,6 +53,7 @@ namespace DAISY.Compat
 
         // GetType(name, throwOnError, ignoreCase: true): when the runtime's own lookup finds nothing, the assembly's
         // types are compared ignoring case, as Windows does.
+        [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Types might be removed")]   // as .NET's own: the compiler warns at the caller
         public static Type GetType(Assembly a, string name, bool throwOnError, bool ignoreCase)
         {
             var t = a.GetType(name, false, ignoreCase);
@@ -102,7 +103,7 @@ namespace DAISY.Compat
             return Win.FromMac(Path.Combine(d, n + (a == Assembly.GetEntryAssembly() ? ".exe" : ".dll")));
         }
         // the program's own folder: C:\daisy, or the sub-folder its exe sits in when the game keeps files above it
-        static string Dir()
+        internal static string Dir()
         {
             string r = Environment.GetEnvironmentVariable("W64_ROOT") ?? AppContext.BaseDirectory, s = Environment.GetEnvironmentVariable("W64_SUB");
             return string.IsNullOrEmpty(s) ? r : Path.Combine(r, s.Replace('\\', '/'));
@@ -260,7 +261,9 @@ namespace DAISY.Compat
     [Redirect("System.Activator", Always = true)]
     public static class ActivatorCompat
     {
-        public static object CreateInstance(Type t)
+        // annotated as .NET's own is: without it the compiler saw typeof(X) flow into an unannotated parameter and kept
+        // no constructor for X, so CreateInstance failed at run time for a type made nowhere else
+        public static object CreateInstance([System.Diagnostics.CodeAnalysis.DynamicallyAccessedMembers(System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)] Type t)
         {
             if (t != null && t.IsImport && t.IsClass && t.GUID != Guid.Empty) return ComRcw.CreateClsid(t.GUID);
             return Activator.CreateInstance(t);

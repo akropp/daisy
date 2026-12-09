@@ -58,6 +58,13 @@ def kit_bin(dry=False, get=None, cache=None):
     if os.path.isfile(ok) and open(ok).read().strip() == PIN['sha256'] and os.access(os.path.join(b, TOOL), os.X_OK): return b
     if dry: say(f'would fetch {PIN["url"]} ({PIN["size"] // 1048576} MB, SHA-256 {PIN["sha256"][:16]}...) into {cache}'); return b
     os.makedirs(cache, exist_ok=True)
+    # one fetch at a time: two builds starting together each removed the other's finished folder before moving their
+    # own in. The second waits, then finds the first one's toolchain and uses it.
+    import fcntl  # noqa: PLC0415
+    lk = open(os.path.join(cache, '.lock'), 'w')
+    fcntl.flock(lk, fcntl.LOCK_EX)
+    if os.path.isfile(ok) and open(ok).read().strip() == PIN['sha256'] and os.access(os.path.join(b, TOOL), os.X_OK):
+        lk.close(); return b
     t = tempfile.mkdtemp(prefix='daisy-mingw.', dir=cache)
     try:
         arc = os.path.join(t, PIN['name'])
@@ -75,7 +82,7 @@ def kit_bin(dry=False, get=None, cache=None):
         shutil.rmtree(d, ignore_errors=True); shutil.move(os.path.join(u, top[0]), d)
         with open(ok + '.tmp', 'w') as f: f.write(sha + '\n')
         os.replace(ok + '.tmp', ok)   # last: a toolchain without its record is fetched again, never half-used
-    finally: shutil.rmtree(t, ignore_errors=True)
+    finally: shutil.rmtree(t, ignore_errors=True); lk.close()   # closing drops the lock
     say(f'the 32-bit Windows toolchain is in {d}')
     return b
 

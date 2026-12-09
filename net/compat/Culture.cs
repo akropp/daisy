@@ -30,7 +30,7 @@ namespace System
 
         // a language, then subtags of letters and digits; up to 16 each, not BCP 47's 8: Windows takes Greenshot's
         // "de-x-franconia" (a 9-letter private-use subtag), and .NET there gave plain "de", which hid the file's own name
-        static readonly System.Text.RegularExpressions.Regex Tag = new(@"^[A-Za-z]{1,8}(-[A-Za-z0-9]{1,16})*$");
+        static readonly System.Text.RegularExpressions.Regex Tag = new(@"^[A-Za-z]{1,8}(-[A-Za-z0-9]{1,16})*\z");   // \z: .NET's $ also takes a name ending in a newline
         static bool WellFormed(string name) => !string.IsNullOrEmpty(name) && Tag.IsMatch(name);
 
         static System.Collections.Generic.Dictionary<string, string> known;

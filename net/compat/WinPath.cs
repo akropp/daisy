@@ -152,12 +152,14 @@ namespace System
             if (o == Environment.SpecialFolderOption.Create) Directory.CreateDirectory(m);
             return Win.FromMac(m);
         }
-        public static string[] GetCommandLineArgs() { var a = Environment.GetCommandLineArgs(); if (a.Length > 0) a[0] = Win.FromMac(Path.Combine(Environment.GetEnvironmentVariable("W64_ROOT") ?? AppContext.BaseDirectory, DAISY.Compat.AssemblyCompat.EntryName())); return a; }
+        public static string[] GetCommandLineArgs() { var a = Environment.GetCommandLineArgs(); if (a.Length > 0) a[0] = Win.FromMac(Path.Combine(DAISY.Compat.AssemblyCompat.Dir(), DAISY.Compat.AssemblyCompat.EntryName())); return a; }   // the exe's own folder, below C:\daisy when it sits in one
     }
 
     [Redirect("System.AppContext", Always = true)]
-    public static class AppContextCompat { public static string get_BaseDirectory() => "C:\\daisy\\"; }
+    // the folder the program's exe is in, as Assembly.Location says it: C:\daisy, or C:\daisy\<sub> for a program that
+    // sits below its game's files (W64_SUB); C:\daisy\ alone made such a program look for its files one folder up
+    public static class AppContextCompat { public static string get_BaseDirectory() => Win.FromMac(DAISY.Compat.AssemblyCompat.Dir()).TrimEnd('\\') + "\\"; }
 
     [Redirect("System.AppDomain", Always = true)]
-    public static class AppDomainCompat { public static string get_BaseDirectory(AppDomain d) => "C:\\daisy\\"; }
+    public static class AppDomainCompat { public static string get_BaseDirectory(AppDomain d) => AppContextCompat.get_BaseDirectory(); }
 }

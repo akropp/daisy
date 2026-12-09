@@ -35,12 +35,14 @@ __declspec(dllimport) P __stdcall LoadLibraryA(const char *);
 __declspec(dllimport) P __stdcall GetProcAddress(P, const char *);
 __declspec(dllimport) uint32_t __stdcall GetModuleFileNameA(P, char *, uint32_t);
 __declspec(dllimport) void __stdcall OutputDebugStringA(const char *);
+__declspec(dllimport) void __stdcall Sleep(uint32_t);
 int __cdecl fprintf(void *, const char *, ...);
 void *__cdecl __acrt_iob_func(unsigned);
 #define ERR (__acrt_iob_func(2))
-static P g_rt;
+static P g_rt, g_self;
+void __cdecl daisy_init(void);
 static void say(const char *m, const char *n) { char b[300]; strcpy(b, "mono.dll (DAISY legacy shim): "); strncat(b, m, 120); strncat(b, n ? n : "", 120); strcat(b, "\n"); OutputDebugStringA(b); fprintf(ERR, "%s", b); }
-static P fn(const char *n) { P f = g_rt ? GetProcAddress(g_rt, n) : 0; if (!f) say("the runtime has no ", n); return f; }
+static P fn(const char *n) { daisy_init(); P f = g_rt ? GetProcAddress(g_rt, n) : 0; if (!f) say("the runtime has no ", n); return f; }
 #define RT(T, n) static __typeof__(T) f_; if (!f_) f_ = (__typeof__(T))fn(#n)
 '''
 
@@ -116,21 +118,30 @@ def generate(engine_names, runtime_exports):
     for n in missing:
         c.append(f'__declspec(dllexport) P __cdecl {n}(void) {{ static int s; if (!s++) say("the engine called a function the runtime does not have (answers 0): ", "{n}"); return 0; }}\n')
     c.append(r'''
-int __stdcall DllMain(P self, uint32_t why, P r) {
-    (void)r;
-    if (why != 1) return 1;   /* DLL_PROCESS_ATTACH: the runtime from this DLL's own folder */
-    char p[1024]; uint32_t n = GetModuleFileNameA(self, p, sizeof p - 32); char *s = p + n;
+/* The runtime is loaded at the first call into this DLL, not in DllMain: loading a library there runs under the
+   loader lock, which Windows documents as a deadlock (the runtime's own DllMain starts threads and loads more). Each
+   stub checks daisy_ready first; the C entries check it through fn(). */
+volatile long daisy_ready;   /* 0 not yet, 1 loading, 2 done */
+void __cdecl daisy_init(void) {
+    if (daisy_ready == 2) return;
+    if (!__sync_bool_compare_and_swap(&daisy_ready, 0, 1)) { while (daisy_ready != 2) Sleep(0); return; }
+    char p[1024]; uint32_t n = GetModuleFileNameA(g_self, p, sizeof p - 32); char *s = p + n;
     while (s > p && s[-1] != '\\' && s[-1] != '/') s--;
     strcpy(s, "''' + RUNTIME_DLL + r'''");
     g_rt = LoadLibraryA(p);
-    if (!g_rt) { say("cannot load ", p); return 0; }
-    for (int i = 0; fwd_names[i]; i++) daisy_rt[i] = fn(fwd_names[i]);
+    if (!g_rt) say("cannot load ", p);   /* every call then stops at an empty slot, after this line */
+    else for (int i = 0; fwd_names[i]; i++) if (!(daisy_rt[i] = GetProcAddress(g_rt, fwd_names[i]))) say("the runtime has no ", fwd_names[i]);   /* not fn(): it waits for this */
+    __sync_synchronize(); daisy_ready = 2;
+}
+int __stdcall DllMain(P self, uint32_t why, P r) {
+    (void)r;
+    if (why == 1) g_self = self;   /* DLL_PROCESS_ATTACH: only where this DLL is; the runtime comes with the first call */
     return 1;
 }
 ''')
     s = ['\t.text\n']
     for i, n in enumerate(fwd):   # i686 C symbols carry a leading underscore
-        s.append(f'\t.globl\t_{n}\n\t.p2align\t4\n_{n}:\n\tjmp\t*_daisy_rt+{4 * i}\n')
+        s.append(f'\t.globl\t_{n}\n\t.p2align\t4\n_{n}:\n\tcmpl\t$2, _daisy_ready\n\tje\t1f\n\tcall\t_daisy_init\n1:\tjmp\t*_daisy_rt+{4 * i}\n')   # cdecl: the arguments stay where they are
     d = ['LIBRARY mono.dll\nEXPORTS\n'] + [f'\t{n}\n' for n in fwd]   # the C ones are dllexport
     return ''.join(c), ''.join(s), ''.join(d), dict(forwarded=len(fwd), answered=c_impl, missing=missing, engine=len(names))
 

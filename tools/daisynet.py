@@ -742,13 +742,16 @@ def build(a, arch, out):
     # home now or at DAISY.Compat (net/compat), whose own assembly is compiled in with the program
     nb = f'{H}/net/bin'; fwfixed = set(); cominit = []
     if os.path.exists(f'{nb}/netfix') and os.path.exists(f'{nb}/DAISY.Compat.dll'):
-        fwork = os.path.abspath(a.work or out + '.work') + '/fixed'; os.makedirs(fwork, exist_ok=True)
+        fwork = os.path.abspath(a.work or out + '.work') + '/fixed'
+        # emptied each run: what netfix writes there is what it changed THIS run, and a file it leaves out is taken from
+        # the program; an earlier run's rewrite of an assembly netfix now leaves alone was built in its place
+        import shutil  # noqa: PLC0415
+        shutil.rmtree(fwork, ignore_errors=True); os.makedirs(fwork)
         # FNA (and FNA.NetStub) are listed as homes too: an XNA type reference resolves nowhere, and netfix moves it to
         # the listed assembly that defines a type of that full name, before DAISY.Compat
         open(f'{fwork}.refs', 'w').write('\n'.join(list(refs.values()) + [x for n, x in wnames.items() if n + '.dll' not in refs] + homes + [f'{nb}/DAISY.Compat.dll']) + '\n')
         # the Windows framework parts the program reaches go through netfix too: WinForms itself passes "Auto" strings
         fwparts = [x for x in refs.values() if x.startswith(tuple(winfw[:1]) + (wb,))]
-        if os.path.exists(f'{fwork}/DAISY.Missing.dll'): os.remove(f'{fwork}/DAISY.Missing.dll')   # an earlier run's
         # runtime directives for the program's enums (E[], List<E>, ...) its settings code makes by reflection
         nenv = dict(os.environ, NETFIX_RDXML=f'{fwork}.rd.xml', NETFIX_PROGRAM=';'.join(aname(m) for m in mine))
         r = subprocess.run([f'{nb}/netfix', f'{fwork}.refs', fwork] + mine + fwparts, capture_output=True, text=True, env=nenv)

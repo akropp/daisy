@@ -18,7 +18,17 @@ sealed class Resolver : IAssemblyResolver
 {
     readonly Dictionary<string, string> _paths;
     readonly Dictionary<string, AssemblyDefinition> _loaded = new(StringComparer.OrdinalIgnoreCase);
-    public Resolver(Dictionary<string, string> paths) { _paths = paths; }
+    // a reference names an assembly, and a file can be named otherwise (Foo.Core.dll holding assembly "Foo"): keyed by
+    // file name alone, such a reference found nothing and the program's own types were moved to DAISY.Missing
+    readonly Dictionary<string, string> _byAsm = new(StringComparer.OrdinalIgnoreCase);
+    public Resolver(Dictionary<string, string> paths) { _paths = paths; foreach (var (k, p) in paths) Index(k, p); }
+    void Index(string key, string path)
+    {
+        string an = null;
+        try { an = System.Reflection.AssemblyName.GetAssemblyName(path).Name; } catch (Exception) { }   // not .NET metadata: Load says so
+        if (an != null && !string.Equals(an, key, StringComparison.OrdinalIgnoreCase) && !_paths.ContainsKey(an)) _byAsm[an] = key;
+    }
+    string Key(string asm) => _byAsm.TryGetValue(asm, out var k) ? k : asm;
     public AssemblyDefinition Load(string name)
     {
         if (_loaded.TryGetValue(name, out var a)) return a;
@@ -29,9 +39,9 @@ sealed class Resolver : IAssemblyResolver
             catch (BadImageFormatException e) { Console.WriteLine($"netfix: {name}: not readable as .NET metadata, the original is built as it is ({e.Message})"); }
         return _loaded[name] = a;
     }
-    public void Add(string name, string path) { _paths[name] = path; _loaded.Remove(name); }
-    public AssemblyDefinition Resolve(AssemblyNameReference n) => Load(n.Name);
-    public AssemblyDefinition Resolve(AssemblyNameReference n, ReaderParameters p) => Load(n.Name);
+    public void Add(string name, string path) { _paths[name] = path; _loaded.Remove(name); Index(name, path); }
+    public AssemblyDefinition Resolve(AssemblyNameReference n) => Load(Key(n.Name));
+    public AssemblyDefinition Resolve(AssemblyNameReference n, ReaderParameters p) => Load(Key(n.Name));
     public void Dispose() { foreach (var a in _loaded.Values) a?.Dispose(); }
 }
 
@@ -100,7 +110,9 @@ static class Program
             foreach (var t in ad.MainModule.Types) if (t.IsPublic && !where.ContainsKey(t.FullName)) where[t.FullName] = ad;
         }
         // DAISY.Compat's redirects: (type, member, parameters counting the instance) -> replacement
-        var redir = new Dictionary<(string, string, int), (MethodDefinition m, bool always)>();
+        // several per key: overloads with as many parameters (Path.GetFileName(string) and (ReadOnlySpan<char>)) are told
+        // apart by their parameter types, so a span overload is never rewritten into a call to the string one (invalid IL)
+        var redir = new Dictionary<(string, string, int), List<(MethodDefinition m, bool always)>>();
         var compat = res.Load("DAISY.Compat");
         if (compat != null)
             foreach (var t in compat.MainModule.Types)
@@ -109,7 +121,7 @@ static class Program
                 if (ca == null) continue;
                 string target = (string)ca.ConstructorArguments[0].Value;
                 bool always = ca.Properties.Any(p => p.Name == "Always" && (bool)p.Argument.Value);
-                foreach (var m in t.Methods.Where(m => m.IsPublic && m.IsStatic)) redir[(target, m.Name == "ctor" ? ".ctor" : m.Name, m.Parameters.Count)] = (m, always);   // "ctor" stands for a constructor: newobj becomes a call that returns the object
+                foreach (var m in t.Methods.Where(m => m.IsPublic && m.IsStatic)) { var k = (target, m.Name == "ctor" ? ".ctor" : m.Name, m.Parameters.Count); if (!redir.TryGetValue(k, out var l)) redir[k] = l = new(); l.Add((m, always)); }   // "ctor" stands for a constructor: newobj becomes a call that returns the object
             }
 
         bool broken = false; int types = 0, calls = 0, auto = 0; var left = new SortedSet<string>(); var comWhy = new SortedSet<string>();
@@ -368,7 +380,8 @@ static class Program
                         if (mr.DeclaringType.Scope == mod) continue;
                         var key = (mr.DeclaringType.FullName, mr.Name, mr.Parameters.Count + (mr.HasThis ? 1 : 0));
                         if (mr.Name == ".ctor") key.Item3 = mr.Parameters.Count;
-                        if (!redir.TryGetValue(key, out var to))
+                        var to = redir.TryGetValue(key, out var cands) ? Match(cands, mr) : default;
+                        if (to.m == null)
                         {
                             if (!mr.DeclaringType.IsArray && Safe(() => mr.Resolve()) == null && mr.DeclaringType.Scope != null) left.Add($"{mr.DeclaringType.Scope.Name}: {mr.FullName}");
                             continue;
@@ -532,8 +545,8 @@ static class Program
             using var rr = new Resolver(new Dictionary<string, string>(paths, StringComparer.OrdinalIgnoreCase));
             foreach (var m in mine)
             {
-                var an = Path.GetFileNameWithoutExtension(m); if (!prog.Contains(an)) continue;
-                var ad2 = rr.Load(an); if (ad2 == null) continue;
+                var ad2 = rr.Load(Path.GetFileNameWithoutExtension(m)); if (ad2 == null) continue;
+                var an = ad2.Name.Name; if (!prog.Contains(an)) continue;   // NETFIX_PROGRAM names assemblies, not files
                 var enums = AllTypes(ad2.MainModule.Types).Where(t => t.IsEnum && (t.IsPublic || t.IsNestedPublic) && !t.HasGenericParameters && !t.FullName.Contains('<')).ToList();   // settings expose public enums; E[] and List<E> are what reflection made (a directive per kind for all 316 enums ran the compiler out of memory)
                 if (enums.Count == 0) continue;
                 w.WriteLine($"<Assembly Name=\"{an}\">");
@@ -553,8 +566,8 @@ static class Program
             var attrArrays = new SortedDictionary<string, SortedSet<string>>();
             foreach (var m in mine)
             {
-                var an = Path.GetFileNameWithoutExtension(m); if (!prog.Contains(an)) continue;
-                var ad3 = rr.Load(an); if (ad3 == null) continue;
+                var ad3 = rr.Load(Path.GetFileNameWithoutExtension(m)); if (ad3 == null) continue;
+                var an = ad3.Name.Name; if (!prog.Contains(an)) continue;   // NETFIX_PROGRAM names assemblies, not files
                 foreach (var t in AllTypes(ad3.MainModule.Types))
                     foreach (var md in t.Methods.Where(x => x.HasBody))
                         foreach (var ins in md.Body.Instructions)
@@ -579,61 +592,111 @@ static class Program
             // GetMethod answered null and writing the settings file failed. Every List<T> or Dictionary<K,V> a program's
             // settings field or property holds (one marked with a settings attribute) is asked for whole, with the
             // collections and enumerators those calls reach.
-            var colls = new SortedSet<string>(StringComparer.Ordinal);
+            // generic collections, by the assembly that defines them (List and Dictionary: CoreLib; ObservableCollection:
+            // System.ObjectModel): home -> instantiated names, each with the nested enumerators and key/value collections
+            var colls = new SortedDictionary<string, SortedSet<string>>(StringComparer.Ordinal);
             // and every other type such a property holds (Color, a point or size struct, an effect class): the settings
             // reader turns text into it with TypeDescriptor.GetConverter, which needs the type's members and its
             // [TypeConverter] type's constructor; both are asked for, in their own assemblies
             var held2 = new SortedDictionary<string, SortedSet<string>>(StringComparer.Ordinal);
-            void Held(TypeDefinition d)
+            var skipped = new SortedSet<string>(StringComparer.Ordinal);   // said at the end: a type left out is named, not lost
+            void HeldName(string home, string name)
             {
-                var home = d.Module.Assembly.Name.Name;
-                if (home == "mscorlib" || home == "netstandard" || home == "System.Runtime") home = "System.Private.CoreLib";
                 if (!held2.TryGetValue(home, out var set)) held2[home] = set = new SortedSet<string>(StringComparer.Ordinal);
-                set.Add(d.FullName.Replace('/', '+'));
+                set.Add(name);
             }
+            void Held(TypeDefinition d) => HeldName(Home(d), d.FullName.Replace('/', '+'));
+            // one type a settings member or a serialized class holds
+            void HeldType(TypeReference ft, string why)
+            {
+                if (ft.IsGenericParameter || ft.IsPrimitive || ft.FullName == "System.String" || ft.FullName == "System.Object") return;
+                if (ft is ArrayType at)   // E[], Color[]: the array type itself, and its element as any held type
+                {
+                    var q = TypeName(at);
+                    if (q == null) { skipped.Add($"{at.FullName} ({why}: an element type that does not resolve, or an array of more than one rank)"); return; }
+                    HeldName(q.Value.home, q.Value.name); HeldType(at.ElementType, why); return;
+                }
+                if (ft is GenericInstanceType gi)
+                {
+                    if (gi.ContainsGenericParameter) { skipped.Add($"{gi.FullName} ({why}: open generic)"); return; }
+                    var def = Safe(() => gi.ElementType.Resolve());
+                    if (def == null || def.IsInterface || def.IsAbstract) { skipped.Add($"{gi.FullName} ({why}: {(def == null ? "does not resolve" : "an interface or abstract type has nothing to make")})"); return; }
+                    var q = TypeName(gi);
+                    if (q == null) { skipped.Add($"{gi.FullName} ({why}: an argument does not resolve)"); return; }
+                    // the type, then its nested Enumerator, KeyCollection, ValueCollection and their enumerators, as the
+                    // definition has them; each nested one instantiated with the same arguments
+                    var inst = q.Value.name.Substring(def.FullName.Length);
+                    var kinds = new List<string> { "" };
+                    foreach (var n in def.NestedTypes.Where(n => n.IsNestedPublic && (n.Name == "Enumerator" || n.Name == "KeyCollection" || n.Name == "ValueCollection")))
+                    {
+                        kinds.Add("+" + n.Name);
+                        if (n.NestedTypes.Any(e => e.Name == "Enumerator" && e.IsNestedPublic)) kinds.Add("+" + n.Name + "+Enumerator");
+                    }
+                    if (!colls.TryGetValue(q.Value.home, out var set)) colls[q.Value.home] = set = new SortedSet<string>(StringComparer.Ordinal);
+                    foreach (var k in kinds) set.Add(def.FullName.Replace('/', '+') + k + inst);
+                    foreach (var a in gi.GenericArguments) HeldType(a, why);   // a List<Color>'s Color is read by its converter too
+                    return;
+                }
+                var hd = Safe(() => ft.Resolve());
+                if (hd == null) { skipped.Add($"{ft.FullName} ({why}: does not resolve)"); return; }
+                if (hd.IsEnum || hd.IsInterface || hd.HasGenericParameters) return;   // enums: above; the rest has nothing to make
+                Held(hd);
+                foreach (var ca in hd.CustomAttributes.Where(x => x.AttributeType.Name == "TypeConverterAttribute" && x.HasConstructorArguments))
+                    if (ca.ConstructorArguments[0].Value is TypeReference ctr && Safe(() => ctr.Resolve()) is TypeDefinition cd) Held(cd);
+            }
+            // a settings attribute by its name, "Attribute" dropped (Greenshot's IniProperty and IniSection, .NET's
+            // UserScopedSetting and ConfigurationProperty, most binders' own). "Ini" only as a word of its own: a plain
+            // "contains" took InitializeOnLoad and similar for settings. Marking every attributed member asked the
+            // compiler for whole JSON and SVG model graphs.
+            static bool SettingsAttr(CustomAttribute a)
+            {
+                var n = a.AttributeType.Name; if (n.EndsWith("Attribute")) n = n.Substring(0, n.Length - 9);
+                return System.Text.RegularExpressions.Regex.IsMatch(n, "^Ini(?![a-z])|Setting|Config");
+            }
+            // a class a serializer reads and writes by reflection: one marked for it, or one handed to an XmlSerializer or
+            // DataContract serializer as typeof(X); asked for whole, with the types its public properties hold
+            static bool SerialAttr(CustomAttribute a) => a.AttributeType.FullName is "System.Runtime.Serialization.DataContractAttribute"
+                or "System.Xml.Serialization.XmlRootAttribute" or "System.Xml.Serialization.XmlTypeAttribute";
+            static bool SerializerCtor(Instruction i) => i.OpCode.Code == Code.Newobj && i.Operand is MethodReference c
+                && c.DeclaringType.Name is "XmlSerializer" or "DataContractSerializer" or "DataContractJsonSerializer";
+            var serial = new Dictionary<string, TypeDefinition>(StringComparer.Ordinal);
+            void Serial(TypeDefinition d) { if (d != null && !d.HasGenericParameters && !d.IsInterface && !d.IsEnum) serial.TryAdd(d.FullName + "," + Home(d), d); }
             foreach (var m in mine)
             {
-                var an = Path.GetFileNameWithoutExtension(m); if (!prog.Contains(an)) continue;
-                var ad4 = rr.Load(an); if (ad4 == null) continue;
+                var ad4 = rr.Load(Path.GetFileNameWithoutExtension(m)); if (ad4 == null) continue;
+                var an = ad4.Name.Name; if (!prog.Contains(an)) continue;   // NETFIX_PROGRAM names assemblies, not files
                 foreach (var t in AllTypes(ad4.MainModule.Types))
                 {
-                    // a settings attribute by its name (Greenshot's IniProperty, .NET's UserScopedSetting and
-                    // ConfigurationProperty, most binders' own): marking every attributed member asked the compiler for
-                    // whole JSON and SVG model graphs
-                    static bool SettingsAttr(CustomAttribute a) { var n = a.AttributeType.Name; return n.Contains("Ini") || n.Contains("Setting") || n.Contains("Config"); }
-                    var held = t.Properties.Where(x => x.CustomAttributes.Any(SettingsAttr)).Select(x => x.PropertyType)
-                        .Concat(t.Fields.Where(x => x.CustomAttributes.Any(SettingsAttr)).Select(x => x.FieldType));
-                    foreach (var ft in held)
+                    foreach (var x in t.Properties.Where(x => x.CustomAttributes.Any(SettingsAttr))) HeldType(x.PropertyType, $"{t.FullName}.{x.Name}");
+                    foreach (var x in t.Fields.Where(x => x.CustomAttributes.Any(SettingsAttr))) HeldType(x.FieldType, $"{t.FullName}.{x.Name}");
+                    if (t.CustomAttributes.Any(SerialAttr)) Serial(t);
+                    foreach (var md in t.Methods.Where(x => x.HasBody))
                     {
-                        if (!(ft is GenericInstanceType) && !ft.IsArray && !ft.IsGenericParameter && !ft.IsPrimitive && ft.FullName != "System.String"
-                            && Safe(() => ft.Resolve()) is TypeDefinition hd && !hd.IsEnum && !hd.IsInterface && !hd.HasGenericParameters)
-                        {
-                            Held(hd);
-                            foreach (var ca in hd.CustomAttributes.Where(x => x.AttributeType.Name == "TypeConverterAttribute" && x.HasConstructorArguments))
-                                if (ca.ConstructorArguments[0].Value is TypeReference ctr && Safe(() => ctr.Resolve()) is TypeDefinition cd) Held(cd);
-                            continue;
-                        }
-                        if (!(ft is GenericInstanceType gi) || gi.ContainsGenericParameter) continue;
-                        var def = gi.ElementType.FullName;
-                        string[] kinds = def == "System.Collections.Generic.List`1" ? new[] { "", "+Enumerator" }
-                            : def == "System.Collections.Generic.Dictionary`2" ? new[] { "", "+Enumerator", "+KeyCollection", "+ValueCollection", "+KeyCollection+Enumerator", "+ValueCollection+Enumerator" }
-                            : null;
-                        if (kinds == null) continue;
-                        var args = gi.GenericArguments.Select(QualifiedArg).ToList();
-                        if (args.Any(x => x == null)) continue;
-                        var inst = "[" + string.Join(",", args.Select(x => "[" + x + "]")) + "]";
-                        foreach (var k in kinds) colls.Add(System.Security.SecurityElement.Escape(def + k + inst));
+                        var ins = md.Body.Instructions;
+                        for (int i = 0; i < ins.Count; i++)
+                            if (ins[i].OpCode.Code == Code.Ldtoken && ins[i].Operand is TypeReference tr)
+                                for (int j = i + 1; j < ins.Count && j <= i + 4; j++) if (SerializerCtor(ins[j])) { Serial(Safe(() => tr.Resolve())); break; }
                     }
                 }
             }
-            foreach (var c in colls) core.Add($"<Type Name=\"{c}\" Dynamic=\"Required All\" />");
+            foreach (var d in serial.Values)
+            {
+                Held(d);
+                foreach (var p in d.Properties.Where(p => p.GetMethod?.IsPublic == true)) HeldType(p.PropertyType, $"{d.FullName}.{p.Name} (serialized)");
+            }
+            foreach (var (home, set) in colls)
+            {
+                if (home == "System.Private.CoreLib") { foreach (var c in set) core.Add($"<Type Name=\"{System.Security.SecurityElement.Escape(c)}\" Dynamic=\"Required All\" />"); continue; }
+                w.WriteLine($"<Assembly Name=\"{home}\">"); foreach (var c in set) w.WriteLine($"<Type Name=\"{System.Security.SecurityElement.Escape(c)}\" Dynamic=\"Required All\" />"); w.WriteLine("</Assembly>");
+            }
             foreach (var (home, set) in held2)
             {
                 if (home == "System.Private.CoreLib") { foreach (var x in set) core.Add($"<Type Name=\"{System.Security.SecurityElement.Escape(x)}\" Dynamic=\"Required All\" />"); continue; }
                 w.WriteLine($"<Assembly Name=\"{home}\">"); foreach (var x in set) w.WriteLine($"<Type Name=\"{System.Security.SecurityElement.Escape(x)}\" Dynamic=\"Required All\" />"); w.WriteLine("</Assembly>");
             }
-            Console.WriteLine($"netfix: runtime directives for {held2.Values.Sum(x => x.Count)} other settings types and their converters");
-            Console.WriteLine($"netfix: runtime directives for {colls.Count} settings collection types (List, Dictionary and their enumerators)");
+            Console.WriteLine($"netfix: runtime directives for {held2.Values.Sum(x => x.Count)} other settings and serialized types and their converters ({serial.Count} serialized classes)");
+            Console.WriteLine($"netfix: runtime directives for {colls.Values.Sum(x => x.Count)} settings collection types (the collections, their enumerators and key/value collections)");
+            if (skipped.Count > 0) Console.WriteLine($"netfix: runtime directives: {skipped.Count} settings types left out: " + string.Join("; ", skipped.Take(12)) + (skipped.Count > 12 ? "; ..." : ""));
             w.WriteLine("<Assembly Name=\"System.Private.CoreLib\">"); foreach (var c in core) w.WriteLine(c); w.WriteLine("</Assembly>");
             w.WriteLine("</Application></Directives>");
             Console.WriteLine($"netfix: runtime directives for {n} enums -> {rdx}");
@@ -641,15 +704,40 @@ static class Program
         return broken ? 3 : 0;
     }
 
-    // "Ns.Type, Assembly" of a generic argument as runtime directives name it (nested types with '+', the assembly the
-    // type is defined in; the facades' core types live in System.Private.CoreLib); null when it cannot be resolved
-    static string QualifiedArg(TypeReference a)
+    // the replacement whose parameters are the called member's, by type (the instance, a replacement's first parameter,
+    // is not compared). A member .NET 8 no longer has (a redirect that is not Always) may be named with types that moved,
+    // so for those alone one of the same count serves when no type list matches.
+    static (MethodDefinition m, bool always) Match(List<(MethodDefinition m, bool always)> cands, MethodReference mr)
     {
-        if (a is GenericInstanceType || a is ArrayType || a.IsGenericParameter || a is ByReferenceType || a is PointerType) return null;
-        var d = Safe(() => a.Resolve()); if (d == null) return null;
+        int skip = mr.HasThis && mr.Name != ".ctor" ? 1 : 0;
+        var want = mr.Parameters.Select(p => p.ParameterType.FullName).ToList();
+        foreach (var c in cands) if (c.m.Parameters.Skip(skip).Select(p => p.ParameterType.FullName).SequenceEqual(want)) return c;
+        foreach (var c in cands) if (!c.always) return c;
+        return default;
+    }
+
+    // the assembly a definition lives in, as runtime directives name it (the facades' core types are CoreLib's)
+    static string Home(TypeDefinition d)
+    {
         var asm = d.Module.Assembly.Name.Name;
-        if (asm == "mscorlib" || asm == "netstandard" || asm == "System.Runtime" || asm == "System.Private.CoreLib") asm = "System.Private.CoreLib";
-        return d.FullName.Replace('/', '+') + "," + asm;
+        return asm == "mscorlib" || asm == "netstandard" || asm == "System.Runtime" ? "System.Private.CoreLib" : asm;
+    }
+    // a type's name as runtime directives write it, and its home: nested types with '+', a generic instance's arguments
+    // each "[Name,Assembly]" (themselves generic instances or arrays, as deep as they go: a nested generic was dropped
+    // before), a one-rank array with "[]"; null when any part does not resolve
+    static (string name, string home)? TypeName(TypeReference a)
+    {
+        if (a is ArrayType at) { if (!at.IsVector) return null; var e = TypeName(at.ElementType); return e == null ? null : (e.Value.name + "[]", e.Value.home); }
+        if (a.IsGenericParameter || a is ByReferenceType || a is PointerType) return null;
+        if (a is GenericInstanceType gi)
+        {
+            var gd = Safe(() => gi.ElementType.Resolve()); if (gd == null) return null;
+            var args = new List<string>();
+            foreach (var x in gi.GenericArguments) { var q = TypeName(x); if (q == null) return null; args.Add("[" + q.Value.name + "," + q.Value.home + "]"); }
+            return (gd.FullName.Replace('/', '+') + "[" + string.Join(",", args) + "]", Home(gd));
+        }
+        var d = Safe(() => a.Resolve()); if (d == null) return null;
+        return (d.FullName.Replace('/', '+'), Home(d));
     }
     static readonly Dictionary<string, int> WinChar = new() { ["DirectorySeparatorChar"] = '\\', ["AltDirectorySeparatorChar"] = '/', ["VolumeSeparatorChar"] = ':', ["PathSeparator"] = ';' };
     public static IEnumerable<TypeDefinition> AllTypesOf(ModuleDefinition m) => AllTypes(m.Types);

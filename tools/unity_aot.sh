@@ -51,6 +51,8 @@ if [ -z "$JOBS" ]; then
     JOBS=$(( MEM / 2147483648 )); [ "$JOBS" -gt "$CPU" ] && JOBS=$CPU; [ "$JOBS" -lt 1 ] && JOBS=1
 fi
 SDK=$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)
+# with no SDK, "-isysroot $SDK" took the next flag as its path and every configure failed far from the cause
+if [ -z "$SDK" ]; then [ "$DRY" = 1 ] && SDK="<macOS SDK>" || die "no macOS SDK (xcrun --sdk macosx --show-sdk-path): install Xcode or its command line tools"; fi
 MINOS=${UNITY_MINOS:-11.0}   # the first macOS with arm64; the same floor for both halves keeps one deployment target
 
 run() {   # every command that changes something goes through here, so --dry-run shows the whole build
@@ -65,7 +67,11 @@ die() { echo "unity_aot: $*" >&2; exit 1; }
 
 # ---- 1. detection ------------------------------------------------------------------------------------------------
 mkdir -p "$OUT/logs"
-python3 -I -B "$H/tools/unity.py" detect --json "$GAME" > "$OUT/detect.json" || true
+python3 -I -B "$H/tools/unity.py" detect --json "$GAME" > "$OUT/detect.json" 2> "$OUT/logs/detect.log" || true
+# a detection that wrote no JSON (a crash, a game folder it could not read) is said with its own words, not as a
+# traceback from the first field read
+python3 -I -B -c 'import json,sys; json.load(open(sys.argv[1]))' "$OUT/detect.json" 2>/dev/null \
+    || die "detection gave no answer for $GAME: $(tail -3 "$OUT/logs/detect.log" 2>/dev/null | tr '\n' ' ')"
 J() { python3 -I -B -c 'import json,sys; v=json.load(open(sys.argv[1])); [v:=v.get(k) if isinstance(v,dict) else None for k in sys.argv[2].split(".")]; print(" ".join(v) if isinstance(v,list) else ("" if v is None else v))' "$OUT/detect.json" "$1"; }
 ROUTE=$(J route); WHY=$(J why)
 [ "$ROUTE" = aot ] || die "not compiled ahead of time: route '$ROUTE': $WHY"
@@ -262,11 +268,15 @@ if [ ! -x "$SRC/configure" ]; then
     fi
 fi
 
+# a cache key over everything a build is made from: the fork's commit and patches, the options, the compilers by path
+# and version, the SDK and the deployment floor. A hand-kept part ("r2") was forgotten as often as it was bumped, and a
+# build from another commit or compiler was taken as current.
+buildkey() { { printf '%s\n' "$COMMIT" "$PSUM" "$SDK" "$MINOS" "$@"; "$CLANG" --version 2>/dev/null | head -1; } | shasum -a 256 | cut -c1-24; }
 build() {   # build <kind compiler|runtime> <arch> <prefix>
     local kind=$1 a=$2 pre=$3 b="$CACHE/build/$BRANCH/$1-$2" t; t=$(triple "$a")
     local cc="$CLANG -arch $a -isysroot $SDK -mmacosx-version-min=$MINOS" flags="$COMMON $(gcflags)"
     run mkdir -p "$b"
-    local extra=
+    local extra= off=
     # Mono 2.6 has no cross compiler support worth the name (no offsets tool, its Win32 and arch choices are the
     # host's): its x86_64 compiler and runtime are built natively on an Intel Mac. The configure output comes from a
     # Mac with autotools (tools/unity_autogen.sh <branch> --legacy), so the Intel Mac needs none.
@@ -279,7 +289,7 @@ build() {   # build <kind compiler|runtime> <arch> <prefix>
     elif [ "$a" != "$HOSTARCH" ]; then
         # a cross compiler runs here and writes $a code; Mono needs the target's structure offsets, read from the
         # target runtime's build tree by the fork's offsets tool (libclang)
-        local off="$CACHE/build/$BRANCH/offsets-$t.h"
+        local off; off="$CACHE/build/$BRANCH/offsets-$t-$(buildkey offsets "$t").h"   # made again for another commit or patch set
         if [ ! -f "$off" ]; then
             [ -f "$SRC/mono/tools/offsets-tool/offsets-tool.py" ] || [ "$DRY" = 1 ] || die "the fork has no mono/tools/offsets-tool: build the $a compiler on a $a Mac instead"
             local lc; lc=$(find "$(xcode-select -p)" -name libclang.dylib 2>/dev/null | head -1); [ -n "$lc" ] || [ "$DRY" = 1 ] || die "no libclang.dylib for the offsets tool"
@@ -292,15 +302,13 @@ build() {   # build <kind compiler|runtime> <arch> <prefix>
             run python3 "$SRC/mono/tools/offsets-tool/offsets-tool.py" --targetdir="$CACHE/build/$BRANCH/runtime-$a" --abi="$abi" \
                 --monodir="$SRC" --outfile="$off" --libclang="$lc" --sysroot="$sys" ${opre[@]+"${opre[@]}"}
         fi
-        flags="$flags --target=$t --with-cross-offsets=$off"
+        flags="$flags --target=$t"   # and --with-cross-offsets, added as one word below
         cc="$CLANG -arch $HOSTARCH -isysroot $SDK"
     fi
     # the fork is older than clang 16, which made two of its warnings errors: a pointer stored into an integer register
     # field (exceptions-arm64.c) and a GC callback declared with its own argument type (boehm-gc.c); both are as meant
     # the cache holds for one set of patches and options: a build made before a patch or an option changed is made
     # again (make recompiles only what changed)
-    local key; key="$PSUM $(printf '%s' "$flags $extra" | shasum -a 256 | cut -c1-16)"
-    [ -f "$pre/.done" ] && [ "$(cat "$pre/.done")" = "$key" ] && { say "$kind $a: cached at $pre"; return; }
     OLDC="-Wno-error=int-conversion -Wno-error=incompatible-function-pointer-types"
     # Mono 2.6 is C of 2009: clang 16 made its implicit declarations and loose pointer types errors, and it inlines
     # the gnu89 way; the defines are Unity's own for this runtime on the Mac
@@ -308,12 +316,16 @@ build() {   # build <kind compiler|runtime> <arch> <prefix>
     # gcc's two, and with llvm-mingw clang's: implicit declarations and function pointer types are errors since clang 16
     [ "$a" = i686 ] && [ "$kind" = runtime ] && OLDC="-Wno-error=int-conversion -Wno-error=incompatible-pointer-types$(mingw_is_clang && echo ' -Wno-error=incompatible-function-pointer-types -Wno-error=implicit-function-declaration -Wno-error=implicit-int')"
     local cxx="${cc/#$CLANG/$CLANGXX}"; cxx="${cxx/-gcc /-g++ }"   # Xcode's clang -> clang++, mingw's gcc -> g++
+    local key; key=$(buildkey "$kind" "$a" "$flags" "$extra" "$cc" "$cxx" "$OLDC" "${MINGW_DIR:-}" "$( [ "$a" = i686 ] && "$MGP-gcc" --version 2>/dev/null | head -1)")
+    [ -f "$pre/.done" ] && [ "$(cat "$pre/.done")" = "$key" ] && { say "$kind $a: cached at $pre"; return; }
+    # the options as words; the offsets header is one word of its own, so a cache folder with a space stays one path
+    local -a fa; read -ra fa <<< "$flags"; [ -n "${off:-}" ] && fa+=("--with-cross-offsets=$off")
     say "$kind $a: configure $flags"
     ( cd "$b" 2>/dev/null || [ "$DRY" = 1 ]
       # the 32-bit Windows runtime's configure finds the rest of mingw (ar, ranlib, windres, strip) by its prefix on PATH:
       # there, and only there
       [ "$a" = i686 ] && [ "$kind" = runtime ] && [ -n "$MINGW_DIR" ] && export PATH="$MINGW_DIR:$PATH"
-      runlog "$OUT/logs/configure-$kind-$a.log" env CC="$cc" CXX="$cxx" CFLAGS="-O2 -g $OLDC" "$SRC/configure" --prefix="$pre" $flags &&
+      runlog "$OUT/logs/configure-$kind-$a.log" env CC="$cc" CXX="$cxx" CFLAGS="-O2 -g $OLDC" "$SRC/configure" --prefix="$pre" "${fa[@]}" &&
       # Mono's own unit tests link against SGen, which this build leaves out: skipped in every sub-make
       runlog "$OUT/logs/make-$kind-$a.log" make -j"$JOBS" native_unit_test_dirs= managed_unit_test_dirs= $extra &&
       runlog "$OUT/logs/install-$kind-$a.log" make install native_unit_test_dirs= managed_unit_test_dirs= $extra ) || die "$kind $a failed: see $OUT/logs/*-$kind-$a.log"
@@ -353,22 +365,22 @@ findmono() { for x in "$1"/bin/*mono-bdwgc "$1"/bin/*mono-boehm "$1"/bin/*mono-s
 # the runtime that runs it is this copy's own, with its JIT: a build tool that never ships.
 classlibs() {
     local cs="$CACHE/src/$BRANCH-classlibs" pro="$CACHE/build/$BRANCH/classlibs" key
-    key="$PSUM $BCL r2"   # r2: the class library's runtime with Unity's Boehm settings
-    if [ -f "$pro/.done" ] && [ "$(cat "$pro/.done")" = "$key" ] && [ -d "$pro/$BCL" ]; then say "class library $BCL: cached at $pro"; return; fi
     local cc="$CLANG -arch $HOSTARCH -isysroot $SDK -mmacosx-version-min=$MINOS"
+    local CLRELAX="-Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=incompatible-function-pointer-types"
+    local clcommon; clcommon=$(printf '%s\n' $COMMON | grep -vx -- '--disable-mcs-build' | tr '\n' ' ')
+    local gcf; gcf=$(gcflags "$SRC") || exit 1   # the copy below is of this tree: the same configure
+    key=$(buildkey classlibs "$BCL" "$cc" "$CLRELAX" "$clcommon" "$gcf")
+    if [ -f "$pro/.done" ] && [ "$(cat "$pro/.done")" = "$key" ] && [ -d "$pro/$BCL" ]; then say "class library $BCL: cached at $pro"; return; fi
     run rm -rf "$cs" "$pro"; run mkdir -p "$pro"
     run cp -R "$SRC" "$cs"
     say "class library $BCL: configure, the runtime and mcs with monolite (this takes a while once)"
     # the C errors clang 16 and later make of old C that are harmless here: pointer types that differ only in what they
     # point to (Xcode's clang 17: boehm-gc.c passes MonoObject ** for void **). An implicit declaration stays an error:
-    # on arm64 it would cut a returned pointer to an int
-    local CLRELAX="-Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=incompatible-function-pointer-types"
+    # on arm64 it would cut a returned pointer to an int (CLRELAX, above)
     # Boehm configured as Unity configures it (COMMON: no thread-local allocation, no parallel marking, no thread
     # discovery). Without them this runtime - the one that runs mcs - crashed in GC_unregister_my_thread_inner as each
     # of mcs's threads ended (arm64, the M4); the runtime and compiler builds, which have them, run. Only
     # --disable-mcs-build is left out: this build is the one that makes mcs
-    local clcommon; clcommon=$(printf '%s\n' $COMMON | grep -vx -- '--disable-mcs-build' | tr '\n' ' ')
-    local gcf; gcf=$(gcflags "$cs") || exit 1   # read before the cd, outside the subshell: a die there would only end it
     ( cd "$cs" 2>/dev/null || [ "$DRY" = 1 ]
       runlog "$OUT/logs/configure-classlibs.log" env CC="$cc" CXX="${cc/#$CLANG/$CLANGXX}" CFLAGS="-O1 -g $CLRELAX" \
           ./configure --prefix="$pro/prefix" $clcommon --with-unityjit=yes $gcf &&
@@ -403,7 +415,7 @@ fi
 mkdir -p "$OUT/managed" "$OUT/runtime"
 run cp -p "$MANAGED"/*.dll "$OUT/managed/"
 # corlib first: every other image refers to it, and the compiler loads its image to compile the rest
-ASMS=$(cd "$MANAGED" && { ls mscorlib.dll 2>/dev/null; ls *.dll | grep -vx mscorlib.dll; })
+ASMS=$(cd "$MANAGED" && { ls mscorlib.dll 2>/dev/null; ls *.dll | { grep -vx mscorlib.dll || true; }; })   # a game with corlib alone: grep finding nothing is no failure
 FAILED=0
 for a in $ARCHES; do
     RT="$CACHE/build/$BRANCH/prefix-runtime-$a"; CP="$CACHE/build/$BRANCH/prefix-compiler-$a"
