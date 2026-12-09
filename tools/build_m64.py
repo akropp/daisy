@@ -313,7 +313,7 @@ def build(src, out, jobs=None, log=print, extras=(), library=False, env=(), redi
     inc = ['-I', rt + '/m64', '-I', rt + '/arm64']
     cc = ['clang', '-arch', 'arm64', '-mmacosx-version-min=11.0', '-O2', '-w', '-fno-strict-aliasing', f'-ffile-prefix-map={H}=.', f'-ffile-prefix-map={out}=.'] + (['-DM64_LIBRARY'] if library else [])
     srcs = files + [(os.path.join(rt, 'm64', x), ['-fexceptions'] if x == 'm64glue.c' else ['-std=c++17'] if x.endswith('.cpp') else [])
-                    for x in ('m64glue.c', 'm64abi.c', 'm64load.c', 'm64objc.m', 'm64exc.mm') + (('m64new.cpp',) if newrepl[0] or newrepl[2] else ())] + \
+                    for x in ('m64glue.c', 'm64abi.c', 'm64load.c', 'm64objc.m', 'm64exc.mm', 'm64test.m') + (('m64new.cpp',) if newrepl[0] or newrepl[2] else ())] + \
            [(os.path.join(out, 'm64_image.c'), []), (os.path.join(out, 'm64_sigs.m'), [])]
     if library or export_stubs:
         # each export of the library: a function becomes a stub into its lifted code (x16 = the program's address, then

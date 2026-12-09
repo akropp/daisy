@@ -135,6 +135,7 @@ uint64_t m64_typed_guest(uint64_t host_entry);   /* the program function behind 
 /* ---------------------------------------------------------------- m64objc.m */
 void m64_objc_load(const m64_image *I);   /* one image's classes, categories, +load */
 void m64_objc_bundles(void);              /* NSBundle loads the program's own plug-ins (m64load.c) */
+void m64_test_start(void);              /* M64_TEST: DAISY's own tests drive the app from inside (m64test.m) */
 int m64_avx(void);                       /* AVX offered (every image lifted its VEX code) */
 void m64_cpu_init(void);
 void m64_jit_init(void);

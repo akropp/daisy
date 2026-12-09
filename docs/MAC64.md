@@ -169,6 +169,17 @@ while running cannot be run as it is. What is done instead:
      `NODE_OPTIONS=--jitless`. `RT_PKG=1 tests/mac64/rt_test.sh` runs both.
    Python in an app (py2app, PyInstaller) has no JIT and is lifted with the app as its library.
 
+## 7b. Testing a whole app (M64_TEST)
+
+`runtime/m64/m64test.m` drives a rewritten app from inside its own process, through its NSApplication (no
+Accessibility permission, nothing outside the app touched), as W64_TEST_KEYS and DAISY_X11_TEST do for the other
+routes: `M64_TEST="<ms>:<step>|<step>|..."` with steps to click a button by title in any window (an alert's
+included), choose a menu item by title, type, click, wait for a window by title, list the windows, read the app
+delegate's value at a key path, open a file as the Finder would, save a window's picture, and quit. Each step prints
+`m64: test ...`. `tests/mac64/transmission.sh` uses it on a real Intel-only app, Transmission 3.00 (pinned disk
+image), converted through DAISY's own convert.sh: the first-launch alert, the main window, a .torrent made from a local
+file (`tests/mac64/mktorrent.py`) listed by name and size, Preferences, and a clean quit.
+
 ## 8. Known limits
 - Struct arguments to untyped callbacks (function pointers stored in structures and called by the Mac) are not
   converted.

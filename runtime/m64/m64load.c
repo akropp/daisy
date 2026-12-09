@@ -297,6 +297,7 @@ static void start(int argc, char **argv, char **envp, char **apple) {
 int main(int argc, char **argv, char **envp, char **apple) {
     start(argc, argv, envp, apple);
     m64_objc_bundles();
+    m64_test_start();
     const m64_image *I = m64_prog.images[0];
     if (!I->main_fn) m64_die("the program has no main (LC_MAIN)");
     uint64_t a[4] = {(uint64_t)argc, (uint64_t)(uintptr_t)argv, (uint64_t)(uintptr_t)envp, (uint64_t)(uintptr_t)apple};
