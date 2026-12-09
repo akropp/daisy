@@ -12,6 +12,12 @@ set -u
 APP=${1:?app copy}; W=${2:?work dir}; PY=${PY:-python3}
 T=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$W"
+# the Python that lifts needs capstone. DAISY.app's own has it in its isolated (-I) path; a Mac's python3 with
+# capstone installed for the user (pip3 install --user) has it only outside -I, and every build failed there
+# ("could not be rewritten") while rt_swap, which needs no capstone, went through (the M4's rt_test)
+if "$PY" -I -c 'import capstone' 2>/dev/null; then BPY=("$PY" -I -B)
+elif "$PY" -c 'import capstone' 2>/dev/null; then BPY=("$PY" -B); echo "m64_rtapp: capstone is in $PY's user site only: builds run without -I" >&2
+else echo "m64_rtapp: $PY has no capstone (pip3 install capstone, or set PY to DAISY.app's python): nothing can be rewritten" >&2; exit 1; fi
 "$PY" -I -B "$T/rt_swap.py" swap "$APP" > "$W/rt.json" || { echo "m64_rtapp: the runtime could not be replaced" >&2; exit 1; }
 list() { "$PY" -I -c 'import json,sys; [print(x) for x in json.load(open(sys.argv[1]))[sys.argv[2]]]' "$W/rt.json" "$1"; }
 list swapped | sed 's/^/STAGE /'
@@ -20,7 +26,7 @@ k=0; bad=0
 while IFS= read -r f; do
     [ -n "$f" ] || continue
     k=$((k + 1)); bn=$(basename "$f"); echo "STAGE Rewriting $bn for Apple silicon"
-    if MACOSX_DEPLOYMENT_TARGET=11.0 "$PY" -I -B "$T/build_m64.py" "$f" "$W/l$k" --library >&2; then
+    if MACOSX_DEPLOYMENT_TARGET=11.0 "${BPY[@]}" "$T/build_m64.py" "$f" "$W/l$k" --library >&2; then
         cp "$W/l$k/$bn" "$f" || bad=1
         for g in "$W/l$k/$bn".img "$W/l$k/$bn".[0-9]*.img "$W/l$k/libdaisycxx.dylib"; do [ -f "$g" ] && cp "$g" "$(dirname "$f")/"; done
     else echo "WARNING: $bn (a native library of the app's) could not be rewritten" >&2; echo "WARNING: $bn could not be rewritten"; fi
@@ -32,7 +38,7 @@ while IFS= read -r f; do
     # what rt_swap.py says this program's rewrite needs ("args"): a packed Node's V8 kept off its JIT, a Xamarin.Mac
     # launcher's Mono sent on to the arm64 one and its functions offered to Mono by name
     xa=(); while IFS= read -r e; do [ -n "$e" ] && xa+=("$e"); done < <("$PY" -I -c 'import json,sys; [print(x) for x in json.load(open(sys.argv[1]))["args"].get(sys.argv[2], [])]' "$W/rt.json" "$f")
-    if MACOSX_DEPLOYMENT_TARGET=11.0 "$PY" -I -B "$T/build_m64.py" "$f" "$W/p$k" ${xa[@]+"${xa[@]}"} >&2; then
+    if MACOSX_DEPLOYMENT_TARGET=11.0 "${BPY[@]}" "$T/build_m64.py" "$f" "$W/p$k" ${xa[@]+"${xa[@]}"} >&2; then
         hr="$(dirname "$f")/../Resources"; mkdir -p "$hr" && cp "$W/p$k/program" "$f" && cp "$W/p$k/program.img" "$hr/$hn.m64.img" || bad=1
         for g in "$W/p$k"/program.[0-9]*.img; do [ -f "$g" ] && cp "$g" "$hr/$hn.m64.${g##*/program.}"; done
         if [ -f "$W/p$k/libdaisycxx.dylib" ]; then mkdir -p "$(dirname "$f")/../Frameworks"; cp "$W/p$k/libdaisycxx.dylib" "$(dirname "$f")/../Frameworks/"; fi

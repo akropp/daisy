@@ -36,7 +36,7 @@ PINS = {
 CACHE = os.environ.get('DAISY_CXX_CACHE') or os.path.expanduser('~/Library/Caches/DAISY/cxx')
 LIB = 'libdaisycxx.dylib'
 # the bump when the recipe below changes: a kit built by an older recipe is rebuilt
-RECIPE = 4
+RECIPE = 5
 # The kit's inline namespace is std::__d, not std::__1, and the program's imports are renamed to it when they are bound
 # (tools/build_m64.py: "St3__1" -> "St3__d" in the mangled name, the same length and structure). libc++'s template
 # instantiations are weak definitions, and dyld merges a weak definition with any other image's of the same name: with
@@ -228,14 +228,20 @@ def analyze(dylib):
     fix = {}
     for l in subprocess.run(['xcrun', 'dyld_info', '-fixups', dylib], capture_output=True, text=True).stdout.splitlines():
         m = re.match(r'\s+\S+\s+\S+\s+(0x[0-9A-Fa-f]+)\s+rebase\s+(0x[0-9A-Fa-f]+)', l)
-        if m: fix[int(m.group(1), 16)] = int(m.group(2), 16)
+        if m: fix[int(m.group(1), 16)] = int(m.group(2), 16); continue
+        m = re.match(r'\s+\S+\s+\S+\s+(0x[0-9A-Fa-f]+)\s+bind\s', l)
+        if m: fix[int(m.group(1), 16)] = None   # a slot bound to another library (__cxa_pure_virtual): a slot all the same
     vslots = {}
     for n, (a, s) in enumerate(syms):
         if not s.startswith('__ZTV'): continue
         end = syms[n + 1][0] if n + 1 < len(syms) else a + 4096
+        # every slot to the vtable's end: one bound elsewhere (a pure virtual's __cxa_pure_virtual) is skipped, not the end.
+        # Stopping there left out error_category::message (after the pure virtual name()), so a program's override of
+        # it was called untyped and wrote the std::string it returns over the category object (cx2 on the M4)
         for slot, at in enumerate(range(a + 16, end, 8)):
-            f = fix.get(at)
-            if f is None: break
+            if at not in fix: break
+            f = fix[at]
+            if f is None: continue
             e = by_pc.get(f)
             if e and (e[2] or any('D' in x for x in e[1])): vslots.setdefault(s[5:], {})[slot] = e[1]
     return sorted(sret), ldsigs, vslots
@@ -357,6 +363,19 @@ def selftest():
             n = ts_rename(lib); b = open(lib, 'rb').read()
             arm('a type_info name is renamed std::__d -> std::__1 in place, another string with the same text is not',
                 n == 1 and b'NSt3__13barE\0' in b and b'NSt3__d3barE is not' in b, (n, b.count(b'NSt3__1')))
+    with tempfile.TemporaryDirectory() as t:
+        # a class whose vtable has a pure virtual (bound to __cxa_pure_virtual) before a function returning a std::string:
+        # that slot must be found (the walk once stopped at the pure virtual)
+        src = os.path.join(t, 'vt.cpp'); lib = os.path.join(t, 'libvt.dylib')
+        open(src, 'w').write('#include <string>\nstruct Cat { virtual ~Cat(); virtual const char *name() const = 0; virtual std::string message(int) const; };\n'
+                             'Cat::~Cat() {}\nstd::string Cat::message(int k) const { return std::to_string(k); }\n'
+                             'struct Gen : Cat { const char *name() const override { return "g"; } };\nGen g; const Cat &gen() { return g; }\n')
+        r = subprocess.run(['clang++', '-arch', 'arm64', '-std=c++17', '-g', '-O1', '-dynamiclib', src, '-o', lib], capture_output=True, text=True)
+        if r.returncode: arm('vtable walk (test library built)', False, r.stderr[-300:])
+        else:
+            vs = analyze(lib)[2]
+            arm('a slot returning a class in memory after a pure virtual is found (error_category::message after name())',
+                vs.get('3Cat', {}).get(3) == ['!{r=qqq}', '^v', 'i'], vs)
     with tempfile.TemporaryDirectory() as t:
         def bad(url, dst): open(dst, 'wb').write(b'not the archive')
         try: fetch('libcxx', t, get=bad); arm('negative control: a download that is not the pinned archive is refused', False, 'accepted')
