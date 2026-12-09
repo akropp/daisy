@@ -704,13 +704,23 @@ NATIVE(user32, DisableProcessWindowsGhosting, 0) { return 0; }
    below the program's stack pointer, where Windows puts them (runtime/arm64/glue.c a64_guest_alloca: the handlers
    then run below them, and the native's return gives the stack pointer back). Before this the arm64 handlers were
    handed host addresses cut to 32 bits. */
-typedef struct { uint32_t rec[20], ctx[180], disp, ptrs[2]; } seh32;
+typedef struct { uint32_t rec[20], ctx[180], disp, ptrs[2], node[2]; } seh32;
 #if defined(__aarch64__)
-uint32_t a64_guest_alloca(uint32_t n);
+uint32_t a64_guest_alloca(uint32_t n); void a64_handler_call(void);
 #define SEH32(name) seh32 *name = P(a64_guest_alloca(sizeof(seh32))); memset(name, 0, sizeof(seh32))
+#define SEH32_HANDLER_CALL() a64_handler_call()    /* a handler that catches does not return (glue.c, lvl_dead) */
 #else
 #define SEH32(name) seh32 name##_ = {{0}}, *name = &name##_
+#define SEH32_HANDLER_CALL() (void)0
 #endif
+/* While a handler runs, Windows keeps a registration of its own at fs:[0], in front of the program's. Microsoft's
+   C++ handler counts on it: before it unwinds to a catch it saves fs:[0] ("the dispatcher's marker node"), and
+   afterwards links that node in front of the catching frame again. With no node of ours the saved one was the
+   program's own frame; when that was the catching frame itself it was linked to itself, and the next throw inside
+   the catch block walked that one frame for ever (a program sat there using a whole core, no window).
+   The node's handler is never called: it only passes a nested exception on, which the walk below does itself. */
+CDECL(kernel32, DaisyDispatcherNode) { return 1; }
+static uint32_t exc_guard(void) { static uint32_t g; if (!g) g = pe2_native_addr("kernel32", "DaisyDispatcherNode"); return g; }
 NATIVE(kernel32, RaiseException, 4) {
     SEH32(S); uint32_t *rec = S->rec, *ctx = S->ctx, *disp = &S->disp;
     rec[0] = a[0]; rec[1] = a[1] & 1; rec[4] = a[2] > 15 ? 15 : a[2];
@@ -723,8 +733,12 @@ NATIVE(kernel32, RaiseException, 4) {
         if ((int32_t)(uint32_t)pe2_callback(veh[i], &arg, 1) == -1) return 0;
     }
     for (uint32_t f = *teb32(TEB_SEH); f != 0xffffffff && f; f = ((uint32_t *)P(f))[0]) {
+        if (((uint32_t *)P(f))[1] == exc_guard()) continue;      /* a marker node of an exception being handled: pass on */
         uint32_t args[4] = {A32(rec), f, A32(ctx), A32(disp)};
+        S->node[0] = *teb32(TEB_SEH); S->node[1] = exc_guard(); *teb32(TEB_SEH) = A32(S->node);
+        SEH32_HANDLER_CALL();
         uint32_t r = (uint32_t)pe2_callback(((uint32_t *)P(f))[1], args, 4);
+        *teb32(TEB_SEH) = S->node[0];
         if (r == 0) return 0;           /* ExceptionContinueExecution */
         if (r != 1) break;              /* nested / collided: give up */
     }
@@ -739,7 +753,7 @@ NATIVE(kernel32, RtlUnwind, 4) {
     uint32_t f = *teb32(TEB_SEH);
     while (f != 0xffffffff && f && f != a[0]) {
         uint32_t args[4] = {A32(rec), f, A32(ctx), A32(disp)};
-        pe2_callback(((uint32_t *)P(f))[1], args, 4);
+        if (((uint32_t *)P(f))[1] != exc_guard()) pe2_callback(((uint32_t *)P(f))[1], args, 4);
         f = ((uint32_t *)P(f))[0];
         *teb32(TEB_SEH) = f;
     }

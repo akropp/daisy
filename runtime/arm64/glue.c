@@ -15,6 +15,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <stdatomic.h>
 #include <signal.h>
 #include <stdio.h>
@@ -193,6 +194,25 @@ static uint32_t call_native(cpu_t *c, uint32_t t) {
     return ret;
 }
 
+/* Exception handlers that do not come back. RaiseException calls the program's handlers as nested native -> guest
+   calls. A handler that takes the exception (a C++ catch, an __except block) never returns: it unwinds, moves the
+   program's stack pointer up to the catching function and carries on from there. The nested call it ran in is then
+   dead, but its host frames (RaiseException, the nested run) would stay, and the next return to a SENTINEL would be
+   taken for the end of the handler call: the registers saved at the throw would come back. So each nested run made
+   for a handler (a64_handler_call marks the next one) knows the program's stack pointer at the throw; once the
+   program is seen above it (at the next Windows call or SENTINEL), the dead runs are dropped and the program goes
+   on in the run that owns that stack. */
+typedef struct runlvl { struct runlvl *up; jmp_buf jb; uint32_t limit, depth; } runlvl;
+static __thread runlvl *t_lvl;
+static __thread int t_handler_call;
+void a64_handler_call(void) { t_handler_call = 1; }
+static inline int lvl_dead(cpu_t *c) { runlvl *l = t_lvl; return l && c->r[ESP] >= l->limit; }
+static void lvl_drop(cpu_t *c, uint32_t t) {
+    runlvl *l = t_lvl;
+    while (l->up && c->r[ESP] >= l->limit) l = l->up;
+    c->eip = t; _longjmp(l->jb, 1);
+}
+
 void a64_go(cpu_t *c) {
     uint32_t t = c->eip;
     for (;;) {
@@ -200,8 +220,8 @@ void a64_go(cpu_t *c) {
         if (__builtin_expect(__atomic_load_n(c->poll, __ATOMIC_RELAXED), 0)) { c->eip = t; a64_safepoint(c); }
         blk_fn f = lookup(t);
         if (f) MUSTTAIL return f(c);
-        if (t == SENTINEL) return;                        /* the end of a native -> guest call */
-        if (t - PE2_STUBS < STUB_END) { t = call_native(c, t); continue; }
+        if (t == SENTINEL) { if (lvl_dead(c)) lvl_drop(c, t); return; }   /* the end of a native -> guest call */
+        if (t - PE2_STUBS < STUB_END) { if (lvl_dead(c)) lvl_drop(c, t); t = call_native(c, t); continue; }
         /* not a block start: a thunk the program built (Delphi, ATL), or a target that was never found as code */
         fixres r = pe2_fix_target(t, 0);
         if (r.ecx >> 32) c->r[ECX] = (uint32_t)r.ecx;
@@ -271,7 +291,13 @@ static void run(cpu_t *c, uint32_t target, const uint32_t *args, uint32_t n, uin
     c->r[EAX] = 0; c->r[ECX] = ecx; c->r[EDX] = 0; c->r[EBX] = 0; c->r[ESI] = 0; c->r[EDI] = 0; c->r[EBP] = 0;
     c->r[ESP] = sp; c->df = 0; c->eip = target;
     c->depth++;
+    /* a handler call (see lvl_dead): dead once the program's stack pointer is back at or above the throw's */
+    runlvl lv; lv.up = t_lvl; lv.depth = c->depth; lv.limit = t_handler_call && c->depth > 1 ? sp + 4 * n + 4 + 240 : 0xffffffffu;
+    t_handler_call = 0;
+    if (_setjmp(lv.jb)) c->depth = lv.depth;             /* runs above this one were dropped: go on at c->eip */
+    t_lvl = &lv;
     a64_go(c);
+    t_lvl = lv.up;
     c->depth--;
 }
 
