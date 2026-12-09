@@ -87,7 +87,14 @@ static void raw_fstatfs_old(cpu_t *c, uint64_t fn) {
     (void)fn; struct statfs s; int r = fstatfs((int)c->r[7], &s);
     if (!r) statfs_old(&s, (uint8_t *)(uintptr_t)c->r[6]); ret(c, (uint64_t)(int64_t)r);
 }
+/* ___chkstk_darwin: an x86-64 function with a frame over a page calls it with the frame's size in rax, then subtracts
+   rax from rsp; it probes the pages and returns every register as it was. Bound to the Mac's arm64 one (which takes
+   its size in x15) through the untyped call, rax came back as x0, the program's rdi: main's 11 KB frame became one of
+   argc bytes, its locals lay under its stack pointer, and calls overwrote them (the Java launcher's stack canary,
+   exit 134). The program's stack is mapped whole (m64glue.c m64_cpu), so nothing needs probing: it returns. */
+static void raw_chkstk(cpu_t *c, uint64_t fn) { (void)fn; c->eip = LD64(0, c->r[4]); c->r[4] += 8; }
 void m64_posix_init(void) {
+    m64_raw_name_only("___chkstk_darwin", raw_chkstk);
     m64_raw_name_only("stat", raw_stat_old); m64_raw_name_only("lstat", raw_lstat_old); m64_raw_name_only("fstat", raw_fstat_old);
     m64_raw_name_only("readdir", raw_readdir_old); m64_raw_name_only("readdir_r", raw_readdir_r_old); m64_raw_name_only("closedir", raw_closedir_old);
     m64_raw_name_only("statfs", raw_statfs_old); m64_raw_name_only("fstatfs", raw_fstatfs_old);

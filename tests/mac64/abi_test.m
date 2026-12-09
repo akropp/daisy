@@ -109,6 +109,10 @@ static uint64_t g_path, g_buf, g_dir;
 static void G23(cpu_t *c) { c->r[7] = g_path; c->r[6] = g_buf; push_call(c, A(24), key_stat); MUSTTAIL return a64_go(c); }
 static void G24(cpu_t *c) { ret(c); MUSTTAIL return a64_go(c); }
 static void G25(cpu_t *c) { c->r[7] = g_dir; push_call(c, A(24), key_readdir); MUSTTAIL return a64_go(c); }
+/* G26: an x86-64 prologue's stack probe: rax = the frame's size, ___chkstk_darwin, then G27 reads rax back */
+static uint64_t key_chk, chk_rax;
+static void G26(cpu_t *c) { c->r[0] = 0x2c40; c->r[7] = 1; push_call(c, A(27), key_chk); MUSTTAIL return a64_go(c); }
+static void G27(cpu_t *c) { chk_rax = c->r[0]; ret(c); MUSTTAIL return a64_go(c); }
 /* host functions with vectors */
 static simd_float4 vmix(simd_float4 a, simd_float4 b, float k) { return a + b * k; }
 static simd_float4x4 vmat(simd_float4 d) { return simd_diagonal_matrix(d); }
@@ -126,7 +130,7 @@ int m64_load_path(const char *p) { (void)p; return -1; }
 uint64_t m64_first_class(int k) { (void)k; return 0; }
 static const char *const vsel_enc[] = {"x16", "@", ":"};
 static const a64_entry64 map[] = {{0, G1}, {0, G2}, {0, G3}, {0, G4}, {0, G5}, {0, G6}, {0, G7}, {0, G8}, {0, G9}, {0, G10}, {0, G11}, {0, G12}, {0, G13},
-                                  {0, G14}, {0, G15}, {0, G16}, {0, G17}, {0, G18}, {0, G19}, {0, G20}, {0, G21}, {0, G22}, {0, G23}, {0, G24}, {0, G25}};
+                                  {0, G14}, {0, G15}, {0, G16}, {0, G17}, {0, G18}, {0, G19}, {0, G20}, {0, G21}, {0, G22}, {0, G23}, {0, G24}, {0, G25}, {0, G26}, {0, G27}};
 #define NMAP (sizeof map / sizeof *map)
 static a64_entry64 mapw[NMAP];
 static a64_mod64 mod = {0, NMAP, 0, mapw, 0, 0};
@@ -498,6 +502,12 @@ int main(void) {
             r == 0 && ino == (uint32_t)st.st_ino && mode == st.st_mode && size == st.st_size && b[119] == 0 && namok,
             "rc %llu ino %u/%u mode %o size %lld name %s", (unsigned long long)r, ino, (uint32_t)st.st_ino, mode, (long long)size, od ? (const char *)od + 8 : "(none)");
         closedir(d1); closedir(d2);
+    }
+    /* 38. ___chkstk_darwin leaves rax (the frame's size) as it was: the program subtracts it from rsp next */
+    {
+        key_chk = m64_raw_key("___chkstk_darwin");
+        m64_call(A(26), 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        arm("an x86-64 stack probe (___chkstk_darwin) returns with rax still the frame's size, not the Mac's x0", key_chk && chk_rax == 0x2c40, "rax %#llx (want 0x2c40)", (unsigned long long)chk_rax);
     }
     printf("abi_test: %d ok, %d failed\n", oks, fails);
     return fails != 0;

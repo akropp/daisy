@@ -92,7 +92,13 @@ app_via_open() {   # app_via_open <name> <source> <frameworks>
         else cp "$d/out/program" "$A/MacOS/$n"; cp "$d/out/program.img" "$A/Resources/m64.img"
              for k in "$d"/out/program.[0-9]*.img; do [ -f "$k" ] && cp "$k" "$A/Resources/m64.${k##*/program.}"; done; fi
         rm -f "$d/$b.out" "$d/$b.err"
-        bounded 60 /usr/bin/open -W -n --stdout "$d/$b.out" --stderr "$d/$b.err" "$d/$b.app"
+        bounded 60 /usr/bin/open -W -n --stdout "$d/$b.out" --stderr "$d/$b.err" "$d/$b.app" > "$d/$b.open.log" 2>&1
+        # an empty answer is LaunchServices' as often as the program's (the M4: the arm64 reference itself came back
+        # empty once while the rewritten one printed): once more, then the program directly, and say which it was
+        if [ ! -s "$d/$b.out" ]; then
+            bounded 60 /usr/bin/open -W -n --stdout "$d/$b.out" --stderr "$d/$b.err" "$d/$b.app" >> "$d/$b.open.log" 2>&1
+            [ -s "$d/$b.out" ] || { bounded 60 "$A/MacOS/$n" > "$d/$b.out" 2> "$d/$b.err"; echo "$n: the $b build printed nothing through LaunchServices twice ($(head -c 200 "$d/$b.open.log" | tr '\n' ' ')); run directly instead"; }
+        fi
     done
     if [ -s "$d/native.out" ] && cmp -s "$d/native.out" "$d/m64.out"; then pass "$n: $(wc -l < "$d/m64.out" | tr -d ' ') lines identical (started through LaunchServices in the console user's session)"
     else fail "$n (through LaunchServices): first difference: $(diff "$d/native.out" "$d/m64.out" 2>&1 | head -4 | tr '\n' ' ' | cut -c1-300); stderr: $(grep -m2 'm64:' "$d/m64.err" 2>/dev/null | tr '\n' ' ' | cut -c1-300)"; fi

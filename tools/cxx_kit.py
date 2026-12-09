@@ -36,7 +36,7 @@ PINS = {
 CACHE = os.environ.get('DAISY_CXX_CACHE') or os.path.expanduser('~/Library/Caches/DAISY/cxx')
 LIB = 'libdaisycxx.dylib'
 # the bump when the recipe below changes: a kit built by an older recipe is rebuilt
-RECIPE = 5
+RECIPE = 6   # 6: a pure virtual slot typed from its overrider (error_category::message)
 # The kit's inline namespace is std::__d, not std::__1, and the program's imports are renamed to it when they are bound
 # (tools/build_m64.py: "St3__1" -> "St3__d" in the mangled name, the same length and structure). libc++'s template
 # instantiations are weak definitions, and dyld merges a weak definition with any other image's of the same name: with
@@ -231,7 +231,7 @@ def analyze(dylib):
         if m: fix[int(m.group(1), 16)] = int(m.group(2), 16); continue
         m = re.match(r'\s+\S+\s+\S+\s+(0x[0-9A-Fa-f]+)\s+bind\s', l)
         if m: fix[int(m.group(1), 16)] = None   # a slot bound to another library (__cxa_pure_virtual): a slot all the same
-    vslots = {}
+    vslots, pure = {}, []
     for n, (a, s) in enumerate(syms):
         if not s.startswith('__ZTV'): continue
         end = syms[n + 1][0] if n + 1 < len(syms) else a + 4096
@@ -241,9 +241,32 @@ def analyze(dylib):
         for slot, at in enumerate(range(a + 16, end, 8)):
             if at not in fix: break
             f = fix[at]
-            if f is None: continue
+            if f is None: pure.append((s[5:], slot)); continue
             e = by_pc.get(f)
             if e and (e[2] or any('D' in x for x in e[1])): vslots.setdefault(s[5:], {})[slot] = e[1]
+    # A pure virtual has no code, so its slot's type comes from a class of the library that overrides it (the same
+    # function, the same slot: a base at offset 0 is a prefix of the class's vtable). libc++'s error_category::message
+    # is pure: without this the abstract class had no row, a program's category (derived from error_category itself)
+    # got no typed entry for message(), and the library's call wrote the string over the category object (cx2, M4).
+    # The bases come from the type_info objects: __si_class_type_info {vptr, name, base}, one public base at offset 0
+    # (multiple inheritance is left out: its base offsets are data the fixups do not show).
+    at_sym = {a: s for a, s in syms}
+    bases = {}
+    for a, s in syms:
+        if not s.startswith('__ZTI'): continue
+        bs = []
+        b = at_sym.get(fix.get(a + 16) or -1)
+        if b and b.startswith('__ZTI'): bs.append(b[5:])
+        bases[s[5:]] = bs
+    def ancestors(t, seen=None):
+        seen = seen if seen is not None else set()
+        for b in bases.get(t, []):
+            if b not in seen: seen.add(b); ancestors(b, seen)
+        return seen
+    for t, slot in pure:
+        if slot in vslots.get(t, {}): continue
+        for d, ks in sorted(vslots.items()):
+            if slot in ks and t in ancestors(d): vslots.setdefault(t, {})[slot] = ks[slot]; break
     return sorted(sret), ldsigs, vslots
 
 
@@ -367,15 +390,21 @@ def selftest():
         # a class whose vtable has a pure virtual (bound to __cxa_pure_virtual) before a function returning a std::string:
         # that slot must be found (the walk once stopped at the pure virtual)
         src = os.path.join(t, 'vt.cpp'); lib = os.path.join(t, 'libvt.dylib')
+        # and a pure virtual returning a std::string (libc++'s error_category::message): its type from an override
         open(src, 'w').write('#include <string>\nstruct Cat { virtual ~Cat(); virtual const char *name() const = 0; virtual std::string message(int) const; };\n'
                              'Cat::~Cat() {}\nstd::string Cat::message(int k) const { return std::to_string(k); }\n'
-                             'struct Gen : Cat { const char *name() const override { return "g"; } };\nGen g; const Cat &gen() { return g; }\n')
+                             'struct Gen : Cat { const char *name() const override { return "g"; } };\nGen g; const Cat &gen() { return g; }\n'
+                             'struct Abs { virtual ~Abs(); virtual std::string message(int) const = 0; };\nAbs::~Abs() {}\n'
+                             'struct Impl : Abs { std::string message(int k) const override; };\nstd::string Impl::message(int k) const { return std::to_string(k); }\n'
+                             'const Abs &impl() { static Impl i; return i; }\n')
         r = subprocess.run(['clang++', '-arch', 'arm64', '-std=c++17', '-g', '-O1', '-dynamiclib', src, '-o', lib], capture_output=True, text=True)
         if r.returncode: arm('vtable walk (test library built)', False, r.stderr[-300:])
         else:
             vs = analyze(lib)[2]
             arm('a slot returning a class in memory after a pure virtual is found (error_category::message after name())',
                 vs.get('3Cat', {}).get(3) == ['!{r=qqq}', '^v', 'i'], vs)
+            arm('a pure virtual returning a class in memory gets its overrider\'s type (an abstract base: error_category::message)',
+                vs.get('3Abs', {}).get(2) == ['!{r=qqq}', '^v', 'i'], {k: v for k, v in vs.items() if 'Abs' in k or 'Impl' in k})
     with tempfile.TemporaryDirectory() as t:
         def bad(url, dst): open(dst, 'wb').write(b'not the archive')
         try: fetch('libcxx', t, get=bad); arm('negative control: a download that is not the pinned archive is refused', False, 'accepted')
