@@ -927,6 +927,14 @@ def deb_deps(info, R, fetch=None, where=None):
     idx, prov = deb_index(arch, fetch, where)
     pk = (info.get('pre-depends') + ', ' if info.get('pre-depends') else '') + (info.get('depends') or '')
     pkgs, missing = deb_closure(pk, idx, prov)
+    # what a toolkit loads by listing its plug-in folders, which no Depends names (docs/LINUX.md 5c): Qt's SVG image and
+    # icon plug-ins (FeatherPad's icons are SVG; without them they are blank, as on a Linux box without the package)
+    names = {d['Package'] for d in pkgs}
+    extra = [x for gui, x in (('libqt6gui6', 'qt6-svg-plugins'), ('libqt5gui5t64', 'libqt5svg5'), ('libqt5gui5', 'libqt5svg5'))
+             if gui in names and x in idx and x not in names]
+    if extra:
+        more, miss2 = deb_closure(', '.join(extra), idx, prov)
+        pkgs += [d for d in more if d['Package'] not in names]; missing += miss2
     # a GTK or gdk-pixbuf program draws its icons from SVG (Adwaita's symbolic icons): librsvg's pixbuf loader, which
     # Debian has as a recommendation, comes along (deb_postinst lists it in loaders.cache)
     if {d['Package'] for d in pkgs} & {'libgtk-3-0t64', 'libgdk-pixbuf-2.0-0'} and 'librsvg2-common' in idx:

@@ -672,8 +672,17 @@ the changes below, nothing unresolved and nothing the X11 layer does not answer.
   QT_ACCESSIBILITY=0, QT_X11_NO_MITSHM=1. With DAISY_X11_TRACE=1 the layer prints each xcb_map_window and each
   xcb_put_image with how many of its pixels differ from the first (the test's evidence that the program drew).
 - Fonts: fontconfig and FreeType lifted, /etc/fonts and the DejaVu fonts from the package through the path map. D-Bus:
-  libdbus lifted, no session bus (QtDBus reports it and the editors go on). FeatherPad's SVG icons need
-  qt6-svg-plugins, which its closure does not pull in (icons without them are blank, as on Linux).
+  libdbus lifted, no session bus (QtDBus reports it and the editors go on).
+- **Second batch (2026-12-09).** Done in tools/elf2mac.py: a closure with QtGui also fetches Qt's SVG image and
+  icon plug-ins (qt6-svg-plugins, libqt5svg5: FeatherPad's icons are SVG), which the link then includes with the other
+  plug-ins. For the Linux layer's owner (a second patch, on the first): the clipboard and the Mac's pasteboard both ways
+  (a copy in the program: the layer asks the owner for UTF8_STRING at once and puts the answer on the pasteboard; while
+  the program owns nothing, or once another Mac app copied, the pasteboard is the owner and answers TARGETS,
+  UTF8_STRING, STRING and text/plain itself; the program gets SelectionClear when it loses the clipboard); Command is
+  X's Control and Control is Super, in the key table and the state bits, so Command-C, -V and -S do in a Linux editor
+  what they do in a Mac one; and a test hook (DAISY_X11_TEST: typing, keys, clicks, a resize as the Mac makes one, the
+  pasteboard set and read, the window's pixels to a PPM). Resizing itself was already there (the Mac window's
+  resize is ConfigureNotify, the buffer kept, Expose).
 
 Run commands (an Apple-silicon Mac; the lift is long):
 
@@ -682,11 +691,15 @@ Run commands (an Apple-silicon Mac; the lift is long):
     DAISY_X11_TRACE=1 DAISY_X11_HIDDEN=1 /Volumes/<disk>/qt5/out/JuffEd /tmp-free/hello.txt   # 20 s, then stopped
     (FeatherPad the same, with featherpad_1.6.1-1_amd64.deb)
 
-Pass criteria, each from the run's own output: the link reports nothing unresolved; the program is still running at
+`tests/linux/qt/run.sh [work] [juffed featherpad]` does all of it and judges each criterion below, the "shown" run
+through LaunchServices when this user is at the console (the hidden one always). Pass criteria, each from the run's own output: the link reports nothing unresolved; the program is still running at
 20 s (no "stops by name", no fault); stderr has `x11: xcb_map_window` for its main window at a size over 200x200 and at
 least one `x11: xcb_put_image` into that window with over 1,000 pixels unlike the first (the editor drew its menu,
-toolbar and the file's text); Qt printed no "could not load the Qt platform plugin". Not yet: input (keys and clicks into
-the editor), the clipboard with the Mac's pasteboard, window resize, and a shown window.
+toolbar and the file's text); Qt printed no "could not load the Qt platform plugin". With the second batch also: the file the editor opened starts with what
+was typed and saved (Command-S); after Select All + Copy the Mac's pasteboard holds the file's text; text put on the
+pasteboard is in the saved file after Paste + Save; the window's picture after a resize to 900x700 is 900x700 and not
+blank; and the same with the window shown. Not yet: images and rich text on the clipboard (text only), INCR transfers
+over 256 KB, drag and drop, the primary selection.
 
 ## 6. Display, graphics, sound, input, fonts
 
