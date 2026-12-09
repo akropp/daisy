@@ -388,7 +388,14 @@ static void on_fault(int m, siginfo_t *si, void *uc_) {
 #endif
         return;
     }
-    /* not the program's, or it has no handler: the Mac default (a crash report), as before signals existed */
+    /* not the program's, or it has no handler: said in one line, then the Mac default (a crash report, which names the
+       lifted function), as before signals existed */
+    {
+        char ln[200];
+        int n = snprintf(ln, sizeof ln, "linux: %s at address %#llx (host pc %#llx%s)\n", m == SIGBUS ? "bus error" : "segmentation fault",
+                         (unsigned long long)(uintptr_t)si->si_addr, (unsigned long long)pc, in_lifted(pc) ? ", lifted code" : "");
+        if (n > 0) (void)!write(2, ln, (size_t)(n < (int)sizeof ln ? n : (int)sizeof ln - 1));   /* write: async-signal-safe */
+    }
     signal(m, SIG_DFL);
 }
 
