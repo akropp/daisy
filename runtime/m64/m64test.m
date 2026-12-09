@@ -18,7 +18,17 @@
      q              quit as Quit in the menu does (NSApp terminate:) */
 #import <Cocoa/Cocoa.h>
 #include "m64.h"
+#include <dlfcn.h>
+#include <objc/runtime.h>
 #include <pthread.h>
+
+/* AppKit by name at run time, never by link: this file is in every program's runtime, and a command-line program does
+   not link AppKit (a class reference here, [NSButton class], made every such link fail with _OBJC_CLASS_$_NSButton
+   undefined). The driver loads AppKit itself when M64_TEST is set (m64_test_start). */
+static id cls(const char *n) { return (id)objc_getClass(n); }
+static NSApplication *m64t_app(void) { id k = cls("NSApplication"); return k ? [k sharedApplication] : nil; }
+#undef NSApp
+#define NSApp m64t_app()
 
 static void say(NSString *s) { fprintf(stderr, "m64: test %s\n", [s UTF8String]); }
 static NSString *norm(NSString *t) {
@@ -37,7 +47,7 @@ static NSWindow *target(void) {
     return w;
 }
 static NSButton *find_button(NSView *v, NSString *title) {
-    if ([v isKindOfClass:[NSButton class]] && [norm([(NSButton *)v title]) isEqualToString:norm(title)] && [(NSButton *)v isEnabled]) return (NSButton *)v;
+    if ([v isKindOfClass:(Class)cls("NSButton")] && [norm([(NSButton *)v title]) isEqualToString:norm(title)] && [(NSButton *)v isEnabled]) return (NSButton *)v;
     for (NSView *s in [v subviews]) { NSButton *b = find_button(s, title); if (b) return b; }
     return nil;
 }
@@ -50,7 +60,7 @@ static NSMenuItem *find_item(NSMenu *m, NSString *title) {
 }
 static void post_key(NSWindow *w, NSString *ch, NSEventModifierFlags f) {
     for (int down = 1; down >= 0; down--) {
-        NSEvent *e = [NSEvent keyEventWithType:down ? NSEventTypeKeyDown : NSEventTypeKeyUp location:NSZeroPoint modifierFlags:f
+        NSEvent *e = [cls("NSEvent") keyEventWithType:down ? NSEventTypeKeyDown : NSEventTypeKeyUp location:NSZeroPoint modifierFlags:f
                                      timestamp:[[NSProcessInfo processInfo] systemUptime] windowNumber:[w windowNumber] context:nil
                                     characters:ch charactersIgnoringModifiers:ch isARepeat:NO keyCode:0];
         [NSApp sendEvent:e];
@@ -80,7 +90,7 @@ static void step(char op, NSString *arg) {
         NSArray *xy = [arg componentsSeparatedByString:@"/"]; CGFloat x = [xy[0] doubleValue], y = [xy count] > 1 ? [xy[1] doubleValue] : 0;
         NSPoint p = NSMakePoint(x, [[w contentView] bounds].size.height - y);
         for (int down = 1; down >= 0; down--)
-            [NSApp sendEvent:[NSEvent mouseEventWithType:down ? NSEventTypeLeftMouseDown : NSEventTypeLeftMouseUp location:p modifierFlags:0
+            [NSApp sendEvent:[cls("NSEvent") mouseEventWithType:down ? NSEventTypeLeftMouseDown : NSEventTypeLeftMouseUp location:p modifierFlags:0
                                                timestamp:[[NSProcessInfo processInfo] systemUptime] windowNumber:[w windowNumber] context:nil
                                              eventNumber:0 clickCount:1 pressure:1]];
         say([NSString stringWithFormat:@"click %@ in \"%@\"", arg, [w title]]);
@@ -147,5 +157,8 @@ static void *runner(void *a) {
 
 void m64_test_start(void) {
     const char *e = getenv("M64_TEST"); pthread_t t;
-    if (e && *e) { pthread_create(&t, 0, runner, strdup(e)); pthread_detach(t); }
+    if (!e || !*e) return;
+    if (!objc_getClass("NSApplication") && !dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_NOW | RTLD_GLOBAL)) {
+        fprintf(stderr, "m64: test: AppKit could not be loaded: %s\n", dlerror()); return; }
+    pthread_create(&t, 0, runner, strdup(e)); pthread_detach(t);
 }
