@@ -258,7 +258,9 @@ static const char *proc_self(const char *p, char *buf, size_t n) {
 static const char *const A64_FEAT[32] = {"fp", "asimd", "evtstrm", "aes", "pmull", "sha1", "sha2", "crc32", "atomics", "fphp",
     "asimdhp", "cpuid", "asimdrdm", "jscvt", "fcma", "lrcpc", "dcpop", "sha3", "sm3", "sm4", "asimddp", "sha512", "sve",
     "asimdfhm", "dit", "uscat", "ilrcpc", "flagm", "ssbs", "sb", "paca", "pacg"};
-extern const uint64_t la_hwcap __attribute__((weak));
+/* the arm64 runtime's image file defines it (tools/elf2mac.py la_image.c); the x86-64 route has none, so this weak
+   definition stands in there (a weak *reference* would leave the x86-64 link with an undefined symbol) */
+__attribute__((weak)) const uint64_t la_hwcap = 0;
 /* /proc/self/maps: the host's regions, as Linux writes them (lo-hi perms offset dev inode path) */
 static void put_maps(FILE *f) {
     mach_vm_address_t a = 0; mach_vm_size_t sz = 0; natural_t depth = 0;
@@ -328,7 +330,7 @@ static int special(const char *p0) {
         for (int k = 0; k < ncpu; k++) {
             if (lx_abi_a64) {   /* arm64: the HWCAP bits the lifted program is told of (la_hwcap), by Linux's names */
                 fprintf(f, "processor\t: %d\nBogoMIPS\t: 48.00\nFeatures\t:", k);
-                uint64_t hw = &la_hwcap ? la_hwcap : 3;
+                uint64_t hw = la_hwcap ? la_hwcap : 3;   /* fp, asimd at least */
                 for (int b = 0; b < 32; b++) if (hw >> b & 1) fprintf(f, " %s", A64_FEAT[b]);
                 fprintf(f, "\nCPU implementer\t: 0x61\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0x000\nCPU revision\t: 0\n\n");
             } else if (lx_abi_rv) fprintf(f, "processor\t: %d\nhart\t\t: %d\nisa\t\t: rv64imafdc_zba_zbb_zbs_zicond\nmmu\t\t: sv39\n\n", k, k);

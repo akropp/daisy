@@ -10,6 +10,10 @@ static long sc(long n, long a, long b, long c, long d, long e, long f) {
     __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
     return r;
 }
+/* the compiler writes zero-filled arrays and structure copies as calls to these even with -ffreestanding: with no C
+   library they must be here (-fno-builtin keeps these loops from becoming calls to themselves) */
+void *memset(void *d, int c, unsigned long n) { unsigned char *p = d; while (n--) *p++ = (unsigned char)c; return d; }
+void *memcpy(void *d, const void *s, unsigned long n) { unsigned char *p = d; const unsigned char *q = s; while (n--) *p++ = *q++; return d; }
 static u64 len(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
 static void out(const char *s) { sc(1, 1, (long)s, (long)len(s), 0, 0, 0); }
 static void num(long v) {

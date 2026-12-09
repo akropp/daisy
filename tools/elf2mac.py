@@ -6974,11 +6974,20 @@ def selftest():
         # the X11 layer's selections, clipboard and drag and drop (tests/linux/x11sel): always the real layer - run.sh
         # fetches Debian's pinned X11 headers when this Mac has none and compiles lx_x11.c with LX_X11_REQUIRE, so a
         # missing header is a FAIL here, never a layer compiled to nothing; hidden windows, a private pasteboard
-        r = subprocess.run(['sh', os.path.join(H, 'tests', 'linux', 'x11sel', 'run.sh'), os.path.join(d, 'x11sel')], capture_output=True,
-                           text=True, timeout=600)
-        arm('the X11 layer, built from its real code: clipboard kinds and INCR both ways with the Mac pasteboard, MULTIPLE, TIMESTAMP, '
+        # its work folder is DAISY's cache, not the selftest's temporary one: preflight refuses a folder under /tmp, and
+        # without TMPDIR (an ssh shell, launchd) Python's temporary folder is /tmp. The Python running this fetches the
+        # headers too (the app's own, which has what elf2mac needs)
+        if not os.path.exists(os.path.join(H, 'tests', 'linux', 'x11sel', 'run.sh')):
+            print('UNKNOWN the X11 layer selftest: tests/linux/x11sel is not in this copy (DAISY.app\'s kit ships no tests)')
+        xw = os.path.join(os.path.expanduser('~/Library/Caches/DAISY/selftest'), f'x11sel-{os.getpid()}')
+        shutil.rmtree(xw, ignore_errors=True)
+        has_x11sel = os.path.exists(os.path.join(H, 'tests', 'linux', 'x11sel', 'run.sh'))
+        r = subprocess.run(['sh', os.path.join(H, 'tests', 'linux', 'x11sel', 'run.sh'), xw] if has_x11sel else ['true'], capture_output=True,
+                           text=True, timeout=600, env=dict(os.environ, DAISY_PY=sys.executable))
+        shutil.rmtree(xw, ignore_errors=True)
+        if has_x11sel: arm('the X11 layer, built from its real code: clipboard kinds and INCR both ways with the Mac pasteboard, MULTIPLE, TIMESTAMP, '
             'PRIMARY kept apart, XDND in (motion, Status, Drop) and out; without headers its compile stops',
-            r.returncode == 0 and 'x11sel: PASS' in r.stdout and sum(ln.startswith('ok') for ln in r.stdout.splitlines()) >= 29, [ln for ln in r.stdout.splitlines() if 'FAIL' in ln] or r.stdout[-300:] + r.stderr[-300:])
+            r.returncode == 0 and 'x11sel: PASS' in r.stdout and sum(ln.startswith('ok') for ln in r.stdout.splitlines()) >= 29, [ln for ln in r.stdout.splitlines() if 'FAIL' in ln or 'preflight: NO' in ln] or r.stdout[-300:] + r.stderr[-300:])
         # the shared layer (linux/lx_common.c): its own C selftest, built and run here (a small host compile)
         cbin = os.path.join(d, 'lxc_selftest')
         r = subprocess.run(['clang', '-O1', '-DLXC_SELFTEST', os.path.join(H, 'linux', 'lx_common.c'), '-o', cbin], capture_output=True, text=True)

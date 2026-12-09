@@ -13,10 +13,19 @@ cp "$H/app/convert.sh" "$H/app/ui.html" "$H/assets/daisy.icns" "$C/Resources/"
 rsync -aL --exclude __pycache__ --exclude '*.pyc' --exclude '.DS_Store' "$H/pe2mac" "$H/runtime" "$H/w64" "$H/m32" "$H/linux" "$C/Resources/kit/"
 # the Linux plug-in helper (linux/plug/lxplug.c), built once for Linux against Debian's glibc (DAISY_DEBROOT): the
 # converter fills its slot and lifts it with each Linux plug-in, so a user's Mac needs no Linux compiler
-if [ -n "${DAISY_DEBROOT:-}" ] && [ -e "$DAISY_DEBROOT/usr/lib/x86_64-linux-gnu/libc.so.6" ]; then
-    PATH="/opt/homebrew/opt/lld/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" clang -target x86_64-linux-gnu --sysroot="$DAISY_DEBROOT" -fuse-ld=lld -O1 -pthread \
-        "$H/linux/plug/lxplug.c" -ldl -lm -o "$C/Resources/kit/linux/lxplug" || { echo "build_app: the Linux plug-in helper did not build"; exit 1; }
-else echo "build_app: no DAISY_DEBROOT: this DAISY converts no Linux plug-ins"; fi
+# Without DAISY_DEBROOT the root is made here: Debian 13's libc6, libc6-dev, libgcc and the kernel headers, pinned and
+# SHA-256 checked (tools/elf2mac.py debfetch), kept in DAISY's cache. A DAISY without the helper is not built: it
+# would refuse every Linux plug-in ("this DAISY has no Linux plug-in helper")
+LXR="${DAISY_DEBROOT:-$HOME/Library/Caches/DAISY/lxplug-root}"
+if [ ! -e "$LXR/usr/lib/x86_64-linux-gnu/libc.so.6" ]; then
+    "${DAISY_PY:-python3}" -B "$H/tools/elf2mac.py" debfetch amd64 "$LXR" libc6 libc6-dev libcrypt1 libcrypt-dev libgcc-s1 libgcc-14-dev linux-libc-dev \
+        || { echo "build_app: the Debian root for the Linux plug-in helper could not be fetched"; exit 1; }
+fi
+LLD_PATH="/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:/usr/local/opt/lld/bin:/usr/local/opt/llvm/bin:/usr/local/bin"
+PATH="$LLD_PATH:$PATH" command -v ld.lld >/dev/null || { echo "build_app: ld.lld is needed for the Linux plug-in helper (brew install lld)"; exit 1; }
+PATH="$LLD_PATH:$PATH" clang -target x86_64-linux-gnu --sysroot="$LXR" -fuse-ld=lld -O1 -pthread -ffile-prefix-map="$H"=. \
+    "$H/linux/plug/lxplug.c" -ldl -lm -o "$C/Resources/kit/linux/lxplug" || { echo "build_app: the Linux plug-in helper did not build"; exit 1; }
+[ -s "$C/Resources/kit/linux/lxplug" ] || { echo "build_app: no Linux plug-in helper"; exit 1; }
 # only the tools a conversion uses (convert.sh and what they import); the developer's scripts stay in the repository
 mkdir -p "$C/Resources/kit/tools"
 for t in a64thunks.py apiargs.json.gz anticheat.py build.py build_dx11lib.py build_m32.py build_m64.py m64sigs.py cxx_kit.py rt_swap.py m64_rtapp.sh buildcache.py build_shaderlib.py clickteam.py steam_appid.py steam_sdk.py gen_steam.py daisy64.py dxone.py exeicon.py gsmerge.py inno.py intake.py daisynet.py clrmeta.py known.json sendlogs.py shtool.c stagemerge.py winplug.py elf2mac.py ostree.py openpgp.py unity.py unity_gen.py unity_aot.sh unity_legacy32.py mingw_kit.py java2mac.py msi.py malscan.py capscan.py codegen.py luajit_bridge.c luajit.pin cefgen.py cef_bridge.c cef_helper.c cef.pin gschema.py; do
