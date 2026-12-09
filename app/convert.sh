@@ -200,7 +200,7 @@ plugins_run() {   # converts and installs everything in PLUGS, then ends the run
     for E in "${PLUGS[@]}"; do
         kind="${E%%|*}"; V="${E#*|}"; k=$((k + 1))
         t=$(basename "$V"); t="${t%.*}"
-        n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9._ -' | cut -c1-48); [ -n "$n" ] || continue
+        n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9._ -' | sed 's/^[-. ]*//' | cut -c1-48); [ -n "$n" ] || continue   # a leading '-' would be read by plutil as an option
         B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1
         RES=""; DATA=""
         case "$kind" in
