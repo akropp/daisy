@@ -108,7 +108,7 @@ for ((i = 0; i < NPLUG; i++)); do
 done
 [ "$conf" -gt 0 ] || fail "no plug-in settings window opened"
 # each plug-in has its own settings window: one title for all of them means the selection never reached the program
-nt=$(for ((k = 3; k < ${#WN[@]}; k++)); do case "${WN[$k]}" in *found*) echo "${WN[$k]#*found: }";; esac; done | sort -u | wc -l | tr -d ' ')
+nt=$(for ((k = 3; k < ${#WN[@]}; k++)); do [[ "${WN[$k]}" == *found* ]] && echo "${WN[$k]#*found: }"; done | sort -u | wc -l | tr -d ' ')
 [ "$conf" -lt 2 ] || [ "$nt" -gt 1 ] || fail "every plug-in opened the same settings window: the list selection did not reach the program"
 if [ "$stopped" = 1 ]; then fail "Greenshot did not quit from the tray menu in ${LIMIT}s (stopped)"
 else pass "quit from the tray menu (exit $rc after ${t}s)"; fi
