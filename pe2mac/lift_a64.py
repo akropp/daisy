@@ -380,7 +380,9 @@ class Lifter:
             # MMX and 3DNow! (32-bit programs: the Windows route and Linux i386 share this)
             if m in THREEDNOW: raise Unlifted(f'3DNow! {m}')
             if m in ('emms', 'femms'): return [], False   # the mm registers are kept apart from x87: nothing to free
-            if any(self.is_mm(op) for op in i.operands): return self.mmx(i, list(i.operands)), False
+            # cvtpi2ps/cvtpi2pd with a memory source name no mm register, and SSE has no handler for them: they are MMX
+            # forms all the same (FMOD Ex converts its samples with cvtpi2ps xmm, [esp]; the first sound stopped the program)
+            if m in ('cvtpi2ps', 'cvtpi2pd') or any(self.is_mm(op) for op in i.operands): return self.mmx(i, list(i.operands)), False
         W, SP, CX = self.W, self.SP, self.CX
         # control flow
         if m in JCC or m in ('jecxz', 'jrcxz') or m in LOOPS:
