@@ -682,6 +682,16 @@ if [ -n "$managed" ]; then
     [ -x "$M/$n" ] && printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>daisy.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/></dict></plist>' "$n" "$n" "$n" > "$B/$n.app/Contents/Info.plist"
     echo "PROGRESS 97"
 elif [ "$bits" = 64 ]; then
+# a failed unity_aot.sh: its own last words, then the last lines of the build log it was writing (configure, make,
+# the AOT compiler), since the temporary folder holding them goes when this script ends; the logs are also kept in
+# DAISY's folder (last-unity-logs) for a closer look
+unity_failed() {
+    tail -6 "$B/unity.log"
+    local L; L=$(ls -t "$B"/unity/logs/*.log 2>/dev/null | head -1)
+    [ -n "$L" ] && { echo "--- the last lines of ${L##*/}:"; tail -25 "$L"; }
+    rm -rf "$K/last-unity-logs"; cp -R "$B/unity/logs" "$K/last-unity-logs" 2>/dev/null; cp "$B/unity.log" "$K/last-unity-logs/" 2>/dev/null
+    echo "FAILED: the Unity game's C# code did not compile"
+}
 # A Unity Mono game: its IL is compiled ahead of time with Unity's own Mono of the game's version (tools/unity_aot.sh,
 # docs/UNITY.md), cached per Unity version. IL2CPP and non-Unity programs go on as native programs. A game on Unity's
 # legacy runtime (Unity 5 to 2018, .NET 3.5) runs on the MonoBleedingEdge runtime with its 4.x class library, on both
@@ -694,7 +704,7 @@ if [ "$uroute" = aot ]; then
     echo "STAGE Compiling the game's C# code (Unity, ahead of time)"
     UC="$HOME/Library/Caches/DAISY/unity"; mkdir -p "$UC"
     bash "$K/kit/tools/unity_aot.sh" "$f" "$UC" "$B/unity" --arch "$A64" > "$B/unity.log" 2>&1 \
-        || { tail -6 "$B/unity.log"; echo "FAILED: the Unity game's C# code did not compile"; exit 1; }
+        || { unity_failed; exit 1; }
     ua="--unity-aot $B/unity"
 fi   # any other Unity route (IL2CPP, and the Mono kinds unity.py lists as work) goes on as a native program
 MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0} DAISY_HOST=local DAISY_OUT="$B" DAISY_SYS="$K/kit/sys" "$PY" -I -B "$K/kit/tools/daisy64.py" "$f" "$exe" "$n" --top "$top" --arch "$A64" ${known:+--args "$known"} $plug $sc $ua 2>&1 \
@@ -723,7 +733,7 @@ else   # 32-bit: the program and its libraries are rewritten and linked with the
         echo "STAGE Compiling the game's C# code (Unity, ahead of time)"
         UC="$HOME/Library/Caches/DAISY/unity"; mkdir -p "$UC"
         bash "$K/kit/tools/unity_aot.sh" "$f" "$UC" "$B/unity" > "$B/unity.log" 2>&1 \
-            || { tail -6 "$B/unity.log"; echo "FAILED: the Unity game's C# code did not compile"; exit 1; }
+            || { unity_failed; exit 1; }
         gd="$B/data/$("$PY" -I -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$f" "$top")"
         # the copy of the game keeps its links (rsync -a), and the runtime's and Managed folder's names are the game's:
         # a link there (mono-2.0-bdwgc.dll -> a file of the user's) would have cp write through it, out of the build

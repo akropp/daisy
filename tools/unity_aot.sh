@@ -35,6 +35,12 @@ while [ $# -gt 0 ]; do
         *) usage ;;
     esac
 done
+# every path absolute from here on: the builds cd into their trees, and a relative out dir (../legaot) then named a
+# folder that is not there (configure-classlibs.log: No such file or directory) and a relative cache hid the
+# runtime's configure from gcflags (configure names no Boehm option)
+[ -d "$GAME" ] || { echo "unity_aot: no game folder $GAME" >&2; exit 2; }
+mkdir -p "$OUT" "$CACHE" || exit 1
+GAME=$(cd "$GAME" && pwd) CACHE=$(cd "$CACHE" && pwd) OUT=$(cd "$OUT" && pwd)
 case $ARCH in x86_64) ARCHES="x86_64" ;; arm64) ARCHES="arm64" ;; universal) ARCHES="x86_64 arm64" ;; *) echo "unity_aot: --arch $ARCH: x86_64, arm64 or universal" >&2; exit 2 ;; esac
 HOSTARCH=x86_64; [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && HOSTARCH=arm64   # the CPU, not uname -m: a Mac whose model
 # was changed (an older Mac on a newer macOS) answers uname -m with its model name, and the build took itself for a cross build
@@ -65,6 +71,12 @@ ROUTE=$(J route); WHY=$(J why)
 [ "$ROUTE" = aot ] || die "not compiled ahead of time: route '$ROUTE': $WHY"
 VER=$(J version); MANAGED="$GAME/$(J managed)"; CANDS=$(J branches); OKARCH=$(J arches)
 FLAVOUR=$(J flavour); TARGET=$(J target); TARGET=${TARGET:-mac}
+# the engine's own bitness decides the target (tools/unity.py detect: the PE machine field of UnityPlayer.dll, else of
+# the player exe): only a 32-bit engine needs the 32-bit Windows toolchain; the 4.x class library profile
+# (unityjit-win32) is built with the Mac's clang and needs no mingw
+say "Unity $VER, $(J bits)-bit engine ($(J engine)), $FLAVOUR runtime, target $TARGET"
+[ "$TARGET" = win32 ] && [ "$(J bits)" != 32 ] && die "detect gave target win32 for a $(J bits)-bit engine: tools/unity.py detect --json $GAME"
+
 # a legacy-runtime game (Unity 5 to 2018) runs on the MBE runtime with the fork's own 4.x class library
 # (tools/unity.py detect: runtime "mbe", bcl the profile): from here on it is built as a MonoBleedingEdge game
 RUNTIME=$(J runtime); BCL=$(J bcl); GAMEFLAVOUR=$FLAVOUR
@@ -176,13 +188,17 @@ if [ -d "$PATCHES" ] && { [ "$DRY" = 1 ] || [ "$(cat "$AP/set" 2>/dev/null)" != 
 fi
 
 # the garbage collector: Unity's runtime is Boehm (bdwgc); the configure option for it changed name over the years
-gcflags() {
+gcflags() {   # gcflags [tree]: the tree whose configure is asked (default the runtime's clone)
     if [ -n "${UNITY_MONO_GC_FLAGS:-}" ]; then echo "$UNITY_MONO_GC_FLAGS"; return; fi
     [ "$FLAVOUR" = legacy ] && { echo "--with-gc=included"; return; }   # Mono 2.6: Boehm, the copy in the tree
-    local h; h=$( [ "$DRY" = 1 ] && [ ! -x "$SRC/configure" ] && echo "--with-libgc" || "$SRC/configure" --help 2>/dev/null )
-    if grep -q -- '--with-bdwgc' <<<"$h"; then echo "--with-bdwgc=yes --with-sgen=no"
-    elif grep -q -- '--with-libgc' <<<"$h"; then echo "--with-libgc=included --with-sgen=no"
-    else die "configure names no Boehm option; set UNITY_MONO_GC_FLAGS"; fi
+    local t=${1:-$SRC} h
+    # configure --help, else configure.ac's own option names (a tree whose configure was not generated yet, or a
+    # --help that failed to run); both read from an absolute path
+    h=$( [ -x "$t/configure" ] && "$t/configure" --help 2>/dev/null; cat "$t/configure.ac" 2>/dev/null )
+    [ "$DRY" = 1 ] && [ -z "$h" ] && h=--with-libgc
+    if grep -q -- 'with-bdwgc' <<<"$h"; then echo "--with-bdwgc=yes --with-sgen=no"
+    elif grep -q -- 'with-libgc' <<<"$h"; then echo "--with-libgc=included --with-sgen=no"
+    else die "the configure of $t names no Boehm option (neither --with-bdwgc nor --with-libgc); set UNITY_MONO_GC_FLAGS"; fi
 }
 # the runtime's code generator and its interpreter, both compiled out: nothing runs that was not compiled to machine
 # code before the app shipped. With both gone the fork also leaves out its IL generator; the two places that still
@@ -327,9 +343,10 @@ classlibs() {
     run rm -rf "$cs" "$pro"; run mkdir -p "$pro"
     run cp -R "$SRC" "$cs"
     say "class library $BCL: configure, the runtime and mcs with monolite (this takes a while once)"
+    local gcf; gcf=$(gcflags "$cs") || exit 1   # read before the cd, outside the subshell: a die there would only end it
     ( cd "$cs" 2>/dev/null || [ "$DRY" = 1 ]
       runlog "$OUT/logs/configure-classlibs.log" env CC="$cc" CXX="${cc/clang/clang++}" CFLAGS="-O1 -g -Wno-error=int-conversion -Wno-error=incompatible-function-pointer-types" \
-          ./configure --prefix="$pro/prefix" --disable-nls --disable-btls --disable-dtrace --enable-unity-define=yes --with-unityjit=yes $(gcflags) &&
+          ./configure --prefix="$pro/prefix" --disable-nls --disable-btls --disable-dtrace --enable-unity-define=yes --with-unityjit=yes $gcf &&
       runlog "$OUT/logs/monolite.log" make get-monolite-latest &&
       runlog "$OUT/logs/make-classlibs.log" make -j"$JOBS" native_unit_test_dirs= managed_unit_test_dirs= &&
       # the profile for the Windows players (HOST_PLATFORM=win32), as Unity's build.pl makes it after the main build
