@@ -29,7 +29,8 @@ C_HEADERS = ['stdio.h', 'stdlib.h', 'string.h', 'strings.h', 'math.h', 'pthread.
              'pwd.h', 'grp.h', 'glob.h', 'fnmatch.h', 'iconv.h', 'libgen.h', 'syslog.h', 'err.h', 'spawn.h',
              'mach/mach.h', 'mach/mach_time.h', 'mach-o/dyld.h', 'libkern/OSAtomic.h', 'os/lock.h', 'copyfile.h',
              'malloc/malloc.h', 'xlocale.h', 'semaphore.h', 'sched.h', 'utime.h', 'dispatch/dispatch.h',
-             'objc/runtime.h', 'objc/message.h', 'Block.h', 'zlib.h']
+             'objc/runtime.h', 'objc/message.h', 'Block.h', 'zlib.h',
+             'curl/curl.h', 'sqlite3.h', 'bzlib.h']   # the SDK's other /usr/lib libraries: curl's variadic setopt/getinfo
 
 
 # frameworks whose umbrella header is not <F/F.h>
