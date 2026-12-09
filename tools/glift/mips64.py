@@ -229,7 +229,9 @@ BRP = {'bltz': 'slt', 'bltzl': 'slt', 'bltzal': 'slt', 'bltzall': 'slt', 'bgez':
 def branch(c, ins):
     """the branch's own operands first, then the delay slot (only when taken, for a likely branch), then the transfer"""
     f, n = ins.f, ins.name
-    link = core.k(ins.addr + 8)
+    # the return address: in window mode (o32) a 32-bit value, kept sign-extended like every other (a MIPS64 processor
+    # writes ra so in 32-bit code); zero-extended, ld.so's lazy resolver found no map for a stub above 2 GB (0xe0...)
+    link = core.k(((ins.addr + 8) & 0xffffffff ^ 0x80000000) - 0x80000000 if core.WINDOW else ins.addr + 8)
     cnd = tgt = None
     if n in ('jr', 'jalr'):
         tgt = R(c, f['rs'])

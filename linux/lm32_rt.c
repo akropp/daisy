@@ -59,8 +59,12 @@ static __attribute__((noreturn)) void no_code(cpu_t *c, uint32_t k) {
             k, (uint32_t)c->m.r[31], (uint32_t)c->m.r[29]);
     fflush(0); _exit(73);
 }
+/* the last computed transfers of this thread (jalr through the GOT, jr $ra, signal returns), for a fault's report: MIPS
+   code has no frame chain to walk, and the computed transfers are its calls into other functions */
+__thread uint32_t lm32_trail[16], lm32_trail_n;
 void la_go(la_cpu *lc) {
     cpu_t *c = (cpu_t *)lc;
+    lm32_trail[lm32_trail_n++ & 15] = (uint32_t)lc->pc;
     if (__builtin_expect(lx32_sig_flag, 0)) { lx32_check(c); lm32_norm(c); }
     for (;;) {
         uint32_t k = (uint32_t)lc->pc;

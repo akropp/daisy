@@ -80,11 +80,16 @@ static void fault(int sig, siginfo_t *si, void *uc) {
     uint64_t a = (uint64_t)(uintptr_t)si->si_addr, w = (uint64_t)(uintptr_t)pe2_mem;
 #ifdef LX32_MIPS
     /* the MIPS lift stores pc before every access (glift PRECISE): the fault names its instruction */
-    if (a - w < 0x100000000ull && lx32_self && lx32_self->c)
+    if (a - w < 0x100000000ull && lx32_self && lx32_self->c) {
         fprintf(stderr, "linux: memory fault at guest address %#x (%s, pc %#x, ra %#x, sp %#x, a0-a3 %#x %#x %#x %#x); the program's "
                 "own handler for it is not run here\n", (uint32_t)(a - w), sig == SIGBUS ? "SIGBUS" : "SIGSEGV", (uint32_t)LX32_PC(lx32_self->c),
                 (uint32_t)lx32_self->c->m.r[31], (uint32_t)lx32_self->c->m.r[29], (uint32_t)lx32_self->c->m.r[4], (uint32_t)lx32_self->c->m.r[5],
                 (uint32_t)lx32_self->c->m.r[6], (uint32_t)lx32_self->c->m.r[7]);
+        extern __thread uint32_t lm32_trail[16], lm32_trail_n;
+        fprintf(stderr, "linux: the last computed transfers, oldest first:");
+        for (uint32_t k = lm32_trail_n > 16 ? lm32_trail_n - 16 : 0; k < lm32_trail_n; k++) fprintf(stderr, " %#x", lm32_trail[k & 15]);
+        fprintf(stderr, "\n");
+    }
     else
 #endif
     if (a - w < 0x100000000ull)

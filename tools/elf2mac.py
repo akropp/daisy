@@ -5019,6 +5019,15 @@ def glift_mipsel_arms(arm, d, host):
         'CHLD 18/17, STOP 23/19, CONT 25/18, BUS 10/7, SYS 12/31, ...)',
         sorted(m2g[1:]) == list(range(1, 32)) and all(g2m[m2g[k]] == k for k in range(1, 32)) and all(m2g[mips[n]] == gen[n] for n in mips),
         (m2g, g2m))
+    jr_ = mips64.decode(bytes.fromhex('09f82003' + '00000000'), 0, 0xe0015000)        # jalr $25 at 0xe0015000 (a kit slot)
+    outs = []
+    for w_ in (True, False):
+        gc.WINDOW = w_
+        try: outs.append(mips64.lift([(jr_.addr, jr_.name, jr_)], {jr_.addr}, jr_.addr, host)[0][0][1])
+        finally: gc.WINDOW = False
+    arm('o32: a return address above 2 GB is written sign-extended (0xffffffffe0015008), as a MIPS64 processor writes ra in '
+        '32-bit code; ld.so\'s lazy resolver compares it with sign-extended map bounds (the n64 lift keeps it as it is)',
+        'store i64 -536784888, ptr %r_r31' in outs[0] and 'store i64 3758182408, ptr %r_r31' in outs[1], '')
     pre = os.path.join(H, 'tests', 'linux-mipsel', 'prebuilt', 'mlprobe')
     b = bytearray(open(pre, 'rb').read())
     rd_ = os.path.join(d, 'mlr'); os.makedirs(rd_, exist_ok=True)
