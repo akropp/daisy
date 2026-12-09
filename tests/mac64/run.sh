@@ -91,6 +91,8 @@ app_via_open() {   # app_via_open <name> <source> <frameworks>
         if [ $b = native ]; then cp "$d/native" "$A/MacOS/$n"
         else cp "$d/out/program" "$A/MacOS/$n"; cp "$d/out/program.img" "$A/Resources/m64.img"
              for k in "$d"/out/program.[0-9]*.img; do [ -f "$k" ] && cp "$k" "$A/Resources/m64.${k##*/program.}"; done; fi
+        # macOS 27 kills a Cocoa app whose only signature is the linker's (AMFI: "no CMS blob"); sign it the way convert.sh does
+        codesign -s - -f "$d/$b.app" >/dev/null 2>&1
         rm -f "$d/$b.out" "$d/$b.err"
         bounded 60 /usr/bin/open -W -n --stdout "$d/$b.out" --stderr "$d/$b.err" "$d/$b.app" > "$d/$b.open.log" 2>&1
         # an empty answer is LaunchServices' as often as the program's (the M4: the arm64 reference itself came back
