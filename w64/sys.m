@@ -170,4 +170,3 @@ W64(dbghelp, SymInitializeW, int, void *p, void *s, int i) { return 0; }
 W64(dbghelp, SymSetOptions, uint32_t, uint32_t o) { return o; }
 W64(winmm, timeGetDevCaps, uint32_t, uint32_t *o, uint32_t n) { o[0] = 1; o[1] = 1000000; return 0; }
 W64(winmm, midiOutGetNumDevs, uint32_t, void) { return 0; }
-W64(iphlpapi, GetAdaptersAddresses, uint32_t, uint32_t f, uint32_t g, void *r, void *a, uint32_t *n) { return 232; }

@@ -112,8 +112,22 @@ K(GetConsoleCursorInfo, int, void *h, uint32_t *o) { o[0] = 25; o[1] = 1; return
 K(SetConsoleCursorInfo, int, void *h, void *o) { return 1; }
 K(GetNumberOfConsoleInputEvents, int, void *h, uint32_t *n) { *n = 0; return 1; }
 K(WaitForMultipleObjectsEx, uint32_t, uint32_t n, void *h, int all, uint32_t ms, int al) { return ((WINAPI64 uint32_t (*)(uint32_t, void *, int, uint32_t))w64_native_fn("KERNEL32.dll", "WaitForMultipleObjects"))(n, h, all, ms); }
-typedef struct { void *f, *a; } qwi; static void *qrun(void *p) { qwi q = *(qwi *)p; free(p); w64_thread_attach(); ((WINAPI64 uint32_t (*)(void *))A64_FN(q.f))(q.a); return 0; }
-K(QueueUserWorkItem, int, void *f, void *a, uint32_t fl) { qwi *q = malloc(sizeof *q); q->f = f; q->a = a; pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); if (pthread_create(&t, &at, qrun, q)) { free(q); err(8); return 0; } return 1; }
+/* the work-item pool: a queue and up to 2 x the processors (WT_EXECUTELONGFUNCTION, 0x10, may add one more each)
+   worker threads that stay for the next item, as Windows' pool does. A thread per item made a program queueing
+   thousands of small items start thousands of threads. */
+typedef struct qwi { void *f, *a; struct qwi *next; } qwi;
+static qwi *g_qh, *g_qt; static int g_qthreads, g_qidle; static pthread_mutex_t g_qm = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_qc = PTHREAD_COND_INITIALIZER;
+static void *qrun(void *p) { (void)p; w64_thread_attach(); pthread_mutex_lock(&g_qm);
+    for (;;) { while (!g_qh) { g_qidle++; pthread_cond_wait(&g_qc, &g_qm); g_qidle--; }
+        qwi *q = g_qh; g_qh = q->next; if (!g_qh) g_qt = 0; pthread_mutex_unlock(&g_qm);
+        ((WINAPI64 uint32_t (*)(void *))A64_FN(q->f))(q->a); free(q); pthread_mutex_lock(&g_qm); } }
+K(QueueUserWorkItem, int, void *f, void *a, uint32_t fl) { qwi *q = calloc(1, sizeof *q); if (!q) { err(8); return 0; } q->f = f; q->a = a;
+    static int cap; if (!cap) { long n = sysconf(_SC_NPROCESSORS_ONLN); cap = n > 0 ? (int)n * 2 : 8; }
+    pthread_mutex_lock(&g_qm); if (g_qt) g_qt->next = q; else g_qh = q; g_qt = q;
+    int need = !g_qidle && (g_qthreads < cap || (fl & 0x10)); if (need) g_qthreads++; pthread_cond_signal(&g_qc); pthread_mutex_unlock(&g_qm);
+    if (need) { pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); int e = pthread_create(&t, &at, qrun, 0); pthread_attr_destroy(&at);
+        if (e) { pthread_mutex_lock(&g_qm); g_qthreads--; int none = !g_qthreads; pthread_mutex_unlock(&g_qm); if (none) { err(8); return 0; } } }
+    return 1; }
 K(HeapQueryInformation, int, void *h, int c, uint32_t *o, uint64_t n, uint64_t *r) { if (o && n >= 4) *o = 2; if (r) *r = 4; return 1; }
 K(RtlCaptureStackBackTrace, uint16_t, uint32_t s, uint32_t n, void **o, uint32_t *h) { return 0; }
 K(GetComputerNameA, int, char *o, uint32_t *n) { if (*n < 4) { *n = 4; err(111); return 0; } strcpy(o, "MAC"); *n = 3; return 1; }

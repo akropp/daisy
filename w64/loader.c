@@ -77,8 +77,25 @@ void w64_thread_attach(void) {
 #endif
     w64_thread_notify(2);  /* DLL_THREAD_ATTACH: on the main thread g_nmods == 0 (modules load later), so only real new threads notify */
 }
+/* a thread is ending (its thread block's key destructor, every thread that had one): as on Windows its DLLs hear
+   DLL_THREAD_DETACH (TLS callbacks, then DllMain), its fiber-local callbacks run, the mutexes it still owns are
+   abandoned; then its TLS blocks, its place in g_tarr and its thread block are freed (each thread leaked all of them,
+   and a program that starts a thread per task grew without end). The block is put back for the callbacks, which use it. */
+void w64_k32_thread_end(void);
+static void thread_gone(void *v) {
+    uint8_t *t = v; if (!t) return;
+    pthread_setspecific(g_key, t);
+    w64_thread_notify(3);
+    w64_k32_thread_end();
+    void **arr = *(void ***)(t + 0x58);
+    pthread_mutex_lock(&g_tlsm);
+    for (int i = 0; i < g_ntarr; i++) if (g_tarr[i] == arr) { g_tarr[i] = g_tarr[--g_ntarr]; break; }
+    if (arr) for (uint32_t i = 0; i < g_tls_count; i++) free(arr[i]);
+    pthread_mutex_unlock(&g_tlsm);
+    free(arr); free(*(void **)(t + 0x1780)); free(t);
+    pthread_setspecific(g_key, 0); }
 void w64_init(void) {
-    if (pthread_key_create(&g_key, 0)) abort();
+    if (pthread_key_create(&g_key, thread_gone)) abort();
     w64_thread_attach();
 #ifndef DAISY_MANAGED
     w64_seh_init();

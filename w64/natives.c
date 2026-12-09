@@ -14,7 +14,16 @@ W64(KERNEL32, EnterCriticalSection, void, cs64 *c) { pthread_mutex_lock(c->m); }
 W64(KERNEL32, LeaveCriticalSection, void, cs64 *c) { pthread_mutex_unlock(c->m); }
 W64(KERNEL32, GetLastError, uint32_t, void) { return *(uint32_t *)(w64_teb() + 0x68); }
 /* 64-bit microseconds: ms * 1000 in 32 bits wrapped above 71 minutes, and INFINITE sleeps for good */
-void w64_sleep_ms(uint32_t ms) { if (ms == ~0u) for (;;) pause(); struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000L}; while (nanosleep(&t, &t) && errno == EINTR) {} }
+#include <CoreFoundation/CoreFoundation.h>
+/* the Mac main thread's run loop, once, for what is waiting (the main dispatch queue: a program thread asking Cocoa for
+   a window change with dispatch_sync); 0 on any other thread. Called by every wait and sleep of the main thread, so a
+   main thread waiting on a worker that waits on Cocoa never deadlocks. */
+int w64_main_service(void) { if (pthread_main_np() != 1) return 0; CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true); return 1; }
+void w64_sleep_ms(uint32_t ms) {
+    if (pthread_main_np() == 1 && ms) {   /* the main thread sleeps in 2 ms steps, serving its run loop between them */
+        uint64_t end = ms == ~0u ? ~0ull : clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + ms * 1000000ull;
+        for (;;) { w64_main_service(); uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (now >= end) return; uint64_t d = end - now; if (d > 2000000) d = 2000000; struct timespec t = {0, (long)d}; while (nanosleep(&t, &t) && errno == EINTR) {} } }
+    if (ms == ~0u) for (;;) pause(); struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000L}; while (nanosleep(&t, &t) && errno == EINTR) {} }
 W64(KERNEL32, Sleep, void, uint32_t ms) { w64_sleep_ms(ms); }
 /* old GNU programs fix their own imported addresses at start-up and ask for writable pages to do it */
 #include <sys/mman.h>
