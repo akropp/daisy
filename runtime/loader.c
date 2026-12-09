@@ -744,6 +744,9 @@ fixres pe2_fix_target(uint32_t orig, uint64_t from) {
 uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n) {
     uint32_t neu = orig >= g_text_lo && orig < g_text_hi ? orig : code_at(orig), ecx = 0, self = 0;
     uint32_t a2[16];
+    /* one of our own functions, by its stub address: MFC registers a class with DefWindowProc, subclasses the
+       window, and calls the old procedure it was given back through CallWindowProc */
+    if (!neu && orig - PE2_STUBS < PE2_STUBS_SZ && n <= 16) { pe2_fn nf = pe2_native_at(orig); if (nf) { memset(a2, 0, sizeof a2); memcpy(a2, args, 4 * n); return nf(a2); } }
     if (!neu && (neu = thunk_target(orig, &ecx, &self)) && self && n >= 1 && n <= 16) { memcpy(a2, args, 4 * n); a2[0] = self; args = a2; }
     if (neu && !(neu >= g_text_lo && neu < g_text_hi)) neu = code_at(neu);
     if (!neu) { fprintf(stderr, "pe2: callback to %#x has no rewritten code\n", orig); _exit(73); }
