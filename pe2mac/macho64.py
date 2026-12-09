@@ -228,6 +228,47 @@ class MachO64:
         if sz: walk(0, '', 0)
         return out
 
+    def cxx_overrides(self, vslots, rename=lambda x: x):
+        """[(slot address, encodings)]: the program's virtual functions that override one of a library class whose
+        slot needs a typed entry (tools/cxx_kit.py vslots: {T: {slot: encodings}}, T the mangled type after _ZTV).
+        Its classes are found from their type_info objects (a bind to libc++abi's class/si/vmi type_info vtable), the
+        library class among their bases at offset 0 (the Itanium layout: that base's vtable is a prefix of the
+        class's), and the class's vtable as the word pair (offset_to_top 0, its type_info) in the data"""
+        if not vslots: return []
+        bmap = {a: (sy, add) for a, sy, add, _ in self.binds}
+        kinds = {'__ZTVN10__cxxabiv117__class_type_infoE': 'c', '__ZTVN10__cxxabiv120__si_class_type_infoE': 'si',
+                 '__ZTVN10__cxxabiv121__vmi_class_type_infoE': 'vmi'}
+        tis = {a: kinds[sy] for a, (sy, add) in bmap.items() if sy in kinds}
+        def lib_bases(ti, depth=0):
+            if depth > 32: return set()
+            def via(at):
+                if at in bmap:
+                    sy = rename(bmap[at][0]); return {sy[5:]} if sy.startswith('__ZTI') else set()
+                return lib_bases(self.u64(at), depth + 1)
+            k = tis.get(ti)
+            if k == 'si': return via(ti + 16)
+            if k == 'vmi':
+                out = set()
+                for i in range(min(self.u32(ti + 20), 64)):
+                    of = self.u64(ti + 32 + 16 * i)
+                    if of & 1 or of >> 8: continue          # a virtual base, or one not at offset 0
+                    out |= via(ti + 24 + 16 * i)
+                return out
+            return set()
+        code = [(x['addr'], x['addr'] + x['size']) for x in self.sects if x['flags'] & 0x80000400]   # S_ATTR_PURE/SOME_INSTRUCTIONS
+        out = []
+        for sec in self.sects:
+            if sec['seg'] not in ('__DATA', '__DATA_CONST') or sec['flags'] & 0xff in (1, 0xc): continue   # not zerofill
+            for a in range(sec['addr'] & ~7, sec['addr'] + sec['size'] - 16, 8):
+                if a + 8 in bmap or a in bmap or self.u64(a) != 0 or self.u64(a + 8) not in tis: continue
+                for t in lib_bases(self.u64(a + 8)):
+                    for slot, enc in vslots.get(t, {}).items():
+                        sa = a + 16 + 8 * slot
+                        if sa in bmap: continue                 # the library's own function: no override
+                        f = self.u64(sa)
+                        if any(lo <= f < hi for lo, hi in code): out.append((sa, enc))
+        return sorted(set((a, tuple(e)) for a, e in out))
+
     def function_starts(self):
         if not self.fstarts: return []
         off, sz = self.fstarts; p, a, out = off, self.text_vm, []

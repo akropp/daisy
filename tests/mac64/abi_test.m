@@ -54,6 +54,12 @@ static void G7(cpu_t *c) { landed_rax = c->r[0]; landed_rdx = c->r[2];
     if (throw_cxx) { void *o = __cxa_begin_catch((void *)(uintptr_t)c->r[0]); snprintf(caught_what, sizeof caught_what, "%s", m64t_what(o)); __cxa_end_catch(); }
     else { id o = objc_begin_catch((void *)(uintptr_t)c->r[0]); snprintf(caught_class, sizeof caught_class, "%s", object_getClassName(o)); objc_end_catch(); }
     ret(c); MUSTTAIL return a64_go(c); }
+/* G13 (batch 5): a C++ override returning a class through memory (8 bytes, not trivially copyable): rdi = where,
+   rsi = k; the class's one field = k * 3; rax = where */
+static void G13(cpu_t *c) { ST64(0, c->r[7], c->r[6] * 3); c->r[0] = c->r[7]; ret(c); MUSTTAIL return a64_go(c); }
+long m64t_call_nt(void *fp, long k);
+/* a host function with long double: x86-64 passes x on the stack as 80 bits, *out is 80 bits in the program's memory */
+static long double ldfun(long double x, int k, long double *out) { *out = x * k; return x + k; }
 /* batch 4: a host function returning a 32-byte structure in memory, called untyped as a C++ import marked M64_SRET */
 typedef struct { long a, b, c, d; } quad;
 static quad mkquad(long x, long y) { quad q = {x, y, x + y, x * y}; return q; }
@@ -65,7 +71,7 @@ static void G10(cpu_t *c) { c->r[7] = SIGUSR2; push_call(c, A(11), (uint64_t)(ui
 static void G11(cpu_t *c) { ret(c); MUSTTAIL return a64_go(c); }
 /* G12: double f(rect r): SysV passes the 32-byte rect in memory, above the return address */
 static void G12(cpu_t *c) { rect r; memcpy(&r, (void *)(uintptr_t)(c->r[4] + 8), sizeof r); setxd(c, 0, r.x + 2 * r.y + 3 * r.w + 4 * r.h); ret(c); MUSTTAIL return a64_go(c); }
-static const a64_entry64 map[] = {{0, G1}, {0, G2}, {0, G3}, {0, G4}, {0, G5}, {0, G6}, {0, G7}, {0, G8}, {0, G9}, {0, G10}, {0, G11}, {0, G12}};
+static const a64_entry64 map[] = {{0, G1}, {0, G2}, {0, G3}, {0, G4}, {0, G5}, {0, G6}, {0, G7}, {0, G8}, {0, G9}, {0, G10}, {0, G11}, {0, G12}, {0, G13}};
 #define NMAP (sizeof map / sizeof *map)
 static a64_entry64 mapw[NMAP];
 static a64_mod64 mod = {0, NMAP, 0, mapw, 0, 0};
@@ -313,6 +319,24 @@ int main(void) {
         arm("negative control: a catch of std::runtime_error (not a base of out_of_range) does not take it; it reaches the Mac's caller",
             got == 2 && m64_cpu()->depth == 0, "got %d depth %u", got, m64_cpu()->depth);
         throw_cxx = 0;
+    }
+    /* 25. batch 5: long double through a typed call: x from the program's stack (80 bits), *out converted back to 80 bits
+       for the program, the result in st0 */
+    {
+        uint8_t x80[16] __attribute__((aligned(16))), out80[16] __attribute__((aligned(16))) = {0}; f80_store(x80, 2.5);
+        /* prep's stack words start 16-aligned + 8; a long double argument sits at the next 16-byte boundary */
+        uint64_t stk[3] = {0}; memcpy(&stk[1], x80, 16);
+        static const char *const enc[] = {"D", "D", "i", "^D"};
+        cpu_t *c = prep(stk, 3); c->r[7] = 4; c->r[6] = (uint64_t)(uintptr_t)out80;
+        m64_call_host(c, (void *)ldfun, enc, 4, 0, -1, 0, 0);
+        double res = c->ftag[c->top] ? -1 : c->st[c->top], o = f80_load(out80);
+        arm("long double: x from the stack's 80 bits, *out back to 80 bits, the result in st0", res == 6.5 && o == 10.0, "result %g out %g", res, o);
+    }
+    /* 26. batch 5: a typed entry returning a C++ class through memory ("!"): the caller's x8 buffer is the program's rdi */
+    {
+        void *e = m64_typed_entry(A(13), "!{nt=q}16q8");
+        long v = m64t_call_nt(e, 7);
+        arm("a C++ override returning a class through memory: Apple's x8 becomes the program's rdi, built in place", v == 21, "%ld", v);
     }
     printf("abi_test: %d ok, %d failed\n", oks, fails);
     return fails != 0;

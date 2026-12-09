@@ -67,8 +67,9 @@ const char *m64_parse(const char *p, m64_t *t) {
         break;
     case '^':
         scalar(t, 'p', 8);
-        if (*p == '?') { t->k = 'c'; p++; } else p = m64_skip(p);
+        if (*p == '?') { t->k = 'c'; p++; } else { t->pld = quals(p)[0] == 'D'; p = m64_skip(p); }
         break;
+    case '!': { p = m64_parse(p, t); t->ind = 1; if (t->k != 'S') { t->k = 'S'; t->nleaf = 0; } return p; }
     case '?': scalar(t, 'p', 8); break;
     case 'b': scalar(t, 'u', 4); p = digits(p); break;   /* a bit-field: its storage unit */
     case '[': {
@@ -105,7 +106,7 @@ const char *m64_skip(const char *p) { m64_t t; return m64_parse(p, &t); }
 /* the SysV classes of a structure: "ii", "is", "s"... (one letter per eightbyte), or "" when it is passed in memory */
 static void sysv_class(const m64_t *t, char cls[3]) {
     cls[0] = cls[1] = cls[2] = 0;
-    if (t->size > 16 || t->unaligned || t->nleaf > 32) return;
+    if (t->ind || t->size > 16 || t->unaligned || t->nleaf > 32) return;
     int n = (t->size + 7) / 8;
     for (int e = 0; e < n; e++) cls[e] = 0;
     for (int i = 0; i < t->nleaf; i++) {
@@ -147,7 +148,15 @@ static ffi_type *ft_struct(const m64_t *t) {
     s->type = FFI_TYPE_STRUCT; s->elements = el;
     return s;
 }
-static ffi_type *ft_of(const m64_t *t) { return t->k == 'S' ? ft_struct(t) : ft_scalar(t); }
+/* "!": an indirect class result is described to libffi as at least 24 bytes, which Apple arm64 returns through x8 like
+   any structure over 16 (the class's own size may be 8: std::locale) */
+static ffi_type *ft_of(const m64_t *t) {
+    if (t->ind && t->size < 24) { m64_t w = *t; w.size = 24; return ft_struct(&w); }
+    return t->k == 'S' ? ft_struct(t) : ft_scalar(t);
+}
+/* a long double the program's memory holds as x87's 80 bits, and Apple's code as a double, in place */
+static void ld_to_host(uint64_t p) { if (p) { double d = f80_load((const uint8_t *)(uintptr_t)p); memcpy((void *)(uintptr_t)p, &d, 8); } }
+static void ld_to_prog(uint64_t p) { if (p) { double d; memcpy(&d, (const void *)(uintptr_t)p, 8); f80_store((uint8_t *)(uintptr_t)p, d); } }
 
 /* ---------------------------------------------------------------- a parsed signature (cached) */
 #define MAXA 40
@@ -378,7 +387,11 @@ static void call_typed(cpu_t *c, void *fn, psig *s, int variadic, int fmt, int f
     if (st != FFI_OK) m64_die("a call libffi cannot make (status %d)", (int)st);
     static __thread uint8_t ret[1024] __attribute__((aligned(16)));
     memset(ret, 0, 32);
-    ffi_call(&cif, FFI_FN(fn), ret, av);
+    for (int k = 1; k < s->n && k - 1 < na; k++) if (s->t[k].pld) { uint64_t p; memcpy(&p, av[k - 1], 8); ld_to_host(p); }
+    /* an indirect class result is built in the program's own buffer (its constructor may keep its address) */
+    ffi_call(&cif, FFI_FN(fn), rt->ind && mem ? (void *)(uintptr_t)mem : (void *)ret, av);
+    for (int k = 1; k < s->n && k - 1 < na; k++) if (s->t[k].pld) { uint64_t p; memcpy(&p, av[k - 1], 8); ld_to_prog(p); }
+    if (rt->ind) { c->r[0] = mem; return; }
     /* libffi widens an integer result to a full register (ffi_arg) */
     if ((rt->k == 'i' || rt->k == 'u') && rt->size < 8) {
         ffi_arg a; memcpy(&a, ret, sizeof a);
@@ -433,7 +446,8 @@ static void entry_fn(ffi_cif *cif, void *ret, void **args, void *ud_) {
     const m64_t *rt = &s->t[0];
     uint8_t rbuf[1024] __attribute__((aligned(16)));
     int mem = rt->k == 'S' && !s->cls[0][0];
-    if (mem) ia[ni++] = (uint64_t)(uintptr_t)(rt->size <= (int)sizeof rbuf ? rbuf : ret);
+    if (mem) ia[ni++] = (uint64_t)(uintptr_t)(!rt->ind && rt->size <= (int)sizeof rbuf ? rbuf : ret);
+    uint8_t ldb[8][16] __attribute__((aligned(16))); uint64_t ldp[8]; int nld = 0;   /* "^D" arguments: 80-bit copies */
 #define PUTI(v) do { if (ni < 6) ia[ni++] = (v); else if (ns < 64) sa[ns++] = (v); } while (0)
 #define PUTF(v) do { if (nf < 8) fa[nf++] = (v); else if (ns < 64) sa[ns++] = (v); } while (0)
     for (int k = 1; k < s->n; k++) {
@@ -442,6 +456,14 @@ static void entry_fn(ffi_cif *cif, void *ret, void **args, void *ud_) {
         case 'f': { uint64_t w = 0; memcpy(&w, a, 4); PUTF(w); break; }
         case 'd': { uint64_t w; memcpy(&w, a, 8); PUTF(w); break; }
         case 'L': { double d; memcpy(&d, a, 8); if (ns & 1) ns++; uint8_t b[16]; f80_store(b, d); if (ns + 2 <= 64) { memcpy(&sa[ns], b, 16); ns += 2; } break; }
+        case 'p':
+            if (t->pld && nld < 8) {
+                uint64_t p; memcpy(&p, a, 8); ldp[nld] = p;
+                if (p) { double d; memcpy(&d, (const void *)(uintptr_t)p, 8); f80_store(ldb[nld], d); PUTI((uint64_t)(uintptr_t)ldb[nld]); }
+                else PUTI(0);
+                nld++; break;
+            }
+            { uint64_t v; memcpy(&v, a, 8); PUTI(v); } break;
         case 'S': {
             const char *cl = s->cls[k]; int n8 = (t->size + 7) / 8, ci = 0, cs = 0;
             for (int e = 0; e < n8 && cl[0]; e++) { if (cl[e] == 'i') ci++; else cs++; }
@@ -464,13 +486,14 @@ static void entry_fn(ffi_cif *cif, void *ret, void **args, void *ud_) {
     }
     uint64_t x0 = 0, x1 = 0, rdx = 0;
     uint64_t rax = m64_call(ud->fn, ni, ia, nf, fa, ns, sa, &x0, &x1, &rdx);
+    for (int i = 0; i < nld; i++) if (ldp[i]) { double d = f80_load(ldb[i]); memcpy((void *)(uintptr_t)ldp[i], &d, 8); }
     switch (rt->k) {
     case 'v': break;
     case 'f': memcpy(ret, &x0, 4); break;
     case 'd': memcpy(ret, &x0, 8); break;
     case 'L': { cpu_t *c = m64_cpu(); double d = c->ftag[c->top] ? 0.0 : c->st[c->top]; memcpy(ret, &d, 8); break; }
     case 'S':
-        if (mem) { if (rt->size <= (int)sizeof rbuf) memcpy(ret, rbuf, (size_t)rt->size); }
+        if (mem) { if (!rt->ind && rt->size <= (int)sizeof rbuf) memcpy(ret, rbuf, (size_t)rt->size); }
         else {
             uint64_t gi[2] = {rax, rdx}, gs[2] = {x0, x1}; int ri = 0, rs = 0;
             for (int e = 0; e < (rt->size + 7) / 8; e++) {

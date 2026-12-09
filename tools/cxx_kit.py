@@ -36,7 +36,7 @@ PINS = {
 CACHE = os.environ.get('DAISY_CXX_CACHE') or os.path.expanduser('~/Library/Caches/DAISY/cxx')
 LIB = 'libdaisycxx.dylib'
 # the bump when the recipe below changes: a kit built by an older recipe is rebuilt
-RECIPE = 2
+RECIPE = 4
 # The kit's inline namespace is std::__d, not std::__1, and the program's imports are renamed to it when they are bound
 # (tools/build_m64.py: "St3__1" -> "St3__d" in the mangled name, the same length and structure). libc++'s template
 # instantiations are weak definitions, and dyld merges a weak definition with any other image's of the same name: with
@@ -118,48 +118,165 @@ def fetch(name, cache, get=None):
     return dst
 
 
-def sret_names(dylib, log=say):
-    """the exported functions whose result an x86-64 caller and an arm64 one pass differently (in memory), from the
-    library's DWARF: a return type of class kind that is pass_by_reference, or larger than 16 bytes"""
-    dsym = dylib + '.dSYM'
-    if not os.path.isdir(dsym): subprocess.run(['dsymutil', dylib, '-o', dsym], check=True, capture_output=True)
+def _dies(dsym):
+    """the DWARF of a dSYM as {offset: {'tag', 'depth', 'parent', 'kids', attributes...}} (dwarfdump's text)"""
     out = subprocess.run(['dwarfdump', '--debug-info', dsym], capture_output=True, text=True, errors='replace').stdout
-    # one pass: every DIE's offset, tag and attributes
-    dies, cur = {}, None
+    dies, cur, stack = {}, None, []
     for line in out.splitlines():
-        m = re.match(r'^(0x[0-9a-f]+):\s+(DW_TAG_\w+)', line)
-        if m: cur = int(m.group(1), 16); dies[cur] = {'tag': m.group(2)}; continue
+        m = re.match(r'^(0x[0-9a-f]+):( +)(DW_TAG_\w+)', line)
+        if m:
+            cur = int(m.group(1), 16); depth = len(m.group(2))
+            while stack and stack[-1][1] >= depth: stack.pop()
+            parent = stack[-1][0] if stack else None
+            dies[cur] = {'tag': m.group(3), 'parent': parent, 'kids': []}
+            if parent is not None: dies[parent]['kids'].append(cur)
+            stack.append((cur, depth)); continue
         m = re.match(r'^\s+(DW_AT_\w+)\s+\((.*)\)\s*$', line)
         if m and cur is not None: dies[cur][m.group(1)] = m.group(2)
-    def ref(v):
-        m = re.match(r'(0x[0-9a-f]+)', v or ''); return int(m.group(1), 16) if m else None
-    def strip(k, depth=0):
-        while k in dies and dies[k]['tag'] in ('DW_TAG_typedef', 'DW_TAG_const_type', 'DW_TAG_volatile_type') and depth < 32:
-            k = ref(dies[k].get('DW_AT_type')); depth += 1
+    return dies
+
+
+def _ref(v):
+    m = re.match(r'(0x[0-9a-f]+)', v or ''); return int(m.group(1), 16) if m else None
+
+
+def _num(v):
+    m = re.match(r'(0x[0-9a-f]+|\d+)', v or ''); return int(m.group(1), 0) if m else 0
+
+
+class Types:
+    """ObjC-style type encodings (runtime/m64/m64abi.c reads them) of DWARF types, the x86-64 caller's view:
+    'D' long double, '^D' a pointer or reference to one, '!{...}' a class returned through memory (not trivially
+    copyable), '^v' any other pointer and a class passed by value that is not trivially copyable (both ABIs pass its
+    address), '{...}' a trivially copyable structure by value"""
+    def __init__(self, dies): self.d = dies
+    def strip(self, k):
+        for _ in range(32):
+            x = self.d.get(k)
+            if not x or x['tag'] not in ('DW_TAG_typedef', 'DW_TAG_const_type', 'DW_TAG_volatile_type', 'DW_TAG_restrict_type'): return k
+            k = _ref(x.get('DW_AT_type'))
         return k
-    def indirect(k):
-        k = strip(k); d = dies.get(k)
-        if not d or d['tag'] not in ('DW_TAG_class_type', 'DW_TAG_structure_type', 'DW_TAG_union_type'): return False
-        if 'DW_CC_pass_by_reference' in d.get('DW_AT_calling_convention', ''): return True
-        sz = d.get('DW_AT_byte_size'); return bool(sz) and int(sz, 16 if sz.startswith('0x') else 10) > 16
-    exported = set(l.split()[-1] for l in subprocess.run(['nm', '-gU', dylib], capture_output=True, text=True).stdout.splitlines() if l.strip())
-    names = set()
+    def is_class(self, k):
+        x = self.d.get(self.strip(k)); return bool(x) and x['tag'] in ('DW_TAG_class_type', 'DW_TAG_structure_type', 'DW_TAG_union_type')
+    def indirect(self, k):
+        x = self.d.get(self.strip(k))
+        if not x or not self.is_class(k): return False
+        return 'pass_by_reference' in x.get('DW_AT_calling_convention', '') or _num(x.get('DW_AT_byte_size')) > 16
+    def enc(self, k, depth=0):
+        if k is None: return 'v'
+        k = self.strip(k); x = self.d.get(k)
+        if not x or depth > 16: return '^v'
+        t = x['tag']
+        if t == 'DW_TAG_base_type':
+            n = x.get('DW_AT_name', '').strip('"'); sz = _num(x.get('DW_AT_byte_size')); e = x.get('DW_AT_encoding', '')
+            if n == 'long double': return 'D'
+            if 'float' in e: return {4: 'f', 8: 'd'}.get(sz, 'd')
+            if 'boolean' in e: return 'B'
+            uns = 'unsigned' in e or 'UTF' in e
+            return {1: 'C' if uns else 'c', 2: 'S' if uns else 's', 4: 'I' if uns else 'i', 8: 'Q' if uns else 'q', 16: '{i128=qq}'}.get(sz, 'q')
+        if t in ('DW_TAG_pointer_type', 'DW_TAG_reference_type', 'DW_TAG_rvalue_reference_type'):
+            p = self.strip(_ref(x.get('DW_AT_type'))); px = self.d.get(p)
+            return '^D' if px and px['tag'] == 'DW_TAG_base_type' and px.get('DW_AT_name', '').strip('"') == 'long double' else '^v'
+        if t == 'DW_TAG_enumeration_type': return {1: 'c', 2: 's', 4: 'i', 8: 'q'}.get(_num(x.get('DW_AT_byte_size')), 'i')
+        if t == 'DW_TAG_array_type':
+            n = 1
+            for c in x['kids']:
+                cx = self.d[c]
+                if cx['tag'] == 'DW_TAG_subrange_type': n *= _num(cx.get('DW_AT_count')) or (_num(cx.get('DW_AT_upper_bound')) + 1)
+            return f'[{n}{self.enc(_ref(x.get("DW_AT_type")), depth + 1)}]'
+        if t in ('DW_TAG_class_type', 'DW_TAG_structure_type', 'DW_TAG_union_type'):
+            if self.indirect(k): return '^v'
+            o, c = ('(', ')') if t == 'DW_TAG_union_type' else ('{', '}')
+            mem = [self.enc(_ref(self.d[m].get('DW_AT_type')), depth + 1) for m in x['kids']
+                   if self.d[m]['tag'] == 'DW_TAG_member' and 'DW_AT_external' not in self.d[m] and 'DW_AT_declaration' not in self.d[m]]
+            mem += [self.enc(_ref(self.d[m].get('DW_AT_type')), depth + 1) for m in x['kids'] if self.d[m]['tag'] == 'DW_TAG_inheritance']
+            return f'{o}t={"".join(mem) or "C" * _num(x.get("DW_AT_byte_size"))}{c}'
+        return '^v'
+    def ret(self, k):
+        if k is not None and self.indirect(k):
+            return '!{r=' + 'q' * max(1, (_num(self.d[self.strip(k)].get('DW_AT_byte_size')) + 7) // 8) + '}'
+        return self.enc(k)
+
+
+def analyze(dylib):
+    """what the program's calls to and from the library need beyond the generic adapter, from its DWARF:
+      sret    exported functions returning a class through memory (the result's address: rdi vs x8);
+      ldsigs  {exported function: encodings}: those with a long double anywhere (an argument, the result, *p);
+      vslots  {type (the mangled name after _ZTV): {slot: encodings}}: the virtual functions of the library's classes
+              that return through memory or carry a long double: a program's override of one is called by the
+              library with Apple's convention and gets a typed entry (runtime/m64/m64load.c)"""
+    dsym = dylib + '.dSYM'
+    if not os.path.isdir(dsym): subprocess.run(['dsymutil', dylib, '-o', dsym], check=True, capture_output=True)
+    dies = _dies(dsym); ty = Types(dies)
+    exported = set(l.split()[-1][1:] for l in subprocess.run(['nm', '-gU', dylib], capture_output=True, text=True).stdout.splitlines() if l.strip())
+    by_pc, sret, ldsigs = {}, set(), {}
     for k, d in dies.items():
         if d['tag'] != 'DW_TAG_subprogram': continue
-        ln = d.get('DW_AT_linkage_name', '').strip('"')
-        if not ln:   # a definition that points at its declaration
-            s = dies.get(ref(d.get('DW_AT_specification')) or -1, {}); ln = s.get('DW_AT_linkage_name', '').strip('"')
-            t = d.get('DW_AT_type') or s.get('DW_AT_type')
-        else: t = d.get('DW_AT_type')
-        if ln and '_' + ln in exported and t and indirect(ref(t)): names.add(ln)
+        spec = dies.get(_ref(d.get('DW_AT_specification')) or -1, {})
+        ln = (d.get('DW_AT_linkage_name') or spec.get('DW_AT_linkage_name') or '').strip('"')
+        rt = _ref(d.get('DW_AT_type') or spec.get('DW_AT_type'))
+        params = [_ref(dies[c].get('DW_AT_type')) for c in d['kids'] if dies[c]['tag'] == 'DW_TAG_formal_parameter']
+        if not ln: continue
+        encs = [ty.ret(rt)] + [ty.enc(p) for p in params]
+        if 'DW_AT_low_pc' in d: by_pc[_num(d['DW_AT_low_pc'])] = (ln, encs, rt is not None and ty.indirect(rt))
+        if ln not in exported: continue
+        if rt is not None and ty.indirect(rt): sret.add(ln)
+        if any('D' in e for e in encs) and d.get('DW_AT_low_pc'): ldsigs[ln] = encs
+    # the library's vtables: each slot's function, from the dyld fixups (a rebase to the function's address)
+    syms = sorted((int(l.split()[0], 16), l.split()[-1]) for l in subprocess.run(['nm', '-n', dylib], capture_output=True, text=True).stdout.splitlines()
+                  if len(l.split()) == 3 and l.split()[1] in 'SsDd')
+    fix = {}
+    for l in subprocess.run(['xcrun', 'dyld_info', '-fixups', dylib], capture_output=True, text=True).stdout.splitlines():
+        m = re.match(r'\s+\S+\s+\S+\s+(0x[0-9A-Fa-f]+)\s+rebase\s+(0x[0-9A-Fa-f]+)', l)
+        if m: fix[int(m.group(1), 16)] = int(m.group(2), 16)
+    vslots = {}
+    for n, (a, s) in enumerate(syms):
+        if not s.startswith('__ZTV'): continue
+        end = syms[n + 1][0] if n + 1 < len(syms) else a + 4096
+        for slot, at in enumerate(range(a + 16, end, 8)):
+            f = fix.get(at)
+            if f is None: break
+            e = by_pc.get(f)
+            if e and (e[2] or any('D' in x for x in e[1])): vslots.setdefault(s[5:], {})[slot] = e[1]
+    return sorted(sret), ldsigs, vslots
+
+
+def sret_names(dylib, log=say):
+    names = analyze(dylib)[0]
     if not names: raise SystemExit('cxx_kit: no function of the library returns in memory, per its DWARF: the reader found nothing (it must find std::to_string)')
-    return sorted(names)
+    return names
+
+
+def ts_rename(dylib):
+    """the library's type_info names (the strings of its _ZTS symbols) say std::__1, as the program's and an Intel
+    Mac's do: typeid(std::string).name() reads the same, and a name compared with a program's (exceptions, dynamic_cast
+    across images) matches. Only those strings change, in place (same length); the symbols keep std::__d. Returns the
+    number of names changed."""
+    import struct as st
+    b = bytearray(open(dylib, 'rb').read())
+    if st.unpack_from('<I', b, 0)[0] != 0xfeedfacf: raise SystemExit(f'cxx_kit: {dylib} is not a thin 64-bit Mach-O')
+    ncmds = st.unpack_from('<I', b, 16)[0]; p = 32; segs = []
+    for _ in range(ncmds):
+        cmd, sz = st.unpack_from('<II', b, p)
+        if cmd == 0x19: vm, vs, fo, fs = st.unpack_from('<QQQQ', b, p + 24); segs.append((vm, vs, fo))
+        p += sz
+    def off(a): return next((fo + a - vm for vm, vs, fo in segs if vm <= a < vm + vs), None)
+    n = 0
+    for l in subprocess.run(['nm', '-n', dylib], capture_output=True, text=True).stdout.splitlines():
+        f = l.split()
+        if len(f) != 3 or not f[2].startswith('__ZTS'): continue
+        o = off(int(f[0], 16))
+        if o is None: continue
+        e = b.index(0, o); s = bytes(b[o:e])
+        if NS_KIT.encode() in s: b[o:e] = s.replace(NS_KIT.encode(), NS_PROGRAM.encode()); n += 1
+    open(dylib, 'wb').write(bytes(b))
+    return n
 
 
 def build(cache=None, dry=False, get=None, jobs=None):
     cache = cache or CACHE
     out = os.path.join(cache, f'kit-{VER}-r{RECIPE}')
-    if os.path.isfile(os.path.join(out, LIB)) and os.path.isfile(os.path.join(out, 'libdaisycxx.sret')): return out
+    if all(os.path.isfile(os.path.join(out, f)) for f in (LIB, 'libdaisycxx.sret', 'libdaisycxx.ldsigs', 'libdaisycxx.vslots')): return out
     if dry:
         say(f'would fetch libc++ and libc++abi {VER} ({sum(p["size"] for p in PINS.values()) // 1024} KB) and build {out}/{LIB}'); return out
     src = {n: fetch(n, cache, get) for n in PINS}
@@ -194,9 +311,16 @@ def build(cache=None, dry=False, get=None, jobs=None):
                             '-install_name', '@rpath/' + LIB, '-o', lib] + sorted(os.path.join(w, 'obj', x) for x in os.listdir(os.path.join(w, 'obj'))) +
                            ['-lc++abi', '-Wl,-reexport-lc++abi', '-lSystem'], capture_output=True, text=True)
         if r.returncode: raise SystemExit('cxx_kit: the library did not link:\n' + r.stderr[-3000:])
-        names = sret_names(lib)
+        names, ldsigs, vslots = analyze(lib)
+        if not names or not any('to_string' in x for x in names):
+            raise SystemExit('cxx_kit: the DWARF reader found no function returning in memory (it must find std::to_string)')
         open(os.path.join(tmpout, 'libdaisycxx.sret'), 'w').write('\n'.join(names) + '\n')
+        # long double functions and the virtual slots of the library's classes that need a typed call or entry
+        open(os.path.join(tmpout, 'libdaisycxx.ldsigs'), 'w').write(''.join(f'{n}\t{" ".join(e)}\n' for n, e in sorted(ldsigs.items())))
+        open(os.path.join(tmpout, 'libdaisycxx.vslots'), 'w').write(''.join(f'{t}\t{k}\t{" ".join(e)}\n' for t, ks in sorted(vslots.items()) for k, e in sorted(ks.items())))
         shutil.rmtree(lib + '.dSYM', ignore_errors=True)
+        nts = ts_rename(lib)
+        if not nts: raise SystemExit('cxx_kit: no std::__d type_info name was found to name std::__1 (there are hundreds)')
         subprocess.run(['strip', '-S', '-x', lib], check=True)
         subprocess.run(['codesign', '-s', '-', '-f', lib], check=True, capture_output=True)
         say(f'{out}/{LIB}: {os.path.getsize(lib)} bytes, {len(names)} functions return in memory')
@@ -222,6 +346,17 @@ def selftest():
     blk = 'x\n' + ABI_ANCHOR + '\ny'
     arm('the abi.h edit takes out the alternate string layout and nothing else',
         'ALTERNATE_STRING_LAYOUT' not in blk.replace(ABI_ANCHOR, ABI_NEW) and blk.replace(ABI_ANCHOR, ABI_NEW).count('endif') == blk.count('endif'))
+    with tempfile.TemporaryDirectory() as t:
+        # a type_info name of the kit's namespace, beside a plain string that holds the same text: only the first changes
+        src = os.path.join(t, 'ts.c'); lib = os.path.join(t, 'libts.dylib')
+        open(src, 'w').write('const char ts[] __asm__("__ZTSNSt3__d3barE") = "NSt3__d3barE";\n'
+                             'const char other[] = "NSt3__d3barE is not a type_info name";\n')
+        r = subprocess.run(['clang', '-arch', 'arm64', '-dynamiclib', src, '-o', lib], capture_output=True, text=True)
+        if r.returncode: arm('the type_info name rename (test library built)', False, r.stderr[-300:])
+        else:
+            n = ts_rename(lib); b = open(lib, 'rb').read()
+            arm('a type_info name is renamed std::__d -> std::__1 in place, another string with the same text is not',
+                n == 1 and b'NSt3__13barE\0' in b and b'NSt3__d3barE is not' in b, (n, b.count(b'NSt3__1')))
     with tempfile.TemporaryDirectory() as t:
         def bad(url, dst): open(dst, 'wb').write(b'not the archive')
         try: fetch('libcxx', t, get=bad); arm('negative control: a download that is not the pinned archive is refused', False, 'accepted')

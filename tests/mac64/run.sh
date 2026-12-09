@@ -21,6 +21,11 @@
 #          rethrow, and through a block Foundation runs
 #   cx1    batch 4: C++ on libc++ (strings both sizes, to_string, streams, containers, exceptions by base class,
 #          virtuals, typeid, dynamic_cast, threads)
+#   cx2    batch 5: the library calling the program's override that returns through memory, long double both ways,
+#          typeid names, the program's own operator new and delete taking the library's allocations
+#   mt1    batch 5: Metal compute (a library from source, buffers, MTLSize by value, a completion block)
+#   gl1    batch 5: OpenGL without a window (CGL, a framebuffer object, a triangle, glReadPixels)
+#   jt1    batch 5: a JIT with a fallback: executable memory refused, the fallback gives the same answer
 #   l1     batch 3: a library of the program's own (@rpath) and a plug-in bundle (dlopen/dlsym, NSBundle), a class
 #          subclassed across images, the library's __thread variable, an exception thrown in the library
 # Prints PASS / FAIL / KNOWN-GAP / SKIP per test; the exit status is the number of failures.
@@ -95,6 +100,10 @@ elif [ "$(/usr/bin/stat -f %Su /dev/console 2>/dev/null)" = "$(id -un)" ]; then 
 else echo "SKIP app1: no window server here and $(id -un) is not the user logged in at the console (log in there, or run from its Terminal)"; fi
 one o2 o2.m 11.0 "-framework Foundation"
 one cx1 cx1.cpp 11.0 "-lc++"
+one cx2 cx2.cpp 11.0 "-lc++"
+one mt1 mt1.m 11.0 "-framework Foundation -framework Metal"
+one gl1 gl1.m 11.0 "-framework Foundation -framework OpenGL -Wno-deprecated-declarations"
+one jt1 jt1.c 11.0 ""
 # l1: the program's own library and a plug-in bundle (batch 3): built into a folder each (x86/, native/), the
 # rewritten program beside copies of them (as an app keeps them), the plug-in named with --with
 l1() {

@@ -50,7 +50,7 @@ python3 pe2mac/macho64.py <program>           what the front end reads from a pr
 | 2 | exceptions through the program's frames; signals delivered at the next dispatch or loop back-edge with an x86-64 ucontext; typed callbacks (function pointers whose prototype the SDK spells, blocks with a signature) | written; the unit test passes 21 arms (an NSException landing in the program's @catch, one passing to the Mac's caller, a signal raised mid-call, a rect-taking callback typed vs untyped); its run is in progress |
 | 3 | the app's own libraries and frameworks (x86_64 dylibs in the bundle: lifted with the program, one image each), plug-ins and bundles loaded at run time (`dlopen` of an x86_64 Mach-O), helper programs in the app | written; `tests/mac64/l1` (a library by `@rpath`, a plug-in bundle by `dlopen` and `NSBundle`); its run is in progress; not yet a real app |
 | 4 | C++ programs: the x86-64 libc++ ABI differs from arm64's (std::string's layout, type_info comparison), so the program's libc++ imports go to LLVM's libc++ built for arm64 with x86-64's choices (`tools/cxx_kit.py`) | written; `tests/mac64/cx1`, abi_test arms 22-24 |
-| 5 | AVX (the lifter's VEX forms are there; `a64_cpuid` offers SSE4.2 until then), Metal and OpenGL apps, JIT-using apps (refused by name: they write code while running) | |
+| 5 | batch 4's C++ limits; AVX; Metal and OpenGL apps; programs with a JIT (section 7) | written; `tests/mac64/cx2`, `mt1`, `gl1`, `jt1`, abi_test arms 25-26 |
 
 ## 3. Exceptions and signals (batch 2)
 
@@ -101,12 +101,44 @@ python3 pe2mac/macho64.py <program>           what the front end reads from a pr
   with the address moved (`m64_call_generic_sret`).
 - Exceptions: a C++ catch matches the thrown type or any public base (the Itanium type_info chain), by name.
 
-## 6. Known limits
+## 6. Batch 5
 
-- A virtual function of the program's that the library calls and that returns a class in memory (an
-  `error_category::message` override) gets its result address in x8, not rdi: not converted yet.
-- `long double` (80-bit on x86-64, 64-bit on arm64) in libc++ calls is not converted.
-- `typeid(...).name()` of a libc++ type reads `std::__d` where the Intel Mac said `std::__1`.
-- A program's own replacement of `operator new`/`delete` is not merged into the library's allocations.
+- **C++, the library calling the program**: the kit reads its own DWARF and vtables (`tools/cxx_kit.py analyze`)
+  for the virtual functions of its classes that return a class through memory or carry a `long double`
+  (`libdaisycxx.vslots`); `build_m64` finds the program's classes deriving from one (their type_info, a library base
+  at offset 0, their vtable) and the loader puts a typed entry in each overriding slot ("!" in an encoding: a class
+  returned through memory, built in the caller's buffer). `error_category::message` reached from
+  `system_error::what` is the test.
+- **long double**: the kit's functions with one (an argument, the result, a pointer) are called typed
+  (`libdaisycxx.ldsigs`): 80 bits from the program's stack or memory to a double and back, the result in st0.
+- **typeid names**: the kit's type_info name strings say `std::__1` (rewritten in place after the link, same length);
+  its symbols keep `std::__d`.
+- **operator new**: a program that replaces it gets this executable's own `operator new`/`delete`
+  (`runtime/m64/m64new.cpp`), forwarding to the program's: the library's allocations go through them as on an Intel
+  Mac. What the Mac's libraries allocate before the program is ready comes from a zone of its own and goes back there.
+- **AVX, AVX2, FMA, BMI1, BMI2** are offered by cpuid when every image lifted every VEX instruction it holds (as the
+  64-bit Windows route does); `sysctlbyname("hw.optional.*")` and compiler-rt's `__cpu_model` answer the same.
+- **Metal and OpenGL**: through the same typed calls and messages as any framework (MTLSize and kin by value, blocks
+  with signatures, the program's memory shared with the GPU through `contents`); a precompiled `.metallib` is AIR,
+  which Apple silicon's Metal compiles as it does for any app. `mt1` (compute) and `gl1` (an offscreen framebuffer)
+  are the tests.
+
+## 7. Programs with a JIT
+
+DAISY rewrites a program before it runs and translates nothing while it runs, so x86-64 code a program generates
+while running cannot be run as it is. What is done instead:
+
+1. **Executable memory is refused** (mmap or mprotect with PROT_EXEC, MAP_JIT: EACCES), exactly as a Mac with the
+   hardened runtime refuses an app without the JIT entitlement. JITs check that and take their own fallback -
+   V8's jitless mode, LuaJIT's and Mono's interpreters, an emulator's interpreter core - which is the program's own
+   code, lifted like the rest. `jt1` is the test.
+2. **A JIT with no fallback** that jumps into memory it asked to make executable stops by name ("code it generated
+   while running"), never running x86-64 bytes as arm64.
+3. **Proposed (not built)**: the runtimes whose programs are not x86-64 code at all - Electron/Chromium (V8 and
+   JavaScript), Java (a bundled JRE and bytecode), Mono/.NET (IL), Python, Node - are replaced by the arm64 build of
+   the same runtime version and keep the app's own scripts and bytecode: native, nothing translated, and the JIT is
+   the runtime's own arm64 one.
+
+## 8. Known limits
 - Struct arguments to untyped callbacks (function pointers stored in structures and called by the Mac) are not
   converted.

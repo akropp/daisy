@@ -14,6 +14,8 @@
      recognise) or by jumping there, which faults (the pages are not executable) and the fault handler moves it into
      the same entry. */
 #include "m64.h"
+#include <errno.h>
+#include <sys/sysctl.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -208,10 +210,50 @@ static __attribute__((noreturn)) void no_code(cpu_t *c, uint64_t a) {
     m64_die("no lifted code at %#llx (in the program's image; stack %#llx, return address %#llx)", (unsigned long long)a,
             (unsigned long long)c->r[4], (unsigned long long)LD64(0, c->r[4]));
 }
+/* ---------------------------------------------------------------- code a program makes while it runs (a JIT) */
+/* A program that generates x86-64 code while it runs asks for executable memory (mmap or mprotect with PROT_EXEC,
+   MAP_JIT). Running that code would need it translated while the program runs, which DAISY does not do: the request
+   is refused as a Mac with the hardened runtime and no JIT entitlement refuses it (EACCES), and a JIT with an
+   interpreter or a fallback (most have one: V8's jitless mode, LuaJIT's interpreter, Mono's, emulators') takes it,
+   in its own lifted code. The memory it asked for is remembered: a jump into it later (a JIT that ignores the answer)
+   stops the program by name instead of running x86-64 bytes as arm64. */
+#include <sys/mman.h>
+static struct { uint64_t lo, hi; } g_jit[1024]; static int g_njit; static pthread_mutex_t g_jitm = PTHREAD_MUTEX_INITIALIZER;
+static void jit_note(uint64_t a, uint64_t n) {
+    pthread_mutex_lock(&g_jitm);
+    if (g_njit < 1024) { g_jit[g_njit].lo = a; g_jit[g_njit].hi = a + n; g_njit++; }
+    pthread_mutex_unlock(&g_jitm);
+    static int said; if (!said++) fprintf(stderr, "m64: the program asked for executable memory (code it would generate while running): refused, as a Mac without the JIT entitlement refuses it\n");
+}
+static int jit_region(uint64_t a) { for (int i = 0; i < g_njit; i++) if (a - g_jit[i].lo < g_jit[i].hi - g_jit[i].lo) return 1; return 0; }
+static void raw_mmap(cpu_t *c, uint64_t fn) {
+    (void)fn;
+    int prot = (int)c->r[2], fl = (int)c->r[1];
+    if ((prot & PROT_EXEC) || (fl & MAP_JIT)) {
+        /* refused whole (EACCES, MAP_FAILED), as the hardened runtime refuses it: the JIT's own check takes its fallback
+           there, where memory handed out without the execute bit would only fail later, at the first jump into it */
+        static int said; if (!said++) jit_note(0, 0);
+        errno = EACCES; c->r[0] = (uint64_t)(intptr_t)MAP_FAILED;
+    } else c->r[0] = (uint64_t)(uintptr_t)mmap((void *)(uintptr_t)c->r[7], (size_t)c->r[6], prot, fl, (int)c->r[8], (off_t)c->r[9]);
+    c->eip = LD64(0, c->r[4]); c->r[4] += 8;
+}
+static void raw_mprotect(cpu_t *c, uint64_t fn) {
+    (void)fn;
+    int prot = (int)c->r[2];
+    if (prot & PROT_EXEC) { jit_note(c->r[7], c->r[6]); errno = EACCES; c->r[0] = (uint64_t)-1; }
+    else c->r[0] = (uint64_t)(int64_t)mprotect((void *)(uintptr_t)c->r[7], (size_t)c->r[6], prot);
+    c->eip = LD64(0, c->r[4]); c->r[4] += 8;
+}
+void m64_jit_init(void) { m64_raw_name("mmap", raw_mmap); m64_raw_name("mprotect", raw_mprotect); }
+
 /* one call from the program to a host function (its return address on top of the program's stack) */
 static void native(cpu_t *c, uint64_t a) {
     nat n;
     int known = nat_get(a, &n);
+    if (!known && g_njit && jit_region(a))
+        m64_die("the program jumped to %#llx, into memory it asked to make executable: code it generated while running (a JIT). "
+                "DAISY rewrites a program before it runs and does not translate code while it runs; this program's JIT has no "
+                "fallback DAISY could take (called from %#llx)", (unsigned long long)a, (unsigned long long)LD64(0, c->r[4]));
     if (known && n.raw) { n.raw(c, a); return; }   /* a raw handler sets eip itself */
     if (known && n.sig == M64_SIG_SRET) {
         if (m64_trace) { Dl_info di; fprintf(stderr, "m64: call (result in memory) %s from %#llx\n", dladdr((void *)(uintptr_t)a, &di) && di.dli_sname ? di.dli_sname : "?",
@@ -258,14 +300,67 @@ void a64_trap(cpu_t *c, greg_t addr, int kind) {
     fprintf(stderr, "m64: the program stopped itself (%s) at %#llx\n", kind == 0 ? "int3" : "ud2", (unsigned long long)addr);
     fflush(0); signal(kind == 0 ? SIGTRAP : SIGILL, SIG_DFL); raise(kind == 0 ? SIGTRAP : SIGILL); _exit(134);
 }
+/* AVX, AVX2, FMA, BMI1 and BMI2 are offered only when every image of the program lifted every VEX instruction it
+   holds (the lifter marks an image that did not: a64_mod64.novex), as the 64-bit Windows route does (w64/a64glue.c):
+   a program would otherwise take its AVX path into an instruction that stops it */
+int m64_avx(void) {
+    static int v = -1;
+    if (v < 0) {
+        int ok = 1;
+        for (uint32_t i = 0; i < m64_prog.nimage; i++) { const a64_mod64 *m = m64_prog.images[i]->code; if (m && m->novex) ok = 0; }
+        v = ok && !getenv("M64_NO_AVX");
+    }
+    return v;
+}
 void a64_cpuid(cpu_t *c) {
-    /* what the lifter implements: SSE to SSE4.2 with cmpxchg16b and popcnt; no AVX (the program then keeps to SSE) */
+    /* what the lifter implements: SSE to SSE4.2 with cmpxchg16b and popcnt; AVX and its companions when m64_avx() */
     uint32_t leaf = (uint32_t)c->r[0], a = 0, b = 0, cx = 0, d = 0;
-    if (leaf == 0) { a = 1; b = 0x756e6547; d = 0x49656e69; cx = 0x6c65746e; }
-    else if (leaf == 1) { a = 0x000306a9; b = 0x00010800; cx = 1u << 0 | 1u << 9 | 1u << 13 | 1u << 19 | 1u << 20 | 1u << 23; d = 0x00008111 | 1u << 24 | 1u << 25 | 1u << 26; }
+    int avx = m64_avx();
+    if (leaf == 0) { a = avx ? 7 : 1; b = 0x756e6547; d = 0x49656e69; cx = 0x6c65746e; }
+    else if (leaf == 1) { a = 0x000306a9; b = 0x00010800; cx = 1u << 0 | 1u << 9 | 1u << 13 | 1u << 19 | 1u << 20 | 1u << 23; d = 0x00008111 | 1u << 24 | 1u << 25 | 1u << 26;
+        if (avx) cx |= 1u << 12 | 1u << 26 | 1u << 27 | 1u << 28; }   /* fma xsave osxsave avx (xgetbv answers 7) */
+    else if (leaf == 7 && avx && (uint32_t)c->r[1] == 0) b = 1u << 3 | 1u << 5 | 1u << 8;   /* bmi1 avx2 bmi2 */
     else if (leaf == 0x80000000) a = 0x80000001;
     else if (leaf == 0x80000001) { cx = 1u << 5; d = 1u << 20 | 1u << 29; }
     c->r[0] = a; c->r[3] = b; c->r[1] = cx; c->r[2] = d;
+}
+
+/* An Intel Mac program also learns its processor from sysctl (hw.optional.avx2_0 and kin, which Apple's own x86-64
+   libraries read) and from compiler-rt's __cpu_model (__builtin_cpu_supports). On Apple silicon neither has the x86
+   names, so both are answered here from what a64_cpuid offers: one answer, whichever way the program asks */
+static int x86_feature(const char *n, int *v) {
+    int avx = m64_avx();
+    static const char *const base[] = {"mmx", "sse", "sse2", "sse3", "supplementalsse3", "sse4_1", "sse4_2", "x86_64", "popcnt", "cx16", 0};
+    static const char *const vex[] = {"avx1_0", "avx2_0", "fma", "bmi1", "bmi2", 0};
+    static const char *const none[] = {"aes", "rdrand", "f16c", "enfstrg", "avx512f", "avx512cd", "avx512dq", "avx512bw", "avx512vl", "avx512ifma", "avx512vbmi", "sgx", "adx", "mpx", "rtm", "hle", 0};
+    for (int i = 0; base[i]; i++) if (!strcmp(n, base[i])) { *v = 1; return 1; }
+    for (int i = 0; vex[i]; i++) if (!strcmp(n, vex[i])) { *v = avx; return 1; }
+    for (int i = 0; none[i]; i++) if (!strcmp(n, none[i])) { *v = 0; return 1; }
+    return 0;
+}
+static void raw_sysctlbyname(cpu_t *c, uint64_t fn) {
+    (void)fn;
+    const char *n = (const char *)(uintptr_t)c->r[7]; void *old = (void *)(uintptr_t)c->r[6]; size_t *oldlen = (size_t *)(uintptr_t)c->r[2];
+    int v;
+    if (n && !strncmp(n, "hw.optional.", 12) && x86_feature(n + 12, &v)) {
+        if (old && oldlen && *oldlen >= sizeof(int)) memcpy(old, &v, sizeof v);
+        if (oldlen) *oldlen = sizeof(int);
+        c->r[0] = 0;
+    } else c->r[0] = (uint64_t)(int64_t)sysctlbyname(n, old, oldlen, (void *)(uintptr_t)c->r[1], (size_t)c->r[8]);
+    c->eip = LD64(0, c->r[4]); c->r[4] += 8;
+}
+/* compiler-rt's x86 processor model (its layout: vendor, type, subtype, features[1]) and __cpu_features2; the
+   features are compiler-rt's bit numbers (FEATURE_CMOV 0 ... FEATURE_AVX2 10, FEATURE_BMI 15, FEATURE_BMI2 16, FMA 12) */
+uint32_t m64_cpu_model[4];   /* vendor, type, subtype, features[0] */
+uint32_t m64_cpu_features2[3];
+static void raw_cpu_init(cpu_t *c, uint64_t fn) { (void)fn; c->r[0] = 0; c->eip = LD64(0, c->r[4]); c->r[4] += 8; }
+void m64_cpu_init(void) {
+    m64_cpu_model[0] = 1;   /* VENDOR_INTEL */
+    uint32_t f = 1u << 0 | 1u << 2 | 1u << 3 | 1u << 4 | 1u << 5 | 1u << 6 | 1u << 7 | 1u << 8 | 1u << 1;   /* cmov popcnt sse sse2 sse3 ssse3 sse4.1 sse4.2 mmx */
+    if (m64_avx()) f |= 1u << 9 | 1u << 10 | 1u << 12 | 1u << 15 | 1u << 16;   /* avx avx2 fma bmi bmi2 */
+    m64_cpu_model[3] = f;
+    m64_raw_name("sysctlbyname", raw_sysctlbyname);
+    m64_raw_name("__cpu_indicator_init", raw_cpu_init);
 }
 uint64_t a64_rdtsc(void) { return mach_absolute_time(); }
 void a64_fx(cpu_t *c, int op) { (void)op; a64_unimpl(c, c->eip, "x87 operation"); }

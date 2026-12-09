@@ -127,11 +127,15 @@ static uint64_t host_sym(const char *nm, int cxx) {
     }
     return v;
 }
+int m64_new_ready;   /* every image mapped and bound: a replaced operator new may call the program (m64new.cpp) */
 static void bind_image(const m64_image *I) {
     for (uint32_t i = 0; i < I->nbind; i++) {
         const m64_bind *b = &I->binds[i];
         const char *nm = b->sym;   /* the C name (build_m64.py took the Mach-O underscore off) */
         uint64_t v = host_sym(nm, b->flags & M64_CXX);
+        /* data the runtime answers for itself: compiler-rt's x86 processor model (m64glue.c) */
+        if (!strcmp(nm, "__cpu_model")) v = (uint64_t)(uintptr_t)m64_cpu_model;
+        else if (!strcmp(nm, "__cpu_features2")) v = (uint64_t)(uintptr_t)m64_cpu_features2;
         if (!v && !(b->flags & M64_WEAK)) {
             if ((b->flags & M64_CODE) && g_nmiss < MAXMISS) {
                 uint32_t k = g_nmiss++; g_missn[k] = nm; v = (uint64_t)(uintptr_t)&g_missk[k]; m64_raw_add(v, raw_missing);
@@ -140,6 +144,12 @@ static void bind_image(const m64_image *I) {
         if (v && (b->flags & M64_CODE) && b->sig >= 0) m64_native_add(v, b->sig);
         else if (v && (b->flags & M64_SRET) && !m64_raw_key(nm)) m64_native_add(v, M64_SIG_SRET);
         ST64(0, b->addr, v ? v + (uint64_t)b->addend : 0);
+    }
+    /* the program's overrides that libdaisycxx calls with Apple's convention: a typed entry in the vtable (the program
+       calling its own slot lands back in its own code: m64_guest_of) */
+    for (uint32_t i = 0; i < I->nvslot; i++) {
+        uint64_t f = LD64(0, I->vslots[i].slot);
+        if (m64_in_image(f)) ST64(0, I->vslots[i].slot, (uint64_t)(uintptr_t)m64_typed_entry(f, I->vslots[i].types));
     }
     if (I->ntlv) {
         uint64_t k = m64_raw_key("__daisy_tlv_get_addr");
@@ -241,10 +251,13 @@ int main(int argc, char **argv, char **envp, char **apple) {
     m64_sig_init();
     m64_objc_init();
     m64_raw_name("__daisy_tlv_get_addr", raw_tlv);
+    m64_cpu_init();
+    m64_jit_init();
     m64_raw_name("dlopen", raw_dlopen); m64_raw_name("dlsym", raw_dlsym); m64_raw_name("dlclose", raw_dlclose);
     /* every image the program links (not its plug-ins): mapped and bound, then initialized */
     pthread_mutex_lock(&g_loadm);
     for (uint32_t k = 0; k < m64_prog.nimage; k++) if (!m64_prog.images[k]->dynamic) map_tree(k);
+    m64_new_ready = 1;
     for (uint32_t k = 1; k < m64_prog.nimage; k++) if (!m64_prog.images[k]->dynamic) init_tree(k);
     init_tree(0);
     pthread_mutex_unlock(&g_loadm);

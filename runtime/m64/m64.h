@@ -58,7 +58,11 @@ typedef struct {
     uint32_t dynamic;                    /* loaded only when the program dlopens it (a plug-in) */
     uint32_t index;
     const uint32_t *deps; uint32_t ndep; /* the images of the program's it links (their indexes) */
+    /* virtual functions of the image's that override one of libdaisycxx's classes which the library calls with
+       Apple's convention (a class returned through memory, a long double): each vtable slot gets a typed entry */
+    const struct m64_vslot *vslots; uint32_t nvslot;
 } m64_image;
+typedef struct m64_vslot { uint64_t slot; const char *types; } m64_vslot;
 /* the whole program: its images (the program first, then the rest with each after those it depends on), the
    prototypes of the Mac functions they import, and the unwind rules of all their call sites (sorted) */
 typedef struct {
@@ -109,6 +113,9 @@ struct m64_t {
     int size, align;
     int nleaf; struct { int off; char k; int size; } leaf[32];   /* S: its scalar members, flattened */
     int unaligned;          /* S: a member off its natural alignment (SysV: in memory) */
+    int ind;                /* "!" before a structure: a C++ class returned through memory whatever its size (not
+                               trivially copyable: SysV rdi, arm64 x8), built in the caller's buffer itself */
+    int pld;                /* "^D": a pointer to a long double (x86-64: 80-bit in 16 bytes; arm64: a double) */
 };
 const char *m64_parse(const char *p, m64_t *t);       /* one type from an encoding; returns the rest */
 const char *m64_skip(const char *p);
@@ -128,6 +135,10 @@ uint64_t m64_typed_guest(uint64_t host_entry);   /* the program function behind 
 /* ---------------------------------------------------------------- m64objc.m */
 void m64_objc_load(const m64_image *I);   /* one image's classes, categories, +load */
 void m64_objc_bundles(void);              /* NSBundle loads the program's own plug-ins (m64load.c) */
+int m64_avx(void);                       /* AVX offered (every image lifted its VEX code) */
+void m64_cpu_init(void);
+void m64_jit_init(void);                 /* executable memory the program asks for: refused (m64glue.c) */                 /* sysctl hw.optional.* and compiler-rt's __cpu_model answered as a64_cpuid */
+extern uint32_t m64_cpu_model[4], m64_cpu_features2[3];
 int m64_find_path(const char *path);     /* an image of the program's by its path: its index, or -1 */
 int m64_load_path(const char *path);     /* the same, and loaded (with the images it links) */
 uint64_t m64_first_class(int k);         /* image k's first Objective-C class, or 0 */
