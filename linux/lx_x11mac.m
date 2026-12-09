@@ -14,15 +14,17 @@
 static int hidden;
 static CGFloat screen_h;
 
-/* X's modifier state bits (X.h): Shift 1, Lock 2, Control 4, Mod1 (Alt/Option) 8, Mod4 (Super/Command) 64,
-   Button1-3 256/512/1024 */
+/* X's modifier state bits (X.h): Shift 1, Lock 2, Control 4, Mod1 (Alt/Option) 8, Mod4 (Super) 64, Button1-3
+   256/512/1024. Command is X's Control and Control is Super, as DAISY does for every converted desktop program (w64:
+   "Ctrl is Command"): Command-C copies and Command-S saves in a Linux editor as they do in a Mac one (lx_x11.c's key
+   table swaps the two keys' keysyms the same way) */
 static unsigned xstate(NSEventModifierFlags f, NSUInteger buttons) {
     unsigned s = 0;
     if (f & NSEventModifierFlagShift) s |= 1;
     if (f & NSEventModifierFlagCapsLock) s |= 2;
-    if (f & NSEventModifierFlagControl) s |= 4;
+    if (f & NSEventModifierFlagCommand) s |= 4;
     if (f & NSEventModifierFlagOption) s |= 8;
-    if (f & NSEventModifierFlagCommand) s |= 64;
+    if (f & NSEventModifierFlagControl) s |= 64;
     if (buttons & 1) s |= 256;
     if (buttons & 2) s |= 1024;
     if (buttons & 4) s |= 512;
@@ -259,3 +261,21 @@ void *mx_gl_override(const char *name) {
     if (!strcmp(name, "glBindFramebuffer")) return (void *)bind_fb_core;
     return 0;
 }
+
+/* the Mac's pasteboard, as text: what the X clipboard (CLIPBOARD) holds when no window of the program owns it, and
+   where a copy in the program goes (lx_x11.c, the selection bridge) */
+char *mx_paste_get(void) {
+    @autoreleasepool {
+        NSString *t = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+        return t ? strdup([t UTF8String]) : 0;
+    }
+}
+void mx_paste_set(const char *utf8, int n) {
+    @autoreleasepool {
+        NSString *t = [[NSString alloc] initWithBytes:utf8 length:(NSUInteger)(n < 0 ? 0 : n) encoding:NSUTF8StringEncoding];
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents]; if (t) [pb setString:t forType:NSPasteboardTypeString];
+        [t release];
+    }
+}
+long mx_paste_count(void) { return (long)[[NSPasteboard generalPasteboard] changeCount]; }

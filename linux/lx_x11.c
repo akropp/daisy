@@ -109,7 +109,8 @@ static void present_all(void) {
     for (drawable *d = drawables; d; d = d->next)
         if (d->is_window && d->mapped && d->mac) mx_window_present(d->mac, d->px, d->w, d->h);
 }
-static void pump(double s) { present_all(); mx_pump(s); }
+static void test_run(void);
+static void pump(double s) { test_run(); present_all(); mx_pump(s); }
 
 /* input from the Mac (lx_x11mac.m) */
 static unsigned button_state;
@@ -229,6 +230,8 @@ static const char *atom_name(Atom a) {
 /* ---------------------------------------------------------------- the display */
 static int x_error_text(Display *d, int code, char *buf, int n) { (void)d; snprintf(buf, (size_t)n, "X error %d", code); return 0; }
 static XID alloc_id(Display *d) { (void)d; return next_id++; }
+#define MAC_CLIP_WIN 0x1ffffeu
+static void test_start(void);
 static Display *x_open(const char *name) {
     if (dpy0) return dpy0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -254,6 +257,8 @@ static Display *x_open(const char *name) {
     xgc *g = calloc(1, sizeof *g); g->v.foreground = 0; g->v.background = 0xffffff; g->v.line_width = 0; g->font_size = 12;
     scr.default_gc = (GC)g;
     drawable *root = new_drawable(scr.root, 1, 1, 1); root->w = sw; root->h = sh; root->mapped = 1;
+    new_drawable(MAC_CLIP_WIN, 1, 1, 1);   /* the Mac's pasteboard as a client: it asks the program for its copy (below) */
+    test_start();
     return dpy0;
 }
 
@@ -831,8 +836,8 @@ static const struct { unsigned char mac; KeySym plain, shifted; } keys[] = {
     {33, '[', '{'}, {34, 'i', 'I'}, {35, 'p', 'P'}, {36, XK_Return, XK_Return}, {37, 'l', 'L'}, {38, 'j', 'J'}, {39, '\'', '"'},
     {40, 'k', 'K'}, {41, ';', ':'}, {42, '\\', '|'}, {43, ',', '<'}, {44, '/', '?'}, {45, 'n', 'N'}, {46, 'm', 'M'}, {47, '.', '>'},
     {48, XK_Tab, XK_ISO_Left_Tab}, {49, ' ', ' '}, {50, '`', '~'}, {51, XK_BackSpace, XK_BackSpace}, {53, XK_Escape, XK_Escape},
-    {55, XK_Super_L, XK_Super_L}, {56, XK_Shift_L, XK_Shift_L}, {57, XK_Caps_Lock, XK_Caps_Lock}, {58, XK_Alt_L, XK_Alt_L},
-    {59, XK_Control_L, XK_Control_L}, {60, XK_Shift_R, XK_Shift_R}, {61, XK_Alt_R, XK_Alt_R}, {62, XK_Control_R, XK_Control_R},
+    {55, XK_Control_L, XK_Control_L}, {54, XK_Control_R, XK_Control_R}, {56, XK_Shift_L, XK_Shift_L}, {57, XK_Caps_Lock, XK_Caps_Lock}, {58, XK_Alt_L, XK_Alt_L},
+    {59, XK_Super_L, XK_Super_L}, {60, XK_Shift_R, XK_Shift_R}, {61, XK_Alt_R, XK_Alt_R}, {62, XK_Super_R, XK_Super_R},   /* Command is Control (lx_x11mac.m) */
     {76, XK_KP_Enter, XK_KP_Enter}, {96, XK_F5, XK_F5}, {97, XK_F6, XK_F6}, {98, XK_F7, XK_F7}, {99, XK_F3, XK_F3}, {100, XK_F8, XK_F8},
     {101, XK_F9, XK_F9}, {103, XK_F11, XK_F11}, {109, XK_F10, XK_F10}, {111, XK_F12, XK_F12}, {115, XK_Home, XK_Home},
     {116, XK_Prior, XK_Prior}, {117, XK_Delete, XK_Delete}, {118, XK_F4, XK_F4}, {119, XK_End, XK_End}, {120, XK_F2, XK_F2},
@@ -1107,8 +1112,11 @@ static xcb_generic_event_t *to_xcb(const XEvent *e) {
 static xcb_generic_event_t *xc_poll_for_event(xcb_connection_t *c) { (void)c; pump(0); if (!qn) return 0; XEvent e; pop_event(0, &e); return to_xcb(&e); }
 static xcb_generic_event_t *xc_wait_for_event(xcb_connection_t *c) { (void)c; XEvent e; x_next_event(dpy0, &e); return to_xcb(&e); }
 /* an event the program sends itself: XCB's 32 bytes back into X's */
+static void xc_clip_answer(xcb_atom_t prop_);
 static unsigned xc_send_event(xcb_connection_t *c, uint8_t prop_, xcb_window_t w, uint32_t mask, const char *ev) {
-    (void)c; (void)prop_; const xcb_generic_event_t *g = (const void *)ev; XEvent e; base_event(&e, g->response_type & 0x7f, w);
+    (void)c; (void)prop_; const xcb_generic_event_t *g = (const void *)ev;
+    if (w == MAC_CLIP_WIN && (g->response_type & 0x7f) == SelectionNotify) { xc_clip_answer(((const xcb_selection_notify_event_t *)ev)->property); return cookie(); }
+    XEvent e; base_event(&e, g->response_type & 0x7f, w);
     if (e.type == KeyPress || e.type == KeyRelease || e.type == ButtonPress || e.type == ButtonRelease) {
         const xcb_key_press_event_t *k = (const void *)ev;
         e.xkey.keycode = k->detail; e.xkey.state = k->state; e.xkey.x = k->event_x; e.xkey.y = k->event_y; e.xkey.time = k->time;
@@ -1312,22 +1320,74 @@ static int xc_get_atom_name_name_length(const xcb_get_atom_name_reply_t *r) { re
 
 /* selections: the clipboard between windows of this program, held by the layer as an owner per selection atom */
 static struct { xcb_atom_t sel; xcb_window_t owner; } xc_owners[8];
+/* The clipboard (CLIPBOARD) and the Mac's pasteboard. A copy in the program makes one of its windows the owner: the
+   Mac's side then asks it for the text at once, as any X client would (SelectionRequest, UTF8_STRING, into a property
+   of MAC_CLIP_WIN), and the program's answer (its SelectionNotify to MAC_CLIP_WIN) goes onto the pasteboard. While no
+   window of the program owns it - or once the pasteboard changed since the program took it (a copy in another Mac
+   app) - MAC_CLIP_WIN is the owner, and a conversion is answered from the pasteboard: TARGETS, UTF8_STRING, STRING,
+   text/plain. */
+static long xc_clip_count = -1;   /* the pasteboard's change count when the program took the clipboard */
+static xcb_atom_t clip_atom(void) { static xcb_atom_t a; if (!a) a = (xcb_atom_t)atom_of("CLIPBOARD", 1); return a; }
+static xcb_window_t xc_owner_of(xcb_atom_t sel) {
+    for (int k = 0; k < 8; k++) if (xc_owners[k].sel == sel) {
+        if (sel == clip_atom() && xc_owners[k].owner && mx_paste_count() != xc_clip_count) {
+            /* another Mac program copied since: the program's ownership ends (SelectionClear), the Mac owns it */
+            XEvent e; base_event(&e, SelectionClear, xc_owners[k].owner); e.xselectionclear.selection = sel; e.xselectionclear.time = now_ms();
+            push_event(&e); xc_owners[k].owner = 0;
+        }
+        if (xc_owners[k].owner) return xc_owners[k].owner;
+    }
+    if (sel == clip_atom()) { char *t = mx_paste_get(); int has = t != 0; free(t); return has ? MAC_CLIP_WIN : 0; }
+    return 0;
+}
 static unsigned xc_set_selection_owner(xcb_connection_t *c, xcb_window_t owner, xcb_atom_t sel, uint32_t t) {
-    (void)c; (void)t; int k = 0;
+    (void)c; int k = 0;
     while (k < 8 && xc_owners[k].sel && xc_owners[k].sel != sel) k++;
     if (k < 8) { xc_owners[k].sel = sel; xc_owners[k].owner = owner; }
+    if (sel == clip_atom() && owner) {
+        xc_clip_count = mx_paste_count();
+        XEvent e; base_event(&e, SelectionRequest, owner);   /* the Mac asks for the copy now */
+        e.xselectionrequest.owner = owner; e.xselectionrequest.requestor = MAC_CLIP_WIN; e.xselectionrequest.selection = sel;
+        e.xselectionrequest.target = atom_of("UTF8_STRING", 1); e.xselectionrequest.property = atom_of("DAISY_PASTEBOARD", 1);
+        e.xselectionrequest.time = t;
+        push_event(&e);
+    }
     return cookie();
 }
+/* the program's answer to the Mac: its text onto the pasteboard (and the change count it then has, so the program
+   keeps the clipboard) */
+static void xc_clip_answer(xcb_atom_t prop_) {
+    if (!prop_) return;
+    Atom type = 0; int fmt = 0; unsigned long n = 0, after = 0; unsigned char *data = 0;
+    x_get_window_property(dpy0, MAC_CLIP_WIN, prop_, 0, 1 << 24, True, AnyPropertyType, &type, &fmt, &n, &after, &data);
+    if (data && fmt == 8) { mx_paste_set((const char *)data, (int)n); xc_clip_count = mx_paste_count(); }
+    if (x11_trace()) fprintf(stderr, "x11: the program's copy, %lu bytes, onto the Mac's pasteboard\n", data && fmt == 8 ? n : 0);
+    free(data);
+}
+/* a conversion from the Mac's side: the pasteboard's text into the requestor's property */
+static void xc_clip_convert(xcb_window_t req, xcb_atom_t sel, xcb_atom_t target, xcb_atom_t prop_, uint32_t t) {
+    Atom targets = atom_of("TARGETS", 1), utf8 = atom_of("UTF8_STRING", 1), str = atom_of("STRING", 1), plain = atom_of("text/plain;charset=utf-8", 1);
+    if (!prop_) prop_ = target;
+    int ok = 0;
+    if (target == targets) {
+        long l[4] = {(long)targets, (long)utf8, (long)str, (long)plain};
+        x_change_property(dpy0, req, prop_, XA_ATOM, 32, PropModeReplace, (unsigned char *)l, 4); ok = 1;
+    } else if (target == utf8 || target == str || target == plain || target == atom_of("text/plain", 1)) {
+        char *text = mx_paste_get();
+        if (text) { x_change_property(dpy0, req, prop_, target, 8, PropModeReplace, (unsigned char *)text, (int)strlen(text)); ok = 1; free(text); }
+    }
+    XEvent e; base_event(&e, SelectionNotify, req); e.xselection.requestor = req; e.xselection.selection = sel; e.xselection.target = target;
+    e.xselection.property = ok ? prop_ : None; e.xselection.time = t;
+    push_event(&e);
+}
 static unsigned xc_get_selection_owner(xcb_connection_t *c, xcb_atom_t sel) {
-    (void)c; xcb_get_selection_owner_reply_t *r = xc_reply(sizeof *r);
-    for (int k = 0; k < 8; k++) if (xc_owners[k].sel == sel) r->owner = xc_owners[k].owner;
-    return xc_with(r);
+    (void)c; xcb_get_selection_owner_reply_t *r = xc_reply(sizeof *r); r->owner = xc_owner_of(sel); return xc_with(r);
 }
 static xcb_get_selection_owner_reply_t *xc_get_selection_owner_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
 /* a conversion asked of the owner (SelectionRequest to it); with no owner, the requestor is told at once (property None) */
 static unsigned xc_convert_selection(xcb_connection_t *c, xcb_window_t req, xcb_atom_t sel, xcb_atom_t target, xcb_atom_t prop_, uint32_t t) {
-    (void)c; xcb_window_t owner = 0;
-    for (int k = 0; k < 8; k++) if (xc_owners[k].sel == sel) owner = xc_owners[k].owner;
+    (void)c; xcb_window_t owner = xc_owner_of(sel);
+    if (owner == MAC_CLIP_WIN) { xc_clip_convert(req, sel, target, prop_, t); return cookie(); }
     XEvent e;
     if (owner) {
         base_event(&e, SelectionRequest, owner); e.xselectionrequest.owner = owner; e.xselectionrequest.requestor = req;
@@ -1452,6 +1512,94 @@ static Status x_get_rgb_colormaps(Display *dp, Window w, void *maps, int *n, Ato
 static int x_store_colors(Display *dp, Colormap m, XColor *c, int n) { (void)dp; (void)m; (void)c; (void)n; return 1; }   /* TrueColor: nothing to store */
 static int x_mb_text_list_to_text_property(Display *dp, char **list, int n, int style, XTextProperty *tp) {
     (void)dp; (void)style; return x_string_list_to_text_property(list, n, tp) ? Success : XNoMemory;
+}
+
+/* ---------------------------------------------------------------- the test hook */
+/* DAISY_X11_TEST="<ms>:<step>,<step>,...": DAISY's own test runs drive the program from inside, after <ms>; unset,
+   nothing runs. The steps go into the program's own event queue only (never to the Mac's), run in pump() on the
+   program's thread, as the Mac's events are:
+     t<text>      type it (letters, digits, space, . , - / : ;) into the focused window, key press and release each
+     k<name>      one key by its keysym name (Return, BackSpace, Home, Down, ...); ^<name> the same with Control (Command)
+     c<x>/<y>     a click of button 1 at window pixels x, y
+     z<w>x<h>     resize the window as the Mac would (the Mac window's frame, then ConfigureNotify and Expose)
+     p<text>      put text on the Mac's pasteboard, as a copy in another Mac app would
+     P<path>      write the Mac's pasteboard text to a file (what the program copied)
+     #<path>      save the window's pixels as a PPM (P6) file
+     w<ms>        wait
+   The window is the focused one, else the largest mapped top-level window. Each step prints "x11: test ..." */
+typedef struct { char op; char arg[512]; } tstep;
+static tstep tq[128]; static int tq_n, tq_head; static pthread_mutex_t tq_m = PTHREAD_MUTEX_INITIALIZER;
+static drawable *test_win(void) {
+    drawable *best = focus_win ? find(focus_win) : 0;
+    if (best && best->mapped) return best;
+    best = 0;
+    for (drawable *d = drawables; d; d = d->next)
+        if (d->is_window && d->mapped && d->mac && (!best || d->w * d->h > best->w * best->h)) best = d;
+    return best;
+}
+static void test_key(drawable *d, KeySym ks, unsigned state) {
+    unsigned kc = (unsigned)x_keysym_to_keycode(dpy0, ks); int shifted = 0;
+    if (!kc) for (unsigned k = 8; k < 256 && !kc; k++) if (keysym_of(k, 1) == ks) { kc = k; shifted = 1; }
+    if (!kc) { fprintf(stderr, "x11: test key %#lx: no key makes it\n", (unsigned long)ks); return; }
+    unsigned st = state | (shifted ? ShiftMask : 0);
+    x11_key(d->id, 1, kc, st, 1, 1); x11_key(d->id, 0, kc, st, 1, 1);
+}
+static void test_do(const tstep *t) {
+    drawable *d = test_win();
+    if (!d && t->op != 'p' && t->op != 'P') { fprintf(stderr, "x11: test %c: no window\n", t->op); return; }
+    switch (t->op) {
+    case 't': for (const char *c = t->arg; *c; c++) test_key(d, (KeySym)(unsigned char)*c, 0);
+        fprintf(stderr, "x11: test typed \"%s\" into %#lx\n", t->arg, (unsigned long)d->id); break;
+    case 'k': case '^': {
+        const char *n = t->arg; KeySym ks = x_string_to_keysym(n);
+        if (ks == NoSymbol && n[0] && !n[1]) ks = (unsigned char)n[0];
+        test_key(d, ks, t->op == '^' ? ControlMask : 0);
+        fprintf(stderr, "x11: test key %s%s into %#lx\n", t->op == '^' ? "Control+" : "", n, (unsigned long)d->id); break; }
+    case 'c': { int x = 0, y = 0; sscanf(t->arg, "%d/%d", &x, &y);
+        x11_button(d->id, 1, 1, 0, x, y); x11_button(d->id, 0, 1, Button1Mask, x, y);
+        fprintf(stderr, "x11: test click %d,%d in %#lx\n", x, y, (unsigned long)d->id); break; }
+    case 'z': { int w = 0, h = 0; sscanf(t->arg, "%dx%d", &w, &h);
+        if (w > 0 && h > 0) { if (d->mac) mx_window_frame(d->mac, d->x, d->y, w, h); x11_configure(d->id, d->x, d->y, w, h); }
+        fprintf(stderr, "x11: test resize %#lx to %dx%d\n", (unsigned long)d->id, d->w, d->h); break; }
+    case 'p': mx_paste_set(t->arg, (int)strlen(t->arg)); fprintf(stderr, "x11: test pasteboard set to \"%s\"\n", t->arg); break;
+    case 'P': { char *s_ = mx_paste_get(); FILE *f = fopen(t->arg, "w"); if (f) { if (s_) fputs(s_, f); fclose(f); }
+        fprintf(stderr, "x11: test pasteboard (%zu bytes) to %s\n", s_ ? strlen(s_) : 0, t->arg); free(s_); break; }
+    case '#': { FILE *f = fopen(t->arg, "wb"); if (!f) { fprintf(stderr, "x11: test picture: cannot write %s\n", t->arg); break; }
+        fprintf(f, "P6\n%d %d\n255\n", d->w, d->h);
+        for (size_t k = 0; k < (size_t)d->w * d->h; k++) { uint32_t p = d->px[k]; unsigned char rgb[3] = {(unsigned char)(p >> 16), (unsigned char)(p >> 8), (unsigned char)p}; fwrite(rgb, 1, 3, f); }
+        fclose(f); fprintf(stderr, "x11: test picture %#lx %dx%d to %s\n", (unsigned long)d->id, d->w, d->h, t->arg); break; }
+    }
+}
+static void test_run(void) {
+    for (;;) {
+        tstep t; pthread_mutex_lock(&tq_m);
+        if (tq_head == tq_n) { pthread_mutex_unlock(&tq_m); return; }
+        t = tq[tq_head++ % 128]; pthread_mutex_unlock(&tq_m);
+        test_do(&t);
+    }
+}
+static void *test_thread(void *a) {
+    const char *e = a; usleep((useconds_t)atoi(e) * 1000);
+    const char *p = strchr(e, ':');
+    while (p && *++p) {
+        tstep t = {0}; const char *q = p + 1;
+        if (*p == '^') t.op = '^';
+        else t.op = *p;
+        const char *end = strchr(q, ','); size_t n = end ? (size_t)(end - q) : strlen(q);
+        if (n >= sizeof t.arg) n = sizeof t.arg - 1; memcpy(t.arg, q, n);
+        if (t.op == 'w') usleep((useconds_t)atoi(t.arg) * 1000);
+        else {
+            pthread_mutex_lock(&tq_m); if (tq_n - tq_head < 128) tq[tq_n++ % 128] = t; pthread_mutex_unlock(&tq_m);
+            write(pipefd[1], "", 1);   /* the program's poll on the display wakes and reads events: pump runs the step */
+            usleep(300000);            /* the program draws what the step changed before the next */
+        }
+        p = end ? end : q + strlen(q);   /* an over-long step is cut to its arg, never parsed as more steps */
+    }
+    return 0;
+}
+static void test_start(void) {
+    const char *e = getenv("DAISY_X11_TEST"); pthread_t th;
+    if (e && *e) pthread_create(&th, 0, test_thread, strdup(e));
 }
 
 /* ---------------------------------------------------------------- the names */

@@ -16,6 +16,10 @@ void mx_window_frame(mx_win *m, int x, int y, int w, int h);
 void mx_window_destroy(mx_win *m);
 void mx_window_present(mx_win *m, const uint32_t *px, int w, int h);   /* what the window shows */
 void mx_pump(double seconds);          /* run the Mac's events for up to seconds (0: what is waiting) */
+/* the Mac's pasteboard as UTF-8 text (mx_paste_get: malloc'd, or 0 when it holds none), and its change count */
+char *mx_paste_get(void);
+void mx_paste_set(const char *utf8, int n);
+long mx_paste_count(void);
 
 /* text with the Mac's fixed-pitch font (CoreText), for X's core fonts: metrics, and drawing into a pixel buffer */
 void mx_font_metrics(int px_size, int *ascent, int *descent, int *advance);
