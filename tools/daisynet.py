@@ -84,7 +84,8 @@ def winlayer(arch, work, exe, imports):
     and the direct P/Invoke list for ilc."""
     od = f'{work}/w64.{arch}'; os.makedirs(od, exist_ok=True)
     srcs = sorted(glob.glob(f'{H}/w64/*.c') + glob.glob(f'{H}/w64/*.m'))
-    srcs = [x for x in srcs if not x.endswith('a64glue.c')]
+    # the Steam bridge is built only for a Steam game, from tables made on this Mac (tools/steam_sdk.py, daisy64.py)
+    srcs = [x for x in srcs if not x.endswith(('a64glue.c', 'steam64.m'))]
     if arch == 'x86_64': srcs += sorted(glob.glob(f'{H}/w64/*.s'))   # SEH entry points and tables; unused by managed code
     sub = (os.environ.get('DAISY_NET_SUB') or '').replace('"', '').replace('\\', '/')   # convert.sh: the exe's folder below the game's
     open(f'{od}/netexe.c', 'w').write('const char *daisy_net_exe = "%s";\nconst char *daisy_net_sub = "%s";\n' % (os.path.basename(exe).replace('"', ''), sub))
