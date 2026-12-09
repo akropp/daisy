@@ -605,8 +605,11 @@ static void *test_keys(void *a) {
             if (f) { int64_t l = (int64_t)((uint16_t)x | (uint32_t)(uint16_t)y << 16); post(f, 0x201, 1, l); post(f, 0x202, 0, l); }
             if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test click %d,%d in %p\n", x, y, (void *)f); }
         else if (*p == 'h') {   /* "h<vk>": the program's global hot key for that key fires (WM_HOTKEY, as RegisterHotKey's owner gets it) */
-            unsigned vk = (unsigned)strtoul(p + 1, (char **)&p, 0); int id = hk_fire(vk);
-            fprintf(stderr, "w64: test hotkey 0x%x %s\n", vk, id >= 0 ? "fired" : "not registered"); }
+            /* the program registers its hot keys when it has started (after a first-run dialog, if it shows one):
+               up to 30 s for this one to be registered */
+            unsigned vk = (unsigned)strtoul(p + 1, (char **)&p, 0); int id = -1;
+            for (int tries = 0; tries < 300 && (id = hk_fire(vk)) < 0; tries++) usleep(100000);
+            fprintf(stderr, "w64: test hotkey 0x%x %s\n", vk, id >= 0 ? "fired" : "not registered (30 s)"); }
         else if (*p == '^') {   /* "^<vk>": the key with Control held (Ctrl+Tab, Ctrl+C) */
             unsigned vk = (unsigned)strtoul(p + 1, (char **)&p, 0); w64win *f = tgt && W(tgt) ? tgt : g_focus;
             g_key[0x11] = 0x80; if (f) { post(f, 0x100, 0x11, 1); post(f, 0x100, vk, 1); post(f, 0x101, vk, (int64_t)0xc0000001); post(f, 0x101, 0x11, (int64_t)0xc0000001); }
@@ -643,7 +646,11 @@ static void *test_keys(void *a) {
             p++; fw_snap(); int n = 0; fwin *first = 0; char t8[256] = "";
             pthread_mutex_lock(&g_fwm); for (int i = 0; i < g_nfz; i++) if (g_fz[i].f) { if (!first) first = g_fz[i].f; n++; } pthread_mutex_unlock(&g_fwm);
             int iw = 0, ih = 0; if (first) { uint16_t t[256]; fw_text(first, t, 256); nrw(t, t8, sizeof t8); CGImageRef im = window_image(first->id, first->w, first->h); if (im) { iw = (int)CGImageGetWidth(im); ih = (int)CGImageGetHeight(im); CGImageRelease(im); } }
-            fprintf(stderr, "w64: test foreign windows %d, first \"%s\", picture %dx%d\n", n, t8, iw, ih); }
+            /* without Screen Recording permission (granted per app, by a person, in System Settings) a window's
+               picture is empty: said, so a test reports it as unknown rather than failed */
+            bool (*pre)(void) = (bool (*)(void))dlsym(RTLD_DEFAULT, "CGPreflightScreenCaptureAccess");
+            fprintf(stderr, "w64: test foreign windows %d, first \"%s\", picture %dx%d, screen recording %s\n", n, t8, iw, ih,
+                    !pre ? "unknown" : pre() ? "allowed" : "not allowed"); }
         else { unsigned vk = (unsigned)strtoul(p, (char **)&p, 0); if (!vk) break;
             w64win *f = tgt && W(tgt) ? tgt : g_focus; if (f) { post(f, 0x100, vk, 1); post(f, 0x101, vk, (int64_t)0xc0000001); }
             if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test key 0x%x to %p\n", vk, (void *)f); }

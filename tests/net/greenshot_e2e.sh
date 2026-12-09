@@ -22,7 +22,9 @@ W=$(mktemp -d "${TMPDIR:-/private/var/tmp}/gs-e2e.XXXXXX") || exit 1
 H="$W/home"; INI="$H/Library/Application Support/Greenshot/Greenshot.ini"; LOG="$W/run.log"
 mkdir -p "$(dirname "$INI")" "$W/tmp" || exit 1
 # the capture goes to the editor and the pasteboard; no first-run balloon; no save prompt when the editor closes
-printf '[Core]\r\nDestinations=Editor,Clipboard\r\nCaptureMousepointer=False\r\nIsFirstLaunch=False\r\n\r\n[Editor]\r\nSuppressSaveDialogAtClose=True\r\n' > "$INI"
+# Language set: without it Greenshot's first start shows its language dialog and registers no hot keys and no tray
+# icon until someone picks one (a person converting it sees that dialog; this run answers it in the settings instead)
+printf '[Core]\r\nLanguage=en-US\r\nDestinations=Editor,Clipboard\r\nCaptureMousepointer=False\r\nIsFirstLaunch=False\r\n\r\n[Editor]\r\nSuppressSaveDialogAtClose=True\r\n' > "$INI"
 "$OSA" -e 'set the clipboard to "greenshot-e2e"' >/dev/null 2>&1
 
 up() { local s="" i; for ((i = 0; i < $1; i++)); do s+=",0x26"; done; printf '%s' "$s"; }   # Up arrow n times
@@ -52,7 +54,8 @@ line() { grep -m1 -E "$1" "$LOG"; }
 n=$(line 'w64: test foreign windows')
 case "$n" in
     *"foreign windows 0,"*) fail "other Mac windows: none listed ($n)";;
-    *"picture 0x0"*) fail "other Mac windows: listed, no picture (Screen Recording permission?): ${n#w64: test }";;
+    *"picture 0x0"*"screen recording not allowed"*) echo "UNKNOWN other Mac windows: listed, no picture: this app has no Screen Recording permission (a person grants it: System Settings > Privacy & Security > Screen Recording): ${n#w64: test }";;
+    *"picture 0x0"*) fail "other Mac windows: listed, no picture although screen recording is allowed: ${n#w64: test }";;
     "") fail "other Mac windows: the test hook never ran (no 'w64: test' lines; W64_TEST_KEYS reached the program?)";;
     *) pass "other Mac windows: ${n#w64: test }";;
 esac
