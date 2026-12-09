@@ -11,19 +11,37 @@ namespace System
     public static class CultureInfoCompat
     {
         // only this member: netfix matches a redirect by name and parameter count, and GetCultureInfo(string) would
-        // also catch GetCultureInfo(int)
-        public static CultureInfo GetCultureInfoByIetfLanguageTag(string name) => Tagged(name) ?? CultureInfo.GetCultureInfoByIetfLanguageTag(name);
-
-        // a tag with a private-use part ("-x-") over a language the system knows; anything else goes to .NET unchanged
-        static CultureInfo Tagged(string name)
+        // also catch GetCultureInfo(int). Not inlined: a stack trace through it then names this frame, which is how a
+        // run shows the redirect took (inlined, the caller seemed to call .NET's own method).
+        // Windows answers every well-formed tag: one it has data for with that culture, any other with a culture that
+        // carries the tag. The answer is found without throwing: a program's catch-all around this call (Greenshot's
+        // ScanFiles) hides nothing then, and a trace of thrown exceptions stays quiet.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public static CultureInfo GetCultureInfoByIetfLanguageTag(string name)
         {
-            if (string.IsNullOrEmpty(name)) return null;
-            int x = name.IndexOf("-x-", StringComparison.OrdinalIgnoreCase);
-            if (x <= 0) return null;
-            string b = name.Substring(0, x);
+            if (!WellFormed(name)) return CultureInfo.GetCultureInfoByIetfLanguageTag(name);   // throws, as on Windows
+            var known = Known();
+            if (known.TryGetValue(name, out var exact)) return CultureInfo.GetCultureInfo(exact);
+            // the longest known prefix, one subtag off at a time ("de-x-franconia" -> "de"); none: the invariant culture's
+            string b = name;
+            while (b.Length > 0 && !known.ContainsKey(b)) { int k = b.LastIndexOf('-'); b = k > 0 ? b.Substring(0, k) : ""; }
+            return new TaggedCulture(name, b.Length > 0 ? known[b] : "");
+        }
+
+        // a language, then subtags of letters and digits; up to 16 each, not BCP 47's 8: Windows takes Greenshot's
+        // "de-x-franconia" (a 9-letter private-use subtag), and .NET there gave plain "de", which hid the file's own name
+        static readonly System.Text.RegularExpressions.Regex Tag = new(@"^[A-Za-z]{1,8}(-[A-Za-z0-9]{1,16})*$");
+        static bool WellFormed(string name) => !string.IsNullOrEmpty(name) && Tag.IsMatch(name);
+
+        static System.Collections.Generic.Dictionary<string, string> known;
+        static System.Collections.Generic.Dictionary<string, string> Known()
+        {
+            var d = known;
+            if (d != null) return d;
+            d = new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var c in CultureInfo.GetCultures(CultureTypes.AllCultures))
-                if (string.Equals(c.Name, b, StringComparison.OrdinalIgnoreCase)) return new TaggedCulture(name, c.Name);
-            return null;
+                if (c.Name.Length > 0) { d[c.Name] = c.Name; if (c.IetfLanguageTag.Length > 0) d.TryAdd(c.IetfLanguageTag, c.Name); }
+            return known = d;
         }
     }
 

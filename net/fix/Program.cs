@@ -354,6 +354,7 @@ static class Program
                     if (m.MethodReturnType.MarshalInfo?.NativeType == NativeType.LPTStr) { m.MethodReturnType.MarshalInfo = new MarshalInfo(NativeType.LPWStr); auto++; changed = true; }
                 }
             }
+            var rhere = new SortedDictionary<string, int>();
             foreach (var t in AllTypes(mod.Types))
                 foreach (var m in t.Methods.Where(m => m.HasBody))
                     foreach (var ins in m.Body.Instructions)
@@ -375,7 +376,11 @@ static class Program
                         if (!to.always && Safe(() => mr.Resolve()) != null) continue;
                         if (ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt && ins.OpCode != OpCodes.Newobj) continue;
                         ins.OpCode = OpCodes.Call; ins.Operand = mod.ImportReference(to.m); calls++; changed = true;
+                        rhere[key.Item1.Substring(key.Item1.LastIndexOf('.') + 1) + "." + key.Item2] = rhere.GetValueOrDefault(key.Item1.Substring(key.Item1.LastIndexOf('.') + 1) + "." + key.Item2) + 1;
                     }
+            // each assembly's redirected calls by member: a run's log then shows a redirect reached the assembly that
+            // makes the call (a library of the program's, not only its exe)
+            if (rhere.Count > 0) Console.WriteLine($"netfix: {ad.Name.Name}: redirected " + string.Join(", ", rhere.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key} x{kv.Value}")));
             // COM: the wrappers .NET's runtime would make while running, written as IL (Com.cs)
             bool hasInit = false;
             var comOnly = Environment.GetEnvironmentVariable("NETFIX_COM_ONLY");   // a test run: the COM pass on these assemblies only
