@@ -40,6 +40,15 @@ static void raw_missing(cpu_t *c, uint64_t fn) {
     m64_die("the program called a missing function");
 }
 
+/* the file the images belong to: the executable, or (build_m64 --library) the library this runtime is in; its
+   images are found beside it */
+static int self_path(char *out, uint32_t n) {
+    if (!m64_library) return _NSGetExecutablePath(out, &n);
+    Dl_info di;
+    if (!dladdr((const void *)&m64_prog, &di) || !di.dli_fname || strlen(di.dli_fname) >= n) return -1;
+    strcpy(out, di.dli_fname); return 0;
+}
+
 /* ---------------------------------------------------------------- thread-local variables */
 /* per thread: one block per image that has thread-local variables, made on first use from that image's template */
 static pthread_key_t g_tlvk; static pthread_once_t g_tlvo = PTHREAD_ONCE_INIT;
@@ -89,7 +98,7 @@ static int open_img(const char *exe, uint32_t k) {
 }
 static void map_image(const m64_image *I) {
     char exe[2048]; uint32_t n = sizeof exe;
-    if (_NSGetExecutablePath(exe, &n)) m64_die("the executable's path is too long");
+    if (self_path(exe, n)) m64_die("the executable's path is too long");
     int fd = open_img(exe, I->index);
     if (fd < 0) m64_die("the image of %s (%s%s.img, or m64%s.img in the app's Resources) is missing", I->name, exe,
                         I->index ? ".<k>" : "", I->index ? ".<k>" : "");
@@ -107,7 +116,7 @@ static void *g_cxx;
 static void *cxx_lib(void) {
     if (g_cxx) return g_cxx;
     char exe[2048], p[2200]; uint32_t n = sizeof exe;
-    if (_NSGetExecutablePath(exe, &n)) m64_die("the executable's path is too long");
+    if (self_path(exe, n)) m64_die("the executable's path is too long");
     char *s = strrchr(exe, '/'); if (s) *s = 0;
     snprintf(p, sizeof p, "%s/libdaisycxx.dylib", exe); g_cxx = dlopen(p, RTLD_NOW | RTLD_LOCAL);
     if (!g_cxx) { snprintf(p, sizeof p, "%s/../Frameworks/libdaisycxx.dylib", exe); g_cxx = dlopen(p, RTLD_NOW | RTLD_LOCAL); }
@@ -193,7 +202,7 @@ int m64_find_path(const char *path) {
         /* the same file as the one it was built from (its path from the executable's folder), or one of the same
            name (an @rpath name, a copy elsewhere in the app) */
         char exe[2048], full[2600]; uint32_t n = sizeof exe; full[0] = 0;
-        if (!_NSGetExecutablePath(exe, &n)) { char *e = strrchr(exe, '/'); if (e) *e = 0; snprintf(full, sizeof full, "%s/%s", exe, I->path); }
+        if (!self_path(exe, n)) { char *e = strrchr(exe, '/'); if (e) *e = 0; snprintf(full, sizeof full, "%s/%s", exe, I->path); }
         if ((full[0] && same_file(path, full)) || !strcmp(s ? s + 1 : path, I->name)) return (int)k;
     }
     return -1;
@@ -241,7 +250,7 @@ static void raw_dlclose(cpu_t *c, uint64_t fn) {
     ret(c, (uint64_t)dlclose((void *)(uintptr_t)c->r[7]));
 }
 
-int main(int argc, char **argv, char **envp, char **apple) {
+static void start(int argc, char **argv, char **envp, char **apple) {
     m64_trace = getenv("M64_TRACE") != 0;
     if (m64_prog.nimage > sizeof g_mapped) m64_die("the program has %u images; this runtime carries %zu", m64_prog.nimage, sizeof g_mapped);
     g_argc = argc; g_argv = argv; g_envp = envp; g_apple = apple;
@@ -261,6 +270,10 @@ int main(int argc, char **argv, char **envp, char **apple) {
     for (uint32_t k = 1; k < m64_prog.nimage; k++) if (!m64_prog.images[k]->dynamic) init_tree(k);
     init_tree(0);
     pthread_mutex_unlock(&g_loadm);
+}
+#ifndef M64_LIBRARY
+int main(int argc, char **argv, char **envp, char **apple) {
+    start(argc, argv, envp, apple);
     m64_objc_bundles();
     const m64_image *I = m64_prog.images[0];
     if (!I->main_fn) m64_die("the program has no main (LC_MAIN)");
@@ -268,3 +281,12 @@ int main(int argc, char **argv, char **envp, char **apple) {
     uint64_t r = m64_call(I->main_fn, 4, a, 0, 0, 0, 0, 0, 0, 0);
     exit((int)r);
 }
+#else
+/* a library: the images start when the host loads it (dlopen of a .node module, System.loadLibrary of a JNI
+   library), before the host looks up its exports; each export is a stub into the lifted function (build_m64) */
+#include <crt_externs.h>
+__attribute__((constructor)) static void m64_library_start(void) {
+    m64_library = 1;
+    start(*_NSGetArgc(), *_NSGetArgv(), *_NSGetEnviron(), 0);
+}
+#endif

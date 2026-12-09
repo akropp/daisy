@@ -1,0 +1,42 @@
+#!/bin/bash
+# tools/m64_rtapp.sh <app copy> <work dir>: an Intel Mac app built on a language runtime, made native in place
+# (docs/MAC64.md, batch 6). app/convert.sh and tests/mac64 run it on a copy of the app.
+#   1. tools/rt_swap.py swap: Electron, a bundled Java runtime, self-contained .NET or a Node helper becomes its arm64
+#      build of the same version; the app's scripts, bytecode and assemblies stay;
+#   2. each x86-64 library left (the app's .node modules, JNI libraries: loaded by the runtime) is rewritten with
+#      tools/build_m64.py --library and put back where it was, its images (<name>.img) and libdaisycxx beside it;
+#   3. each x86-64 program left (a jpackage or .NET launcher, a helper) is rewritten as a program, its images in the
+#      Resources beside it (<name>.m64.img). A main program that cannot be rewritten fails the app; a helper warns.
+# Progress lines go to stdout (STAGE ...), details to stderr. PY names the Python to use.
+set -u
+APP=${1:?app copy}; W=${2:?work dir}; PY=${PY:-python3}
+T=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$W"
+"$PY" -I -B "$T/rt_swap.py" swap "$APP" > "$W/rt.json" || { echo "m64_rtapp: the runtime could not be replaced" >&2; exit 1; }
+list() { "$PY" -I -c 'import json,sys; [print(x) for x in json.load(open(sys.argv[1]))[sys.argv[2]]]' "$W/rt.json" "$1"; }
+list swapped | sed 's/^/STAGE /'
+main=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist" 2>/dev/null)
+k=0; bad=0
+while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    k=$((k + 1)); bn=$(basename "$f"); echo "STAGE Rewriting $bn for Apple silicon"
+    if MACOSX_DEPLOYMENT_TARGET=11.0 "$PY" -I -B "$T/build_m64.py" "$f" "$W/l$k" --library >&2; then
+        cp "$W/l$k/$bn" "$f" || bad=1
+        for g in "$W/l$k/$bn".img "$W/l$k/$bn".[0-9]*.img "$W/l$k/libdaisycxx.dylib"; do [ -f "$g" ] && cp "$g" "$(dirname "$f")/"; done
+    else echo "WARNING: $bn (a native library of the app's) could not be rewritten" >&2; echo "WARNING: $bn could not be rewritten"; fi
+    rm -rf "$W/l$k"
+done < <(list libraries)
+while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    k=$((k + 1)); hn=$(basename "$f"); echo "STAGE Rewriting $hn for Apple silicon"
+    if MACOSX_DEPLOYMENT_TARGET=11.0 "$PY" -I -B "$T/build_m64.py" "$f" "$W/p$k" >&2; then
+        hr="$(dirname "$f")/../Resources"; mkdir -p "$hr" && cp "$W/p$k/program" "$f" && cp "$W/p$k/program.img" "$hr/$hn.m64.img" || bad=1
+        for g in "$W/p$k"/program.[0-9]*.img; do [ -f "$g" ] && cp "$g" "$hr/$hn.m64.${g##*/program.}"; done
+        if [ -f "$W/p$k/libdaisycxx.dylib" ]; then mkdir -p "$(dirname "$f")/../Frameworks"; cp "$W/p$k/libdaisycxx.dylib" "$(dirname "$f")/../Frameworks/"; fi
+    elif [ "$hn" = "$main" ] && [ "$(dirname "$f")" = "$APP/Contents/MacOS" ]; then
+        echo "m64_rtapp: the app's main program $hn could not be rewritten" >&2; exit 1
+    else echo "WARNING: $hn (a helper program in the app) could not be rewritten: the app runs without it"; fi
+    rm -rf "$W/p$k"
+done < <(list programs)
+[ $bad = 0 ] || { echo "m64_rtapp: a rewritten file could not be put in place" >&2; exit 1; }
+exit 0

@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""rt_swap.py: an Intel Mac app built on a language runtime gets that runtime's arm64 build of the same version
+(docs/MAC64.md, batch 6). The app's own code for such a runtime is not x86-64 at all - JavaScript in an asar, Java
+bytecode, .NET IL, a Node script - and the runtime's JIT generates code for the processor it runs on, so the native
+answer is the runtime built for arm64, not the x86-64 one rewritten:
+
+  electron  Contents/Frameworks/Electron Framework.framework: Electron (Chromium, V8, Node) of the same version;
+            the app's main program and its helpers' programs are Electron's own launchers, renamed, and are replaced
+            by the arm64 ones; Contents/Resources (app.asar, app.asar.unpacked) stays the app's
+  jre       a bundled Java runtime (a folder with lib/libjli.dylib and a release file: Contents/runtime,
+            Contents/PlugIns/*.jre, Contents/Home): Eclipse Temurin of the same version (the same feature release
+            when that exact one has no arm64 build, which is said)
+  dotnet    a self-contained .NET app (libcoreclr.dylib and libhostfxr.dylib beside its assemblies): Microsoft's
+            osx-arm64 runtime pack of the same version from NuGet
+  node      a node executable the app carries as a helper: Node.js of the same version
+
+What stays x86-64 after the swap - the app's own native modules (.node), JNI libraries, a jpackage or .NET apphost
+launcher - is rewritten by tools/build_m64.py: a library loaded by the swapped runtime with --library (its exports
+become arm64 entry points into the lifted code), a launcher as a program.
+
+Every download is checked against the checksum its publisher gives for it (Electron's and Node's SHASUMS256.txt,
+Adoptium's API, NuGet's package hash), fetched over HTTPS, and kept in DAISY's caches (DAISY_RT_CACHE moves it);
+PINS holds the ones the tests use, checked against those values too. The verified downloads are listed in
+<cache>/ledger.json.
+
+  rt_swap.py detect <app>                       what runtimes the app carries (JSON)
+  rt_swap.py swap <app copy> [--dry-run]        replace them in place; print JSON: what was swapped, and what
+                                                x86-64 code is left (libraries to build with --library, programs)
+  rt_swap.py fetch <kind> <version> <arch>      a runtime archive by itself (tests: the x86-64 one to build with)
+  rt_swap.py --selftest"""
+import sys; sys.dont_write_bytecode = True
+import base64, hashlib, json, os, plistlib, re, shutil, subprocess, tarfile, tempfile, urllib.parse, urllib.request, zipfile
+
+CACHE = os.environ.get('DAISY_RT_CACHE') or os.path.expanduser('~/Library/Caches/DAISY/runtimes')
+UA = {'User-Agent': 'DAISY-runtime-fetch'}
+# the archives the tests use: checked against these as well as against the publisher's list
+PINS = {
+    'electron-v28.3.3-darwin-arm64.zip': 'c310ab098d8849c4aa05f05b1c8521031241a046e023a911f964fd1db31c64c9',
+    'electron-v28.3.3-darwin-x64.zip': '6bc63916b7fe52de7559e7631fef5c93315a18ee90a0d3d08168c91414b09ecf',
+    'OpenJDK17U-jre_aarch64_mac_hotspot_17.0.11_9.tar.gz': '003d3e0a65a2f0633b8bfed42be133724b490acb323c174c708d3a446d5fc660',
+    'OpenJDK17U-jre_x64_mac_hotspot_17.0.11_9.tar.gz': '232c40bebd6ddbb673862e86e7e6e09bcfe399e5a53c8a6b77bf1ceab8edefd0',
+    'OpenJDK17U-jdk_aarch64_mac_hotspot_17.0.11_9.tar.gz': '09a162c58dd801f7cfacd87e99703ed11fb439adc71cfa14ceb2d3194eaca01c',
+}
+
+
+def say(m): print(f'rt_swap: {m}', file=sys.stderr, flush=True)
+
+
+def _get(url, timeout=60):
+    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r: return r.read()
+
+
+def _sha(path, algo='sha256'):
+    h = hashlib.new(algo)
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 20), b''): h.update(b)
+    return h
+
+
+def download(url, name, check, cache=None, get=None):
+    """the archive at url, kept in the cache as name; check(path) -> (ok, what it was checked against). A download
+    that fails its check is removed and refused"""
+    cache = cache or CACHE; os.makedirs(cache, exist_ok=True)
+    dst = os.path.join(cache, name)
+    if os.path.isfile(dst):
+        ok, why = check(dst)
+        if ok: return dst
+        os.remove(dst)
+    tmp = dst + '.part'
+    say(f'fetching {url}')
+    if get: get(url, tmp)
+    else:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=300) as r, open(tmp, 'wb') as o: shutil.copyfileobj(r, o, 1 << 20)
+    ok, why = check(tmp)
+    if not ok:
+        os.remove(tmp); raise SystemExit(f'rt_swap: {url} does not match {why}: refused')
+    if name in PINS and _sha(tmp).hexdigest() != PINS[name]:
+        os.remove(tmp); raise SystemExit(f'rt_swap: {name} does not match its pin in rt_swap.py: refused')
+    os.replace(tmp, dst)
+    led = os.path.join(cache, 'ledger.json')
+    try: L = json.load(open(led))
+    except (OSError, ValueError): L = {}
+    L[name] = dict(url=url, checked=why, sha256=_sha(dst).hexdigest(), size=os.path.getsize(dst))
+    json.dump(L, open(led + '.tmp', 'w'), indent=1); os.replace(led + '.tmp', led)
+    return dst
+
+
+def sha256_check(want):
+    return lambda p: (_sha(p).hexdigest() == want, f'SHA-256 {want}')
+
+
+# ---------------------------------------------------------------- the runtimes: where to get one, by kind
+def fetch_electron(ver, arch, cache=None, get=None):
+    a = {'arm64': 'arm64', 'x86_64': 'x64'}[arch]
+    name = f'electron-v{ver}-darwin-{a}.zip'
+    base = f'https://github.com/electron/electron/releases/download/v{ver}/'
+    want = PINS.get(name)
+    if not want:
+        sums = _get(base + 'SHASUMS256.txt').decode()
+        m = re.search(r'^([0-9a-f]{64}) \*?' + re.escape(name) + r'$', sums, re.M)
+        if not m: raise SystemExit(f'rt_swap: Electron {ver} lists no {name}')
+        want = m.group(1)
+    return download(base + name, name, sha256_check(want), cache, get)
+
+
+def temurin(ver, arch, image='jre'):
+    """Adoptium's asset for a Java version string ("17.0.11+9", "1.8.0_402-b06") - (url, name, sha256, exact)"""
+    a = {'arm64': 'aarch64', 'x86_64': 'x64'}[arch]
+    m = re.match(r'1\.8\.0_(\d+)(?:-b(\d+))?', ver)
+    rel = f'jdk8u{m.group(1)}-b{m.group(2) or "01"}' if m else 'jdk-' + ver
+    feat = '8' if m else ver.split('.')[0].split('+')[0]
+    def asset(q):
+        try: d = json.loads(_get(q))
+        except Exception: return None   # noqa: BLE001 - "no such release" comes back as an HTTP error
+        d = d[0] if isinstance(d, list) and d else d
+        b = (d or {}).get('binaries') or []
+        return (b[0]['package']['link'], b[0]['package']['name'], b[0]['package']['checksum']) if b else None
+    exact = asset(f'https://api.adoptium.net/v3/assets/release_name/eclipse/{urllib.parse.quote(rel)}?architecture={a}&os=mac&image_type={image}')
+    if exact: return exact + (True,)
+    later = asset(f'https://api.adoptium.net/v3/assets/latest/{feat}/hotspot?architecture={a}&os=mac&image_type={image}')
+    if later: return later + (False,)
+    raise SystemExit(f'rt_swap: Adoptium has no {image} {ver} (nor any of Java {feat}) for macOS {a}')
+
+
+def fetch_java(ver, arch, image='jre', cache=None, get=None):
+    url, name, sha, exact = temurin(ver, arch, image)
+    if not exact: say(f'Java {ver} has no {arch} build at Adoptium: the latest of the same feature release ({name}) instead')
+    return download(url, name, sha256_check(sha), cache, get), exact
+
+
+def fetch_node(ver, arch, cache=None, get=None):
+    a = {'arm64': 'arm64', 'x86_64': 'x64'}[arch]
+    name = f'node-v{ver}-darwin-{a}.tar.gz'; base = f'https://nodejs.org/dist/v{ver}/'
+    m = re.search(r'^([0-9a-f]{64})  ' + re.escape(name) + r'$', _get(base + 'SHASUMS256.txt').decode(), re.M)
+    if not m: raise SystemExit(f'rt_swap: Node {ver} lists no {name}')
+    return download(base + name, name, sha256_check(m.group(1)), cache, get)
+
+
+def fetch_dotnet(ver, cache=None, get=None):
+    pid = 'microsoft.netcore.app.runtime.osx-arm64'
+    reg = json.loads(_get(f'https://api.nuget.org/v3/registration5-semver1/{pid}/{ver}.json'))
+    cat = json.loads(_get(reg['catalogEntry']))
+    want = cat['packageHash']; algo = cat.get('packageHashAlgorithm', 'SHA512').lower()
+    name = f'{pid}.{ver}.nupkg'
+    return download(f'https://api.nuget.org/v3-flatcontainer/{pid}/{ver}/{name}', name,
+                    lambda p: (base64.b64encode(_sha(p, algo).digest()).decode() == want, f'NuGet {algo.upper()} {want[:16]}...'), cache, get)
+
+
+# ---------------------------------------------------------------- what an app carries
+def macho_archs(path):
+    try:
+        with open(path, 'rb') as f: h = f.read(8)
+    except OSError: return set()
+    if h[:4] == b'\xcf\xfa\xed\xfe': return {'x86_64' if int.from_bytes(h[4:8], 'little') == 0x01000007 else 'arm64' if int.from_bytes(h[4:8], 'little') == 0x0100000c else '?'}
+    if h[:4] in (b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'):
+        r = subprocess.run(['lipo', '-archs', path], capture_output=True, text=True); return set(r.stdout.split())
+    return set()
+
+
+def macho_kind(path):
+    """'exe', 'lib' or 'bundle' for a Mach-O, else None (the first slice's file type)"""
+    try:
+        with open(path, 'rb') as f: h = f.read(4096)
+    except OSError: return None
+    o = 0
+    if h[:4] in (b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'): o = int.from_bytes(h[16:20], 'big')
+    if o:
+        with open(path, 'rb') as f: f.seek(o); h = f.read(16)
+    if h[:4] != b'\xcf\xfa\xed\xfe': return None
+    return {2: 'exe', 6: 'lib', 8: 'bundle'}.get(int.from_bytes(h[12:16], 'little'))
+
+
+def x86_files(root):
+    """every Mach-O under root with x86-64 code and no arm64: (path, kind)"""
+    out = []
+    for d, ds, fs in os.walk(root):
+        for f in fs:
+            p = os.path.join(d, f)
+            if os.path.islink(p) or not os.path.isfile(p): continue
+            k = macho_kind(p)
+            if k and 'x86_64' in macho_archs(p) and 'arm64' not in macho_archs(p): out.append((p, k))
+    return sorted(out)
+
+
+def detect(app):
+    app = os.path.abspath(app); C = os.path.join(app, 'Contents'); found = []
+    fw = os.path.join(C, 'Frameworks', 'Electron Framework.framework')
+    if os.path.isdir(fw):
+        pl = next((os.path.join(fw, x) for x in ('Resources/Info.plist', 'Versions/A/Resources/Info.plist') if os.path.isfile(os.path.join(fw, x))), None)
+        ver = plistlib.load(open(pl, 'rb')).get('CFBundleVersion') if pl else None
+        found.append(dict(kind='electron', version=ver, path=fw))
+    for d, ds, fs in os.walk(C):
+        if 'release' in fs and os.path.isfile(os.path.join(d, 'lib', 'libjli.dylib')):
+            rel = dict(re.findall(r'^(\w+)="?([^"\n]*)"?', open(os.path.join(d, 'release'), errors='replace').read(), re.M))
+            found.append(dict(kind='jre', version=rel.get('JAVA_RUNTIME_VERSION') or rel.get('JAVA_VERSION'), path=d, vendor=rel.get('IMPLEMENTOR', '')))
+            ds[:] = []
+        if 'libcoreclr.dylib' in fs and 'libhostfxr.dylib' in fs:
+            ver = None
+            for f in fs:
+                if f.endswith('.deps.json'):
+                    try: libs = json.load(open(os.path.join(d, f))).get('libraries', {})
+                    except (OSError, ValueError): libs = {}
+                    ver = next((k.split('/')[1] for k in libs if k.lower().startswith('runtimepack.microsoft.netcore.app.runtime.osx-')), ver)
+            found.append(dict(kind='dotnet', version=ver, path=d))
+    for p, k in x86_files(C):
+        if k != 'exe' or 'Electron Framework.framework' in p: continue
+        b = open(p, 'rb').read()
+        m = re.search(rb'https://nodejs\.org/download/release/v(\d+\.\d+\.\d+)/', b)
+        if m and b'node_module_version' in b:
+            found.append(dict(kind='node', version=m.group(1).decode(), path=p, packaged=b'PAYLOAD_POSITION' in b or b'// Pkg' in b))
+    return found
+
+
+# ---------------------------------------------------------------- swapping
+def _unzip(path, where):
+    # ditto keeps the framework symlinks and the extended attributes a zip of an app carries
+    subprocess.run(['ditto', '-x', '-k', path, where], check=True)
+
+
+def _untar(path, where):
+    with tarfile.open(path) as tf:
+        root = os.path.realpath(where)
+        for m in tf.getmembers():
+            if not os.path.realpath(os.path.join(where, m.name)).startswith(root + os.sep): raise SystemExit(f'rt_swap: {path} names a path outside its folder')
+        tf.extractall(where)
+
+
+def swap_electron(app, rt, get=None):
+    zp = fetch_electron(rt['version'], 'arm64', get=get)
+    w = tempfile.mkdtemp(prefix='electron-', dir=CACHE); _unzip(zp, w)
+    E = os.path.join(w, 'Electron.app', 'Contents'); C = os.path.join(app, 'Contents')
+    try:
+        # the frameworks Electron ships (Electron Framework, Squirrel, Mantle, ReactiveObjC): whole
+        for f in os.listdir(os.path.join(E, 'Frameworks')):
+            src = os.path.join(E, 'Frameworks', f); dst = os.path.join(C, 'Frameworks', f)
+            if f.endswith('.framework') and os.path.isdir(dst): shutil.rmtree(dst); subprocess.run(['ditto', src, dst], check=True)
+        # the helpers keep their names and Info.plist (the app's); their programs are Electron's, by variant
+        helpers = {}
+        for f in os.listdir(os.path.join(E, 'Frameworks')):
+            if f.startswith('Electron Helper') and f.endswith('.app'): helpers[f[len('Electron Helper'):-4]] = os.path.join(E, 'Frameworks', f, 'Contents', 'MacOS', f[:-4])
+        for f in os.listdir(os.path.join(C, 'Frameworks')):
+            m = re.match(r'(.*) Helper( \(\w+\))?\.app$', f)
+            if not m: continue
+            hp = os.path.join(C, 'Frameworks', f, 'Contents')
+            exe = plistlib.load(open(os.path.join(hp, 'Info.plist'), 'rb')).get('CFBundleExecutable', f[:-4])
+            src = helpers.get(m.group(2) or '')
+            if src: shutil.copy2(src, os.path.join(hp, 'MacOS', exe))
+        main = plistlib.load(open(os.path.join(C, 'Info.plist'), 'rb'))['CFBundleExecutable']
+        shutil.copy2(os.path.join(E, 'MacOS', 'Electron'), os.path.join(C, 'MacOS', main))
+    finally:
+        shutil.rmtree(w, ignore_errors=True)
+    return f'Electron {rt["version"]} for arm64'
+
+
+def swap_jre(app, rt, get=None):
+    tp, exact = fetch_java(rt['version'], 'arm64', 'jre', get=get)
+    w = tempfile.mkdtemp(prefix='jre-', dir=CACHE); _untar(tp, w)
+    try:
+        home = next(os.path.join(d, 'Contents', 'Home') for d in (os.path.join(w, x) for x in os.listdir(w)) if os.path.isdir(os.path.join(d, 'Contents', 'Home')))
+        shutil.rmtree(rt['path']); subprocess.run(['ditto', home, rt['path']], check=True)
+    finally:
+        shutil.rmtree(w, ignore_errors=True)
+    return f'Java {rt["version"]} (Temurin{"" if exact else ", the nearest of the same release"}) for arm64'
+
+
+def swap_dotnet(app, rt, get=None):
+    if not rt.get('version'): raise SystemExit(f'rt_swap: the .NET runtime in {rt["path"]} names no version (no runtimepack in its deps.json)')
+    np_ = fetch_dotnet(rt['version'], get=get)
+    with zipfile.ZipFile(np_) as z:
+        for n in z.namelist():
+            m = re.match(r'runtimes/osx-arm64/(?:lib/net[\d.]+|native)/([^/]+)$', n)
+            if m and os.path.exists(os.path.join(rt['path'], m.group(1))):
+                with z.open(n) as s, open(os.path.join(rt['path'], m.group(1)), 'wb') as o: shutil.copyfileobj(s, o)
+    return f'.NET {rt["version"]} for arm64'
+
+
+def swap_node(app, rt, get=None):
+    if rt.get('packaged'): raise SystemExit(f'rt_swap: {rt["path"]} is Node with the app packed inside it (pkg/nexe): its own format, not swapped yet')
+    tp = fetch_node(rt['version'], 'arm64', get=get)
+    with tarfile.open(tp) as tf:
+        m = next(x for x in tf.getmembers() if x.name.endswith('/bin/node'))
+        with tf.extractfile(m) as s, open(rt['path'], 'wb') as o: shutil.copyfileobj(s, o)
+    os.chmod(rt['path'], 0o755)
+    return f'Node {rt["version"]} for arm64'
+
+
+SWAP = {'electron': swap_electron, 'jre': swap_jre, 'dotnet': swap_dotnet, 'node': swap_node}
+
+
+def swap(app, dry=False, get=None):
+    rts = detect(app); done = []
+    for rt in rts:
+        if not rt.get('version'): raise SystemExit(f'rt_swap: {rt["kind"]} at {rt["path"]}: its version could not be read')
+        if dry: done.append(f'would replace {rt["kind"]} {rt["version"]} ({rt["path"]})'); continue
+        done.append(SWAP[rt['kind']](app, rt, get=get))
+    left = x86_files(os.path.join(app, 'Contents')) if not dry else []
+    main = plistlib.load(open(os.path.join(app, 'Contents', 'Info.plist'), 'rb')).get('CFBundleExecutable')
+    mp = os.path.join(app, 'Contents', 'MacOS', main or '')
+    return dict(runtimes=rts, swapped=done,
+                main_native=bool(main) and 'arm64' in macho_archs(mp) and 'x86_64' not in macho_archs(mp),
+                libraries=[p for p, k in left if k in ('lib', 'bundle')],
+                programs=[p for p, k in left if k == 'exe'])
+
+
+def selftest():
+    fails = [0]
+    def arm(name, ok, got=''):
+        print(('ok   ' if ok else 'FAIL ') + name + ('' if ok else f': {got}')); fails[0] += not ok
+    arm('every pin is a SHA-256', all(re.fullmatch(r'[0-9a-f]{64}', v) for v in PINS.values()), PINS)
+    with tempfile.TemporaryDirectory() as t:
+        global CACHE
+        old, CACHE = CACHE, t
+        try:
+            def bad(url, dst): open(dst, 'wb').write(b'not the archive')
+            try:
+                download('https://example.invalid/x.zip', 'x.zip', sha256_check('0' * 64), t, get=bad)
+                arm('negative control: a download that does not match its checksum is refused', False, 'accepted')
+            except SystemExit as e: arm('negative control: a download that does not match its checksum is refused', 'refused' in str(e), e)
+            arm('the refused download is not left in the cache', not [x for x in os.listdir(t) if x.startswith('x.zip')], os.listdir(t))
+            def good(url, dst): open(dst, 'wb').write(b'archive')
+            p = download('https://example.invalid/y.zip', 'y.zip', sha256_check(hashlib.sha256(b'archive').hexdigest()), t, get=good)
+            L = json.load(open(os.path.join(t, 'ledger.json')))
+            arm('a download that matches is kept and listed in the ledger with what it was checked against',
+                os.path.isfile(p) and L['y.zip']['sha256'] == hashlib.sha256(b'archive').hexdigest() and 'SHA-256' in L['y.zip']['checked'], L)
+            def pinned_bad(url, dst): open(dst, 'wb').write(b'other')
+            try:
+                download('https://example.invalid/e.zip', 'electron-v28.3.3-darwin-arm64.zip', lambda p: (True, 'a list'), t, get=pinned_bad)
+                arm('negative control: a pinned archive that the publisher list accepts but the pin does not is refused', False, 'accepted')
+            except SystemExit as e: arm('negative control: a pinned archive that the publisher list accepts but the pin does not is refused', 'pin' in str(e), e)
+        finally:
+            CACHE = old
+        # detection, on folders shaped like the apps
+        a = os.path.join(t, 'E.app', 'Contents'); fw = os.path.join(a, 'Frameworks', 'Electron Framework.framework', 'Resources')
+        os.makedirs(fw); plistlib.dump({'CFBundleVersion': '28.3.3'}, open(os.path.join(fw, 'Info.plist'), 'wb'))
+        j = os.path.join(a, 'runtime', 'Contents', 'Home'); os.makedirs(os.path.join(j, 'lib'))
+        open(os.path.join(j, 'release'), 'w').write('IMPLEMENTOR="Eclipse Adoptium"\nJAVA_VERSION="17.0.11"\nJAVA_RUNTIME_VERSION="17.0.11+9"\n')
+        open(os.path.join(j, 'lib', 'libjli.dylib'), 'wb').write(b'')
+        n = os.path.join(a, 'MonoBundle'); os.makedirs(n)
+        for f in ('libcoreclr.dylib', 'libhostfxr.dylib'): open(os.path.join(n, f), 'wb').write(b'')
+        json.dump({'libraries': {'runtimepack.Microsoft.NETCore.App.Runtime.osx-x64/8.0.6': {}}}, open(os.path.join(n, 'App.deps.json'), 'w'))
+        got = {(r['kind'], r['version']) for r in detect(os.path.join(t, 'E.app'))}
+        arm('Electron, a bundled JRE and a self-contained .NET runtime are found with their versions',
+            got == {('electron', '28.3.3'), ('jre', '17.0.11+9'), ('dotnet', '8.0.6')}, got)
+        os.makedirs(os.path.join(t, 'Plain.app', 'Contents', 'MacOS'))
+        arm('negative control: an app with none of them has nothing to swap', detect(os.path.join(t, 'Plain.app')) == [], detect(os.path.join(t, 'Plain.app')))
+    print(f'rt_swap selftest: {fails[0]} failed'); return 1 if fails[0] else 0
+
+
+def main(a):
+    if a[:1] == ['--selftest']: return selftest()
+    if a[:1] == ['detect'] and len(a) == 2: print(json.dumps(detect(a[1]), indent=1)); return 0
+    if a[:1] == ['swap'] and len(a) >= 2: print(json.dumps(swap(a[1], dry='--dry-run' in a), indent=1)); return 0
+    if a[:1] == ['fetch'] and len(a) == 4:
+        k, v, arch = a[1:]
+        p = {'electron': lambda: fetch_electron(v, arch), 'jre': lambda: fetch_java(v, arch, 'jre')[0], 'jdk': lambda: fetch_java(v, arch, 'jdk')[0],
+             'node': lambda: fetch_node(v, arch), 'dotnet': lambda: fetch_dotnet(v)}[k]()
+        print(p); return 0
+    print(__doc__); return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

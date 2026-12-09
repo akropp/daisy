@@ -134,10 +134,27 @@ while running cannot be run as it is. What is done instead:
    code, lifted like the rest. `jt1` is the test.
 2. **A JIT with no fallback** that jumps into memory it asked to make executable stops by name ("code it generated
    while running"), never running x86-64 bytes as arm64.
-3. **Proposed (not built)**: the runtimes whose programs are not x86-64 code at all - Electron/Chromium (V8 and
-   JavaScript), Java (a bundled JRE and bytecode), Mono/.NET (IL), Python, Node - are replaced by the arm64 build of
-   the same runtime version and keep the app's own scripts and bytecode: native, nothing translated, and the JIT is
-   the runtime's own arm64 one.
+3. **Apps on a language runtime (batch 6)**: the runtimes whose programs are not x86-64 code at all are replaced by
+   the arm64 build of the same version (`tools/rt_swap.py`, `tools/m64_rtapp.sh`, used by `app/convert.sh`); the app's
+   own scripts, bytecode and assemblies stay, and the JIT is the runtime's own arm64 one:
+   - **Electron** (`Electron Framework.framework`, its version from its Info.plist): Electron for arm64; the frameworks
+     whole, the main program and each helper's program (by variant: GPU, Renderer, Plugin) replaced, the helpers'
+     names and Info.plists and the app's `Resources` (app.asar, app.asar.unpacked) kept;
+   - **a bundled Java runtime** (a folder with `lib/libjli.dylib` and a `release` file): Eclipse Temurin of the same
+     version, or the newest of the same feature release when that exact one has no arm64 build (said);
+   - **self-contained .NET** (`libcoreclr.dylib` + `libhostfxr.dylib`, the version from the app's deps.json):
+     Microsoft's osx-arm64 runtime pack from NuGet, each file the app carries replaced by its arm64 one;
+   - **a Node helper** (an x86-64 `node` the app carries, its version from the binary): Node.js for arm64.
+   Every download is checked against its publisher's checksum (SHASUMS256.txt, Adoptium's API, NuGet's package hash)
+   and listed in the cache's ledger.json; the tests' archives are pinned in rt_swap.py too.
+   What x86-64 code is left is rewritten: a library the runtime loads (a `.node` module, a JNI library) with
+   `build_m64.py --library` - an arm64 library of the same name whose exports are entry points into the lifted code,
+   its runtime started by a constructor, its images beside it, each library at its own region so several can share a
+   host, faults that are not its own passed to the host's handler (V8's, HotSpot's) - and a launcher (jpackage's, a
+   .NET apphost) as a program. `tests/mac64/rt_test.sh` converts an Intel Electron app with an N-API module and an
+   Intel jpackage-shaped Java app with a JNI library and compares each with its native build.
+   Not swapped yet: Mono (classic) runtimes inside Xamarin.Mac apps, and Node with the app packed inside its binary
+   (pkg, nexe); Python in an app (py2app, PyInstaller) has no JIT and is lifted with the app as its library.
 
 ## 8. Known limits
 - Struct arguments to untyped callbacks (function pointers stored in structures and called by the Mac) are not

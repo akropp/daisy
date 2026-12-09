@@ -14,6 +14,7 @@
      recognise) or by jumping there, which faults (the pages are not executable) and the fault handler moves it into
      the same entry. */
 #include "m64.h"
+#include <mach-o/getsect.h>
 #include <errno.h>
 #include <sys/sysctl.h>
 #include <dlfcn.h>
@@ -436,6 +437,8 @@ static struct sigaction g_prev[32];
 #define NSIGS 32
 static uint64_t g_gh[NSIGS]; static __thread int t_fsig; static __thread siginfo_t t_finfo;
 static void fault_to_program(cpu_t *c);
+int m64_library;   /* this runtime is inside a library some other program loads (build_m64 --library) */
+static uint64_t g_text_lo, g_text_n;   /* this library's own code: a fault elsewhere belongs to the host */
 static void on_fault(int s, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_; uint64_t pc = uc->uc_mcontext->__ss.__pc;
     /* a jump to the program's code from ours (its pages are not executable): the same entry as a pool callback,
@@ -451,6 +454,13 @@ static void on_fault(int s, siginfo_t *si, void *uc_) {
         uc->uc_mcontext->__ss.__x[0] = (uint64_t)(uintptr_t)t_cpu; uc->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)fault_to_program;
         return;
     }
+    /* a fault that is not ours in a process whose own code handles faults (a library rewritten into Electron or a
+       Java VM: V8 and HotSpot take SIGSEGV for their own checks): the handler that was there before is called */
+    if (m64_library && (pc - g_text_lo >= g_text_n)) {
+        struct sigaction *pv = &g_prev[s];
+        if (pv->sa_flags & SA_SIGINFO) { if (pv->sa_sigaction) { pv->sa_sigaction(s, si, uc_); return; } }
+        else if (pv->sa_handler != SIG_DFL && pv->sa_handler != SIG_IGN) { pv->sa_handler(s); return; }
+    }
     static __thread int depth; if (depth++) { static const char t[] = "m64: a second fault while reporting a fault\n"; write(2, t, sizeof t - 1); _exit(139); }
     char b[300]; int n = snprintf(b, sizeof b, "m64: fault (signal %d) at %#llx, address %p; the program was last at %#llx\n", s,
                                   (unsigned long long)pc, si->si_addr, t_cpu ? (unsigned long long)t_cpu->eip : 0ull);
@@ -458,6 +468,11 @@ static void on_fault(int s, siginfo_t *si, void *uc_) {
     depth = 0; sigaction(s, &g_prev[s], 0);
 }
 void m64_fault_init(void) {
+    Dl_info di;
+    if (dladdr((void *)m64_fault_init, &di) && di.dli_fbase) {
+        unsigned long n = 0; uint8_t *t = getsegmentdata((const struct mach_header_64 *)di.dli_fbase, "__TEXT", &n);
+        g_text_lo = (uint64_t)(uintptr_t)t; g_text_n = n;
+    }
     stack_t ss = {malloc(65536), 65536, 0}; sigaltstack(&ss, 0);
     struct sigaction a = {0}; a.sa_sigaction = on_fault; a.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER; sigemptyset(&a.sa_mask);
     int s[] = {SIGSEGV, SIGBUS}; for (int i = 0; i < 2; i++) sigaction(s[i], &a, &g_prev[s[i]]);

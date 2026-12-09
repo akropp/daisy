@@ -89,14 +89,25 @@ def gather(src, extras, log):
     return [(p, found[p], dyn[p] if p != exe else False, [ix[d] for d in deps[p]]) for p in order]
 
 
-def build(src, out, jobs=None, log=print, extras=()):
+def lib_base(path):
+    """a library's span (--library): several may load into one host (an Electron app's .node modules), each with its
+    own runtime, so each gets its own region, chosen from its name and size (8 GB apart, 2048 of them from 0x600000000000)"""
+    import zlib
+    st = os.stat(path)
+    return 0x600000000000 + (zlib.crc32(f'{os.path.basename(path)}:{st.st_size}'.encode()) % 2048) * 0x200000000
+
+
+def build(src, out, jobs=None, log=print, extras=(), library=False):
     import lift_a64, m64sigs
     os.makedirs(out, exist_ok=True)
     imgs = gather(src, extras, log)
     deps = [x[3] for x in imgs]; imgs = [x[:3] for x in imgs]
-    if imgs[0][1].entry is None: raise SystemExit('build_m64: not a program (no LC_MAIN)')
+    if not library and imgs[0][1].entry is None: raise SystemExit('build_m64: not a program (no LC_MAIN): a library or plug-in is built with --library')
+    if library and imgs[0][1].ftype not in (6, 8): raise SystemExit('build_m64: --library takes a dylib or a bundle')
+    name0 = os.path.basename(imgs[0][0]) if library else 'program'
+    base0 = lib_base(imgs[0][0]) if library else M64_BASE
     # spans: the program at M64_BASE, each further image after the last on a 16 MB boundary
-    bases, nb = [], M64_BASE
+    bases, nb = [], base0
     for p, m, _ in imgs:
         if not m.is_pie() and m.ftype == 2:
             log(f'build_m64: {os.path.basename(p)} is not position-independent (no MH_PIE): it keeps its own base, which the Mac may not leave free')
@@ -152,7 +163,7 @@ def build(src, out, jobs=None, log=print, extras=()):
                 lp = m.dylibs[lib - 1][0] if 1 <= lib <= len(m.dylibs) else ''
                 cxx = os.path.basename(lp).startswith('libc++.') or (lib < 0 and s.startswith(('__ZNSt3__1', '__ZNKSt3__1', '__ZTVNSt3__1', '__ZTINSt3__1', '__ZTSNSt3__1')))
                 binds.append((a + slide, s, add, weak, a in lazy, cxx))
-        with open(os.path.join(out, 'program.img' if k == 0 else f'program.{k}.img'), 'wb') as f: f.write(bytes(img))
+        with open(os.path.join(out, f'{name0}.img' if k == 0 else f'{name0}.{k}.img'), 'wb') as f: f.write(bytes(img))
         units.append((p, m, dynamic, base, slide, binds))
     # the Mac functions the images import: their prototypes
     base_of = lambda s: (s[1:] if s.startswith('_') else s).split('$')[0]
@@ -220,10 +231,25 @@ def build(src, out, jobs=None, log=print, extras=()):
     # compile and link
     rt = os.path.join(H, 'runtime')
     inc = ['-I', rt + '/m64', '-I', rt + '/arm64']
-    cc = ['clang', '-arch', 'arm64', '-mmacosx-version-min=11.0', '-O2', '-w', '-fno-strict-aliasing', f'-ffile-prefix-map={H}=.', f'-ffile-prefix-map={out}=.']
+    cc = ['clang', '-arch', 'arm64', '-mmacosx-version-min=11.0', '-O2', '-w', '-fno-strict-aliasing', f'-ffile-prefix-map={H}=.', f'-ffile-prefix-map={out}=.'] + (['-DM64_LIBRARY'] if library else [])
     srcs = files + [(os.path.join(rt, 'm64', x), ['-fexceptions'] if x == 'm64glue.c' else ['-std=c++17'] if x.endswith('.cpp') else [])
                     for x in ('m64glue.c', 'm64abi.c', 'm64load.c', 'm64objc.m', 'm64exc.mm') + (('m64new.cpp',) if newrepl[0] or newrepl[2] else ())] + \
            [(os.path.join(out, 'm64_image.c'), []), (os.path.join(out, 'm64_sigs.m'), [])]
+    if library:
+        # each export of the library: a function becomes a stub into its lifted code (x16 = the program's address, then
+        # the untyped entry, as a callback pool slot does); a variable an absolute symbol at its address in the image
+        m0 = imgs[0][1]; code = [(x['addr'] + slides[0], x['addr'] + x['size'] + slides[0]) for x in m0.sects if x['flags'] & 0x80000400]
+        asm, syms = ['.text', '.p2align 2'], []
+        for n, a in sorted(exports[0].items()):
+            qn = '"' + n + '"'
+            syms.append(n)
+            if any(lo <= a < hi for lo, hi in code):
+                asm += [f'.globl {qn}', f'{qn}:', ' ldr x16, 1f', ' b _m64_entry_tramp', ' .p2align 3', f'1: .quad {a:#x}']
+            else: asm += [f'.globl {qn}', f'.set {qn}, {a:#x}']
+        open(os.path.join(out, 'm64_exports.s'), 'w').write('\n'.join(asm) + '\n')
+        open(os.path.join(out, 'm64_exports.txt'), 'w').write(''.join(x + '\n' for x in syms))
+        srcs.append((os.path.join(out, 'm64_exports.s'), []))
+        log(f'build_m64: {len(syms)} exports carried ({sum(1 for l in asm if l.startswith(" ldr"))} functions)')
     def comp(job):
         f, extra = job
         o = os.path.join(out, 'obj', (os.path.relpath(f, out) if f.startswith(out + os.sep) else os.path.basename(f)).replace(os.sep, '_').rsplit('.', 1)[0] + '.o')
@@ -236,8 +262,12 @@ def build(src, out, jobs=None, log=print, extras=()):
         for o, rc, err in ex_.map(comp, srcs):
             if rc: raise SystemExit(f'build_m64: {o}: {err}')
             objs.append(o)
-    prog = os.path.join(out, 'program')
-    r = subprocess.run(['clang', '-arch', 'arm64', '-mmacosx-version-min=11.0', '-o', prog] + objs + flags + ['-framework', 'Foundation', '-lobjc', '-lffi', '-lc++'],
+    prog = os.path.join(out, name0)
+    # a library: the host's symbols (napi_*, a JVM's) are found when it is loaded, and only the original's exports are
+    # visible (several such libraries each carry a runtime)
+    lk = (['-dynamiclib' if imgs[0][1].ftype == 6 else '-bundle', '-undefined', 'dynamic_lookup', '-Wl,-exported_symbols_list,' + os.path.join(out, 'm64_exports.txt')]
+          + (['-install_name', imgs[0][1].install_name or '@rpath/' + name0] if imgs[0][1].ftype == 6 else [])) if library else []
+    r = subprocess.run(['clang', '-arch', 'arm64', '-mmacosx-version-min=11.0', '-o', prog] + lk + objs + flags + ['-framework', 'Foundation', '-lobjc', '-lffi', '-lc++'],
                        capture_output=True, text=True)
     if r.returncode: raise SystemExit('build_m64: link failed:\n' + '\n'.join(l for l in r.stderr.splitlines() if 'error' in l or 'ndefined' in l or '"_' in l)[:3000])
     rep = dict(program=prog, images=[dict(path=p, base=hex(b), dynamic=dy) for (p, _, dy, b, _, _) in units], imports=nbind, typed=len(ix),
@@ -252,5 +282,7 @@ if __name__ == '__main__':
     jobs, extras = None, []
     if '--jobs' in a: k = a.index('--jobs'); jobs = int(a[k + 1]); del a[k:k + 2]
     while '--with' in a: k = a.index('--with'); extras.append(a[k + 1]); del a[k:k + 2]
+    lib = '--library' in a
+    if lib: a.remove('--library')
     if len(a) != 2: print(__doc__); sys.exit(2)
-    build(os.path.abspath(a[0]), os.path.abspath(a[1]), jobs, extras=extras)
+    build(os.path.abspath(a[0]), os.path.abspath(a[1]), jobs, extras=extras, library=lib)

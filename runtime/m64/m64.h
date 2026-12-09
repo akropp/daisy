@@ -137,7 +137,8 @@ void m64_objc_load(const m64_image *I);   /* one image's classes, categories, +l
 void m64_objc_bundles(void);              /* NSBundle loads the program's own plug-ins (m64load.c) */
 int m64_avx(void);                       /* AVX offered (every image lifted its VEX code) */
 void m64_cpu_init(void);
-void m64_jit_init(void);                 /* executable memory the program asks for: refused (m64glue.c) */                 /* sysctl hw.optional.* and compiler-rt's __cpu_model answered as a64_cpuid */
+void m64_jit_init(void);
+extern int m64_library;                  /* inside a library another program loads (--library) */                 /* executable memory the program asks for: refused (m64glue.c) */                 /* sysctl hw.optional.* and compiler-rt's __cpu_model answered as a64_cpuid */
 extern uint32_t m64_cpu_model[4], m64_cpu_features2[3];
 int m64_find_path(const char *path);     /* an image of the program's by its path: its index, or -1 */
 int m64_load_path(const char *path);     /* the same, and loaded (with the images it links) */

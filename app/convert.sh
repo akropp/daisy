@@ -342,6 +342,22 @@ if [ -d "$MA/Contents/MacOS" ] && [ "$HOSTARCH" = arm64 ]; then
         case "$t" in ''|.|..|-*|*/*) t="$n";; esac
         D="$OUT/$t"; B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1; : > "$B/build.log"
         trap 'rm -rf "$B"' EXIT
+        # an app built on a language runtime (Electron, a bundled Java, self-contained .NET, a Node helper): the runtime
+        # becomes its arm64 build of the same version (tools/rt_swap.py); what x86-64 code is left - native modules and
+        # JNI libraries the runtime loads, a launcher - is rewritten: a library with --library, beside where it was
+        m64rt=$("$PY" -I -B "$K/kit/tools/rt_swap.py" detect "$MA" 2>>"$B/build.log")
+        if [ -n "$m64rt" ] && [ "$m64rt" != "[]" ]; then
+            echo "STAGE Replacing the app's runtime with its Apple silicon build"; echo "PROGRESS 10"
+            ditto "$MA" "$B/$t.app" || { echo "FAILED: could not copy the app"; exit 1; }
+            if ! PY="$PY" bash "$K/kit/tools/m64_rtapp.sh" "$B/$t.app" "$B/rtw" 2>>"$B/build.log"; then
+                cp "$B/build.log" "$K/last-build.log" 2>/dev/null; grep -m3 -E 'rt_swap:|build_m64:|m64_rtapp:' "$B/build.log"; echo "FAILED: the app's runtime could not be replaced"; exit 1; fi
+            rm -rf "$B/rtw"
+            for k in LSArchitecturePriority LSRequiresNativeExecution; do /usr/libexec/PlistBuddy -c "Delete :$k" "$B/$t.app/Contents/Info.plist" >/dev/null 2>&1; done
+            cp "$B/build.log" "$K/last-build.log" 2>/dev/null
+            rm -f "$B/build.log"; rm -rf "$W"
+            rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; trap - EXIT; cd "$D" || exit 1
+            install_app "$t" "$D"; exit 0
+        fi
         echo "STAGE Rewriting $m64main for Apple silicon"; echo "PROGRESS 10"
         # the app's other x86-64 code: plug-ins and libraries it loads by itself (dlopen, NSBundle) go in with the program
         # (build_m64 carries the libraries it links already); other programs in it (helpers, XPC services) are
