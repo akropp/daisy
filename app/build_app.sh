@@ -82,6 +82,13 @@ cp "$X/sdl2/libSDL2-2.0.0.dylib" "$C/Frameworks/"; cp "$X/sdl2/LICENSE.txt" "$C/
 # (ReversingLabs, MIT, + DAISY's EICAR test rule; tools/rules/build.sh makes them with this same yr)
 cp "$X/yarax/yr" "$C/Resources/bin/"; cp "$X/yarax/LICENSE" "$C/Resources/bin/yr-LICENSE"
 mkdir -p "$C/Resources/kit/rules"; cp "$X/yararules/daisy.yarc" "$C/Resources/kit/rules/"; cp "$X/yararules/LICENSE" "$C/Resources/kit/rules/ReversingLabs-LICENSE"
+# the compiled rules must carry this checkout's EICAR rule (tools/rules/daisy_test.yara: malware = "EICAR test file"),
+# the scan's positive control: an older daisy.yarc had a description only, and the malware check's own selftest failed
+# on it. A made-up library holding the EICAR string is scanned with the shipped yr; a stale file stops the build.
+yt="$(mktemp -d)"; printf 'MZ\0\0%s%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$' 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > "$yt/t.dll"
+if ! "$C/Resources/bin/yr" scan -C "$C/Resources/kit/rules/daisy.yarc" "$yt" -r --output-format ndjson -w -m 2>/dev/null | grep -q '"malware","EICAR test file"'; then
+    rm -rf "$yt"; echo "build_app: $X/yararules/daisy.yarc does not carry tools/rules/daisy_test.yara as it is now; rebuild it: sh tools/rules/build.sh <reversinglabs-yara-rules checkout> $X/yarax/yr $X/yararules/daisy.yarc" >&2; exit 1; fi
+rm -rf "$yt"
 # zstd 1.5.7 (BSD): Ubuntu/Debian packages (data.tar.zst) and .tar.zst, which the bundled Python 3.12 cannot read
 cp "$X/zstd/zstd" "$C/Resources/bin/"; cp "$X/zstd/LICENSE" "$C/Resources/bin/zstd-LICENSE"
 # UPX 4.2.4 (GPL-2.0+ with the UPX exception, a separate program run at build time): unpacks UPX-packed programs

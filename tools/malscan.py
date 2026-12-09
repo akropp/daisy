@@ -62,7 +62,9 @@ def about(rule):
     """what a matched rule says it finds, for the person deciding (ReversingLabs' meta: tc_detection_name, malware,
     tc_detection_type, category, description; read from the rule files): the family, its kind, its description"""
     m = meta_of(rule)
-    fam = str(m.get('tc_detection_name') or m.get('malware') or rule.get('identifier', '')).replace('_', ' ')
+    # what the user is shown as found, in plain words: the rule's detection name (ReversingLabs' tc_detection_name, or
+    # malware), else its own description, else its name (a rule compiled with a description only gave "DAISY TEST EICAR")
+    fam = str(m.get('tc_detection_name') or m.get('malware') or m.get('description') or str(rule.get('identifier', '')).replace('_', ' '))
     kind = str(m.get('tc_detection_type') or m.get('category') or '').lower()
     r = dict(rule=rule.get('identifier'), family=fam, kind=kind, category=str(m.get('category', '')).lower(),
              description=str(m.get('description', '')))
@@ -106,7 +108,7 @@ def selftest():
         r = scan(g)
         arm('the EICAR test string in a library is found, by file and rule, with what the rule says it finds',
             r['status'] == 'found' and len(r['matches']) == 1 and r['matches'][0]['file'] == 'bin/helper.dll' and r['matches'][0]['rules'] == ['DAISY_TEST_EICAR']
-            and r['matches'][0]['about'][0]['family'] == 'EICAR test file', r)
+            and 'EICAR' in r['matches'][0]['about'][0]['family'] and not r['matches'][0]['about'][0]['family'].startswith('DAISY TEST'), r)
         shapes = [{'meta': [['malware', 'EICAR test file']]}, {'meta': {'malware': 'EICAR test file'}}, {'meta': [{'identifier': 'malware', 'value': 'EICAR test file'}]},
                   {'metadata': [['malware', 'EICAR test file']]}, {'meta': [['malware', {'type': 'string', 'value': 'EICAR test file'}]]}]
         arm('the metadata of a rule is read in each shape yr prints it (pairs, a dict, objects)', all(about(x)['family'] == 'EICAR test file' for x in shapes), [about(x) for x in shapes])
