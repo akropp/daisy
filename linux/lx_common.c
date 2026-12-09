@@ -430,6 +430,13 @@ static int contents_of(const char *self, char *out, size_t n) {
    does in the package is the package's (/usr/share/games/<x>, /usr/share/locale/.../<x>.mo, /usr/share/fonts, /opt/<x>,
    /etc/<x>.conf); every path the Mac has is the Mac's own (its /etc/hosts, /tmp, the user's home). Read side: the
    program's writes go where it names them (its home folders). LX_PKG_ROOT names the folder instead (the selftest). */
+/* an anonymous map ld.so makes right after it opened a build-set library: its reservation for that library (answered
+   with the library's placed span) only when it is not fixed, PROT_NONE (_dl_map_segment reserves so; ld.so's own minimal
+   malloc maps read-write) and about the span's length (within 64 KB below it: the span is rounded to 64 KB pages, ld.so's
+   length to 4 KB; at most 64 MB above it: an alignment gap). Shared by the 64-bit and 32-bit layers. */
+int lxc_is_reservation(uint64_t len, uint64_t flags, uint64_t prot, uint64_t span) {
+    return !(flags & 0x10) && (flags & 0x20) && prot == 0 && len + 0x10000 >= span && len <= span + (64ull << 20);
+}
 const char *lxc_pkg_path(const char *p, const char *self, char *buf, size_t n) {
     static char root[PATH_MAX + 32]; static int state;          /* 0 not looked yet, 1 a package root, -1 none */
     if (!p || p[0] != '/' || !buf || n < 2) return p;
@@ -772,6 +779,14 @@ int main(int argc, char **argv) {
     arm_("exec: xdg-open is the Mac's open", lxc_exec_target("/usr/bin/xdg-open", self, out, sizeof out) == 0 && !strcmp(out, "/usr/bin/open"));
     arm_("exec: a path that does not exist answers ENOENT", lxc_exec_target("/no/such/program", self, out, sizeof out) == -L_ENOENT);
     snprintf(p, sizeof p, "rm -rf '%s'", d); (void)!system(p);
+
+    /* ld.so's reservation for a library it opened, against its own allocations (Blob Wars: libwebpdemux, 28 KB) */
+    arm_("map: an 8 KB read-write anonymous map after opening a 28 KB library is ld.so's malloc, not the library's reservation",
+         !lxc_is_reservation(0x2000, 0x22, 3, 0x7000));
+    arm_("map: a PROT_NONE anonymous map of about the span is the reservation (a 64 KB-aligned library: span + 60 KB)",
+         lxc_is_reservation(0x7000 + 0xf000, 0x22, 0, 0x7000) && lxc_is_reservation(0x2f250, 0x822, 0, 0x20000));
+    arm_("map: a fixed map, or one far larger than the span, is not the reservation",
+         !lxc_is_reservation(0x7000, 0x32, 0, 0x7000) && !lxc_is_reservation(0x7000 + (65ull << 20), 0x22, 0, 0x7000));
 
     /* the package path map: a path the Mac lacks but the package has is the package's copy */
     {
