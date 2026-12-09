@@ -306,6 +306,20 @@ static void dump(cpu_t *c) {
     uint8_t *M = pe2_mem;
     if (c->r[ESP] >= 0x10000) fprintf(stderr, "pe2: stack %08x %08x %08x %08x %08x %08x\n", LD32(M, c->r[ESP]), LD32(M, c->r[ESP] + 4),
                                       LD32(M, c->r[ESP] + 8), LD32(M, c->r[ESP] + 12), LD32(M, c->r[ESP] + 16), LD32(M, c->r[ESP] + 20));
+    /* PE2_CRASH_MEM=<hex address>:<words>[,...]: the program's memory there, as it is at the stop */
+    for (const char *m = getenv("PE2_CRASH_MEM"); m && *m; m = strchr(m, ',') ? strchr(m, ',') + 1 : 0) {
+        unsigned at = 0, nw = 0; if (sscanf(m, "%x:%u", &at, &nw) != 2 || at < 0x10000) continue;
+        fprintf(stderr, "pe2: memory at %#x:", at);
+        for (unsigned i = 0; i < nw; i++) fprintf(stderr, " %x", LD32(M, at + 4 * i));
+        fprintf(stderr, "\n");
+    }
+    /* PE2_CRASH_STACK=<words>: more of the stack, for finding the callers (return addresses are original addresses) */
+    const char *e = getenv("PE2_CRASH_STACK"); int n = e ? atoi(e) : 0;
+    if (n > 0 && c->r[ESP] >= 0x10000) {
+        fprintf(stderr, "pe2: stack, %d words:", n);
+        for (int i = 0; i < n && c->r[ESP] + 4 * (uint64_t)i < 0xfffffff0u; i++) fprintf(stderr, " %x", LD32(M, c->r[ESP] + 4 * i));
+        fprintf(stderr, "\n");
+    }
 }
 void a64_unimpl(cpu_t *c, greg_t addr, const char *what) {
     fprintf(stderr, "pe2: the program reached an instruction DAISY cannot run on arm64 yet: %#x %s\n", addr, what);
