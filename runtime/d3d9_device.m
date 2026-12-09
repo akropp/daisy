@@ -326,8 +326,10 @@ COM(IDirect3D9, CreateDevice, 7) {
         device *d = calloc(1, sizeof *d); g_dev = d;
         d->dev = MTLCreateSystemDefaultDevice(); d->q = [d->dev newCommandQueue];
         memcpy(d->pp, pp, 56); d->hwnd = ph ? ph : a[3];
-        d->layer = [pe2_window_layer(d->hwnd) retain];
-        if (!d->layer) { fprintf(stderr, "d3d: no window layer\n"); return D3DERR_INVALIDCALL; }
+        /* A device may be made with no window at all: an editor makes it first, with a back buffer as large as any
+           view will be, and names the window to show in on each Present. It gets its layers then (present_to). */
+        d->layer = d->hwnd ? [pe2_window_layer(d->hwnd) retain] : nil;
+        if (!d->layer && d->hwnd) { fprintf(stderr, "d3d: no window layer\n"); return D3DERR_INVALIDCALL; }
         d->layer.device = d->dev; d->layer.pixelFormat = MTLPixelFormatBGRA8Unorm; d->layer.framebufferOnly = NO;
         d->layer.displaySyncEnabled = pp[13] != 0x80000000u && !getenv("PE2_NO_VSYNC");
         [CATransaction flush];   /* the layer's device and format reach the compositor; without it every frame was dropped (presentedTime 0) */
@@ -423,10 +425,38 @@ static void dump_frame(device *d, uint64_t n) {
 }
 static uint64_t g_total_frames;
 uint64_t pe2_frame_no(void) { return g_total_frames; }
-static uint32_t present(device *d) {
+/* Present with a destination window (hDestWindowOverride), or on a device made without a window: the source
+   rectangle of the back buffer (all of it when none is given) goes to that window's layer, top left. The layer is
+   set up for the device the first time it is seen and follows the size of what it is given. */
+static CAMetalLayer *present_to(device *d, gp hwnd, const int32_t *src, uint32_t *sx, uint32_t *sy, uint32_t *sw, uint32_t *sh) {
+    res *bt = d->bb->parent; int32_t l = 0, t = 0, r = (int32_t)bt->w, b = (int32_t)bt->h;
+    if (src) { l = src[0] < 0 ? 0 : src[0]; t = src[1] < 0 ? 0 : src[1]; if (src[2] < r) r = src[2]; if (src[3] < b) b = src[3]; }
+    if (r <= l || b <= t) return nil;
+    *sx = l; *sy = t; *sw = r - l; *sh = b - t;
+    CAMetalLayer *ly = pe2_window_layer(hwnd); if (!ly) return nil;
+    if (ly.device != d->dev) { ly.device = d->dev; ly.pixelFormat = MTLPixelFormatBGRA8Unorm; ly.framebufferOnly = NO; }
+    if (!src) { int cw, ch; pe2_window_size(hwnd, &cw, &ch); if ((uint32_t)cw < *sw) *sw = cw; if ((uint32_t)ch < *sh) *sh = ch; }
+    if (ly.drawableSize.width != *sw || ly.drawableSize.height != *sh) { ly.drawableSize = CGSizeMake(*sw, *sh); [CATransaction flush]; }
+    return ly;
+}
+static uint32_t present(device *d, const int32_t *src, gp over) {
     @autoreleasepool {
         enc_end(d); cmd_begin(d);
         g_total_frames++;
+        if (over && d->layer && pe2_window_layer(over) == d->layer) over = 0;     /* the device's own window, named again */
+        if (over || !d->layer) {
+            uint32_t sx, sy, sw, sh; CAMetalLayer *ly = over ? present_to(d, over, src, &sx, &sy, &sw, &sh) : nil;
+            id<CAMetalDrawable> dr = ly ? [ly nextDrawable] : nil;
+            if (dr) {
+                if (sw > dr.texture.width) sw = (uint32_t)dr.texture.width; if (sh > dr.texture.height) sh = (uint32_t)dr.texture.height;
+                id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder];
+                [be copyFromTexture:d->bb->parent->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(sx, sy, 0) sourceSize:MTLSizeMake(sw, sh, 1)
+                          toTexture:dr.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [be endEncoding]; [d->cmd presentDrawable:dr];
+            }
+            if (getenv("PE2_SHOT_DIR")) { int every = getenv("PE2_SHOT_EVERY") ? atoi(getenv("PE2_SHOT_EVERY")) : 300; if (every > 0 && g_total_frames % every == 0) dump_frame(d, g_total_frames); }
+            goto shown;
+        }
         if (g_total_frames % 600 == 2 && getenv("PE2_LAYER_TRACE") && pe2_layer_trace) pe2_layer_trace(d->layer);   /* where the game's layer is */
         if (getenv("PE2_SHOT_DIR")) { int every = getenv("PE2_SHOT_EVERY") ? atoi(getenv("PE2_SHOT_EVERY")) : 300; if (every > 0 && g_total_frames % every == 0) dump_frame(d, g_total_frames); }
         if (pe2_present_surface && pe2_present_surface(d->layer, d->bb->parent->tex, d->cmd, 0)) goto shown;
@@ -462,8 +492,8 @@ static uint32_t present(device *d) {
     }
     return D3D_OK;
 }
-COM(IDirect3DDevice9, Present, 5) { return present(g_dev); }
-COM(D3DSwap, Present, 6) { return present(g_dev); }
+COM(IDirect3DDevice9, Present, 5) { return present(g_dev, a[1] ? P(a[1]) : 0, a[3]); }
+COM(D3DSwap, Present, 6) { return present(g_dev, a[1] ? P(a[1]) : 0, a[3]); }
 COM(IDirect3DDevice9, GetBackBuffer, 5) { DEV; d->bb->ref++; PUTOBJ(a[4], d->bb->obj); return D3D_OK; }
 COM(IDirect3DDevice9, Reset, 2) {
     @autoreleasepool { DEV; uint32_t ppv[14]; pp_in(ppv, P(a[1])); uint32_t *pp = ppv;
