@@ -80,7 +80,8 @@ PLIST
     if [ -z "$rc" ]; then echo "gdxgame: [$tag] no exit after 180 s (hung): stopped"; launchctl kill KILL "gui/$uid/$label" 2>/dev/null; rc=124; fi
     launchctl bootout "gui/$uid/$label" 2>/dev/null; rm -f "$plist"
     echo "---- [$tag] program output"; cat "$O/$tag.out" 2>/dev/null
-    echo "---- [$tag] errors ($(wc -c < "$O/$tag.err" 2>/dev/null | tr -d ' ') bytes)"; tail -60 "$O/$tag.err" 2>/dev/null
+    echo "---- [$tag] errors, start-up stages and LWJGL's loader ($(wc -c < "$O/$tag.err" 2>/dev/null | tr -d ' ') bytes)"; tail -200 "$O/$tag.err" 2>/dev/null
+    echo "gdxgame: [$tag] last start-up stage: $(grep 'GDXPROBE stage:' "$O/$tag.err" 2>/dev/null | tail -1 | sed 's/^GDXPROBE stage: //')"
     judge() { if [ "$1" = 1 ]; then echo "  ok    $2"; else echo "  FAIL  $2"; bad=1; fi; }
     has() { grep -q "$1" "$O/$tag.out" 2>/dev/null && echo 1; }
     echo "---- [$tag] verdict"

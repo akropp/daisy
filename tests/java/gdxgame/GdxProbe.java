@@ -23,6 +23,9 @@ import org.lwjgl.glfw.GLFW;
 import org.lwjgl.glfw.GLFWKeyCallback;
 import org.lwjgl.openal.AL10;
 import org.lwjgl.openal.ALC10;
+import org.lwjgl.system.Configuration;
+import org.lwjgl.system.JNI;
+import org.lwjgl.system.macosx.ObjCRuntime;
 
 /**
  * GdxProbe: a small libGDX game (LWJGL 3: GLFW window, OpenGL, OpenAL), the Java route's game test. Arrow keys move
@@ -43,15 +46,38 @@ public class GdxProbe extends ApplicationAdapter {
     float x = 40;
     int frame, keyDowns, keyTyped;
 
+    /** a start-up stage, on stderr at once: a run that stops names the last stage it reached */
+    static void stage(String s) { if (DRIVE != null) { System.err.println("GDXPROBE stage: " + s); System.err.flush(); } }
+
     public static void main(String[] args) {
         Runtime.getRuntime().addShutdownHook(new Thread(() -> { System.out.println("GDXPROBE exit: shutdown hooks ran"); System.out.flush(); }));
         if (DRIVE != null) {
             Thread w = new Thread(() -> {
                 try { Thread.sleep(120000); } catch (InterruptedException e) { return; }
                 System.out.println("GDXPROBE TIMEOUT after 120 s, " + fails); System.out.flush();
+                // where every thread is: the stage that never finished, by its Java frames
+                for (java.util.Map.Entry<Thread, StackTraceElement[]> t : Thread.getAllStackTraces().entrySet()) {
+                    System.err.println("GDXPROBE thread \"" + t.getKey().getName() + "\" " + t.getKey().getState());
+                    for (StackTraceElement f : t.getValue()) System.err.println("    at " + f);
+                }
+                System.err.flush();
                 Runtime.getRuntime().halt(3);
             }, "watchdog");
             w.setDaemon(true); w.start();
+            stage("main started on thread \"" + Thread.currentThread().getName() + "\"");
+            Configuration.DEBUG_LOADER.set(true);   // LWJGL says where each native library comes from (stderr)
+            try {
+                long send = ObjCRuntime.getLibrary().getFunctionAddress("objc_msgSend");
+                boolean first = JNI.invokePPZ(ObjCRuntime.objc_getClass("NSThread"), ObjCRuntime.sel_getUid("isMainThread"), send);
+                stage("LWJGL's natives loaded; main is on the process's first thread: " + first + (first ? "" : " (GLFW needs the first thread on macOS)"));
+            } catch (Throwable t) { stage("LWJGL's natives did not load: " + t); }
+            try {
+                Class.forName("com.badlogic.gdx.backends.lwjgl3.Lwjgl3NativesLoader").getMethod("load").invoke(null);
+                stage("libGDX's natives loaded");
+            } catch (Throwable t) { stage("libGDX's natives did not load: " + t); }
+            try { stage("glfwInit: " + GLFW.glfwInit() + " (GLFW " + GLFW.glfwGetVersionString() + ")"); }
+            catch (Throwable t) { stage("glfwInit threw: " + t); }
+            stage("Lwjgl3Application starting (window, GL context, OpenAL)");
         }
         Lwjgl3ApplicationConfiguration c = new Lwjgl3ApplicationConfiguration();
         c.setTitle("GdxProbe");
@@ -82,6 +108,7 @@ public class GdxProbe extends ApplicationAdapter {
     }
 
     @Override public void create() {
+        stage("create: the window and GL context are up, OpenAL is " + Gdx.audio.getClass().getSimpleName());
         shapes = new ShapeRenderer();
         Gdx.input.setInputProcessor(new InputAdapter() {
             @Override public boolean keyDown(int k) {
@@ -122,6 +149,7 @@ public class GdxProbe extends ApplicationAdapter {
         shapes.rect(x, h / 2f - 10, 20, 20);    // the player's block (moves with the arrows)
         shapes.end();
         frame++;
+        if (frame == 1) stage("first frame drawn");
         if (DRIVE != null) {
             try { drive(w, h); }
             catch (Throwable t) { check("frame " + frame + " (threw)", false, t); finish(); }
