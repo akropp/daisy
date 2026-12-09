@@ -48,7 +48,10 @@ echo "transmission: converting with $R/convert.sh (the lift is long)"
 set -m
 DAISY_TITLE=Transmission DAISY_GAMES="$O/games" DAISY_APPS="$O/apps" DAISY_WORK="$O/work" "$R/convert.sh" "$D" > "$O/convert.log" 2>&1 &
 cp_=$!
-( sleep 14400; kill -TERM -- "-$cp_" 2>/dev/null && echo "transmission: convert.sh stopped after 4 h" ) & wd=$!
+# the watchdog's sleep is its own child: killing the subshell left it running for 4 h with this script's stdout, and a
+# caller reading the output through a pipe (| tail) waited for it. It is ended with the watchdog, and holds no output.
+( trap 'kill "$s" 2>/dev/null; exit 0' TERM; sleep 14400 & s=$!; wait "$s"
+  kill -TERM -- "-$cp_" 2>/dev/null && echo "transmission: convert.sh stopped after 4 h" >> "$O/convert.log" ) </dev/null >/dev/null 2>&1 & wd=$!
 wait "$cp_"; crc=$?; kill "$wd" 2>/dev/null; set +m
 grep -E "^(NOTE|WARNING|FAILED|DONE)" "$O/convert.log"
 A=$(sed -n 's/^DONE //p' "$O/convert.log" | tail -1)
@@ -88,6 +91,8 @@ while [ $k -lt 300 ]; do
 done
 [ -z "$rc" ] && { echo "transmission: still running after 300 s: stopped"; launchctl kill KILL "gui/$uid/$label" 2>/dev/null; rc=124; }
 launchctl bootout "gui/$uid/$label" 2>/dev/null; rm -f "$plist"
+# a program that died before its first window says so first: the fault line and where it was
+grep -m3 -E '^m64: (fault|die|the program)|^m64: .*(cannot|missing)' "$O/run.err" 2>/dev/null | sed 's/^/transmission: the program stopped: /'
 echo "---- the drive"; grep '^m64: test' "$O/run.err"
 echo "---- other runtime lines"; grep '^m64:' "$O/run.err" | grep -v '^m64: test' | head -12
 

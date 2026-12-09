@@ -115,7 +115,10 @@ cpu_t *m64_cpu(void) {
     uint64_t n = 8ull << 20; uint8_t *s = mmap(0, n + 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (s == MAP_FAILED) m64_die("no memory for a thread's program stack");
     mprotect(s, 0x4000, PROT_NONE);              /* a guard page under it: an overflow faults */
-    c->r[4] = (uint64_t)(uintptr_t)(s + 0x4000 + n) - 64;
+    /* below the top by more than any call reads above its stack pointer: the untyped call takes the program's next ten
+       stack words whether the callee has them or not (88 bytes above sp), and with 64 bytes left an initializer's
+       first call to the Mac read past the stack's mapping and faulted before main (Transmission) */
+    c->r[4] = (uint64_t)(uintptr_t)(s + 0x4000 + n) - 1024;
     /* %gs: the Mac's thread-specific data on x86-64; the same slots (pthread_self, errno, ...) are this thread's */
     c->fsbase = tsd_base();
     c->mxcsr = 0x1f80; c->fcw = 0x37f;
