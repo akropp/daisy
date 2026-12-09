@@ -44,13 +44,20 @@ def unpack(f, d, depth=0):
         r = subprocess.run([sys.executable, '-I', '-B', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'msi.py'), f, d], capture_output=True, text=True)
         if r.returncode == 0 and any(x != '.daisy-shortcuts.json' for x in os.listdir(d)): return
         print(f'intake: msi.py: {(r.stderr or r.stdout).strip()[-300:]}; trying 7-Zip', file=sys.stderr)
-    for c in [['7zz', 'x', '-y', '-o' + d, f], ['/usr/bin/tar', '-xf', f, '-C', d], ['unshield', '-d', d, 'x', f]]:
+    # 7-Zip's exit 1 is a warning (a file it could not set the time of, data after the archive's end): what it unpacked
+    # is kept and used; a file whose name starts with "-" is given as a path ("./-x"), never read as an option
+    fa = f if not os.path.basename(f).startswith('-') else os.path.join(os.path.dirname(f) or '.', os.path.basename(f))
+    if fa.startswith('-'): fa = './' + fa
+    for c in [['7zz', 'x', '-y', '-o' + d, '--', fa], ['/usr/bin/tar', '-xf', fa, '-C', d], ['unshield', '-d', d, 'x', fa]]:
         if not shutil.which(c[0]): continue
         shutil.rmtree(d); os.makedirs(d)
-        if subprocess.run(c, capture_output=True).returncode == 0 and os.listdir(d): break
+        rc_ = subprocess.run(c, capture_output=True).returncode
+        if (rc_ == 0 or (rc_ == 1 and c[0] == '7zz')) and os.listdir(d):
+            if rc_: print(f'intake: 7-Zip warned while unpacking {os.path.basename(f)}; what it unpacked is used', file=sys.stderr)
+            break
     else: sys.exit(inno_err or 'cannot unpack ' + f)
     if depth < 2:   # an archive or a first-stage installer may hold the real one
-        for g in glob.glob(d + '/**/*', recursive=True):
+        for g in glob.glob(glob.escape(d) + '/**/*', recursive=True):
             if exes(d): break
             n = os.path.basename(g).lower()
             # an archive, an MSI, or a setup program (a zip holding GameInstaller.exe was converted as the game)
@@ -512,7 +519,7 @@ def sections(f):
 def _exes_12(d):
     """the 1.2 ranking, unchanged, so the arms below can show which picks it got wrong"""
     r = []; root = norm(os.path.basename(os.path.normpath(d)))
-    for g in glob.glob(d + '/**/*.exe', recursive=True):
+    for g in glob.glob(glob.escape(d) + '/**/*.exe', recursive=True):
         n = os.path.basename(g).lower(); b = pe(g)
         if not b or any(k in n for k in SKIP) or n[:-4] in TOOLS: continue
         if REDIST_DIR.search(os.path.relpath(os.path.dirname(g), d).lower().replace(os.sep, '/')) or REDIST_EXE.match(n): continue
@@ -954,7 +961,7 @@ elif netbundle(g): managed, asm = 'bundle', os.path.basename(g)   # .NET 5-9 sin
 # core textures ... run AssaultCube from the parent of the bin directory"). That folder becomes the game's, so its
 # data comes along and is the working folder; build.py finds the program below it by name.
 if b == 32:
-    for bat in sorted(glob.glob(out + '/*.bat') + glob.glob(out + '/*.cmd') + glob.glob(out + '/*/*.bat') + glob.glob(out + '/*/*.cmd')):
+    for bat in sorted(glob.glob(glob.escape(out) + '/*.bat') + glob.glob(glob.escape(out) + '/*.cmd') + glob.glob(glob.escape(out) + '/*/*.bat') + glob.glob(glob.escape(out) + '/*/*.cmd')):
         r0 = os.path.dirname(bat); rel = os.path.relpath(g, r0)
         if rel.startswith('..') or os.sep not in rel: continue
         try: txt = open(bat, 'rb').read(65536).decode('latin-1').lower().replace('/', '\\')
@@ -984,10 +991,10 @@ def pe_imports(x):
     except Exception: return []
 DXRE = re.compile(r'(d3dx9_\d+|d3dx10_\d+|d3dx11_\d+|d3dcompiler_\d+|xinput1_\d|x3daudio1_\d|xaudio2_\d|xactengine\d_\d)\.dll$')
 have = {x.lower() for x in os.listdir(f)}
-want = {d for x in [g] + glob.glob(f + '/*.dll') for d in pe_imports(x) if DXRE.match(d) and d not in have}
+want = {d for x in [g] + glob.glob(glob.escape(f) + '/*.dll') for d in pe_imports(x) if DXRE.match(d) and d not in have}
 if want and shutil.which('7zz'):
     cpu = 'x86' if b == 32 else 'x64'
-    cabs = [c for c in glob.glob(out + '/**/*.cab', recursive=True) if c.lower().endswith('_' + cpu + '.cab')]
+    cabs = [c for c in glob.glob(glob.escape(out) + '/**/*.cab', recursive=True) if c.lower().endswith('_' + cpu + '.cab')]
     for d in sorted(want):
         for c in cabs:
             if d[:-4] in os.path.basename(c).lower() and subprocess.run(['7zz', 'e', '-y', '-ssc-', '-o' + f, c, d], capture_output=True).returncode == 0 \

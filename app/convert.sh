@@ -28,10 +28,21 @@ APPS="${DAISY_APPS:-/Applications}"; [ -w "$APPS" ] || APPS="$HOME/Applications"
 #    run) and for one converted from a Steam library (the Steam bridge talks to Steam itself).
 #  - The quarantine of what was dropped (SRC_Q) goes onto the app: Gatekeeper and XProtect check it at first launch,
 #    as they check any app from the internet (a locally built app carried none).
+# Plists written by hand carry names from the program (a plug-in's or vendor's name, a folder): each value is
+# XML-escaped ("Foo & Bar" made an invalid Info.plist, the Audio Unit never registered, and DONE was still printed),
+# keys are set with plutil (PlistBuddy split "Airwindows Consolidated" at its space and named the executable
+# "Airwindows", and the loop's "set --" overwrote the script's own first argument), and every plist is checked.
+xesc() { printf '%s' "$1" | /usr/bin/sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
+plset() { /usr/bin/plutil -replace "$2" -"$3" "$4" "$1" >/dev/null 2>&1; }   # plset <plist> <key> <string|bool|integer> <value>
+plok() { /usr/bin/plutil -lint -s "$1" >/dev/null 2>&1; }
+# the converted program's files the user or the program made since the last conversion (saves, settings, files in
+# its data folder) carry over to the new one: a reconversion rebuilt the DAISY folder from scratch and lost them.
+# What is newer in the old folder wins; the game's own files come fresh from the new copy.
+keep_data() { [ -d "$D/data" ] && [ -d "$B/data" ] && rsync -a --update "$D/data/" "$B/data/" 2>/dev/null; [ -f "$D/.daisy-registry" ] && [ ! -f "$B/.daisy-registry" ] && cp -p "$D/.daisy-registry" "$B/" 2>/dev/null; return 0; }
 uses_net() {   # uses_net <folder>...: a program or library there names a network library or call
     [ $# -gt 0 ] || return 1
     find "$@" -type f \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.so' -o -iname '*.so.*' -o -perm -u+x \) -size -400M 2>/dev/null \
-      | head -4000 | tr '\n' '\0' | xargs -0 grep -laiE 'ws2_32\.dll|wsock32\.dll|wininet\.dll|winhttp\.dll|urlmon\.dll|System\.Net\.(Http|Sockets)|getaddrinfo|libcurl|SDL2_net|steam_api' 2>/dev/null | head -1 | grep -q .
+      | head -4000 | tr '\n' '\0' | xargs -0 grep -laiE 'ws2_32\.dll|wsock32\.dll|wininet\.dll|winhttp\.dll|urlmon\.dll|System\.Net\.(Http|Sockets)|getaddrinfo|libcurl|SDL2_net|steam_api|CFNetwork|NSURLSession|nw_connection|SCNetworkReachability' 2>/dev/null | head -1 | grep -q .
 }
 uses_mic() {   # uses_mic <folder>...: a program there calls a sound-capture function (tools/capscan.py decides: imports,
                # not a sound library's own exports or backends; WASAPI by its IID; Unity by its Microphone class)
@@ -60,36 +71,61 @@ install_app() {   # install_app <title> <work folder>: the .app in $1.app moves 
     # $( ... ) this replaced split that path at its space, so the scan found nothing and a networked game was
     # sandboxed without the network (Jenga: curl could not even make its loopback pair, EPERM)
     local scan=(); [ -d "$2/data" ] && scan+=("$2/data"); [ -d "$1.app/Contents/Resources/root" ] && scan+=("$1.app/Contents/Resources/root")
+    # a converted Mac app: its own code is the app itself (Contents/MacOS, Frameworks), and what it was entitled to
+    # (network, microphone, camera...) carries over: Transmission and Electron apps were sandboxed without the network
+    if [ -n "$MAC_APP" ]; then
+        for x in MacOS Frameworks; do [ -d "$1.app/Contents/$x" ] && scan+=("$1.app/Contents/$x"); done
+        local oe="$MAC_ENTS"
+        case " $oe " in *" com.apple.security.network.client "*|*" com.apple.security.network.server "*) net=1;; esac
+        case " $oe " in *" com.apple.security.device.audio-input "*|*" com.apple.security.device.microphone "*) MIC_KEEP=1;; esac
+        ORIG_ENTS="$oe"
+    fi
     [ -z "$net" ] && [ ${#scan[@]} -gt 0 ] && uses_net "${scan[@]}" && net=1
     # a program that records sound may ask for the microphone: macOS still asks the user the first time (the usage
     # text below is what it shows); a program with no capture call gets neither the entitlement nor the text
-    local mic=""; [ ${#scan[@]} -gt 0 ] && uses_mic "${scan[@]}" && mic=1
+    local mic="${MIC_KEEP:-}"; [ -z "$mic" ] && [ ${#scan[@]} -gt 0 ] && uses_mic "${scan[@]}" && mic=1
     # the usage text goes into every app: macOS ends a process that opens the microphone without one, and a capture
     # call the scan above cannot see (a name built at run time, a library loaded later) must not end the program. The
     # text is only shown when a program records; the sandbox entitlement below stays with the programs found.
     plutil -replace NSMicrophoneUsageDescription -string "This program records sound, as it does on Windows (a voice chat, a tuner, a recorder)." "$1.app/Contents/Info.plist" 2>/dev/null
-    mkdir -p "$APPS"; rm -rf "$APPS/$1.app"; mv "$1.app" "$APPS/$1.app" || { echo "FAILED: could not install $1 in $APPS"; exit 1; }
+    # an app of the same name that DAISY did not make (the original Intel app in Applications, the user's own) is never
+    # replaced: the converted one is installed beside it with " (DAISY)" in its name; one DAISY made is a reconversion
+    local an="$1"
+    if [ -e "$APPS/$1.app" ] && [ ! -f "$APPS/$1.app/Contents/Resources/daisy-root" ]; then
+        an="$1 (DAISY)"; [ -e "$APPS/$an.app" ] && [ ! -f "$APPS/$an.app/Contents/Resources/daisy-root" ] && { echo "FAILED: $APPS already holds $1.app and $an.app, neither made by DAISY"; exit 1; }
+        echo "NOTE $APPS already holds an app named $1 that DAISY did not make: this one is installed as $an"
+        plset "$1.app/Contents/Info.plist" CFBundleName string "$an"
+    fi
+    mkdir -p "$APPS"; rm -rf "$APPS/$an.app"; mv "$1.app" "$APPS/$an.app" || { echo "FAILED: could not install $1 in $APPS"; exit 1; }
+    set -- "$an" "$2"
+
     if [ -z "$full" ]; then
         # the game's DAISY folder: home-relative under the user's real home (the sandbox resolves it against the account's
         # home, not $HOME), else by its absolute path (DAISY_GAMES on another disk)
         rh=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk '{print $2}'); gd=$(cd "$2" && pwd -P)
         case "$gd/" in "$rh"/*) ek=home-relative-path; ev="${gd#"$rh"}";; *) ek=absolute-path; ev="$gd";; esac
-        { printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n'
-          printf '<key>com.apple.security.app-sandbox</key><true/>\n'
-          printf '<key>com.apple.security.files.user-selected.read-write</key><true/>\n'
-          printf '<key>com.apple.security.device.usb</key><true/>\n'
-          # a program that uses the network also listens: Windows lets any program bind and listen on loopback, and
-          # libraries count on it (curl's resolver wakes its thread through a socket pair it binds and accepts on
-          # 127.0.0.1; the sandbox refused bind/listen with EPERM and every lookup failed to start)
-          [ -n "$net" ] && printf '<key>com.apple.security.network.client</key><true/>\n<key>com.apple.security.network.server</key><true/>\n'
-          [ -n "$mic" ] && printf '<key>com.apple.security.device.audio-input</key><true/>\n'
-          printf '<key>com.apple.security.temporary-exception.files.%s.read-write</key><array><string>%s/</string></array>\n' "$ek" "$ev"
-          printf '</dict></plist>\n'; } > "$ent"
-        codesign -s - -f --deep --entitlements "$ent" "$APPS/$1.app" >/dev/null 2>&1 || codesign -s - -f --entitlements "$ent" "$APPS/$1.app" >/dev/null 2>&1
+        # written by plistlib: the folder's path is the user's and may hold "&" or "<" (printf made a broken plist);
+        # a program that uses the network also listens: Windows lets any program bind and listen on loopback, and
+        # libraries count on it (curl's resolver wakes its thread through a socket pair it binds and accepts on
+        # 127.0.0.1; the sandbox refused bind/listen with EPERM and every lookup failed to start); a converted Mac app
+        # keeps the device and personal-data entitlements it had
+        "$PY" -I -c 'import plistlib, sys
+ek, ev, net, mic, orig, out = sys.argv[1:7]
+d = {"com.apple.security.app-sandbox": True, "com.apple.security.files.user-selected.read-write": True, "com.apple.security.device.usb": True}
+if net: d["com.apple.security.network.client"] = d["com.apple.security.network.server"] = True
+if mic: d["com.apple.security.device.audio-input"] = True
+keep = ("com.apple.security.device.", "com.apple.security.personal-information.", "com.apple.security.print", "com.apple.security.files.downloads.", "com.apple.security.assets.")
+for k in orig.split():
+    if k.startswith(keep): d[k] = True
+d["com.apple.security.temporary-exception.files.%s.read-write" % ek] = [ev + "/"]
+open(out, "wb").write(plistlib.dumps(d))' "$ek" "$ev" "$net" "$mic" "${ORIG_ENTS:-}" "$ent" && plok "$ent" || { echo "FAILED: the sandbox settings for $1 could not be written"; exit 1; }
+        local se; se=$(codesign -s - -f --deep --entitlements "$ent" "$APPS/$1.app" 2>&1) || se=$(codesign -s - -f --entitlements "$ent" "$APPS/$1.app" 2>&1) \
+            || { echo "FAILED: $1 could not be signed (macOS will not open it): $(printf '%s' "$se" | tail -1)"; exit 1; }
         if [ -n "$FLAGGED_ALLOWED" ]; then echo "NOTE It runs in a sandbox: its own files${net:+ and the network}, and files you choose."
         else echo "NOTE It runs in a sandbox: its own files${net:+ and the network}, and files you choose. If it needs more, mark it for full access in DAISY."; fi
     else
-        codesign -s - -f --deep "$APPS/$1.app" >/dev/null 2>&1 || codesign -s - -f "$APPS/$1.app" >/dev/null 2>&1
+        local se; se=$(codesign -s - -f --deep "$APPS/$1.app" 2>&1) || se=$(codesign -s - -f "$APPS/$1.app" 2>&1) \
+            || { echo "FAILED: $1 could not be signed (macOS will not open it): $(printf '%s' "$se" | tail -1)"; exit 1; }
     fi
     if [ -n "$SRC_Q" ]; then
         xattr -w com.apple.quarantine "$SRC_Q" "$APPS/$1.app" 2>/dev/null \
@@ -115,7 +151,15 @@ check() {
 check >/dev/null || { echo "FAILED: Apple's developer tools are not installed yet"; exit 1; }
 
 echo "STAGE Preparing"; echo "PROGRESS 0"
-mkdir -p "$K"; rsync -a --delete "$R/kit/" "$K/kit/" || { echo "FAILED: could not copy the tools"; exit 1; }
+# the shared kit copy is brought up to date by one conversion at a time (two at once rsync --delete'd each other's
+# files mid-copy); a lock left by a conversion that died is taken over
+mkdir -p "$K"; kl="$K/.kit.lock"; kw=0
+until mkdir "$kl" 2>/dev/null; do
+    op=$(cat "$kl/pid" 2>/dev/null); [ -n "$op" ] && ! kill -0 "$op" 2>/dev/null && { rm -rf "$kl"; continue; }
+    kw=$((kw + 1)); [ $kw -gt 300 ] && { echo "FAILED: another conversion has held DAISY's tools for 5 minutes"; exit 1; }; sleep 1
+done
+echo $$ > "$kl/pid"; rsync -a --delete "$R/kit/" "$K/kit/"; ksr=$?; rm -rf "$kl"
+[ $ksr = 0 ] || { echo "FAILED: could not copy the tools"; exit 1; }
 W="${DAISY_WORK:-$K/work}"; rm -rf "$W"; mkdir -p "$W"   # DAISY_WORK: a separate folder, so two conversions can run at once
 # where the program came from: the dropped item's quarantine (a download; for a folder, the folder's or the first
 # quarantined program in it), carried to the converted app by install_app
@@ -234,9 +278,9 @@ plugins_run() {   # converts and installs everything in PLUGS, then ends the run
         [ -n "$RES" ] && cp -R "$RES/." "$S/Resources/" 2>/dev/null
         if [ "$kind" = mac ] && cp "$V/Contents/Info.plist" "$S/Info.plist" 2>/dev/null; then :; else printf '<?xml version="1.0"?><plist version="1.0"><dict/></plist>' > "$S/Info.plist"; fi
         plutil -convert xml1 "$S/Info.plist" 2>/dev/null
-        for kv in "CFBundleExecutable string $n" "CFBundlePackageType string BNDL" "CFBundleIdentifier string daisy.vst.$(printf '%s' "$n" | tr -cd 'A-Za-z0-9')" "CFBundleName string $n"; do set -- $kv
-            /usr/libexec/PlistBuddy -c "Set :$1 $3" "$S/Info.plist" >/dev/null 2>&1 || /usr/libexec/PlistBuddy -c "Add :$1 $2 $3" "$S/Info.plist" >/dev/null 2>&1
-        done
+        plset "$S/Info.plist" CFBundleExecutable string "$n"; plset "$S/Info.plist" CFBundlePackageType string BNDL
+        plset "$S/Info.plist" CFBundleIdentifier string "daisy.vst.$(printf '%s' "$n" | tr -cd 'A-Za-z0-9')"; plset "$S/Info.plist" CFBundleName string "$n"
+        plok "$S/Info.plist" && [ "$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$S/Info.plist" 2>/dev/null)" = "$n" ] || { echo "SKIP $t: its Info.plist could not be written"; rm -rf "$B"; continue; }
         printf 'BNDL????' > "$S/PkgInfo"; helper_in "$S"
         clang -bundle -O2 -arch x86_64 -arch arm64 -mmacosx-version-min=11.0 "${VIEW[@]}" "$K/kit/m32/shim/vstshim.c" "$K/kit/m32/shim/editview.m" -framework Cocoa -o "$S/MacOS/$n" >> "$B/build.log" 2>&1 \
             || clang -bundle -O2 -mmacosx-version-min=11.0 "${VIEW[@]}" "$K/kit/m32/shim/vstshim.c" "$K/kit/m32/shim/editview.m" -framework Cocoa -o "$S/MacOS/$n" >> "$B/build.log" 2>&1 || { echo "SKIP $t: the shim did not build"; rm -rf "$B"; continue; }
@@ -253,12 +297,13 @@ plugins_run() {   # converts and installs everything in PLUGS, then ends the run
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>$n</string>
+<key>CFBundleExecutable</key><string>$(xesc "$n")</string>
 <key>CFBundleIdentifier</key><string>daisy.vst3.$(printf '%s' "$n" | tr -cd 'A-Za-z0-9')</string>
-<key>CFBundleName</key><string>$n</string><key>CFBundlePackageType</key><string>BNDL</string>
+<key>CFBundleName</key><string>$(xesc "$n")</string><key>CFBundlePackageType</key><string>BNDL</string>
 <key>CFBundleSignature</key><string>????</string><key>CFBundleVersion</key><string>1.0</string>
 </dict></plist>
 PLIST
+        plok "$V3/Info.plist" || echo "NOTE $t: the VST 3 version's Info.plist is not valid"
         printf 'BNDL????' > "$V3/PkgInfo"; helper_in "$V3"
         v3name=$(printf '%s' "$n" | tr -d '"\\'); v3vendor=$(printf '%s' "${vendor:-DAISY}" | tr -d '"\\')
         if clang -bundle -O2 -arch x86_64 -arch arm64 -mmacosx-version-min=11.0 "${VIEW[@]}" -DV3_NAME="\"$v3name\"" -DV3_VENDOR="\"$v3vendor\"" -DV3_CID="\"$cid\"" -DV3_SUB="\"$sub\"" \
@@ -273,7 +318,7 @@ PLIST
         [ -n "$RES" ] && cp -R "$RES/." "$CB/Resources/" 2>/dev/null
         clid="systems.nullmoth.daisy.$(printf '%s' "$n" | tr -cd 'A-Za-z0-9').$(printf '%s' "$id" | LC_ALL=C tr -cd 'A-Za-z0-9')"
         clsynth=0; [ $(( 0x${flags:-0} & 0x100 )) != 0 ] && clsynth=1
-        printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>BNDL</string><key>CFBundleVersion</key><string>1.0</string></dict></plist>\n' "$n" "$clid" "$n" > "$CB/Info.plist"
+        printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>BNDL</string><key>CFBundleVersion</key><string>1.0</string></dict></plist>\n' "$(xesc "$n")" "$(xesc "$clid")" "$(xesc "$n")" > "$CB/Info.plist"
         printf 'BNDL????' > "$CB/PkgInfo"; helper_in "$CB"
         if clang -bundle -O2 -arch x86_64 -arch arm64 -mmacosx-version-min=11.0 "${VIEW[@]}" -DCL_NAME="\"$v3name\"" -DCL_VENDOR="\"$v3vendor\"" -DCL_ID="\"$clid\"" -DCL_SYNTH=$clsynth \
                "$K/kit/m32/shim/clapshim.c" "$K/kit/m32/shim/editview.m" -framework Cocoa -o "$CB/MacOS/$n" >> "$B/build.log" 2>&1 \
@@ -292,21 +337,22 @@ PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>$n</string>
+<key>CFBundleExecutable</key><string>$(xesc "$n")</string>
 <key>CFBundleIdentifier</key><string>daisy.au.$(printf '%s' "$n" | tr -cd 'A-Za-z0-9')</string>
-<key>CFBundleName</key><string>$n</string>
+<key>CFBundleName</key><string>$(xesc "$n")</string>
 <key>CFBundlePackageType</key><string>BNDL</string>
 <key>CFBundleVersion</key><string>1.0</string>
 <key>AudioComponents</key><array><dict>
-<key>type</key><string>$autype</string><key>subtype</key><string>$id</string><key>manufacturer</key><string>$manu</string>
-<key>name</key><string>${vendor:-DAISY}: $n</string><key>description</key><string>$n (converted plug-in)</string>
+<key>type</key><string>$(xesc "$autype")</string><key>subtype</key><string>$(xesc "$id")</string><key>manufacturer</key><string>$(xesc "$manu")</string>
+<key>name</key><string>$(xesc "${vendor:-DAISY}: $n")</string><key>description</key><string>$(xesc "$n") (converted plug-in)</string>
 <key>version</key><integer>65536</integer><key>factoryFunction</key><string>M32AUFactory</string>
 </dict></array>
 </dict></plist>
 PLIST
-            helper_in "$C"
-            if clang -bundle -O2 -arch x86_64 -arch arm64 -mmacosx-version-min=11.0 -DDV_AU "${VIEW[@]}" "$K/kit/m32/shim/aushim.c" "$K/kit/m32/shim/editview.m" -framework AudioToolbox -framework AudioUnit -framework Cocoa -framework CoreFoundation -o "$C/MacOS/$n" >> "$B/build.log" 2>&1 \
-               || clang -bundle -O2 -mmacosx-version-min=11.0 -DDV_AU "${VIEW[@]}" "$K/kit/m32/shim/aushim.c" "$K/kit/m32/shim/editview.m" -framework AudioToolbox -framework AudioUnit -framework Cocoa -framework CoreFoundation -o "$C/MacOS/$n" >> "$B/build.log" 2>&1; then
+            plok "$C/Info.plist" || { echo "NOTE $t: the Audio Unit's Info.plist is not valid: the Audio Unit is left out"; C=""; }
+            [ -n "$C" ] && helper_in "$C"
+            if [ -n "$C" ] && { clang -bundle -O2 -arch x86_64 -arch arm64 -mmacosx-version-min=11.0 -DDV_AU "${VIEW[@]}" "$K/kit/m32/shim/aushim.c" "$K/kit/m32/shim/editview.m" -framework AudioToolbox -framework AudioUnit -framework Cocoa -framework CoreFoundation -o "$C/MacOS/$n" >> "$B/build.log" 2>&1 \
+               || clang -bundle -O2 -mmacosx-version-min=11.0 -DDV_AU "${VIEW[@]}" "$K/kit/m32/shim/aushim.c" "$K/kit/m32/shim/editview.m" -framework AudioToolbox -framework AudioUnit -framework Cocoa -framework CoreFoundation -o "$C/MacOS/$n" >> "$B/build.log" 2>&1; }; then
                 codesign -s - -f --deep "$B/$n.component" >/dev/null 2>&1
                 mkdir -p "$PLUG/Components"; rm -rf "$PLUG/Components/$n.component"; mv "$B/$n.component" "$PLUG/Components/$n.component" && made="$made $n.component"
                 echo "AU $n $autype $id $manu"
@@ -324,12 +370,32 @@ rm -rf "$W/unzip" "$W/dmg"
 # ---- an old 32-bit Mac program: an .app (or a disk image holding one) whose code is 32-bit Intel only ----
 MA="$1"; DMG=""
 case "$1" in *.[dD][mM][gG])
-    DMG=$(hdiutil attach -nobrowse -readonly -noautoopen "$1" 2>/dev/null | grep -o '/Volumes/.*' | head -1)
-    [ -n "$DMG" ] && MA=$(find "$DMG" -maxdepth 2 -name '*.app' -type d | head -1)
+    # a disk image with a licence to accept: the licence is the user's to read and accept (attach would wait for an
+    # answer on a terminal that is not there), so DAISY says how, and never accepts it for them
+    if hdiutil imageinfo "$1" 2>/dev/null | grep -qiE 'Software License Agreement: *true'; then
+        echo "FAILED: this disk image asks you to accept a licence first. Open it once in Finder and accept it there, then drop the app from it on DAISY."; exit 1; fi
+    DMG=$(hdiutil attach -nobrowse -readonly -noautoopen "$1" < /dev/null 2>/dev/null | grep -o '/Volumes/.*' | head -1)
+    # several apps in one image: the one named like the image's volume, else the largest (an uninstaller or helper is
+    # small), and the user is told which (find's order picked one at random)
+    if [ -n "$DMG" ]; then
+        dapps=(); while IFS= read -r -d '' a; do dapps+=("$a"); done < <(find "$DMG" -maxdepth 2 -name '*.app' -type d -print0 2>/dev/null)
+        MA="${dapps[0]:-}"
+        if [ ${#dapps[@]} -gt 1 ]; then
+            pick=""; for a in "${dapps[@]}"; do [ "$(basename "$a" .app)" = "$(basename "$DMG")" ] && pick="$a"; done
+            [ -n "$pick" ] || pick=$(for a in "${dapps[@]}"; do printf '%s\t%s\n' "$(du -sk "$a" 2>/dev/null | cut -f1)" "$a"; done | sort -rn | head -1 | cut -f2-)
+            MA="$pick"; echo "NOTE The disk image holds ${#dapps[@]} apps; converting $(basename "$MA"). To convert another, drop it from the disk image instead."
+        fi
+    fi
     [ -n "$MA" ] && { cp -R "$MA" "$W/" && MA="$W/$(basename "$MA")"; }
     [ -n "$DMG" ] && hdiutil detach "$DMG" -quiet
     [ -d "$MA/Contents/MacOS" ] || { echo "FAILED: no Mac app found in that disk image"; exit 1; };;
 esac
+# a Mac app's own entitlements (network, microphone, camera...), read now while it is at hand: install_app keeps them
+MAC_APP=""; MAC_ENTS=""
+if [ -d "$MA/Contents/MacOS" ]; then MAC_APP=1; MAC_ENTS=$(codesign -d --entitlements - --xml "$MA" 2>/dev/null | "$PY" -I -c 'import plistlib, sys
+try: d = plistlib.loads(sys.stdin.buffer.read())
+except Exception: d = {}
+print(" ".join(k for k, v in d.items() if v is True))' 2>/dev/null); fi
 # ---- a 64-bit Intel Mac app on Apple silicon: its program rewritten to arm64 (tools/build_m64.py, docs/MAC64.md) ----
 # The bundle is kept as it is (Info.plist, resources, nibs); its main program is replaced by the rewritten one and the
 # program's image goes into Resources. An app that already has arm64 code runs natively and needs nothing.
@@ -345,17 +411,18 @@ if [ -d "$MA/Contents/MacOS" ] && [ "$HOSTARCH" = arm64 ]; then
         # an app built on a language runtime (Electron, a bundled Java, self-contained .NET, a Node helper): the runtime
         # becomes its arm64 build of the same version (tools/rt_swap.py); what x86-64 code is left - native modules and
         # JNI libraries the runtime loads, a launcher - is rewritten: a library with --library, beside where it was
-        m64rt=$("$PY" -I -B "$K/kit/tools/rt_swap.py" detect "$MA" 2>>"$B/build.log")
+        m64rt=$("$PY" -I -B "$K/kit/tools/rt_swap.py" detect "$MA" 2>>"$B/build.log") \
+            || { cp "$B/build.log" "$K/last-build.log" 2>/dev/null; tail -3 "$B/build.log"; echo "FAILED: DAISY could not read which runtime this app is built on"; exit 1; }
         if [ -n "$m64rt" ] && [ "$m64rt" != "[]" ]; then
             echo "STAGE Replacing the app's runtime with its Apple silicon build"; echo "PROGRESS 10"
-            ditto "$MA" "$B/$t.app" || { echo "FAILED: could not copy the app"; exit 1; }
+            ditto "$MA" "$B/$t.app" || { cp "$B/build.log" "$K/last-build.log" 2>/dev/null; echo "FAILED: could not copy the app"; exit 1; }
             if ! PY="$PY" bash "$K/kit/tools/m64_rtapp.sh" "$B/$t.app" "$B/rtw" 2>>"$B/build.log"; then
                 cp "$B/build.log" "$K/last-build.log" 2>/dev/null; grep -m3 -E 'rt_swap:|build_m64:|m64_rtapp:' "$B/build.log"; echo "FAILED: the app's runtime could not be replaced"; exit 1; fi
             rm -rf "$B/rtw"
             for k in LSArchitecturePriority LSRequiresNativeExecution; do /usr/libexec/PlistBuddy -c "Delete :$k" "$B/$t.app/Contents/Info.plist" >/dev/null 2>&1; done
             cp "$B/build.log" "$K/last-build.log" 2>/dev/null
             rm -f "$B/build.log"; rm -rf "$W"
-            rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; trap - EXIT; cd "$D" || exit 1
+            keep_data; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; trap - EXIT; cd "$D" || exit 1
             install_app "$t" "$D"; exit 0
         fi
         echo "STAGE Rewriting $m64main for Apple silicon"; echo "PROGRESS 10"
@@ -380,7 +447,7 @@ if [ -d "$MA/Contents/MacOS" ] && [ "$HOSTARCH" = arm64 ]; then
         fi
         echo "STAGE Building the Mac app"; echo "PROGRESS 90"
         cp -R "$MA" "$B/$t.app" && cp "$B/m64/program" "$B/$t.app/Contents/MacOS/$m64main" && mkdir -p "$B/$t.app/Contents/Resources" \
-            && cp "$B/m64/program.img" "$B/$t.app/Contents/Resources/m64.img" || { echo "FAILED: could not assemble the app"; exit 1; }
+            && cp "$B/m64/program.img" "$B/$t.app/Contents/Resources/m64.img" || { cp "$B/build.log" "$K/last-build.log" 2>/dev/null; echo "FAILED: could not assemble the app"; exit 1; }
         for f in "$B"/m64/program.[0-9]*.img; do [ -f "$f" ] || continue; k=${f##*/program.}; cp "$f" "$B/$t.app/Contents/Resources/m64.$k"; done
         # a C++ program's libc++ with x86-64's layouts (tools/cxx_kit.py): the program finds it in the app's Frameworks
         if [ -f "$B/m64/libdaisycxx.dylib" ]; then mkdir -p "$B/$t.app/Contents/Frameworks" && cp "$B/m64/libdaisycxx.dylib" "$B/$t.app/Contents/Frameworks/"; fi
@@ -411,7 +478,7 @@ if [ -d "$MA/Contents/MacOS" ] && [ "$HOSTARCH" = arm64 ]; then
         for k in LSArchitecturePriority LSRequiresNativeExecution; do /usr/libexec/PlistBuddy -c "Delete :$k" "$B/$t.app/Contents/Info.plist" >/dev/null 2>&1; done
         cp "$B/build.log" "$K/last-build.log" 2>/dev/null
         rm -rf "$B/m64" "$B/build.log" "$W"
-        rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; trap - EXIT; cd "$D" || exit 1
+        keep_data; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; trap - EXIT; cd "$D" || exit 1
         install_app "$t" "$D"; exit 0;;
     esac
 fi
@@ -452,7 +519,7 @@ if [ -d "$MA/Contents/MacOS" ]; then
     if [ -z "$ok" ]; then
         [ -z "$any32" ] && [ -n "$has64" ] && { echo "FAILED: this app already has a 64-bit version; it does not need converting"; exit 1; }
         [ -z "$any32" ] && { echo "FAILED: no 32-bit Intel program in this app (PowerPC-only apps are not supported)"; exit 1; }
-        grep -E "not supported|error|ndefined" "$B/build.log" | head -4; echo "FAILED: this 32-bit Mac app is not a kind DAISY can convert yet"; exit 1
+        cp "$B/build.log" "$K/last-build.log" 2>/dev/null; grep -E "not supported|error|ndefined" "$B/build.log" | head -4; echo "FAILED: this 32-bit Mac app is not a kind DAISY can convert yet"; exit 1
     fi
     echo "STAGE Building the Mac app"; echo "PROGRESS 90"
     mkdir -p "$B/$n.app/Contents/MacOS" "$B/$n.app/Contents/Resources" "$B/data"
@@ -460,13 +527,11 @@ if [ -d "$MA/Contents/MacOS" ]; then
     if [ "$kind" = app ]; then       # a Cocoa or Carbon app: its own Info.plist (document types, main nib) and resources
         cp -R "$MA/Contents/Resources/." "$B/$n.app/Contents/Resources/" 2>/dev/null; cp "$MA/Contents/Info.plist" "$B/$n.app/Contents/Info.plist"
         plutil -convert xml1 "$B/$n.app/Contents/Info.plist" 2>/dev/null
-        for kv in "CFBundleExecutable string $n" "LSMinimumSystemVersion string 13.0"; do set -- $kv
-            /usr/libexec/PlistBuddy -c "Set :$1 $3" "$B/$n.app/Contents/Info.plist" >/dev/null 2>&1 || /usr/libexec/PlistBuddy -c "Add :$1 $2 $3" "$B/$n.app/Contents/Info.plist" >/dev/null 2>&1
-        done
+        plset "$B/$n.app/Contents/Info.plist" CFBundleExecutable string "$n"; plset "$B/$n.app/Contents/Info.plist" LSMinimumSystemVersion string 13.0
         /usr/libexec/PlistBuddy -c "Delete :LSRequiresCarbon" "$B/$n.app/Contents/Info.plist" >/dev/null 2>&1
     else
         cp -R "$MA/Contents/Resources/." "$B/data/" 2>/dev/null
-        printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>daisy.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/></dict></plist>' "$n" "$n" "$n" > "$B/$n.app/Contents/Info.plist"
+        printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>daisy.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/></dict></plist>' "$(xesc "$n")" "$(xesc "$n")" "$(xesc "$n")" > "$B/$n.app/Contents/Info.plist"
     fi
     echo "STAGE Finishing"; echo "PROGRESS 97"
     rm -rf "$B/o" "$B/thin" "$B"/lib[0-9]* "$B/build.log" "$W"; [ -d "$D/data" ] && cp -Rn "$D/data/." "$B/data/" 2>/dev/null   # files the user added to data are kept
@@ -512,6 +577,11 @@ FLAGGED_ALLOWED=""
 if [ -n "$SCANDIR" ]; then
     echo "STAGE Checking for known malware"
     sr=$("$PY" -I -B "$K/kit/tools/malscan.py" "$SCANDIR" --json 2>/dev/null); src=$?
+    # exit 1 is a finding only with the report that says so: Python also exits 1 when the scanner itself crashes,
+    # which read as "known malware" (a crash is a scan that could not run: handled below as one)
+    if [ "$src" = 1 ] && [ "$(printf '%s' "$sr" | "$PY" -I -c 'import json, sys
+try: r = json.load(sys.stdin); print("found" if r.get("status") == "found" and r.get("matches") else "")
+except Exception: print("")' 2>/dev/null)" != found ]; then src=3; fi
     if [ "$src" = 1 ] && [ -z "$DAISY_ALLOW_FLAGGED" ]; then
         echo "FLAGGED $(printf '%s' "$sr" | tr -d '\n')"
         what=$(printf '%s' "$sr" | "$PY" -I -c 'import json,sys; m=json.load(sys.stdin)["matches"]; print("; ".join(x["file"] + ": " + ", ".join(a["family"] for a in x["about"]) for x in m[:3]) + (" and %d more" % (len(m) - 3) if len(m) > 3 else ""))')
@@ -533,22 +603,23 @@ if [ $rc = 0 ] && [ -n "$j" ] && [ "$(get kind)" = java ]; then
     echo "STAGE Compiling $(basename "$jar") for the Mac"; echo "PROGRESS 15"
     "$PY" -I -B "$K/kit/tools/java2mac.py" "$lf" "$jar" "$B/o" --name "$n" --fetch > "$B/build.log" 2>&1
     NET=1   # a jar's classes are compressed: its network use cannot be read from its bytes
-    [ -x "$B/o/$n" ] || { grep -E "java2mac:|Error|error" "$B/build.log" | tail -8; echo "FAILED: the Java program did not build"; exit 1; }
+    [ -x "$B/o/$n" ] || { cp "$B/build.log" "$K/last-build.log" 2>/dev/null; grep -E "java2mac:|Error|error" "$B/build.log" | tail -8; echo "FAILED: the Java program did not build"; exit 1; }
     echo "PROGRESS 90"; echo "STAGE Finishing"
     # the program is the app's own executable: the App Sandbox starts only a bundle's main executable (a script here
     # that ran it had the sandbox stop it at launch); before Java starts it moves itself into its DAISY folder's data
     # (named by daisy-root): the program's files, where it may write as beside its jar on Windows (local saves)
     A="$B/$n.app/Contents"; mkdir -p "$A/MacOS" "$A/Resources"; mv "$B/o/$n" "$A/MacOS/$n"
     for l in "$B/o"/*.dylib; do [ -e "$l" ] && mv "$l" "$A/MacOS/"; done
-    rsync -a --exclude jre --exclude jdk "${lf%/}/" "$B/data/" || { echo "FAILED: could not copy the program's files"; exit 1; }
+    # the runtime the program ships (a JRE, a jlink image) stays out: java2mac tells it by what it holds, as it does for
+    # the classpath (a game's own lib/runtime/ folder of jars was left out by its name)
+    jx=(); while IFS= read -r jr; do [ -n "$jr" ] && jx+=(--exclude "/$jr"); done < <("$PY" -I -B "$K/kit/tools/java2mac.py" --runtimes "${lf%/}" 2>/dev/null)
+    rsync -a ${jx[@]+"${jx[@]}"} "${lf%/}/" "$B/data/" || { echo "FAILED: could not copy the program's files"; exit 1; }
     printf '<?xml version="1.0"?><plist version="1.0"><dict/></plist>' > "$A/Info.plist"
-    for kv in "CFBundleExecutable string $n" "CFBundleIdentifier string com.nullmoth.daisy.java.$n" "CFBundlePackageType string APPL" \
-              "CFBundleIconFile string AppIcon" "LSMinimumSystemVersion string 13.0"; do
-        /usr/libexec/PlistBuddy -c "Add :$kv" "$A/Info.plist" >/dev/null 2>&1
-    done
+    plset "$A/Info.plist" CFBundleExecutable string "$n"; plset "$A/Info.plist" CFBundleIdentifier string "com.nullmoth.daisy.java.$n"; plset "$A/Info.plist" CFBundlePackageType string APPL
+    plset "$A/Info.plist" CFBundleIconFile string AppIcon; plset "$A/Info.plist" LSMinimumSystemVersion string 13.0
     /usr/bin/plutil -replace CFBundleName -string "$t" "$A/Info.plist" >/dev/null 2>&1
     cp "$R/daisy.icns" "$A/Resources/AppIcon.icns" 2>/dev/null
-    rm -rf "$B/o" "$W"; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; cd "$D" || exit 1
+    rm -rf "$B/o" "$W"; keep_data; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; cd "$D" || exit 1
     [ "$n" = "$t" ] || mv "$n.app" "$t.app"
     install_app "$t" "$D"; exit 0
 fi
@@ -572,7 +643,7 @@ if [ $rc = 0 ] && [ -n "$j" ] && [ "$(get kind)" = linux ]; then
     # an installed Flatpak app: its runtime (what the app sees as /usr) is the second library folder
     lkit=$(get kit); set -- ; [ -n "$lkit" ] && set -- --kit "$lkit"
     "$PY" -I -B "$K/kit/tools/elf2mac.py" build "$lf/$lexe" "$B/o" --name "$n" --root "$lf" --arch "$larch" "$@" > "$B/build.log" 2>&1
-    [ -x "$B/o/$n" ] || { grep -E "PROBLEM|error|not lifted" "$B/build.log" | grep -v "fetched and checked" | head -8; tail -12 "$B/build.log" | grep -v "fetched and checked"; echo "FAILED: the Linux program did not build"; exit 1; }   # the build's own last words: a grep that matches only progress lines hid every real error
+    [ -x "$B/o/$n" ] || { cp "$B/build.log" "$K/last-build.log" 2>/dev/null; grep -E "PROBLEM|error|not lifted" "$B/build.log" | grep -v "fetched and checked" | head -8; tail -12 "$B/build.log" | grep -v "fetched and checked"; echo "FAILED: the Linux program did not build"; exit 1; }   # the build's own last words: a grep that matches only progress lines hid every real error
     echo "PROGRESS 90"; echo "STAGE Finishing"
     A="$B/$n.app/Contents"; mkdir -p "$A/MacOS" "$A/Resources"; mv "$B/o/$n" "$A/MacOS/$n"
     # the Mac libraries the bridged calls go to (SDL2, MoltenVK for Vulkan), from DAISY's own Frameworks: the Linux
@@ -615,13 +686,11 @@ print("\n".join(out[:cap]))' "$j" "$lf" "$lexe" "${DAISY_LINUX_SIBLINGS:-8}" > "
         done < "$B/siblings.txt"
     fi
     printf '<?xml version="1.0"?><plist version="1.0"><dict/></plist>' > "$A/Info.plist"
-    for kv in "CFBundleExecutable string $n" "CFBundleIdentifier string com.nullmoth.daisy.linux.$n" "CFBundlePackageType string APPL" \
-              "CFBundleIconFile string AppIcon" "LSMinimumSystemVersion string 14.4" "LSAppNapIsDisabled bool true"; do
-        /usr/libexec/PlistBuddy -c "Add :$kv" "$A/Info.plist" >/dev/null 2>&1
-    done
+    plset "$A/Info.plist" CFBundleExecutable string "$n"; plset "$A/Info.plist" CFBundleIdentifier string "com.nullmoth.daisy.linux.$n"; plset "$A/Info.plist" CFBundlePackageType string APPL
+    plset "$A/Info.plist" CFBundleIconFile string AppIcon; plset "$A/Info.plist" LSMinimumSystemVersion string 14.4; plset "$A/Info.plist" LSAppNapIsDisabled bool true
     /usr/bin/plutil -replace CFBundleName -string "$t" "$A/Info.plist" >/dev/null 2>&1
     cp "$R/daisy.icns" "$A/Resources/AppIcon.icns" 2>/dev/null
-    rm -rf "$B/o" "$W"; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; cd "$D" || exit 1
+    rm -rf "$B/o" "$W"; keep_data; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; cd "$D" || exit 1
     [ "$n" = "$t" ] || mv "$n.app" "$t.app"
     install_app "$t" "$D"; exit 0
 fi
@@ -690,7 +759,7 @@ known=$("$PY" -I -B -c 'import json,sys; print(json.load(open(sys.argv[1])).get(
 plug=""; np=$(find "$top" -mindepth 2 -maxdepth 4 -iname '*.dll' 2>/dev/null | head -1 | wc -l); [ "$np" -gt 0 ] && plug="--plugins"
 # Direct3D 12 and the Direct3D 11 stages that go through it (tessellation, geometry shaders): requests a run of the
 # program recorded are built into converted shaders now, with the shader tools inside DAISY (kit/sc)
-sc=""; if [ -d "$D/learn" ] && ls "$D/learn" 2>/dev/null | grep -q '\.req'; then rm -rf "$B/sc"; cp -R "$D/learn" "$B/sc" && sc="--sc $B/sc"; fi
+sc=(); if [ -d "$D/learn" ] && ls "$D/learn" 2>/dev/null | grep -q '\.req'; then rm -rf "$B/sc"; cp -R "$D/learn" "$B/sc" && sc=(--sc "$B/sc"); fi   # arrays: the folders' paths may hold spaces
 export DAISY_DXC="$K/kit/sc/bin/dxc" DAISY_DXLIB="$K/kit/sc/lib/libdxcompiler.dylib" DAISY_DXASM="$K/kit/sc/bin/dxasm" DAISY_DXBC2DXIL="$K/kit/sc/bin/dxbc2dxil" DAISY_CONV12="$K/kit/sc/bin/conv12"
 managed=$(get managed); asm=$(get asm)
 if [ -n "$managed" ]; then
@@ -711,7 +780,7 @@ if [ -n "$managed" ]; then
     DAISY_NET_SUB="$sub" "$PY" -I -B "$K/kit/tools/daisynet.py" --fetch --kit "$NK" --exe "$B/data/${sub:+$sub/}$asm" --out "$M/$n" --arch "${DAISY_ARCH:-universal}" --work "$B/net" > "$B/build.log" 2>&1
     rc=$?; [ "$rc" -gt 128 ] && echo "the compiler was stopped by signal $((rc - 128)) (out of memory, or a crash)" >> "$B/build.log"
     rm -rf "$B/net"
-    [ -x "$M/$n" ] && printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>daisy.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/></dict></plist>' "$n" "$n" "$n" > "$B/$n.app/Contents/Info.plist"
+    [ -x "$M/$n" ] && printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>daisy.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/></dict></plist>' "$(xesc "$n")" "$(xesc "$n")" "$(xesc "$n")" > "$B/$n.app/Contents/Info.plist"
     echo "PROGRESS 97"
 elif [ "$bits" = 64 ]; then
 # a failed unity_aot.sh: its own last words, then the last lines of the build log it was writing (configure, make,
@@ -728,7 +797,7 @@ unity_failed() {
 # docs/UNITY.md), cached per Unity version. IL2CPP and non-Unity programs go on as native programs. A game on Unity's
 # legacy runtime (Unity 5 to 2018, .NET 3.5) runs on the MonoBleedingEdge runtime with its 4.x class library, on both
 # Mac arches (unity.py detect, runtime "mbe"; the bridge answers the legacy engine, unity_gen.py LEGACY).
-ua=""; IFS=$'\t' read -r uroute uflav utarget urt umg uwhy <<< "$(unity_info "$f")"
+ua=(); IFS=$'\t' read -r uroute uflav utarget urt umg uwhy <<< "$(unity_info "$f")"
 # a Unity Mono game no route compiles (unity.py names why) would run its Windows Mono, whose JIT writes code while it
 # runs: refused by name instead of failing later
 [ "$uroute" = refuse ] && [ "$uflav" != - ] && { echo "FAILED: $uwhy"; exit 1; }
@@ -737,9 +806,9 @@ if [ "$uroute" = aot ]; then
     UC="$HOME/Library/Caches/DAISY/unity"; mkdir -p "$UC"
     bash "$K/kit/tools/unity_aot.sh" "$f" "$UC" "$B/unity" --arch "$A64" > "$B/unity.log" 2>&1 \
         || { unity_failed; exit 1; }
-    ua="--unity-aot $B/unity"
+    ua=(--unity-aot "$B/unity")
 fi   # any other Unity route (IL2CPP, and the Mono kinds unity.py lists as work) goes on as a native program
-MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0} DAISY_HOST=local DAISY_OUT="$B" DAISY_SYS="$K/kit/sys" "$PY" -I -B "$K/kit/tools/daisy64.py" "$f" "$exe" "$n" --top "$top" --arch "$A64" ${known:+--args "$known"} $plug $sc $ua 2>&1 \
+MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0} DAISY_HOST=local DAISY_OUT="$B" DAISY_SYS="$K/kit/sys" "$PY" -I -B "$K/kit/tools/daisy64.py" "$f" "$exe" "$n" --top "$top" --arch "$A64" ${known:+--args "$known"} $plug ${sc[@]+"${sc[@]}"} ${ua[@]+"${ua[@]}"} 2>&1 \
   | /usr/bin/awk -v lf="$B/build.log" 'BEGIN { lo["rewrite"]=12; hi["rewrite"]=50; lo["data"]=50; hi["data"]=60; lo["compile"]=60; hi["compile"]=97
           name["data"]="Copying game files"; name["compile"]="Building the Mac app" }
        $1 == "@P" { if ($2 != last) { last = $2; if ($2 in name) print "STAGE " name[$2] }
@@ -797,9 +866,9 @@ else   # 32-bit: the program and its libraries are rewritten and linked with the
            { print > lf; fflush(lf) }'
     rc=${PIPESTATUS[0]}; if [ "$rc" -gt 128 ]; then echo "the converter was stopped by signal $((rc - 128)) (out of memory, or a crash)" >> "$B/build.log"; elif [ "$rc" -ne 0 ]; then echo "the converter stopped with error code $rc" >> "$B/build.log"; fi
     x=$(printf '%s' "${exe%.*}" | tr 'A-Z' 'a-z')
-    if [ -x "$O32/$x" ]; then
+    if [ "$rc" = 0 ] && [ -x "$O32/$x" ]; then   # the cache holds the last good build: a failed one must not ship it
         mkdir -p "$B/$n.app/Contents/MacOS"; cp "$O32/$x" "$B/$n.app/Contents/MacOS/$n"
-        printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>daisy.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/></dict></plist>' "$n" "$n" "$n" > "$B/$n.app/Contents/Info.plist"
+        printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>daisy.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/></dict></plist>' "$(xesc "$n")" "$(xesc "$n")" "$(xesc "$n")" > "$B/$n.app/Contents/Info.plist"
         mkdir -p "$B/$n.app/Contents/Resources"
     fi
     rm -rf "$B/o32"
@@ -843,7 +912,7 @@ ep="$f/$exe"; [ -f "$ep" ] || ep=$(find "$f" -iname "$(basename "$exe")" 2>/dev/
 mkdir -p "$B/$n.app/Contents/Resources"; "$PY" -I -B "$K/kit/tools/exeicon.py" "$ep" "$B/$n.app/Contents/Resources/AppIcon.icns" 2>>"$B/build-icon.log" || rm -f "$B/$n.app/Contents/Resources/AppIcon.icns"
 echo "PROGRESS 99"
 echo "STAGE Finishing"
-rm -rf "$B"/{src,bin,bin.dSYM,obj,Resources,build.log} "$K/kit/build" "$W"; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"
+rm -rf "$B"/{src,bin,bin.dSYM,obj,Resources,build.log} "$K/kit/build" "$W"; keep_data; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"
 cd "$D" || exit 1
 [ "$n" = "$t" ] || mv "$n.app" "$t.app"
 /usr/bin/plutil -replace CFBundleName -string "$t" "$t.app/Contents/Info.plist" >/dev/null 2>&1

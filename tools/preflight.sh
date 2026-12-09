@@ -24,7 +24,7 @@ found=$(find "$W" -maxdepth 3 \( -name 'run.out' -o -name 'run.err' -o -name 'ru
 ok "work dir $W is fresh, logs go to $W/logs (kept)"
 PY="${DAISY_PY:-python3}"
 for n in "$@"; do case "$n" in
-  capstone) "$PY" -c 'import capstone' 2>/dev/null || bad "capstone missing for $PY (set DAISY_PY)"; ok "capstone in $($PY -c 'import sys;print(sys.executable)')";;
+  capstone) "$PY" -c 'import capstone' 2>/dev/null || bad "capstone missing for $PY (set DAISY_PY)"; ok "capstone in $("$PY" -c 'import sys;print(sys.executable)')";;
   lld) L="${DAISY_LLVM:+$DAISY_LLVM/bin/ld.lld}"; [ -n "$L" ] && [ -x "$L" ] || L=$(command -v ld.lld) || true
        [ -n "$L" ] && "$L" --version >/dev/null 2>&1 || bad "ld.lld not found (set DAISY_LLVM)"; ok "ld.lld $L";;
   dotnet) command -v dotnet >/dev/null || [ -x "$HOME/.dotnet/dotnet" ] || bad "dotnet missing"; ok "dotnet";;

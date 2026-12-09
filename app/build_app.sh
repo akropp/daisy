@@ -1,6 +1,8 @@
 #!/bin/bash
 # app/build_app.sh [out dir]: build DAISY.app, the converter, with the conversion tools inside it
-set -e; H="$(cd "$(dirname "$0")/.." && pwd)"; O="${1:-$H/build}/DAISY.app"; rm -rf "$O"
+# built beside the old app and swapped in at the end: a build that stops on a missing input (set -e) leaves the
+# DAISY.app that was there, not half of a new one
+set -e; H="$(cd "$(dirname "$0")/.." && pwd)"; FINAL="${1:-$H/build}/DAISY.app"; O="$FINAL.building"; rm -rf "$O"
 . "$H/versions.env"; have_clang=$(clang --version | head -1 | sed 's/.*version //;s/ .*//'); have_py=$(python3 --version 2>&1 | cut -d' ' -f2)
 echo "versions: clang $have_clang (pinned $CLANG), python $have_py (pinned $PYTHON), bundled python $PYTHON_BUNDLED"
 [ "$have_clang" = "$CLANG" ] && [ "$have_py" = "$PYTHON" ] || echo "versions: WARNING this machine differs from versions.env"
@@ -93,4 +95,5 @@ for f in "$C"/Resources/py/*/bin/python3.12 "$C"/Resources/py/*/lib/python3.12/s
     codesign -s - -f "$f" || { echo "could not sign $f" >&2; exit 1; }
 done
 codesign -s - -f --deep "$O" 2>/dev/null
+rm -rf "$FINAL"; mv "$O" "$FINAL"; O="$FINAL"
 echo "built $O"

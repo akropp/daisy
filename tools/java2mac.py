@@ -126,6 +126,24 @@ def manifest(jar):
     return {k.strip(): v.strip() for k, _, v in (l.partition(':') for l in txt.splitlines()) if v}
 
 
+def is_runtime(d):
+    """a Java runtime the program ships beside itself (jre/, a jlink image, a JDK): it has a java launcher or a
+    runtime image. Folders are told apart by what they hold, not by name: a game's own lib/runtime/ or java/ folder of
+    jars was dropped from its classpath by the name alone."""
+    return any(os.path.exists(os.path.join(d, x)) for x in ('bin/java', 'bin/java.exe', 'bin/javaw.exe', 'lib/modules', 'lib/rt.jar', 'jre/lib/rt.jar'))
+
+
+def runtimes(folder):
+    """the bundled runtimes under folder, relative to it (convert.sh leaves them out of the app's copy)"""
+    out = []
+    for top, dirs, files in os.walk(folder):
+        keep = []
+        for d in dirs:
+            (out.append(os.path.relpath(os.path.join(top, d), folder)) if is_runtime(os.path.join(top, d)) else keep.append(d))
+        dirs[:] = keep
+    return out
+
+
 def classpath(folder, jar):
     """the jar first, then its manifest's Class-Path, then the other jars in the program's folder"""
     cp = [jar]; m = manifest(jar)
@@ -133,7 +151,7 @@ def classpath(folder, jar):
         p = os.path.normpath(os.path.join(os.path.dirname(jar), e))
         if p.endswith('.jar') and os.path.isfile(p) and p not in cp: cp.append(p)
     for top, dirs, files in os.walk(folder):
-        dirs[:] = [d for d in dirs if d.lower() not in ('jre', 'jdk', 'runtime', 'java')]   # the bundled runtime's own jars
+        dirs[:] = [d for d in dirs if not is_runtime(os.path.join(top, d))]   # the bundled runtime's own jars
         for f in sorted(files):
             p = os.path.join(top, f)
             if f.endswith('.jar') and p not in cp: cp.append(p)
@@ -495,7 +513,7 @@ def kit_static_jni(home):
     """the Java_* symbols the kit's static libraries define (lib/static/<platform>/*.a: what native-image links for the
     JDK's own native methods), or None when there are none or nm cannot read them"""
     import glob
-    archives = glob.glob(os.path.join(home, 'lib', 'static', '*', '*.a'))
+    archives = glob.glob(os.path.join(glob.escape(home), 'lib', 'static', '*', '*.a'))
     if not archives: return None
     r = subprocess.run(['/usr/bin/nm', '-gjU'] + archives, capture_output=True, text=True)
     if r.returncode and not r.stdout: return None
@@ -768,6 +786,11 @@ def selftest():
         arm('Main-Class read across a continuation line', m == 'com.ex.Game', m)
         arm('the classpath: the jar, its Class-Path, never the bundled runtime',
             [os.path.relpath(x, g) for x in cp] == ['game.jar', 'lib/lwjgl-3.3.3.jar', 'lib/lwjgl-glfw-3.3.3.jar'], cp)
+        os.makedirs(os.path.join(g, 'jre', 'bin'), exist_ok=True); open(os.path.join(g, 'jre', 'bin', 'java'), 'w').close()
+        os.makedirs(os.path.join(g, 'runtime'), exist_ok=True); jar(os.path.join(g, 'runtime', 'engine.jar'), 'Manifest-Version: 1.0\n')
+        cp2, _ = classpath(g, j)
+        arm('a bundled runtime is left out by what it holds, a game folder named runtime/ is kept',
+            runtimes(g) == ['jre'] and any(x.endswith('runtime/engine.jar') for x in cp2), (runtimes(g), cp2))
         arm('LWJGL modules and their version from the jar names', lwjgl(cp) == {'lwjgl': '3.3.3', 'lwjgl-glfw': '3.3.3'}, lwjgl(cp))
         nat = natives(g)
         arm('native libraries without a Mac build are listed; one with a .dylib beside it is not',
@@ -880,6 +903,7 @@ def selftest():
 
 def main(argv):
     if argv[:1] == ['--selftest']: return selftest()
+    if argv[:1] == ['--runtimes'] and len(argv) == 2: print('\n'.join(runtimes(argv[1]))); return 0
     ap = argparse.ArgumentParser(prog='java2mac.py'); ap.add_argument('folder'); ap.add_argument('jar'); ap.add_argument('out')
     ap.add_argument('--name'); ap.add_argument('--kit', default=os.path.expanduser('~/Library/Caches/DAISY/java'))
     ap.add_argument('--fetch', action='store_true'); ap.add_argument('--check', action='store_true', help='plan only, no build')
