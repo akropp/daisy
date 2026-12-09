@@ -1792,6 +1792,10 @@ def mac_libs(names, where=None, fetch=None):
         url, ash, kind, member, msh, fn, lic = MAC_LIBS[n]
         dst = os.path.join(where, fn)
         if os.path.isfile(dst) and hashlib.sha256(open(dst, 'rb').read()).hexdigest() == msh: out[n] = dst; continue
+        # inside DAISY.app (the kit at Contents/Resources/kit): the app's own copy in Contents/Frameworks, the same file
+        # (checked by SHA-256) - nothing is fetched, no disk image is attached (the app's environment refuses that)
+        app = os.path.join(os.path.dirname(os.path.dirname(H)), 'Frameworks', fn)
+        if os.path.isfile(app) and hashlib.sha256(open(app, 'rb').read()).hexdigest() == msh: out[n] = app; continue
         if fetch: b = fetch(url)
         else:
             with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'DAISY'}), timeout=600) as r: b = r.read(256 << 20)
@@ -1801,18 +1805,45 @@ def mac_libs(names, where=None, fetch=None):
             if kind == 'tar':
                 with tarfile.open(arc) as tf:
                     lib = tf.extractfile(member).read(); lt = tf.extractfile(lic).read()
-            else:   # a disk image: attached read-only, never shown, at a folder of its own
-                mnt = os.path.join(t, 'mnt'); os.makedirs(mnt)
-                r = subprocess.run(['hdiutil', 'attach', '-nobrowse', '-readonly', '-noautoopen', '-mountpoint', mnt, arc], capture_output=True, text=True)
-                if r.returncode: raise SystemExit(f'elf2mac: {os.path.basename(url)}: hdiutil attach: {r.stderr.strip()[-300:]}')
-                try: lib = open(os.path.join(mnt, member), 'rb').read(); lt = open(os.path.join(mnt, lic), 'rb').read()
-                finally: subprocess.run(['hdiutil', 'detach', mnt, '-force'], capture_output=True)
+            else:
+                # a disk image: read by 7-Zip (DAISY.app's own 7zz, or one on PATH) without attaching it; else attached
+                # read-only, unverified and never shown, at a folder of its own. Either way the library's SHA-256 decides
+                lib = lt = None; why = []
+                z7 = next((z for z in (os.path.join(os.path.dirname(os.path.dirname(H)), 'Resources', 'bin', '7zz'), shutil.which('7zz'), shutil.which('7z'))
+                           if z and os.path.isfile(z)), None)
+                if z7:
+                    xo = os.path.join(t, 'x')
+                    r = subprocess.run([z7, 'x', '-y', f'-o{xo}', arc], capture_output=True, text=True)
+                    hits = [os.path.join(a_, f_) for a_, _, fs_ in os.walk(xo) for f_ in fs_]
+                    lp = next((h_ for h_ in hits if h_.replace(os.sep, '/').endswith('/' + member)), None)
+                    lc = next((h_ for h_ in hits if h_.replace(os.sep, '/').endswith('/' + lic)), None)
+                    if lp: lib = open(lp, 'rb').read(); lt = open(lc, 'rb').read() if lc else b''
+                    else: why.append(f'7-Zip: {(r.stderr or r.stdout).strip()[-200:] or "no " + member}')
+                else: why.append('no 7-Zip')
+                if lib is None:
+                    mnt = os.path.join(t, 'mnt'); os.makedirs(mnt)
+                    r = subprocess.run(['hdiutil', 'attach', '-nobrowse', '-readonly', '-noverify', '-noautoopen', '-mountpoint', mnt, arc], capture_output=True, text=True)
+                    if r.returncode == 0:
+                        try: lib = open(os.path.join(mnt, member), 'rb').read(); lt = open(os.path.join(mnt, lic), 'rb').read()
+                        finally: subprocess.run(['hdiutil', 'detach', mnt, '-force'], capture_output=True)
+                    else: why.append(f'hdiutil attach: {r.stderr.strip()[-200:]}')
+                if lib is None:
+                    raise SystemExit(f'elf2mac: {os.path.basename(url)} could not be read ({"; ".join(why)}): install 7-Zip (brew install sevenzip) '
+                                     f'or name the library with DAISY_{n.upper()}')
         if hashlib.sha256(lib).hexdigest() != msh: raise SystemExit(f'elf2mac: {member} in {os.path.basename(url)} is not the pinned library')
         open(dst + '.tmp', 'wb').write(lib); os.chmod(dst + '.tmp', 0o755); os.replace(dst + '.tmp', dst)
         open(os.path.join(where, f'{n}-LICENSE.txt'), 'wb').write(lt)
         print(f'elf2mac: the Mac\'s {fn} ({os.path.basename(url)}) fetched and checked into {where}')
         out[n] = dst
     return out
+
+
+def mac_libs_soft(names):
+    """mac_libs for a conversion: a library that cannot be had here is said, never a stop - the program finds the Mac's
+    library at run time where lx_bridge.c looks (beside it, the app's Frameworks, DAISY_SDL2...)"""
+    try: return mac_libs(names)
+    except SystemExit as ex:
+        print(f'{ex} - the converted program looks for it at run time instead'); return {}
 
 
 BRIDGES = {
@@ -3523,7 +3554,7 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
         for n, what, nfun, nref in link.bridged: print(f'  bridged: {n} -> the Mac\'s {what} ({nfun} functions, {nref} refused by name: variadic, structures by value)')
         # the Mac libraries behind them that DAISY.app carries in its Frameworks: from the pinned cache for a build
         # outside the app (lx_bridge.c looks there too)
-        if not os.environ.get('DAISY_NO_MAC_LIBS'): mac_libs({what for _, what, _, _ in link.bridged})
+        if not os.environ.get('DAISY_NO_MAC_LIBS'): mac_libs_soft({what for _, what, _, _ in link.bridged})
         for k, v in sorted(link.problems.items()):
             print(f'  PROBLEM {k}: {len(v)}: ' + ', '.join(map(str, v[:12])))
     inc = ['-I', os.path.join(H, 'runtime', 'arm64'), '-I', os.path.join(H, 'linux')]
@@ -4963,7 +4994,7 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
         for w, ns in lib_sources(link, link.root, link.roots[1] if len(link.roots) > 1 else None).items(): print(f'  from {w}: {", ".join(ns)}')
         for n, why_a, nsym in link.absent: print(f'  absent: {n}: {why_a}; its {nsym} functions answer 0')
         for n, what, nfun, nref in link.bridged: print(f'  bridged: {n} -> the Mac\'s {what} ({nfun} functions, {nref} refused by name)')
-        if not os.environ.get('DAISY_NO_MAC_LIBS'): mac_libs({what for _, what, _, _ in link.bridged})
+        if not os.environ.get('DAISY_NO_MAC_LIBS'): mac_libs_soft({what for _, what, _, _ in link.bridged})
         for k, v in sorted(link.problems.items()): print(f'  PROBLEM {k}: {len(v)}: ' + ', '.join(map(str, v[:12])))
         seeds_all = {link.base + x for x in link.seeds}
         start = link.start + link.base
@@ -7011,9 +7042,13 @@ def selftest():
         arm('rt_sigtimedwait is answered by every layer and a timer signal carries SI_TIMER with its value',
             'case LX_rt_sigtimedwait:' in lsig and 'case LX_rt_sigtimedwait:' in lart and 'case LX32_rt_sigtimedwait:' in l32s
             and all('lxc_set_post(timer_post)' in t for t in (lsig, lart, l32s)), '')
-        cv = open(os.path.join(H, 'app', 'convert.sh')).read()
-        arm('convert.sh hands an i386 Linux program (route lift-i386) to elf2mac like an x86-64 one',
-            re.search(r'case "\$lroute" in\s+[^)]*lift-i386[^)]*\)', cv) is not None, 'no lift-i386 in the route case')
+        # convert.sh: app/ in a checkout, Resources/ (beside kit/) inside DAISY.app
+        cvp = next((p_ for p_ in (os.path.join(H, 'app', 'convert.sh'), os.path.join(os.path.dirname(H), 'convert.sh')) if os.path.isfile(p_)), None)
+        if cvp:
+            cv = open(cvp).read()
+            arm('convert.sh hands an i386 Linux program (route lift-i386) to elf2mac like an x86-64 one',
+                re.search(r'case "\$lroute" in\s+[^)]*lift-i386[^)]*\)', cv) is not None, 'no lift-i386 in the route case')
+        else: print('UNKNOWN convert.sh\'s routes: no convert.sh in this copy')
         try:
             import capstone  # noqa: F401
             have_cs = True
@@ -7101,19 +7136,26 @@ def selftest():
         # the image adapter on a real layout: a fixed-address and a position-independent program
         e = Elf(static, 'static')
         arm('ElfImage-style facts: entry and loads read back', e.entry == 0x1000 and e.phdrs[0]['type'] == PT_LOAD)
-        a64_arms(arm, d)
-        arm32_arms(arm, d)
-        glift_arms(arm, d)
-        glift_bridge_arms(arm, d, 'arm64' if os.uname().machine == 'arm64' else 'x86_64')
-        glift_mips_arms(arm, d, 'arm64' if os.uname().machine == 'arm64' else 'x86_64')
-        glift_reach_arms(arm, d)
+        # the groups that read tests/ (prebuilt probes, test sources): DAISY.app's kit ships no tests/, so there they
+        # are UNKNOWN by name, never a crash of the whole selftest
+        have_tests = os.path.isdir(os.path.join(H, 'tests'))
+        def with_tests(fn, *a):
+            if have_tests: fn(*a)
+            else: print(f'UNKNOWN {fn.__name__}: tests/ is not in this copy (DAISY.app\'s kit ships no tests)')
+        host_ = 'arm64' if os.uname().machine == 'arm64' else 'x86_64'
+        with_tests(a64_arms, arm, d)
+        with_tests(arm32_arms, arm, d)
+        with_tests(glift_arms, arm, d)
+        with_tests(glift_bridge_arms, arm, d, host_)
+        with_tests(glift_mips_arms, arm, d, host_)
+        with_tests(glift_reach_arms, arm, d)
         stub_arms(arm, d)
         gtk_arms(arm, d)
-        glift_mipsel_arms(arm, d, 'arm64' if os.uname().machine == 'arm64' else 'x86_64')
-        mmx_layout_arm(arm, d)
-        mmx_lifted_arm(arm, d)
-        x86_bridge_arms(arm, d)
-        flatpak_arms(arm, d)
+        with_tests(glift_mipsel_arms, arm, d, host_)
+        with_tests(mmx_layout_arm, arm, d)
+        with_tests(mmx_lifted_arm, arm, d)
+        with_tests(x86_bridge_arms, arm, d)
+        with_tests(flatpak_arms, arm, d)
         absent_arms(arm, d)
         hostile_package_arms(arm, d)
     finally:
