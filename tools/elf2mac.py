@@ -859,7 +859,10 @@ DEB_SKIP = {
     'libsdl2-2.0-0', 'libgl1', 'libglx0', 'libopengl0', 'libegl1', 'libglx-mesa0', 'libegl-mesa0', 'libgl1-mesa-dri',
     'libvulkan1', 'mesa-vulkan-drivers', 'libgles2', 'libx11-6', 'libxext6', 'libxi6', 'libxrandr2', 'libxrender1', 'libxcb1',
     'libasound2t64', 'libasound2-data', 'libpulse0', 'libdrm2', 'libgbm1', 'libwayland-client0', 'libwayland-cursor0',
-    'libwayland-egl1', 'libwayland-server0', 'libdecor-0-0'}
+    'libwayland-egl1', 'libwayland-server0', 'libdecor-0-0',
+    # XCB's protocol extensions (ABSENT_LIBS, for Qt)
+    'libxcb-randr0', 'libxcb-shape0', 'libxcb-sync1', 'libxcb-xfixes0', 'libxcb-xinerama0', 'libxcb-xinput0', 'libxcb-xkb1',
+    'libxcb-glx0', 'libxkbcommon-x11-0'}
 DEB_MAX_PACKAGES, DEB_MAX_BYTES = 400, 2 << 30
 
 
@@ -2107,12 +2110,23 @@ ABSENT_LIBS = {'libwayland-client.so.0': 'Wayland (no compositor on the Mac: the
                'libXfixes.so.3': 'XFixes', 'libXcursor.so.1': 'Xcursor (core cursors instead)', 'libXdamage.so.1': 'Damage',
                'libXcomposite.so.1': 'Composite', 'libXinerama.so.1': 'Xinerama (one screen)', 'libxcb-render.so.0': 'xcb RENDER',
                'libxcb-shm.so.0': 'xcb MIT-SHM', 'libX11-xcb.so.1': 'Xlib-xcb', 'libSM.so.6': 'X session management',
-               'libICE.so.6': 'X inter-client exchange', 'libXss.so.1': 'the screen saver extension', 'libXtst.so.6': 'XTest'}
+               'libICE.so.6': 'X inter-client exchange', 'libXss.so.1': 'the screen saver extension', 'libXtst.so.6': 'XTest',
+               # XCB's protocol extensions Qt's xcb platform plugin asks for (docs/LINUX.md 5c): none is offered, so each
+               # is a stand-in and the X11 layer's xcb_get_extension_data says "not present"; Qt then takes core requests
+               # (the core keyboard map instead of XKB, core input instead of XInput2, one screen, no SHM). The XCB
+               # helpers (icccm, image, keysyms, util, render-util, cursor) send core requests only and are lifted
+               'libxcb-randr.so.0': 'xcb RandR (one screen)', 'libxcb-shape.so.0': 'xcb SHAPE', 'libxcb-sync.so.1': 'xcb SYNC',
+               'libxcb-xfixes.so.0': 'xcb XFixes', 'libxcb-xinerama.so.0': 'xcb Xinerama', 'libxcb-xinput.so.0': 'xcb XInput (core input instead)',
+               'libxcb-xkb.so.1': 'xcb XKB (the core keyboard map instead)', 'libxcb-glx.so.0': 'xcb GLX',
+               'libxkbcommon-x11.so.0': "xkbcommon's XKB-extension keymaps (Qt builds its keymap from the core map)"}
 # what an unversioned import of an absent library is called (its functions and data): the stand-in answers these
 ABSENT_PREFIX = {'libXfixes.so.3': ('XFixes',), 'libXcursor.so.1': ('Xcursor',), 'libXdamage.so.1': ('XDamage',),
                  'libXcomposite.so.1': ('XComposite',), 'libXinerama.so.1': ('Xinerama',), 'libxcb-render.so.0': ('xcb_render',),
                  'libxcb-shm.so.0': ('xcb_shm',), 'libX11-xcb.so.1': ('XGetXCBConnection', 'XSetEventQueueOwner'),
-                 'libSM.so.6': ('Smc', 'Sms'), 'libICE.so.6': ('Ice', '_Ice'), 'libXss.so.1': ('XScreenSaver',), 'libXtst.so.6': ('XTest',)}
+                 'libSM.so.6': ('Smc', 'Sms'), 'libICE.so.6': ('Ice', '_Ice'), 'libXss.so.1': ('XScreenSaver',), 'libXtst.so.6': ('XTest',),
+                 'libxcb-randr.so.0': ('xcb_randr',), 'libxcb-shape.so.0': ('xcb_shape',), 'libxcb-sync.so.1': ('xcb_sync',),
+                 'libxcb-xfixes.so.0': ('xcb_xfixes',), 'libxcb-xinerama.so.0': ('xcb_xinerama',), 'libxcb-xinput.so.0': ('xcb_input',),
+                 'libxcb-xkb.so.1': ('xcb_xkb',), 'libxcb-glx.so.0': ('xcb_glx',), 'libxkbcommon-x11.so.0': ('xkb_x11',)}
 # names a bridged library's users import that its headers do not declare: Xlib's internals and XSync (which GTK 3 and
 # cairo reach for) answer 0 here, as the absent libraries do: functions that return 0, data that is zero
 BRIDGE_ZERO = {
@@ -2642,6 +2656,15 @@ class Link:
                 n = n.decode()
                 if n in seen or not (self.files.get(n) or n in BRIDGES): continue
                 seen.add(n); out.append((n, f'named in {where}'))
+        # Qt finds its plug-ins by listing its plug-in folders, not by name: a program on QtGui gets the xcb platform
+        # plug-in and the image-format and icon-engine plug-ins the package has (docs/LINUX.md 5c)
+        if any(m.name.startswith(('libQt5Gui.so', 'libQt6Gui.so')) for m in self.mods):
+            for top, _, files in os.walk(self.root):
+                kind = os.path.basename(top)
+                if not re.search(r'/qt[56]/plugins/[^/]+$', top) or kind not in ('platforms', 'imageformats', 'iconengines'): continue
+                for fn in sorted(files):
+                    if fn.endswith('.so') and (kind != 'platforms' or fn == 'libqxcb.so') and fn not in seen:
+                        seen.add(fn); out.append((fn, f'a Qt {kind} plug-in'))
         return out
 
     def _find(self, name, by):

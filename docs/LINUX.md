@@ -648,6 +648,46 @@ packages (45 MB): 72 modules, nothing unresolved, once the following were in pla
   properties, selections, XIM answered absent), measured on the first run with DAISY_X11_TRACE=1; GDK's async requests
   (`_XGetRequest` answered 0) if a path reaches them.
 
+## 5c. Qt 5 and Qt 6 (begun 2026-12-09, JuffEd and FeatherPad)
+
+Two Linux-only Qt text editors from Debian 13 amd64: **JuffEd** 0.10 (Qt 5.15, 94 packages, 39 MB) and **FeatherPad**
+1.6.1 (Qt 6, 93 packages, 37 MB). Found offline with `tools/lx_census.py` (reads the files: nothing compiled, linked
+or run), on each program's closure plus the plug-ins Qt loads by listing its folders (platforms/libqxcb.so,
+imageformats/*, iconengines/*): JuffEd 76 modules (53 lifted, 4 bridged, 13 absent), FeatherPad 68 (46, 5, 12); with
+the changes below, nothing unresolved and nothing the X11 layer does not answer.
+- **Done (tools/elf2mac.py):** XCB's protocol extensions are absent libraries (RandR, SHAPE, SYNC, XFixes, Xinerama,
+  XInput, XKB, GLX, and xkbcommon-x11), each answering its names (`ABSENT_PREFIX`), their packages not fetched; Qt then
+  takes core requests (the core keyboard map: Qt builds its xkb keymap from it; core input; one screen; images by
+  PutImage). The XCB helpers (icccm, image, keysyms, util, render-util, cursor) send core requests only and are lifted.
+  A program on QtGui gets the xcb platform plug-in and the package's image-format and icon-engine plug-ins in its link
+  (Qt finds plug-ins by listing folders, so no name of them is in the program).
+- **The X11 layer and the system calls (linux/lx_*.c, the Linux layer's owner applies it):** 88 core XCB functions Qt's
+  xcb plug-in and the helpers call (extension data "not present", setup formats, depths and the TrueColor visual,
+  window attributes and configuration, geometry, trees, coordinates, the pointer, focus, grabs, properties, atom names,
+  selections between the program's own windows, pixmaps, PutImage of 32-bit ZPixmaps and bitmaps, colormaps, cursors,
+  fonts, the core keyboard and modifier maps, queued events), FocusIn/Out, Enter/Leave, PropertyNotify, the selection
+  events and ReparentNotify in XCB's form, 11 Xlib calls Qt 5's closure makes (XDrawRectangles,
+  XCreateBitmapFromData, GC settings that draw solid, XmbTextListToTextProperty, ...); `ppoll` (Qt's event loop waits
+  through it: qt_safe_poll); and the runtime's Qt defaults when unset: QT_QPA_PLATFORM=xcb, QT_XCB_GL_INTEGRATION=none,
+  QT_ACCESSIBILITY=0, QT_X11_NO_MITSHM=1. With DAISY_X11_TRACE=1 the layer prints each xcb_map_window and each
+  xcb_put_image with how many of its pixels differ from the first (the test's evidence that the program drew).
+- Fonts: fontconfig and FreeType lifted, /etc/fonts and the DejaVu fonts from the package through the path map. D-Bus:
+  libdbus lifted, no session bus (QtDBus reports it and the editors go on). FeatherPad's SVG icons need
+  qt6-svg-plugins, which its closure does not pull in (icons without them are blank, as on Linux).
+
+Run commands (an Apple-silicon Mac; the lift is long):
+
+    python3 tools/elf2mac.py unpack juffed_<ver>_amd64.deb /Volumes/<disk>/qt5/juffed        # fetches the closure
+    python3 tools/elf2mac.py build /Volumes/<disk>/qt5/juffed/usr/bin/juffed /Volumes/<disk>/qt5/out --root /Volumes/<disk>/qt5/juffed --arch arm64 --name JuffEd
+    DAISY_X11_TRACE=1 DAISY_X11_HIDDEN=1 /Volumes/<disk>/qt5/out/JuffEd /tmp-free/hello.txt   # 20 s, then stopped
+    (FeatherPad the same, with featherpad_1.6.1-1_amd64.deb)
+
+Pass criteria, each from the run's own output: the link reports nothing unresolved; the program is still running at
+20 s (no "stops by name", no fault); stderr has `x11: xcb_map_window` for its main window at a size over 200x200 and at
+least one `x11: xcb_put_image` into that window with over 1,000 pixels unlike the first (the editor drew its menu,
+toolbar and the file's text); Qt printed no "could not load the Qt platform plugin". Not yet: input (keys and clicks into
+the editor), the clipboard with the Mac's pasteboard, window resize, and a shown window.
+
 ## 6. Display, graphics, sound, input, fonts
 
 | Linux | onto | reuse in DAISY |
