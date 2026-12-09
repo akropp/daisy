@@ -2087,11 +2087,11 @@ def asm_safe(want, what):
 
 
 
-# ---------------------------------------------------------------- stub libraries for riscv64 and ppc64le
-# The x86-64 and arm64 routes assemble their stub libraries (bridges, absent stand-ins) with clang and ld.lld, which
-# know those targets on every Mac; Apple's clang has no riscv64 or ppc64le target, so for these two machines the stub
-# library is written here directly: a minimal ELF shared object ld.so loads like any other (SysV hash, dynamic symbols
-# with symbol versions, no relocations, no TOC: each stub touches only its own registers).
+# ---------------------------------------------------------------- stub libraries (bridges, absent stand-ins)
+# Written here directly, for every machine: a user's Mac has no ld.lld (DAISY.app ships none) and Apple's clang has no
+# riscv64 or ppc64le target. A minimal ELF shared object ld.so loads like any other (SysV hash, dynamic symbols with
+# symbol versions, no TOC: each stub touches only its own registers); on x86-64 and arm64 a forwarding stub jumps to
+# another library's function through a GOT slot, the only relocation (GLOB_DAT).
 def _elf_hash(name):
     h = 0
     for ch in name.encode():
@@ -2115,19 +2115,33 @@ def stub_code(mach, kind, nr=0):
         if kind == 'zero': return W(0x38600000, 0x4e800020)                        # li r3, 0; blr
         # r0 = nr (lis; ori: r0 is the system call number and no argument); sc; blr
         return W((15 << 26) | ((nr >> 16) & 0xffff), (24 << 26) | (nr & 0xffff), 0x44000002, 0x4e800020)
+    if mach == 'x86_64':
+        if kind == 'zero': return b'\x31\xc0\xc3'                                  # xor eax, eax; ret
+        return b'\xb8' + struct.pack('<I', nr) + b'\x0f\x05\xc3'                    # mov eax, nr; syscall; ret
+    if mach == 'arm64':
+        if kind == 'zero': return W(0xd2800000, 0xd65f03c0)                        # mov x0, #0; ret
+        # x16 = x8 (the indirect result register, which the bridge reads from x16; x16 is the call's own scratch),
+        # x8 = nr (movz/movk), svc #0, ret: linux/la_rt.c la_svc hands it to la_bridge
+        return W(0xaa0803f0, 0xd2a00000 | (((nr >> 16) & 0xffff) << 5) | 8, 0xf2800000 | ((nr & 0xffff) << 5) | 8, 0xd4000001, 0xd65f03c0)
     raise SystemExit(f'elf2mac: no stub code for {mach}')
 
 
-def elf_so(mach, soname, funcs, objs, versions=None, catchall='LX_BRIDGE'):
-    """a shared object for riscv64 or ppc64le: funcs [(name, code)], objs [(name, size)] of zero bytes, versions
-    {name: version} (each name in its version node, the rest in catchall). Returns its bytes."""
-    em, flags = {'riscv64': (243, 5), 'ppc64le': (21, 2)}[mach]     # RVC + double-float ABI; ELFv2
+def elf_so(mach, soname, funcs, objs, versions=None, catchall='LX_BRIDGE', forwards=()):
+    """a shared object, written directly (no assembler or linker on the Mac that builds it): funcs [(name, code)],
+    objs [(name, size)] of zero bytes, versions {name: version} (each name in its version node, the rest in catchall),
+    forwards [(name, target)] (x86-64 and arm64): a function that jumps to another library's target through a GOT
+    slot ld.so fills (GLOB_DAT). Returns its bytes."""
+    em, flags = {'riscv64': (243, 5), 'ppc64le': (21, 2), 'x86_64': (62, 0), 'arm64': (183, 0)}[mach]   # RVC + double; ELFv2
+    fwd = list(forwards)
+    if fwd and mach not in ('x86_64', 'arm64'): raise SystemExit(f'elf2mac: forwarding stubs are written for x86-64 and arm64 only')
+    fsize = 6 if mach == 'x86_64' else 12               # jmp *slot(%rip) | adrp x16; ldr x16, [x16, #lo]; br x16
+    funcs = list(funcs) + [(n, b'\0' * fsize) for n, _ in fwd]
     dynstr = bytearray(b'\0'); stroff = {}
     def st(x):
         if x not in stroff: stroff[x] = len(dynstr); dynstr.extend(x.encode() + b'\0')
         return stroff[x]
     st(soname)
-    syms = [(n, 'f', c) for n, c in funcs] + [(n, 'o', sz) for n, sz in objs]
+    syms = [(n, 'f', c) for n, c in funcs] + [(n, 'o', sz) for n, sz in objs] + [(t_, 'u', 0) for _, t_ in fwd]
     for n, _, _ in syms: st(n)
     vnames = []
     if versions is not None:
@@ -2149,8 +2163,19 @@ def elf_so(mach, soname, funcs, objs, versions=None, catchall='LX_BRIDGE'):
     dpos, d = {}, 0
     for n, kind, sz in syms:
         if kind == 'o': d = al(d, 16); dpos[n] = o_data + d; d += max(sz, 1)
+    gslot = {}
+    for n, t_ in fwd: d = al(d, 8); gslot[t_] = o_data + d; d += 8           # the GOT: one slot per target
+    o_rela = al(o_data + d, 8); d = o_rela + 24 * len(fwd) - o_data
+    for n, t_ in fwd:                                                         # the forwarding code, now the slots are placed
+        at, sl = tpos[n] + 0, gslot[t_] + DV
+        if mach == 'x86_64': code = b'\xff\x25' + struct.pack('<i', sl - (at + 6))
+        else:
+            pg = ((sl >> 12) - (at >> 12)) & 0x1fffff
+            code = struct.pack('<III', 0x90000010 | ((pg & 3) << 29) | ((pg >> 2) << 5), 0xf9400210 | (((sl & 0xfff) >> 3) << 10), 0xd61f0200)
+        t[at - o_text:at - o_text + fsize] = code
     o_dyn = al(o_data + d, 16)
     dyn = [(14, stroff[soname]), (4, o_hash), (5, o_str), (6, o_sym), (10, len(dynstr)), (11, 24)]
+    if fwd: dyn += [(7, o_rela + DV), (8, 24 * len(fwd)), (9, 24)]          # DT_RELA, DT_RELASZ, DT_RELAENT
     if vnames: dyn += [(0x6ffffff0, o_ver), (0x6ffffffc, o_vd), (0x6ffffffd, 1 + len(vnames))]
     dyn += [(0, 0)]
     dyn_end = o_dyn + 16 * len(dyn)
@@ -2173,9 +2198,14 @@ def elf_so(mach, soname, funcs, objs, versions=None, catchall='LX_BRIDGE'):
     vidx = {v: 2 + k for k, v in enumerate(vnames)}
     for k, (n, kind, c) in enumerate(syms, 1):
         if kind == 'f': val, size, info, shn = tpos[n], len(c), (1 << 4) | 2, 6
+        elif kind == 'u': val, size, info, shn = 0, 0, (1 << 4) | 2, 0          # an imported function: undefined, global
         else: val, size, info, shn = dpos[n] + DV, c, (1 << 4) | 1, 7
         struct.pack_into('<IBBHQQ', b, o_sym + 24 * k, stroff[n], info, 0, shn, val, size)
-        if vnames: struct.pack_into('<H', b, o_ver + 2 * k, vidx.get((versions or {}).get(n) or catchall, vidx[catchall]))
+        if vnames: struct.pack_into('<H', b, o_ver + 2 * k, 1 if kind == 'u' else vidx.get((versions or {}).get(n) or catchall, vidx[catchall]))
+    gd = 6 if mach == 'x86_64' else 1025                                        # R_X86_64_GLOB_DAT, R_AARCH64_GLOB_DAT
+    for k, (n, t_) in enumerate(fwd):
+        si = 1 + next(i for i, (nn, kk, _) in enumerate(syms) if nn == t_ and kk == 'u')
+        struct.pack_into('<QQq', b, o_rela + 24 * k, gslot[t_] + DV, (si << 32) | gd, 0)
     b[o_str:o_str + len(dynstr)] = dynstr
     for k, v in enumerate([soname] + vnames):
         last = k == len(vnames)
@@ -2189,8 +2219,8 @@ def elf_so(mach, soname, funcs, objs, versions=None, catchall='LX_BRIDGE'):
           (sho['.hash'], 5, 2, o_hash, o_hash, 4 * (2 + nb + nsym), 2, 0, 8, 4),
           (sho['.dynsym'], 11, 2, o_sym, o_sym, 24 * nsym, 3, 1, 8, 24),
           (sho['.dynstr'], 3, 2, o_str, o_str, len(dynstr), 0, 0, 1, 0),
-          (sho['.gnu.version'], 0x6fffffff, 2, o_ver, o_ver, 2 * nsym if vnames else 0, 2, 0, 2, 2),
-          (sho['.gnu.version_d'], 0x6ffffffd, 2, o_vd, o_vd, 28 * (1 + len(vnames)) if vnames else 0, 3, 1 + len(vnames) if vnames else 0, 8, 0),
+          (sho['.gnu.version'], 0x6fffffff if vnames else 0, 2, o_ver, o_ver, 2 * nsym if vnames else 0, 2, 0, 2, 2),   # none without versions
+          (sho['.gnu.version_d'], 0x6ffffffd if vnames else 0, 2, o_vd, o_vd, 28 * (1 + len(vnames)) if vnames else 0, 3, 1 + len(vnames) if vnames else 0, 8, 0),
           (sho['.text'], 1, 6, o_text, o_text, len(t), 0, 0, 16, 0),
           (sho['.data'], 1, 3, o_data + DV, o_data, d, 0, 0, 16, 0),
           (sho['.dynamic'], 6, 3, o_dyn + DV, o_dyn, 16 * len(dyn), 3, 0, 8, 16),
@@ -2202,35 +2232,14 @@ def make_absent(soname, want, work, mach='x86_64'):
     """a library named soname whose functions answer 0 and whose data is zero: want is {symbol: (version, type, size)}
     of what the program's modules ask of it (their undefined symbols that name it)"""
     want = asm_safe(want, f'absent {soname}')
-    if mach in ('riscv64', 'ppc64le'):
-        os.makedirs(work, exist_ok=True); so = os.path.join(work, soname)
-        z = stub_code(mach, 'zero')
-        open(so, 'wb').write(elf_so(mach, soname, [(n, z) for n, (_, typ, _) in sorted(want.items()) if typ != 1],
-                                    [(n, max(sz, 64)) for n, (_, typ, sz) in sorted(want.items()) if typ == 1],
-                                    {n: v for n, (v, _, _) in want.items()} if any(v for v, _, _ in want.values()) else None, 'LX_ABSENT'))
-        return so
-    s = ['.text']
-    for nm, (ver, typ, sz) in sorted(want.items()):
-        if typ == 1:   # data (a Wayland interface description): zero bytes of its size
-            # an import through the GOT records no size: 64 bytes covers a struct wl_interface (40 on 64-bit) and the like
-            n_ = max(sz, 64)
-            s += ['.data', '.p2align 4', f'.globl {nm}', f'.type {nm},@object', f'.size {nm}, {n_}', f'{nm}:', f'  .zero {n_}', '.text']
-        else:
-            s += [f'.globl {nm}', f'.type {nm},@function', f'{nm}:'] + (['  mov x0, #0', '  ret'] if mach == 'arm64' else ['  xorl %eax, %eax', '  ret'])
-    os.makedirs(work, exist_ok=True)
-    asm, obj, so = (os.path.join(work, soname + x) for x in ('.s', '.o', ''))
-    open(asm, 'w').write('\n'.join(s) + '\n')
-    vs = []
-    vers = sorted({v for v, _, _ in want.values() if v})
-    if vers:
-        script = os.path.join(work, soname + '.map')
-        open(script, 'w').write(''.join(f'{v} {{ global: {" ".join(n + ";" for n, (vv, _, _) in sorted(want.items()) if vv == v)} }};\n' for v in vers)
-                                + 'LX_ABSENT { global: *; };\n')
-        vs = ['--version-script', script]
-    for cmd in (['clang', '-target', MACH[mach]['target'], '-c', asm, '-o', obj],
-                [shutil.which('ld.lld') or 'ld.lld', '-shared', '-soname', soname, '--hash-style=both', '-o', so, obj] + vs):
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode: raise SystemExit(f'elf2mac: absent {soname}: {r.stderr[-1500:]}')
+    # written directly (elf_so): no assembler or linker is needed on the Mac that converts. Data (a Wayland interface
+    # description) is zero bytes of its size; an import through the GOT records no size, so at least 64 (a struct
+    # wl_interface is 40 on 64-bit)
+    os.makedirs(work, exist_ok=True); so = os.path.join(work, soname)
+    z = stub_code(mach, 'zero')
+    open(so, 'wb').write(elf_so(mach, soname, [(n, z) for n, (_, typ, _) in sorted(want.items()) if typ != 1],
+                                [(n, max(sz, 64)) for n, (_, typ, sz) in sorted(want.items()) if typ == 1],
+                                {n: v for n, (v, _, _) in want.items()} if any(v for v, _, _ in want.values()) else None, 'LX_ABSENT'))
     return so
 
 
@@ -2248,51 +2257,21 @@ def make_bridge(soname, spec, kit, ids, work, versions=None, mach='x86_64'):
     api = c_api(paths, spec['export'], spec.get('decl', 'extern'), mach)
     api.update({n: (sig, '') for n, sig in spec.get('extra', {}).items()})
     if not api: raise SystemExit(f'elf2mac: {soname}: no functions read from {", ".join(paths)}')
-    if mach in ('riscv64', 'ppc64le'):
-        fs = []
-        for nm in sorted(api):
-            k = len(ids); ids.append((nm, api[nm][0], api[nm][1], spec['name']))
-            fs.append((nm, stub_code(mach, 'bridge', LX_BRIDGE_NR + k)))
-        os.makedirs(work, exist_ok=True); so = os.path.join(work, soname)
-        vv = {nm: v for nm, v in versions.items() if nm in api} if versions else None
-        if versions: vv.update({f'__lx_version_{k}': v for k, v in enumerate(sorted(set(versions.values()) - set(vv.values())))})
-        open(so, 'wb').write(elf_so(mach, soname, fs, [], (vv if versions else None), 'LX_BRIDGE'))
-        return so, len(api), sum(1 for v in api.values() if v[1])
-    s = ['.text']
+    # written directly (elf_so): no assembler or linker is needed on the Mac that converts
+    fs, fw = [], []
     for nm in sorted(api):
-        if api[nm][1] and nm in GUEST_LIBC:
+        if api[nm][1] and nm in GUEST_LIBC and mach in ('x86_64', 'arm64'):
             # a function the bridge cannot carry (va_list, scanf) whose meaning is the C library's: the program's own
-            # glibc answers it (the stub jumps there through its PLT; ld.so binds the name from the global scope)
-            s += [f'.globl {nm}', f'.type {nm},@function', f'{nm}:',
-                  f'  b {GUEST_LIBC[nm]}' if mach == 'arm64' else f'  jmp {GUEST_LIBC[nm]}@PLT']
-            continue
+            # glibc answers it (the stub jumps there through a GOT slot ld.so fills)
+            fw.append((nm, GUEST_LIBC[nm])); continue
         k = len(ids); ids.append((nm, api[nm][0], api[nm][1], spec['name']))
-        s += [f'.globl {nm}', f'.type {nm},@function', f'{nm}:']
-        if mach == 'arm64':
-            # svc with x8 = LX_BRIDGE_NR + id (linux/la_rt.c la_svc hands it to la_bridge); x8 is caller-saved in AAPCS64,
-            # except as the indirect result register, which the stub saves in x16 for the bridge (x16 is the call's own)
-            s += ['  mov x16, x8', f'  movz x8, #{(LX_BRIDGE_NR + k) >> 16:#x}, lsl #16', f'  movk x8, #{(LX_BRIDGE_NR + k) & 0xffff:#x}', '  svc #0', '  ret']
-        else:
-            s += [f'  movl ${LX_BRIDGE_NR + k:#x}, %eax', '  syscall', '  ret']
-    os.makedirs(work, exist_ok=True)
-    asm, obj, so = (os.path.join(work, soname + x) for x in ('.s', '.o', ''))
-    open(asm, 'w').write('\n'.join(s) + '\n')
-    # the symbol versions the program's references ask for (ALSA_0.9, PULSE_0, ...): each name in its node, the rest
-    # in a last one, so ld.so finds every version it checks for and binds each reference by name and version
-    vs = []
-    if versions:
-        script = os.path.join(work, soname + '.map')
-        nodes = {}
-        for nm, ver in versions.items():
-            if nm in api: nodes.setdefault(ver, []).append(nm)
-        for ver in {v for v in versions.values()} - set(nodes): nodes[ver] = []
-        open(script, 'w').write(''.join(f'{v} {{ global: {" ".join(n + ";" for n in sorted(ns))} }};\n' for v, ns in sorted(nodes.items()))
-                                + 'LX_BRIDGE { global: *; };\n')
-        vs = ['--version-script', script]
-    for cmd in (['clang', '-target', MACH[mach]['target'], '-c', asm, '-o', obj],
-                [shutil.which('ld.lld') or 'ld.lld', '-shared', '-soname', soname, '--hash-style=both', '-o', so, obj] + vs):
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode: raise SystemExit(f'elf2mac: bridge {soname}: {r.stderr[-1500:]}')
+        fs.append((nm, stub_code(mach, 'bridge', LX_BRIDGE_NR + k)))
+    os.makedirs(work, exist_ok=True); so = os.path.join(work, soname)
+    # the symbol versions the program's references ask for (ALSA_0.9, PULSE_0, ...): each name in its node, a node for
+    # every version asked for, the rest in the last one, so ld.so finds every version it checks for
+    vv = {nm: v for nm, v in versions.items() if nm in api} if versions else None
+    if versions: vv.update({f'__lx_version_{k}': v for k, v in enumerate(sorted(set(versions.values()) - set(vv.values())))})
+    open(so, 'wb').write(elf_so(mach, soname, fs, [], (vv if versions else None), 'LX_BRIDGE', fw))
     return so, len(api), sum(1 for v in api.values() if v[1])
 
 
@@ -5103,6 +5082,30 @@ def glift_mipsel_arms(arm, d, host):
     arm(f'every instruction shape in Debian 12\'s mipsel libc, libm, libstdc++ and ld.so ({len(ins)} shapes) lifts and compiles '
         f'in window mode, nothing stops by name', not errs and not inf['unlifted'], (errs[:2], inf['unlifted'][:6]))
 
+
+def stub_arms(arm, d):
+    """the stub libraries are written without an assembler or linker on every machine (a user's Mac has no ld.lld): a
+    forwarding stub's jump reads exactly the GOT slot its GLOB_DAT relocation names, on x86-64 and arm64"""
+    for mach in ('x86_64', 'arm64'):
+        so = elf_so(mach, 'libt.so.1', [('t_zero', stub_code(mach, 'zero')), ('t_br', stub_code(mach, 'bridge', LX_BRIDGE_NR + 7))], [('t_obj', 40)],
+                    None, 'LX_BRIDGE', [('t_fwd', 'vsnprintf')])
+        e = Elf(so, 'libt.so.1')
+        syms = {nm: (val, shn) for nm, val, sz, typ, bind, shn in e.symbols('.dynsym')}
+        ro = e.off(e.dyn[7][0]); off, info, _ = struct.unpack_from('<QQq', so, ro)
+        names = [nm for nm, *_ in e.symbols('.dynsym')]
+        si = info >> 32; target = (names[si] if names and names[0] == '' else names[si - 1]) if si else None   # with or without the null entry
+        at = syms['t_fwd'][0]; fo = e.off(at)
+        if mach == 'x86_64':
+            slot = at + 6 + struct.unpack_from('<i', so, fo + 2)[0] if so[fo:fo + 2] == b'\xff\x25' else None
+        else:
+            w0, w1 = struct.unpack_from('<II', so, fo)
+            imm = ((w0 >> 29) & 3) | (((w0 >> 5) & 0x7ffff) << 2)
+            slot = ((at >> 12) + imm << 12) + (((w1 >> 10) & 0xfff) << 3)
+        arm(f'{mach}: a stub library written directly: its forwarding stub jumps through the GOT slot its GLOB_DAT relocation '
+            f'fills with the C library\'s vsnprintf; bridged and zero stubs and a data symbol beside it',
+            target == 'vsnprintf' and slot == off and (info & 0xffffffff) == (6 if mach == 'x86_64' else 1025)
+            and syms['vsnprintf'][1] == 0 and syms['t_obj'][1] != 0 and 't_br' in syms, (mach, target, hex(off), slot and hex(slot)))
+
 def glift_reach_arms(arm, d):
     global H
     """code a loaded pointer reaches, not a decoded call: a far call (auipc + jalr) names its target an entry; the stub
@@ -6585,6 +6588,7 @@ def selftest():
         glift_bridge_arms(arm, d, 'arm64' if os.uname().machine == 'arm64' else 'x86_64')
         glift_mips_arms(arm, d, 'arm64' if os.uname().machine == 'arm64' else 'x86_64')
         glift_reach_arms(arm, d)
+        stub_arms(arm, d)
         glift_mipsel_arms(arm, d, 'arm64' if os.uname().machine == 'arm64' else 'x86_64')
         mmx_layout_arm(arm, d)
         mmx_lifted_arm(arm, d)
