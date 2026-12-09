@@ -102,18 +102,25 @@ static unsigned xstate(NSEventModifierFlags f, NSUInteger buttons) {
     NSPoint p = [self convertPoint:[[self window] convertPointFromScreen:at] fromView:nil];
     x11_drag_out_done(xid, (int)p.x, (int)p.y);
 }
-/* a drop from the Mac: files (as file:// URIs, one per line) and text, to the program through XDND */
-- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)i { (void)i; return x11_drop_accepts(xid) ? NSDragOperationCopy : NSDragOperationNone; }
-- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)i { (void)i; return x11_drop_accepts(xid) ? NSDragOperationCopy : NSDragOperationNone; }
-- (BOOL)performDragOperation:(id<NSDraggingInfo>)i {
+/* a drag from the Mac: files (as file:// URIs, one per line) and text, to the program through XDND - Enter as it comes
+   over the window, Position at every move (the program's XdndStatus says whether it takes it there), Leave, Drop */
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)i {
     NSPasteboard *pb = [i draggingPasteboard];
     NSArray *urls = [pb readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
     NSMutableString *u = [NSMutableString string];
     for (NSURL *f in urls) [u appendFormat:@"%@\r\n", [f absoluteString]];   /* text/uri-list: CRLF after each */
     NSString *t = [pb stringForType:NSPasteboardTypeString];
     NSPoint p = [self convertPoint:[i draggingLocation] fromView:nil];
-    if (![u length] && !t) return NO;
-    x11_drop(xid, (int)p.x, (int)p.y, [u length] ? [u UTF8String] : 0, t ? [t UTF8String] : 0);
+    return x11_drag_enter(xid, (int)p.x, (int)p.y, [u length] ? [u UTF8String] : 0, t ? [t UTF8String] : 0) ? NSDragOperationCopy : NSDragOperationNone;
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)i {
+    NSPoint p = [self convertPoint:[i draggingLocation] fromView:nil];
+    return x11_drag_motion(xid, (int)p.x, (int)p.y) ? NSDragOperationCopy : NSDragOperationNone;
+}
+- (void)draggingExited:(id<NSDraggingInfo>)i { (void)i; x11_drag_leave(xid); }
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)i {
+    NSPoint p = [self convertPoint:[i draggingLocation] fromView:nil];
+    x11_drop(xid, (int)p.x, (int)p.y, 0, 0);
     return YES;
 }
 - (void)rightMouseDragged:(NSEvent *)e { [self motion:e]; }

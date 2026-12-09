@@ -13,6 +13,9 @@
    is a descriptor poll() and select() wake on (the layer's poll pumps the Mac's events while it waits on it). */
 #include "lx_x11.h"
 #include "lx_common.h"
+#if !__has_include(<X11/Xlib.h>) && defined(LX_X11_REQUIRE)
+#error "lx_x11.c: no X11 headers (X11/Xlib.h): the layer would compile to nothing (tests/linux/x11sel/run.sh fetches Debian's)"
+#endif
 #if __has_include(<X11/Xlib.h>)
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -1361,7 +1364,9 @@ enum { K_TEXT, K_HTML, K_PNG, K_URIS, NK };
 static struct { Atom sel; Window owner; } owners[8];
 static long clip_count = -1;                 /* the pasteboard's change count when the program last took or set it */
 static unsigned char *prim_buf; static size_t prim_n;
-static struct { unsigned char *d[NK]; size_t n[NK]; Window target; int state; } dnd_in;   /* state 1: awaiting Status, 2: dropped */
+static struct { unsigned char *d[NK]; size_t n[NK]; Window target; int state, accepted, drop; Time t; } dnd_in;
+/* state 1: entered (Position sent at each move; accepted: the program's last XdndStatus), 2: dropped. drop: the Mac
+   let go before the program said yes or no: Drop (or Leave) goes when its Status comes */
 typedef struct {
     Atom sel, pa; Window owner; int busy, ready, stage;   /* stage 0: TARGETS asked, 1: the kinds */
     Atom want[NK]; int kind[NK]; int nwant, at;            /* at: the next to ask (want[at - 1] is in flight) */
@@ -1369,6 +1374,7 @@ typedef struct {
     unsigned char *got[NK]; size_t gotn[NK];
 } fetch;
 static fetch fx[3];                          /* CLIPBOARD, PRIMARY, XdndSelection */
+static Time mac_time[3];                     /* when the Mac's side came to own each (TIMESTAMP) */
 static struct { Window req; Atom pa, type; unsigned char *d; size_t n, off; int last; } incr_out[4];
 
 static Atom A(const char *n) { return atom_of(n, 1); }
@@ -1474,9 +1480,11 @@ static Window sel_owner(Atom sel) {
         }
         return owners[k].owner;
     }
-    if (sel == A("CLIPBOARD")) return mx_paste_kinds() ? MAC_CLIP_WIN : 0;
-    if (sel == XA_PRIMARY) return prim_buf ? MAC_CLIP_WIN : 0;
-    return 0;
+    int i = fetch_index(sel); Window m = 0;
+    if (sel == A("CLIPBOARD")) m = mx_paste_kinds() ? MAC_CLIP_WIN : 0;
+    else if (sel == XA_PRIMARY) m = prim_buf ? MAC_CLIP_WIN : 0;
+    if (i >= 0) { if (!m) mac_time[i] = 0; else if (!mac_time[i]) mac_time[i] = now_ms(); }   /* TIMESTAMP: since the Mac's side has it */
+    return m;
 }
 static void sel_set_owner(Window owner, Atom sel, Time t) {
     (void)t; int k = 0;
@@ -1485,6 +1493,7 @@ static void sel_set_owner(Window owner, Atom sel, Time t) {
     owners[k].sel = sel; owners[k].owner = owner;
     int i = fetch_index(sel);
     if (i < 0) return;
+    mac_time[i] = owner == MAC_DND_WIN || owner == MAC_CLIP_WIN ? (t ? t : now_ms()) : 0;
     if (owner && owner != MAC_DND_WIN && owner != MAC_CLIP_WIN) { if (i == 0) clip_count = mx_paste_count(); fetch_start(i, sel, owner); }
     else if (!owner && fx[i].busy) fetch_clear(&fx[i]);
 }
@@ -1536,25 +1545,46 @@ static void incr_out_deleted(Window w, Atom pa) {
         return;
     }
 }
-static void mac_answer(Window req, Atom sel, Atom target, Atom pa, Time t) {
-    if (!pa) pa = target;
-    int kinds = mac_kinds(sel), ok = 0, k = target_kind(target);
+/* one conversion by the Mac's side into req's property pa: 1 done, 0 not a target it has */
+static int mac_convert(Window req, Atom sel, Atom target, Atom pa) {
+    int kinds = mac_kinds(sel), k = target_kind(target), i = fetch_index(sel);
     if (target == A("TARGETS")) {
-        long l[12]; int n = 0; l[n++] = (long)A("TARGETS");
+        long l[14]; int n = 0; l[n++] = (long)A("TARGETS"); l[n++] = (long)A("TIMESTAMP"); l[n++] = (long)A("MULTIPLE");
         if (kinds & 1 << K_URIS) l[n++] = (long)A("text/uri-list");
         if (kinds & 1 << K_TEXT) { l[n++] = (long)A("UTF8_STRING"); l[n++] = (long)A("text/plain;charset=utf-8"); l[n++] = (long)A("STRING"); l[n++] = (long)A("TEXT"); l[n++] = (long)A("text/plain"); }
         if (kinds & 1 << K_HTML) l[n++] = (long)A("text/html");
         if (kinds & 1 << K_PNG) l[n++] = (long)A("image/png");
-        x_change_property(dpy0, req, pa, XA_ATOM, 32, PropModeReplace, (unsigned char *)l, n); ok = 1;
-    } else if (k >= 0 && (kinds & 1 << k)) {
-        size_t n = 0; unsigned char *d = mac_data(sel, k, &n);
-        if (d) {
-            Atom type = target == A("TEXT") || target == A("COMPOUND_TEXT") ? A("UTF8_STRING") : target;
-            if (n > INCR_CHUNK) incr_out_start(req, pa, type, d, n);
-            else { x_change_property(dpy0, req, pa, type, 8, PropModeReplace, d, (int)n); free(d); }
-            ok = 1;
-        }
+        x_change_property(dpy0, req, pa, XA_ATOM, 32, PropModeReplace, (unsigned char *)l, n); return 1;
     }
+    if (target == A("TIMESTAMP")) {   /* ICCCM 2.6.2: the time the owner took the selection, an INTEGER */
+        long tm = (long)(i >= 0 ? mac_time[i] : 0);
+        x_change_property(dpy0, req, pa, XA_INTEGER, 32, PropModeReplace, (unsigned char *)&tm, 1); return 1;
+    }
+    if (k < 0 || !(kinds & 1 << k)) return 0;
+    size_t n = 0; unsigned char *d = mac_data(sel, k, &n);
+    if (!d) return 0;
+    Atom type = target == A("TEXT") || target == A("COMPOUND_TEXT") ? A("UTF8_STRING") : target;
+    if (n > INCR_CHUNK) incr_out_start(req, pa, type, d, n);
+    else { x_change_property(dpy0, req, pa, type, 8, PropModeReplace, d, (int)n); free(d); }
+    return 1;
+}
+static void mac_answer(Window req, Atom sel, Atom target, Atom pa, Time t) {
+    if (!pa) pa = target;
+    int ok;
+    if (target == A("MULTIPLE")) {
+        /* ICCCM 2.6.2: pa holds (target, property) ATOM_PAIRs; each is converted, and a pair that fails gets None for its
+           property, written back before the one SelectionNotify */
+        Atom type = 0; int fmt = 0; unsigned long n = 0, after = 0; unsigned char *data = 0;
+        x_get_window_property(dpy0, req, pa, 0, 1L << 20, False, AnyPropertyType, &type, &fmt, &n, &after, &data);
+        ok = data && fmt == 32 && n >= 2;
+        if (ok) {
+            long *l = (long *)data;
+            for (unsigned long j = 0; j + 1 < n; j += 2)
+                if (!l[j + 1] || (Atom)l[j] == A("MULTIPLE") || !mac_convert(req, sel, (Atom)l[j], (Atom)l[j + 1])) l[j + 1] = None;
+            x_change_property(dpy0, req, pa, type, 32, PropModeReplace, data, (int)n);
+        }
+        free(data);
+    } else ok = mac_convert(req, sel, target, pa);
     XEvent e; base_event(&e, SelectionNotify, req); e.xselection.requestor = req; e.xselection.selection = sel; e.xselection.target = target;
     e.xselection.property = ok ? pa : None; e.xselection.time = t;
     push_event(&e);
@@ -1590,13 +1620,19 @@ static void dnd_send(Window to, const char *msg, long l1, long l2, long l3, long
 }
 static void dnd_in_end(void) {
     for (int k = 0; k < NK; k++) { free(dnd_in.d[k]); dnd_in.d[k] = 0; dnd_in.n[k] = 0; }
-    dnd_in.state = 0; dnd_in.target = 0;
+    dnd_in.state = dnd_in.accepted = dnd_in.drop = 0; dnd_in.target = 0;
     for (int k = 0; k < 8; k++) if (owners[k].sel == A("XdndSelection") && owners[k].owner == MAC_DND_WIN) owners[k].owner = 0;
 }
 int x11_drop_accepts(uint64_t win) { return xdnd_target((Window)win) != 0; }
-void x11_drop(uint64_t win, int x, int y, const char *uris, const char *text) {
-    Window t = xdnd_target((Window)win); drawable *d = find((Window)win);
-    if (!t || !d || (!uris && !text)) return;
+static void dnd_position(Window win, int x, int y) {
+    drawable *d = find(win); if (!d || !dnd_in.state) return;
+    int rx = d->x + x, ry = d->y + y;
+    dnd_send(dnd_in.target, "XdndPosition", 0, ((long)rx << 16) | (ry & 0xffff), (long)now_ms(), (long)A("XdndActionCopy"));
+}
+/* the Mac's drag comes over the window: XdndEnter with the types it carries, and its first XdndPosition */
+int x11_drag_enter(uint64_t win, int x, int y, const char *uris, const char *text) {
+    Window t = xdnd_target((Window)win);
+    if (!t || (!uris && !text)) return 0;
     if (dnd_in.state) dnd_in_end();
     if (uris) { dnd_in.n[K_URIS] = strlen(uris); dnd_in.d[K_URIS] = (unsigned char *)strdup(uris); }
     if (text) { dnd_in.n[K_TEXT] = strlen(text); dnd_in.d[K_TEXT] = (unsigned char *)strdup(text); }
@@ -1606,18 +1642,39 @@ void x11_drop(uint64_t win, int x, int y, const char *uris, const char *text) {
     if (uris) ty[n++] = A("text/uri-list");
     if (text) { ty[n++] = A("UTF8_STRING"); ty[n++] = A("text/plain;charset=utf-8"); }
     dnd_send(t, "XdndEnter", v << 24, (long)ty[0], (long)ty[1], (long)ty[2]);
-    int rx = d->x + x, ry = d->y + y;
-    dnd_send(t, "XdndPosition", 0, ((long)rx << 16) | (ry & 0xffff), (long)now_ms(), (long)A("XdndActionCopy"));
-    dnd_in.target = t; dnd_in.state = 1;
-    if (x11_trace()) fprintf(stderr, "x11: a drop from the Mac onto %#lx at %d,%d (XDND %ld)\n", (unsigned long)t, x, y, v);
+    dnd_in.target = t; dnd_in.state = 1; dnd_in.accepted = 0; dnd_in.drop = 0;
+    dnd_position((Window)win, x, y);
+    if (x11_trace()) fprintf(stderr, "x11: a drag from the Mac enters %#lx at %d,%d (XDND %ld)\n", (unsigned long)t, x, y, v);
+    return 1;
 }
-/* the program's XDND messages to the Mac's side: Status (accept: Drop, else Leave), Finished */
+/* each move over the window: XdndPosition; the answer is the program's last XdndStatus */
+int x11_drag_motion(uint64_t win, int x, int y) {
+    if (dnd_in.state != 1) return 0;
+    dnd_position((Window)win, x, y);
+    return dnd_in.accepted;
+}
+void x11_drag_leave(uint64_t win) {
+    (void)win;
+    if (dnd_in.state == 1 && !dnd_in.drop) { dnd_send(dnd_in.target, "XdndLeave", 0, 0, 0, 0); dnd_in_end(); }
+}
+/* the Mac lets go: XdndDrop if the program's last Status accepted, else when its Status comes. With no drag entered
+   (DAISY_X11_TEST's d step), the enter and one position come first. */
+void x11_drop(uint64_t win, int x, int y, const char *uris, const char *text) {
+    if (dnd_in.state != 1 && !x11_drag_enter(win, x, y, uris, text)) return;
+    if (dnd_in.accepted) { dnd_send(dnd_in.target, "XdndDrop", 0, (long)now_ms(), 0, 0); dnd_in.state = 2; }
+    else dnd_in.drop = 1;
+    if (x11_trace()) fprintf(stderr, "x11: a drop from the Mac onto %#lx at %d,%d\n", (unsigned long)dnd_in.target, x, y);
+}
+/* the program's XDND messages to the Mac's side: Status (with the Mac already let go: Drop, or Leave), Finished */
 static void dnd_message(const XEvent *e) {
     Atom m = e->xclient.message_type;
     if (m == A("XdndStatus") && dnd_in.state == 1) {
-        if (e->xclient.data.l[1] & 1) { dnd_send(dnd_in.target, "XdndDrop", 0, (long)now_ms(), 0, 0); dnd_in.state = 2; }
-        else { dnd_send(dnd_in.target, "XdndLeave", 0, 0, 0, 0); dnd_in_end(); }
-        if (x11_trace()) fprintf(stderr, "x11: XdndStatus: %s\n", e->xclient.data.l[1] & 1 ? "accepted, dropped" : "refused");
+        dnd_in.accepted = (int)(e->xclient.data.l[1] & 1);
+        if (dnd_in.drop) {
+            if (dnd_in.accepted) { dnd_send(dnd_in.target, "XdndDrop", 0, (long)now_ms(), 0, 0); dnd_in.state = 2; }
+            else { dnd_send(dnd_in.target, "XdndLeave", 0, 0, 0, 0); dnd_in_end(); }
+        }
+        if (x11_trace()) fprintf(stderr, "x11: XdndStatus: %s\n", dnd_in.accepted ? "accepts" : "refuses");
     } else if (m == A("XdndFinished")) dnd_in_end();
 }
 /* an event the program sends to one of the Mac's windows */
@@ -2064,6 +2121,9 @@ void x11_focus(uint64_t w, int i) { (void)w; (void)i; }
 void x11_configure(uint64_t w, int x, int y, int ww, int h) { (void)w; (void)x; (void)y; (void)ww; (void)h; }
 void x11_close(uint64_t w) { (void)w; }
 int x11_drop_accepts(uint64_t w) { (void)w; return 0; }
+int x11_drag_enter(uint64_t w, int x, int y, const char *u, const char *t) { (void)w; (void)x; (void)y; (void)u; (void)t; return 0; }
+int x11_drag_motion(uint64_t w, int x, int y) { (void)w; (void)x; (void)y; return 0; }
+void x11_drag_leave(uint64_t w) { (void)w; }
 void x11_drop(uint64_t w, int x, int y, const char *u, const char *t) { (void)w; (void)x; (void)y; (void)u; (void)t; }
 int x11_drag_out(uint64_t w, char **u, char **t) { (void)w; *u = *t = 0; return 0; }
 void x11_drag_out_done(uint64_t w, int x, int y) { (void)w; (void)x; (void)y; }

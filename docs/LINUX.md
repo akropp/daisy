@@ -816,7 +816,7 @@ as "A" with Shift; WM_NAME; MIT-SHM into a pixmap 00ff80; RENDER absent), `glxpr
 cleared to 4080bf with a green quad, the same from glReadPixels and from XGetImage after glXSwapBuffers, framebuffer 0
 after the program's own), `xcbprog.c` (the same window model through XCB). Negative control: XkbGetKeyboard stops the
 program by name.
-**Selections, the clipboard, drag and drop (2026-12-08, `tests/linux/x11sel`, 15 arms, PASS on Apple silicon).**
+**Selections, the clipboard, drag and drop (2026-12-08, `tests/linux/x11sel`, 20 arms, PASS on Apple silicon).**
 Xlib (GTK's XSetSelectionOwner, XGetSelectionOwner, XConvertSelection) and XCB (Qt's) share one owner table. The Mac
 is two windows of the layer: the pasteboard (an X client and owner) and the source of a drop. When the program takes
 CLIPBOARD, PRIMARY or XdndSelection, the layer asks the owner at once, as a clipboard manager does: TARGETS, then text
@@ -828,9 +828,13 @@ TARGETS, text, text/html and image/png (a TIFF re-encoded as PNG), past 256 KB a
 text/uri-list, or text) goes to an XdndAware window as XdndEnter and XdndPosition, then XdndDrop once its XdndStatus
 accepts; a drag the program starts (XdndSelection taken with button 1 held) becomes the Mac's drag when it leaves the
 window, and its end is the program's button release. Command is X's Control (Command-C/V). Tests use a private
-pasteboard (DAISY_X11_PASTEBOARD) and DAISY_X11_TEST's steps (p/P, h/H, i/I, s, d). Not done: the Mac's drag is only
-proven up to the hand-over (a session on screen needs a person), drag motion inside the window before the drop (one
-Position at the drop point), MULTIPLE and TIMESTAMP targets, rich text other than HTML.
+pasteboard (DAISY_X11_PASTEBOARD) and DAISY_X11_TEST's steps (p/P, h/H, i/I, s, d). A Mac drag over the window sends
+XdndPosition at every move and answers with the program's last XdndStatus; leaving sends XdndLeave; letting go before
+the program answered waits for its Status (Drop or Leave). MULTIPLE (ATOM_PAIRs, a failed pair's property None) and
+TIMESTAMP are answered. The test builds the real layer: it fetches Debian's pinned X11 headers when the Mac has none,
+and lx_x11.c built with LX_X11_REQUIRE stops without them (it used to compile to nothing, and a check once passed on
+that). Not done: the Mac's drag out is only proven up to the hand-over (a session on screen needs a person), rich
+text other than HTML.
 Not yet: child windows composited into their parent (toolkits draw everything in one top-level, mostly), cursors (XDefineCursor answers but
 shows the Mac's arrow), XIM/XIC input methods (XOpenIM answers NULL, so programs fall back to XLookupString), Xft and
 XRender (programs ask and fall back to core drawing), the rest of XCB's requests, multiple screens, colormaps other

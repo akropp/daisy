@@ -57,6 +57,9 @@ void x11_close(uint64_t win);
    is dragging (it owns XdndSelection with a button held) and its data is fetched; x11_drag_out_done ends the program's
    drag (a button release at x, y) once the Mac's drag is over. */
 int x11_drop_accepts(uint64_t win);
-void x11_drop(uint64_t win, int x, int y, const char *uris, const char *text);
+int x11_drag_enter(uint64_t win, int x, int y, const char *uris, const char *text);   /* XdndEnter + Position; 0: not taken */
+int x11_drag_motion(uint64_t win, int x, int y);   /* XdndPosition; 1 while the program's last XdndStatus accepts */
+void x11_drag_leave(uint64_t win);
+void x11_drop(uint64_t win, int x, int y, const char *uris, const char *text);   /* uris/text only when not entered */
 int x11_drag_out(uint64_t win, char **uris, char **text);
 void x11_drag_out_done(uint64_t win, int x, int y);

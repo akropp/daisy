@@ -154,6 +154,26 @@ int main(void) {
     arm("paste in: the pasteboard's HTML as text/html", ph && n == strlen(mh) && !memcmp(ph, mh, n), 0);
     free(ph);
     arm("negative control: image/png the pasteboard does not hold is refused (property None)", !convert(w, A("CLIPBOARD"), A("image/png"), &n, 0), 0);
+    unsigned char *ts = convert(w, A("CLIPBOARD"), A("TIMESTAMP"), &n, &ty);
+    arm("TIMESTAMP: an INTEGER, the time the Mac's side came to own CLIPBOARD (not zero)", ts && ty == XA_INTEGER && n == sizeof(long) && ((long *)ts)[0] != 0, 0);
+    free(ts);
+    {   /* MULTIPLE: three (target, property) pairs in one request; the one the Mac lacks comes back with property None */
+        long pairs[6] = {(long)A("text/html"), (long)A("P1"), (long)A("image/png"), (long)A("P2"), (long)A("TIMESTAMP"), (long)A("P3")};
+        ChangeProperty(dpy, w, A("MPAIRS"), A("ATOM_PAIR"), 32, PropModeReplace, (unsigned char *)pairs, 6);
+        ConvertSelection(dpy, A("CLIPBOARD"), A("MULTIPLE"), A("MPAIRS"), w, CurrentTime);
+        int notified = 0;
+        for (int k = 0; k < 200 && !notified; k++) { while (Pending(dpy)) { XEvent e; NextEvent(dpy, &e); if (e.type == SelectionNotify && e.xselection.target == A("MULTIPLE")) notified = e.xselection.property == A("MPAIRS") ? 1 : -1; } usleep(1000); }
+        Atom t1, t3, tp; int f1, f3, fp; unsigned long n1, n3, np, a1; unsigned char *d1 = 0, *d3 = 0, *dp = 0;
+        GetWindowProperty(dpy, w, A("MPAIRS"), 0, 64, False, AnyPropertyType, &tp, &fp, &np, &a1, &dp);
+        GetWindowProperty(dpy, w, A("P1"), 0, 1024, True, AnyPropertyType, &t1, &f1, &n1, &a1, &d1);
+        GetWindowProperty(dpy, w, A("P3"), 0, 4, True, AnyPropertyType, &t3, &f3, &n3, &a1, &d3);
+        long *pr = (long *)dp;
+        snprintf(got, sizeof got, "notified %d, pairs %lu, P1 %lu bytes, P2 -> %ld, P3 type %lu", notified, np, n1, pr && np == 6 ? pr[3] : -1L, (unsigned long)t3);
+        arm("MULTIPLE: each pair converted (text/html into P1, TIMESTAMP into P3), the missing image/png's property set to None, one SelectionNotify",
+            notified == 1 && pr && np == 6 && pr[1] == (long)A("P1") && pr[3] == None && pr[5] == (long)A("P3")
+            && d1 && n1 == strlen(mh) && !memcmp(d1, mh, n1) && t3 == XA_INTEGER, got);
+        free(d1); free(d3); free(dp);
+    }
 
     /* PRIMARY: kept in the layer, never on the pasteboard; it outlives its owner window */
     long before = mx_paste_count();
@@ -189,6 +209,29 @@ int main(void) {
     free(ul);
     XEvent fin = st; fin.xclient.message_type = A("XdndFinished"); SendEvent(dpy, src, False, 0, &fin); run(2);
     arm("XdndFinished ends the drop: XdndSelection is no longer the Mac's", GetSelectionOwner(dpy, A("XdndSelection")) != MAC_DND_WIN, 0);
+
+    /* a drag from the Mac moving over the window: Position at every move, the program's Status decides */
+    nclient = 0;
+    int en = x11_drag_enter(w, 5, 5, 0, "dragged text"); run(3);
+    int after_enter = nclient;
+    int m0 = x11_drag_motion(w, 20, 30); run(3);
+    long where = last_client.xclient.message_type == A("XdndPosition") ? last_client.xclient.data.l[2] : -1;
+    XEvent sr = st; sr.xclient.data.l[1] = 0; SendEvent(dpy, MAC_DND_WIN, False, 0, &sr);
+    int m1 = x11_drag_motion(w, 21, 31);
+    XEvent sa = st; sa.xclient.data.l[1] = 1; SendEvent(dpy, MAC_DND_WIN, False, 0, &sa);
+    int m2 = x11_drag_motion(w, 22, 32); run(3);
+    snprintf(got, sizeof got, "enter %d (%d messages), motion before Status %d at %#lx, refused %d, accepted %d, positions %d", en, after_enter, m0, where, m1, m2, nclient);
+    arm("a Mac drag over the window: Enter then a Position at every move (root x<<16|y), the answer following the program's XdndStatus (none, refused, accepted)",
+        en && after_enter == 2 && !m0 && where == ((20L << 16) | 30) && !m1 && m2 == 1 && nclient == 5, got);
+    nclient = 0; x11_drag_leave(w); run(3);
+    arm("the drag leaves the window: XdndLeave, and XdndSelection is no longer the Mac's",
+        nclient == 1 && last_client.xclient.message_type == A("XdndLeave") && GetSelectionOwner(dpy, A("XdndSelection")) != MAC_DND_WIN, 0);
+    x11_drag_enter(w, 5, 5, 0, "late"); run(3); nclient = 0;
+    x11_drop(w, 6, 6, 0, 0); run(3);
+    int waited = nclient == 0;
+    SendEvent(dpy, MAC_DND_WIN, False, 0, &sr); run(3);
+    arm("let go before the program answered: nothing until its Status, then a refusal ends it with XdndLeave (no Drop)",
+        waited && nclient == 1 && last_client.xclient.message_type == A("XdndLeave"), 0);
 
     /* a drag out of the program: its XdndSelection data is fetched and handed to the Mac while button 1 is held */
     const char *uri = "file:///Volumes/Data/out.txt\r\n";
