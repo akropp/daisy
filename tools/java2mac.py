@@ -158,6 +158,18 @@ def classpath(folder, jar):
     return cp, m.get('Main-Class')
 
 
+def mac_natives(jar, out, want):
+    """copy a jar's Mac libraries beside the program. Inside the program's image LWJGL and libGDX unpack them to a temp
+    folder at start, and in the App Sandbox every file the app writes is quarantined, so loading one hangs in
+    Gatekeeper; beside the program they are signed with the app and load in place (the launcher points both there)"""
+    try:
+        with zipfile.ZipFile(jar) as z:
+            for n in z.namelist():
+                if n.endswith('.dylib') and want(n):
+                    with open(os.path.join(out, os.path.basename(n)), 'wb') as f: f.write(z.read(n))
+    except (OSError, zipfile.BadZipFile) as e: print(f'java2mac: {os.path.basename(jar)}: Mac libraries not read ({e})')
+
+
 def lwjgl(cp):
     """{module: version} of the LWJGL 3 modules on the classpath, read from each jar's manifest"""
     mods = {}
@@ -402,6 +414,15 @@ def launch_java(main_cls, awt):
           # in the App Sandbox (DAISY's default) the account's real home is closed: a program keeping its settings under
           # user.home (~/.program) gets the container's home instead, which HOME names there, as a Mac app's would
           '    if (System.getenv("APP_SANDBOX_CONTAINER_ID") != null && System.getenv("HOME") != null) System.setProperty("user.home", System.getenv("HOME"));\n')
+    # LWJGL loads from org.lwjgl.librarypath when its natives are not among the image's resources; libGDX is told its
+    # libraries are loaded once they are (see mac_natives)
+    s += ('    if (System.getProperty("org.lwjgl.librarypath") == null) System.setProperty("org.lwjgl.librarypath", dir());\n'
+          '    java.io.File[] gl = new java.io.File(dir()).listFiles((d, f) -> f.startsWith("libgdx") && f.endsWith(".dylib"));\n'
+          '    if (gl != null && gl.length > 0) try {\n'
+          '      java.lang.reflect.Method set = Class.forName("com.badlogic.gdx.utils.SharedLibraryLoader").getDeclaredMethod("setLoaded", String.class);\n'
+          '      set.setAccessible(true);\n'
+          '      for (java.io.File f : gl) { System.load(f.getPath()); set.invoke(null, f.getName().replaceFirst("^lib", "").replaceFirst("(arm)?64\\\\.dylib$", "")); }\n'
+          '    } catch (Throwable x) { System.err.println("daisy: libGDX natives not preloaded (" + x + ")"); }\n')
     if awt:
         s += ('    boolean park = false;\n'
               '    try { System.load(new java.io.File(dir(), "libdaisylaunch.dylib").getPath()); park = onFirstThread(); }\n'
@@ -934,7 +955,10 @@ def main(argv):
         if not os.path.exists(dst):
             try: fetch(MAVEN.format(m=m, v=v, p=plat), dst)
             except OSError as e: print(f'java2mac: {m} {v} natives for {plat} not fetched ({e})'); continue
-        cp.append(dst)
+        mac_natives(dst, a.out, lambda n: True)
+    # libGDX's own Mac natives (libgdxarm64.dylib on Apple silicon, libgdx64.dylib on Intel) come out of its jars too
+    arm = host() == 'aarch64'
+    for j in cp: mac_natives(j, a.out, lambda n: os.path.basename(n).startswith('libgdx') and ('arm64' in n) == arm)
     own = [j for j in cp if not os.path.basename(j).startswith('lwjgl')]
     n = reflect_config(cp, own, os.path.join(work, 'reflect-config.json'))
     main_reflect(os.path.join(work, 'reflect-config.json'), main_cls)

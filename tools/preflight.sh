@@ -41,6 +41,9 @@ for n in "$@"; do case "$n" in
   javac) command -v javac >/dev/null || find "$HOME/Library/Caches/DAISY/java" -maxdepth 6 -path '*/bin/javac' -type f 2>/dev/null | grep -q . || bad "no javac"; ok "javac";;
   mingw) [ -x "${DAISY_MINGW_BIN:-/nonexistent}/i686-w64-mingw32-gcc" ] || command -v i686-w64-mingw32-gcc >/dev/null || bad "no i686 mingw (set DAISY_MINGW_BIN)"; ok "mingw";;
   gui) [ "$(stat -f %Su /dev/console)" = "$(id -un)" ] || bad "no console session for $(id -un): window tests would be skipped"; ok "console user $(id -un)";;
+  audio) /usr/bin/afplay -v 0 -t 0.2 /System/Library/Sounds/Tink.aiff & ap=$!; ai=0; while kill -0 $ap 2>/dev/null && [ $ai -lt 10 ]; do sleep 1; ai=$((ai + 1)); done
+         # Apple's own player waiting forever means this Mac's audio service is stuck: every program opening audio would hang
+         if kill -0 $ap 2>/dev/null; then kill $ap 2>/dev/null; bad "audio hangs here (afplay did not finish in 10 s): restart coreaudiod"; else ok "audio"; fi;;
   app=*) A="${n#app=}"; [ -x "$A/Contents/Resources/convert.sh" ] || [ -f "$A/Contents/Resources/convert.sh" ] || bad "no DAISY.app at $A"
          cmp -s "$A/Contents/Resources/convert.sh" "$H/app/convert.sh" || bad "DAISY.app at $A is older than the checkout (convert.sh differs): rebuild it"
          ok "DAISY.app matches the checkout";;

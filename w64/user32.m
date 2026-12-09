@@ -650,6 +650,8 @@ static void *test_keys(void *a) {
             if (best) { w64win *o = g_focus; if (o) post(o, 0x8, (uint64_t)best, 0); g_focus = best; post(best, 0x7, (uint64_t)o, 0); tgt = best; }
             if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test focus %s -> %p (%s, rank %lld, class %s, list %p n %d)\n", c, (void *)g_focus, best ? "found" : "not found", best ? (long long)test_rank(best) : 0ll, best ? best->cls : "", (void *)w64_test_list, w64_test_list && w64_test_list->ctl ? ((lview *)w64_test_list->ctl)->n : -1); }
         else if (*p == 's') { static uint8_t lv[88]; int n = (int)strtol(p + 1, (char **)&p, 10); memset(lv, 0, sizeof lv); *(uint32_t *)lv = 8; *(int32_t *)(lv + 4) = n; *(uint32_t *)(lv + 12) = 3; *(uint32_t *)(lv + 16) = 3;
+            /* LVM_SETITEMSTATE adds to the selection: clear it first, or the program still reads the old item as selected */
+            { static uint8_t lc[88]; *(uint32_t *)lc = 8; *(uint32_t *)(lc + 16) = 3; w64win *f0 = tgt && W(tgt) ? tgt : g_focus; if (f0) post(f0, 0x102b, (uint64_t)-1, (int64_t)lc); }
             /* the program may rebuild its list after loading (KeePass does): check the item took, else retry on the list now on screen */
             int sel_ok = 0; for (int tries = 0, held = 0; tries < 30; tries++) {   /* done when the selection has held for 2 s (the program may refill the list) */
                 w64win *f = tgt && W(tgt) ? tgt : g_focus; if (!f) break;

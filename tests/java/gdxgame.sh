@@ -31,7 +31,7 @@ O=$(cd "$O" && pwd -P)
 # the machine checked before anything is built (tools/preflight.sh): bash, a fresh work dir with room, every test
 # script parsing, javac, someone at the screen, the DAISY.app matching this checkout; a NO stops here. Its lines are
 # kept in $O/logs/preflight.log; the conversion's and each run's logs stay in $O.
-PATH="${JAVA_HOME:+$JAVA_HOME/bin:}$J:$PATH" /bin/bash "$H/tools/preflight.sh" "$H" "$O" javac gui "app=$APP" > "$O/preflight.log" 2>&1
+PATH="${JAVA_HOME:+$JAVA_HOME/bin:}$J:$PATH" /bin/bash "$H/tools/preflight.sh" "$H" "$O" javac gui audio "app=$APP" > "$O/preflight.log" 2>&1
 pf=$?; mkdir -p "$O/logs"; mv "$O/preflight.log" "$O/logs/preflight.log"; cat "$O/logs/preflight.log"
 [ "$pf" = 0 ] || { echo "gdxgame: the machine is not ready (above): nothing was built"; exit 2; }
 /bin/bash "$H/tests/java/gdxgame/build.sh" "$O/build" "$J" || { echo "gdxgame: FAIL the game did not build"; exit 1; }
