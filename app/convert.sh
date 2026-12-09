@@ -505,10 +505,11 @@ if [ $rc = 0 ] && [ -n "$j" ] && [ "$(get kind)" = java ]; then
     [ -x "$B/o/$n" ] || { grep -E "java2mac:|Error|error" "$B/build.log" | tail -8; echo "FAILED: the Java program did not build"; exit 1; }
     echo "PROGRESS 90"; echo "STAGE Finishing"
     # the program is the app's own executable: the App Sandbox starts only a bundle's main executable (a script here
-    # that ran it had the sandbox stop it at launch); it moves itself into Resources/root, its files, before Java starts
+    # that ran it had the sandbox stop it at launch); before Java starts it moves itself into its DAISY folder's data
+    # (named by daisy-root): the program's files, where it may write as beside its jar on Windows (local saves)
     A="$B/$n.app/Contents"; mkdir -p "$A/MacOS" "$A/Resources"; mv "$B/o/$n" "$A/MacOS/$n"
     for l in "$B/o"/*.dylib; do [ -e "$l" ] && mv "$l" "$A/MacOS/"; done
-    rsync -a --exclude jre --exclude jdk "${lf%/}/" "$A/Resources/root/" || { echo "FAILED: could not copy the program's files"; exit 1; }
+    rsync -a --exclude jre --exclude jdk "${lf%/}/" "$B/data/" || { echo "FAILED: could not copy the program's files"; exit 1; }
     printf '<?xml version="1.0"?><plist version="1.0"><dict/></plist>' > "$A/Info.plist"
     for kv in "CFBundleExecutable string $n" "CFBundleIdentifier string com.nullmoth.daisy.java.$n" "CFBundlePackageType string APPL" \
               "CFBundleIconFile string AppIcon" "LSMinimumSystemVersion string 13.0"; do

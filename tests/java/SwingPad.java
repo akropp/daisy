@@ -181,7 +181,7 @@ public class SwingPad {
             check("Swing's own strings come from its resource bundles",
                   UIManager.getString("FileChooser.saveButtonText") != null && UIManager.getString("OptionPane.okButtonText") != null,
                   UIManager.getString("FileChooser.saveButtonText") + " / " + UIManager.getString("OptionPane.okButtonText"));
-            check("the program starts in its own folder (Resources/root in the app)", new File("SwingPad.jar").exists(), System.getProperty("user.dir"));
+            check("the program starts in its own folder (its DAISY folder's data)", new File("SwingPad.jar").exists(), System.getProperty("user.dir"));
         });
 
         ui("typing", () -> {

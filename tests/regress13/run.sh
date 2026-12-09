@@ -54,7 +54,7 @@
 # Suites (from this checkout): every kit tool's --selftest with the app's own Python, tests/linux/build.sh,
 # tests/java/build.sh, tests/unity/*_test.sh; with --heavy also tests/linux-a64/glibc/proof.sh, tests/linux/dyn32/proof.sh
 # (i386), tests/linux-arm32/proof.sh, tests/linux-glift/glibc/proof.sh (riscv64, ppc64le, mips64el, mipsel, dynamic),
-# tests/m32smoke/run.sh and tests/java/swingapp.sh (the app itself is the DAISY.app given). A suite whose tools are
+# tests/m32smoke/run.sh, tests/java/swingapp.sh and tests/java/gdxgame.sh (the app itself is the DAISY.app given). A suite whose tools are
 # missing is UNKNOWN, never PASS. The end is a table of every check, one line each; tests/regress13/table.sh puts the
 # results.tsv of several Macs side by side.
 # Environment: DAISY_ARCH (passed to convert.sh), REGRESS_VST3_VALIDATOR / REGRESS_CLAP_VALIDATOR (paths, else
@@ -224,9 +224,9 @@ suite_list() {   # name <tab> status (run|UNKNOWN: why|SKIP: why)
         local lw="${LLVM_WIN:-/opt/homebrew/opt/llvm/bin}"
         if [ -x "$lw/clang" ] && [ -x "$lw/llvm-dlltool" ] && command -v "${LLD_LINK:-lld-link}" >/dev/null 2>&1; then printf 'm32smoke\trun\n'
         else printf 'm32smoke\tUNKNOWN: no Windows-target clang/llvm-dlltool in %s or no %s (LLVM_WIN, LLD_LINK)\n' "$lw" "${LLD_LINK:-lld-link}"; fi
-        if ! launchctl print "gui/$(id -u)" >/dev/null 2>&1; then printf 'swingapp\tUNKNOWN: nobody is logged in at this Mac'"'"'s screen (a window cannot open)\n'
-        elif command -v javac >/dev/null 2>&1 || [ -x "$JAVA_HOME/bin/javac" ] || find "$HOME/Library/Caches/DAISY/java" -path '*/bin/javac' 2>/dev/null | grep -q .; then printf 'swingapp\trun\n'
-        else printf 'swingapp\tUNKNOWN: no javac (JDK, or the kit java2mac fetches)\n'; fi
+        if ! launchctl print "gui/$(id -u)" >/dev/null 2>&1; then printf 'swingapp\tUNKNOWN: nobody is logged in at this Mac'"'"'s screen (a window cannot open)\ngdxgame\tUNKNOWN: nobody is logged in at this Mac'"'"'s screen\n'
+        elif command -v javac >/dev/null 2>&1 || [ -x "$JAVA_HOME/bin/javac" ] || find "$HOME/Library/Caches/DAISY/java" -path '*/bin/javac' 2>/dev/null | grep -q .; then printf 'swingapp\trun\ngdxgame\trun\n'
+        else printf 'swingapp\tUNKNOWN: no javac (JDK, or the kit java2mac fetches)\ngdxgame\tUNKNOWN: no javac (JDK, or the kit java2mac fetches)\n'; fi
     fi
 }
 
@@ -514,6 +514,7 @@ if [ -n "$SUITES" ]; then
             run_suite "$n" 7200 /bin/bash "$H/tests/linux-glift/glibc/proof.sh" "$m" dynamic "$WORK/suites/$n/w" "$ARCH";;
         m32smoke) run_suite "$n" 3600 /bin/bash "$H/tests/m32smoke/run.sh" --windowed "$WORK/suites/$n/w";;
         swingapp) run_suite "$n" 3600 /bin/bash "$H/tests/java/swingapp.sh" "$APP" "$WORK/suites/$n/w";;
+        gdxgame) run_suite "$n" 3600 /bin/bash "$H/tests/java/gdxgame.sh" "$APP" "$WORK/suites/$n/w";;
         esac
     done < <(suite_list)
 fi

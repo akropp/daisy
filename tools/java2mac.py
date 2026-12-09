@@ -688,25 +688,36 @@ def native_chooser(home, work):
 # executable, and the shell script that used to run the program from MacOS/ after a cd had the sandbox stop it at
 # launch (libsystem_secinit trap, measured on a sandboxed test bundle: script main + program beside it = SIGTRAP; the
 # program as CFBundleExecutable = runs, container named by the bundle id). The program instead moves itself to the
-# folder its files are in, Contents/Resources/root, before Java starts (a constructor linked into the image), as a
-# program's own folder is its working folder on Windows and Linux. Outside an app bundle, or with no such folder,
-# nothing changes.
+# folder its files are in before Java starts (a constructor linked into the image), as a program's own folder is its
+# working folder on Windows and Linux: <its DAISY folder>/data, named by Contents/Resources/daisy-root (convert.sh),
+# where it may write as it does beside its jar on Windows (a game's local saves: the app in /Applications is not
+# writable, and the sandbox allows the DAISY folder); else Contents/Resources/root (an app converted before that).
+# Outside an app bundle, or with neither folder, nothing changes.
 CWD_C = r"""#include <limits.h>
 #include <mach-o/dyld.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdio.h>
 __attribute__((constructor, used)) static void daisy_app_cwd(void) {
-    char p[PATH_MAX], r[PATH_MAX]; uint32_t n = sizeof p;
-    const char *m = "/Contents/MacOS", *root = "/Resources/root";
+    char p[PATH_MAX], r[PATH_MAX], f[PATH_MAX + 32], d[PATH_MAX]; uint32_t n = sizeof p;
+    const char *m = "/Contents/MacOS";
     if (_NSGetExecutablePath(p, &n) != 0 || !realpath(p, r)) return;
     char *s = strrchr(r, '/'); if (!s) return; *s = 0;
     size_t l = strlen(r), ml = strlen(m);
     if (l < ml || strcmp(r + l - ml, m) != 0) return;
-    r[l - strlen("/MacOS")] = 0;
-    if (strlen(r) + strlen(root) + 1 > sizeof r) return;
-    strcat(r, root);
-    if (chdir(r) != 0) return;
+    r[l - strlen("/MacOS")] = 0;                                   /* .../X.app/Contents */
+    snprintf(f, sizeof f, "%s/Resources/daisy-root", r);
+    FILE *h = fopen(f, "r");
+    if (h) {
+        if (fgets(d, (int)sizeof d - 8, h)) {
+            d[strcspn(d, "\r\n")] = 0;
+            if (d[0] == '/') { strcat(d, "/data"); if (chdir(d) == 0) { fclose(h); return; } }
+        }
+        fclose(h);
+    }
+    snprintf(f, sizeof f, "%s/Resources/root", r);
+    if (chdir(f) != 0) return;
 }
 """
 
@@ -849,8 +860,9 @@ def selftest():
         arm('AWT\'s resource bundles are read from java.desktop: base names with the locale taken off, not images, not cursors, not other modules',
             awt_bundles(lst2) == ['com.apple.laf.resources.aqua', 'sun.awt.resources.awt', 'sun.awt.resources.awtosx', 'sun.print.resources.serviceui'], awt_bundles(lst2))
         co = cwd_obj(T)
-        arm('the working-folder step compiles and moves an app\'s program into Contents/Resources/root, nothing outside an app',
-            co is not None and os.path.getsize(co) > 0 and 'constructor' in CWD_C and '"/Contents/MacOS"' in CWD_C and '"/Resources/root"' in CWD_C, co)
+        arm('the working-folder step compiles and moves an app\'s program into its DAISY folder\'s data (daisy-root), else Resources/root, nothing outside an app',
+            co is not None and os.path.getsize(co) > 0 and 'constructor' in CWD_C and '"/Contents/MacOS"' in CWD_C and '/Resources/daisy-root' in CWD_C
+            and '"/data"' in CWD_C and '/Resources/root' in CWD_C, co)
         arm('the launcher gives a sandboxed program the container\'s home as user.home',
             'APP_SANDBOX_CONTAINER_ID' in launch_java('Hello', True) and 'System.setProperty("user.home", System.getenv("HOME"))' in launch_java('Hello', False), '')
         arm('JFileChooser.showDialog is substituted by the system panel (open, save, folders, several files, the filter), its answer put back',
