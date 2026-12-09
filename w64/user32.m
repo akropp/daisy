@@ -694,7 +694,10 @@ static void *test_keys(void *a) {
             dispatch_async(dispatch_get_main_queue(), ^{ for (int i = 0; i < 32 && !ok; i++) if (g_tray[i]) { int32_t q[2]; w_user32_GetCursorPos(q); [g_tray[i] post:0x204 at:q]; [g_tray[i] post:0x205 at:q]; if (g_tray[i]->ver >= 3) [g_tray[i] post:0x7B at:q]; ok = 1; } dispatch_semaphore_signal(sem); });
             int late = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0;
             fprintf(stderr, "w64: test tray menu %s\n", late ? "missing: the main thread did not answer in 10 s" : ok ? "opened" : "missing: no tray icon"); }
-        else if (*p == 'n') { p++; test_seen_now(); }   /* "n": remember the windows on screen now, for "?" */
+        else if (*p == 'n') { p++; test_seen_now(); }
+        else if (*p == 'p') { p++;   /* "p": the Mac pasteboard's types now (a later step may replace what the program put there) */
+            NSString *ty = [[[NSPasteboard generalPasteboard] types] componentsJoinedByString:@","] ?: @"";
+            fprintf(stderr, "w64: test pasteboard %s\n", ty.UTF8String); }   /* "n": remember the windows on screen now, for "?" */
         else if (*p == '?') {   /* "?<text>": wait up to 30 s for a window of this program on screen whose title holds text; "?" alone: one not on screen at the last "n". It becomes the target. */
             char c[128]; int k = 0; for (p++; *p && *p != ',' && k < 127; p++) c[k++] = *p; c[k] = 0;
             if (g_tskip) { fprintf(stderr, "w64: test window \"%s\" skipped\n", c); goto next; }

@@ -240,6 +240,29 @@ namespace DAISY.Compat
         }
     }
 
+    // A name no compiled assembly has: the one whose name has the same words in any order. A plug-in renamed after its
+    // XAML was written still names its old self there (Greenshot's Confluence plug-in, Greenshot.Plugin.Confluence, is
+    // "GreenshotConfluencePlugin" in its BAML), and its settings window would not open.
+    public static class AssemblyNames
+    {
+        [System.Runtime.CompilerServices.ModuleInitializer]
+        public static void Init() => AppDomain.CurrentDomain.AssemblyResolve += (s, e) => Find(new AssemblyName(e.Name).Name);
+
+        static string Words(string n) => n == null ? "" : string.Join("|", System.Text.RegularExpressions.Regex
+            .Matches(n, "[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])").Select(m => m.Value.ToLowerInvariant()).OrderBy(w => w, StringComparer.Ordinal));
+
+        static Assembly Find(string name)
+        {
+            var want = Words(name); if (want.Length == 0) return null;
+            foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                var n = a.GetName().Name;
+                if (!string.Equals(n, name, StringComparison.OrdinalIgnoreCase) && Words(n) == want) return a;
+            }
+            return null;
+        }
+    }
+
     // DAISY_TRACE_EXCEPTIONS=1: every exception the program throws, where it is thrown, even one the program catches and
     // hides (a Windows program's catch-all often turns a missing piece of Windows into a blank panel). Off unless set.
     public static class Trace

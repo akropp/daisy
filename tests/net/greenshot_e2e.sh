@@ -65,7 +65,7 @@ printf '[Core]\r\nLanguage=en-US\r\nDestinations=Editor,Clipboard\r\nCaptureMous
 up() { local s="" i; for ((i = 0; i < $1; i++)); do s+=",0x26"; done; printf '%s' "$s"; }   # Up arrow n times
 K="9000:e"
 # region: Print Screen's hot key, the capture form, Return at one corner (press) and the other (release)
-K+=",h0x2c,w3000,@WindowsForms10,n,c200/200,w300,0x0d,w500,c600/450,w500,0x0d,?,w2500"
+K+=",h0x2c,w3000,@WindowsForms10,n,c200/200,w300,0x0d,w500,c600/450,w500,0x0d,?,w2500,p"
 # tray menu from the bottom: Exit, About, Donate, Help, Settings, Quick preferences
 K+=",n,t,w1000$(up 2),0x0d,?,w1500,x,w1000"
 K+=",n,t,w1000$(up 5),0x0d,?,w2000,@SysTabControl32,^0x09,^0x09,^0x09,^0x09,^0x09,w1000"   # the sixth tab: Plugins
@@ -89,8 +89,9 @@ n=$(line 'w64: test hotkey 0x2c'); case "$n" in *fired) pass "region hot key (Pr
 # the windows the test found, in order: editor, About, Settings, then one per plug-in
 WN=(); while IFS= read -r l; do WN+=("$l"); done < <(grep -E 'w64: test window ' "$LOG")   # bash 3.2: no mapfile
 case "${WN[0]:-}" in *found*) pass "region capture -> editor: ${WN[0]#*found: }";; *) fail "region capture -> editor: ${WN[0]:-no line}";; esac
-info=$("$OSA" -e 'clipboard info' 2>&1)
-case "$info" in *PNGf*) pass "pasteboard holds a PNG";; *) fail "pasteboard has no PNG: $(echo "$info" | cut -c1-120)";; esac
+# read right after the capture ("p" step): later steps open other windows, which may put something else there
+info=$(line 'w64: test pasteboard')
+case "$info" in *png*|*PNG*) pass "pasteboard holds a PNG";; *) fail "pasteboard has no PNG after the capture: ${info:-no line}";; esac
 case "${WN[1]:-}" in *found*) pass "About: ${WN[1]#*found: }";; *) fail "About: ${WN[1]:-no line}";; esac
 case "${WN[2]:-}" in *found*) pass "Settings: ${WN[2]#*found: }";; *) fail "Settings: ${WN[2]:-no line}";; esac
 # plug-ins: select i, Configure, a new window; a plug-in with nothing to configure has the button disabled
