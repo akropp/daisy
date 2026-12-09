@@ -190,12 +190,16 @@ static void *g_clip;
 W64(user32, ChangeDisplaySettingsW, int, void *m, uint32_t f) { return 0; }
 
 /* C library */
+#ifndef DAISY_W32   /* 64-bit only: the 32-bit window layer's invokers carry no floating-point arguments ("w32: floating-point
+                      argument not supported (double x)" at every 32-bit GUI start); 32-bit programs get the C library
+                      from runtime/crt32.c */
 W64(msvcrt, _j0, double, double x) { return j0(x); }
 W64(msvcrt, _j1, double, double x) { return j1(x); }
 W64(msvcrt, _jn, double, int n, double x) { return jn(n, x); }
 W64(msvcrt, _y0, double, double x) { return y0(x); }
 W64(msvcrt, _y1, double, double x) { return y1(x); }
 W64(msvcrt, _yn, double, int n, double x) { return yn(n, x); }
+#endif
 #ifndef DAISY_W32   /* 64-bit C++ names */
 static WINAPI64 void ti_dtor(void *t) {} static WINAPI64 void cxx_term(void) { fprintf(stderr, "w64: terminate\n"); abort(); }
 __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_ti = {"msvcrt.dll", "??1type_info@@UEAA@XZ", (void *)ti_dtor}, r_tm = {"msvcrt.dll", "?terminate@@YAXXZ", (void *)cxx_term};

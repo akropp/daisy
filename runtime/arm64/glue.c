@@ -23,6 +23,7 @@
 #include <sys/ucontext.h>
 #include <time.h>
 #include <unistd.h>
+#include <mach/mach_error.h>
 
 uint8_t *pe2_mem;
 uint64_t pe2_img_lo, pe2_img_hi;
@@ -45,10 +46,13 @@ static void die(const char *m) { fprintf(stderr, "pe2: %s\n", m); fflush(stderr)
 __attribute__((constructor(101))) static void window_init(void) {
     mach_port_t task = mach_task_self();
     mach_vm_address_t base = 0;
-    /* 4 GB aligned and clear of the shared cache and the first allocations: try upward from 32 GB */
+    /* 4 GB aligned and clear of the shared cache and the first allocations: try upward from 32 GB. The WHOLE window is
+       taken at once: only its first PE2_HOSTALIAS bytes were, so a mapping already sitting in the upper part (where this
+       image is aliased) made the alias fail ("cannot alias the runtime image", a 32-bit plug-in that did not open); the
+       alias then replaces its part of the reservation (VM_FLAGS_OVERWRITE) */
     for (uint64_t b = 0x800000000ull; b < 0x400000000000ull; b += WINDOW) {
         mach_vm_address_t a = b;
-        if (mach_vm_allocate(task, &a, PE2_HOSTALIAS, VM_FLAGS_FIXED) == KERN_SUCCESS) { base = b; break; }
+        if (mach_vm_allocate(task, &a, WINDOW, VM_FLAGS_FIXED) == KERN_SUCCESS) { base = b; break; }
     }
     if (!base) die("cannot map the 4 GB guest window");
     pe2_mem = (uint8_t *)(uintptr_t)base;
@@ -69,15 +73,13 @@ __attribute__((constructor(101))) static void window_init(void) {
     }
     if (hi - lo > WINDOW - PE2_HOSTALIAS - 0x1000000) die("the runtime image is too large to alias into the guest window");
     mach_vm_address_t dst = base + PE2_HOSTALIAS; vm_prot_t cur, max;
-    if (mach_vm_remap(task, &dst, hi - lo, 0, VM_FLAGS_FIXED, task, lo, FALSE, &cur, &max, VM_INHERIT_SHARE) != KERN_SUCCESS)
-        die("cannot alias the runtime image into the guest window");
+    kern_return_t kr = mach_vm_remap(task, &dst, hi - lo, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, task, lo, FALSE, &cur, &max, VM_INHERIT_SHARE);
+    if (kr != KERN_SUCCESS) {   /* said with the kernel's answer and the range: a hole in the image is another cause than a busy window */
+        char m[200]; snprintf(m, sizeof m, "cannot alias the runtime image into the guest window (%s, %#llx bytes from %#llx)", mach_error_string(kr), (unsigned long long)(hi - lo), (unsigned long long)lo); die(m); }
     pe2_img_lo = lo; pe2_img_hi = hi;
     /* the rest of the window stays reserved, so no other mapping ends up at a guest address */
     mach_vm_address_t rest = (dst + (hi - lo) + 0xffff) & ~0xffffull;
-    if (rest < base + WINDOW) {
-        mach_vm_address_t a = rest;
-        if (mach_vm_allocate(task, &a, base + WINDOW - rest, VM_FLAGS_FIXED) == KERN_SUCCESS) mprotect((void *)(uintptr_t)a, base + WINDOW - rest, PROT_NONE);
-    }
+    if (rest < base + WINDOW) mprotect((void *)(uintptr_t)rest, base + WINDOW - rest, PROT_NONE);   /* already ours: the whole window was taken */
 }
 
 uint32_t pe2_a32_bad(const void *p) {
