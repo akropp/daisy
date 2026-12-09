@@ -48,16 +48,16 @@ echo "---- the build's java2mac lines"; grep -h "^java2mac:" "$O/games/SwingPad/
 codesign -d --entitlements - "$A" 2>/dev/null | grep -q app-sandbox && echo "swingapp: the app is sandboxed (DAISY's default)" || echo "swingapp: the app is NOT sandboxed"
 codesign -dv "$A" 2>&1 | grep -E "^Identifier"
 
-run() {   # run <app> <tag> <want sandboxed 1|0>: one run in the GUI session, judged; 0 = passed
-    local app="$1" tag="$2" wantsb="$3" label="com.nullmoth.daisy.swingapp.$$.$2" plist="$O/$2.plist" k=0 rc="" st bad=0
-    rm -f "$O/drive/panel-save.txt" "$O/$tag.out" "$O/$tag.err"
+run() {   # run <app> <tag> <want sandboxed 1|0> <panel folder>: one run in the GUI session, judged; 0 = passed
+    local app="$1" tag="$2" wantsb="$3" dv="$4" label="com.nullmoth.daisy.swingapp.$$.$2" plist="$O/$2.plist" k=0 rc="" st bad=0
+    mkdir -p "$dv"; rm -f "$dv/panel-save.txt" "$O/$tag.out" "$O/$tag.err"
     cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>$label</string>
 <key>ProgramArguments</key><array><string>$app/Contents/MacOS/SwingPad</string></array>
-<key>EnvironmentVariables</key><dict><key>DAISY_TEST_DRIVE</key><string>$O/drive</string></dict>
+<key>EnvironmentVariables</key><dict><key>DAISY_TEST_DRIVE</key><string>$dv</string></dict>
 <key>StandardOutPath</key><string>$O/$tag.out</string>
 <key>StandardErrorPath</key><string>$O/$tag.err</string>
 <key>RunAtLoad</key><true/>
@@ -83,16 +83,19 @@ PLIST
     judge "$(grep -q "^SWINGAPP exit: shutdown hooks ran" "$O/$tag.out" 2>/dev/null && echo 1)" "the program ended cleanly (shutdown hooks ran)"
     judge "$([ "$panels" -ge 3 ] && echo 1)" "the system file panels showed ($panels of 3: Save As, Open, FileDialog)"
     judge "$(grep -q "did not close on its answer" "$O/$tag.err" 2>/dev/null || echo 1)" "every panel closed on its answer"
-    judge "$([ -f "$O/drive/panel-save.txt" ] && grep -q "pasted!" "$O/drive/panel-save.txt" && echo 1)" "the file saved through the panel is on disk with the text"
+    judge "$([ -f "$dv/panel-save.txt" ] && grep -q "pasted!" "$dv/panel-save.txt" && echo 1)" "the file saved through the panel is on disk with the text ($dv)"
     judge "$(grep -q "sandboxed $([ "$wantsb" = 1 ] && echo true || echo false)" "$O/$tag.out" 2>/dev/null && echo 1)" "sandboxed: $([ "$wantsb" = 1 ] && echo yes || echo no), as installed"
     [ $bad = 0 ] && echo "swingapp: [$tag] PASS" || echo "swingapp: [$tag] FAIL"
     return $bad
 }
 
 res=0
-run "$A" sandboxed 1 || res=1
+# sandboxed, the panel's folder is inside the program's DAISY folder: a panel answered by code grants the sandbox
+# nothing (only a person's click in the system's remote panel does), so that run saves where the app may already
+# write; the full-access run saves outside it
+run "$A" sandboxed 1 "$O/games/SwingPad/drive" || res=1
 # the same app as DAISY's Full access signs it: no entitlements
 F="$O/apps/SwingPad-full.app"; rm -rf "$F"; cp -R "$A" "$F" && codesign -s - -f --deep "$F" >/dev/null 2>&1 || { echo "swingapp: could not re-sign a full-access copy"; exit 1; }
-run "$F" fullaccess 0 || res=1
+run "$F" fullaccess 0 "$O/drive" || res=1
 echo "swingapp: $([ $res = 0 ] && echo "PASS both runs" || echo "FAIL") on $(uname -m) ($(sw_vers -productVersion))"
 exit $res

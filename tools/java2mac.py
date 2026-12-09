@@ -259,8 +259,8 @@ JNIEXPORT jboolean JNICALL Java_daisy_Launch_onFirstThread(JNIEnv *e, jclass c) 
 static void idle(CFRunLoopTimerRef t, void *i) { (void)t; (void)i; }
 /* Test drive, only when DAISY_TEST_DRIVE names a folder (tests/java/swingapp.sh sets it; a user's launch never does):
    it answers the system's file panels the way a user would, from the first thread, in every run loop mode (a panel
-   runs modal): a save panel saves panel-save.txt in that folder, an open panel is cancelled, a panel still up 4 s
-   after its answer is cancelled and said. When the program creates daisy-drive-quit in its home (the container's,
+   runs modal): a save panel is pointed at panel-save.txt in that folder and answered OK, an open panel Cancel, a
+   panel still up 4 s after its answer is aborted and said. When the program creates daisy-drive-quit in its home (the container's,
    sandboxed) it is sent the Quit command, [NSApp terminate:], the path Cmd-Q and the app menu's Quit take. */
 static const char *drive_dir;
 static void *drive_panel; static double drive_seen, drive_answered; static int drive_n, drive_quit;
@@ -270,9 +270,26 @@ static int drive_is_panel(NSWindow *w) {
     return [w isKindOfClass:[NSSavePanel class]] || strstr(n, "SavePanel") || strstr(n, "OpenPanel");
 }
 static int drive_is_open(NSWindow *w) { return [w isKindOfClass:[NSOpenPanel class]] || strstr(object_getClassName(w), "OpenPanel") != NULL; }
+/* every call into a panel is checked and guarded: a test hook must never end the program. On macOS 27 the system
+   panels are remote (another process draws them) even without the sandbox, and -ok: and -cancel: throw "not
+   implemented" (m6: NSGenericException from -[NSSavePanel ok:] ended the program). A panel is answered as its buttons
+   end it: the modal session stopped with OK or Cancel; stopModalWithCode: takes effect after the next event, so one
+   is posted. */
+static void drive_call(NSWindow *w, SEL s, id arg) {
+    if (![w respondsToSelector:s]) { fprintf(stderr, "daisy-drive: the panel has no %s\n", sel_getName(s)); return; }
+    @try { [w performSelector:s withObject:arg]; }
+    @catch (NSException *x) { fprintf(stderr, "daisy-drive: %s threw %s\n", sel_getName(s), [[x reason] UTF8String] ?: "?"); }
+}
+static void drive_end(NSInteger code) {
+    @try {
+        [NSApp stopModalWithCode:code];
+        [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
+                                        windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:YES];
+    } @catch (NSException *x) { fprintf(stderr, "daisy-drive: ending the panel threw %s\n", [[x reason] UTF8String] ?: "?"); }
+}
 static void drive(CFRunLoopTimerRef t, void *i) {
     (void)t; (void)i;
-    @autoreleasepool {
+    @autoreleasepool { @try {
         double now = CFAbsoluteTimeGetCurrent();
         NSWindow *w = [NSApp modalWindow];
         if (w && (void *)w != drive_panel) {
@@ -280,29 +297,26 @@ static void drive(CFRunLoopTimerRef t, void *i) {
             fprintf(stderr, "daisy-drive: modal %d %s %s\n", drive_n, object_getClassName(w),
                     drive_is_panel(w) ? "(a system file panel)" : "(not a file panel, left alone)");
         } else if (w && drive_is_panel(w) && !drive_answered && now - drive_seen > 1.0) {
-            NSSavePanel *p = (NSSavePanel *)w; drive_answered = now;
-            if (drive_is_open(w)) {
-                fprintf(stderr, "daisy-drive: open panel cancelled\n");
-                if ([w respondsToSelector:@selector(cancel:)]) [p cancel:nil]; else [NSApp abortModal];
-            }
-            else if (![w respondsToSelector:@selector(setNameFieldStringValue:)] || ![w respondsToSelector:@selector(ok:)]) {
-                fprintf(stderr, "daisy-drive: save panel %s cannot be answered, cancelled\n", object_getClassName(w));
-                if ([w respondsToSelector:@selector(cancel:)]) [p cancel:nil]; else [NSApp abortModal];
-            } else {
-                if ([w respondsToSelector:@selector(setDirectoryURL:)])
-                    [p setDirectoryURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:drive_dir] isDirectory:YES]];
-                [p setNameFieldStringValue:@"panel-save.txt"];
-                fprintf(stderr, "daisy-drive: save panel answered panel-save.txt\n"); [p ok:nil];
+            drive_answered = now;
+            if (drive_is_open(w)) { fprintf(stderr, "daisy-drive: open panel answered Cancel\n"); drive_end(NSModalResponseCancel); }
+            else {
+                drive_call(w, @selector(setDirectoryURL:), [NSURL fileURLWithPath:[NSString stringWithUTF8String:drive_dir] isDirectory:YES]);
+                drive_call(w, @selector(setNameFieldStringValue:), @"panel-save.txt");
+                NSURL *u = nil;
+                @try { if ([w respondsToSelector:@selector(URL)]) u = [(NSSavePanel *)w URL]; } @catch (NSException *x) { u = nil; }
+                fprintf(stderr, "daisy-drive: save panel answered OK with panel-save.txt (the panel's URL now %s)\n", u ? [[u path] UTF8String] : "(none)");
+                drive_end(NSModalResponseOK);
             }
         } else if (w && drive_answered && now - drive_answered > 4.0) {
-            fprintf(stderr, "daisy-drive: panel %s did not close on its answer, cancelled\n", object_getClassName(w));
-            drive_answered = now; if ([w respondsToSelector:@selector(cancel:)]) [(NSSavePanel *)w cancel:nil]; else [NSApp abortModal];
+            fprintf(stderr, "daisy-drive: panel %s did not close on its answer, aborted\n", object_getClassName(w));
+            drive_answered = now;
+            @try { [NSApp abortModal]; } @catch (NSException *x) { fprintf(stderr, "daisy-drive: abortModal threw\n"); }
         }
         const char *h = getenv("HOME"); char q[1024];
         if (!drive_quit && h && snprintf(q, sizeof q, "%s/daisy-drive-quit", h) < (int)sizeof q && access(q, F_OK) == 0) {
             drive_quit = 1; unlink(q); fprintf(stderr, "daisy-drive: Quit sent ([NSApp terminate:])\n"); [NSApp terminate:nil];
         }
-    }
+    } @catch (NSException *x) { fprintf(stderr, "daisy-drive: the drive threw %s (the program goes on)\n", [[x reason] UTF8String] ?: "?"); } }
 }
 /* the drive starts when this library loads, on the first thread's run loop whoever runs it: on the m6 the program's
    main did not start on the first thread (the kit runs AppKit there itself), park() was never called, and a drive
@@ -489,7 +503,7 @@ def kit_static_jni(home):
 
 
 def awt_linkable(home, classes, work):
-    """(kept, dropped): of these java.desktop classes, the ones native-image can link once they are registered: no
+    """(kept, dropped): of these java.desktop and java.datatransfer classes, the ones native-image can link once they are registered: no
     native method, or every one defined in the kit's static libraries. Registering a class makes its native methods
     reachable, and a JDK library's natives are linked statically (an Intel Mac's link stopped on SplashScreen and
     CInputMethod, whose libraries the kit does not link). None when the kit's archives or classes cannot be read."""
@@ -497,15 +511,16 @@ def awt_linkable(home, classes, work):
     if syms is None: return None
     ji, mods = os.path.join(home, 'bin', 'jimage'), os.path.join(home, 'lib', 'modules')
     out = os.path.join(work, 'jimage'); shutil.rmtree(out, ignore_errors=True)
-    r = subprocess.run([ji, 'extract', '--dir', out, '--include', 'regex:/java.desktop/.*', mods], capture_output=True, text=True)
+    r = subprocess.run([ji, 'extract', '--dir', out, '--include', 'regex:/java\\.(desktop|datatransfer)/.*', mods], capture_output=True, text=True)
     if r.returncode:
         r = subprocess.run([ji, 'extract', '--dir', out, mods], capture_output=True, text=True)
         if r.returncode: return None
     kept, dropped = [], []
     for c in classes:
-        p = os.path.join(out, 'java.desktop', *c.split('.')) + '.class'
-        try: nat = class_natives(open(p, 'rb').read())
-        except OSError: nat = None
+        nat = None   # the class's module: java.desktop, or java.datatransfer (the clipboard's classes)
+        for m in ('java.desktop', 'java.datatransfer'):
+            try: nat = class_natives(open(os.path.join(out, m, *c.split('.')) + '.class', 'rb').read()); break
+            except OSError: pass
         if nat is None: dropped.append(c); continue               # not read: not registered (said, never guessed)
         (kept if not nat or natives_linked(c, nat, syms) else dropped).append(c)
     return kept, dropped
@@ -752,7 +767,8 @@ def selftest():
             rf == ['javax.swing.plaf.metal.MetalButtonUI', 'sun.lwawt.macosx.CPlatformWindow', 'java.awt.datatransfer.DataFlavor', 'sun.datatransfer.DataFlavorUtil']
             and jn == ['sun.lwawt.macosx.CPlatformWindow', 'java.awt.Window', 'java.awt.datatransfer.DataFlavor'], (rf, jn))
         arm('the test drive in the first-thread helper is off unless DAISY_TEST_DRIVE is set, answers save and open panels, and quits through [NSApp terminate:]',
-            'getenv("DAISY_TEST_DRIVE")' in LAUNCH_C and '__attribute__((constructor)) static void drive_start' in LAUNCH_C and 'CFRunLoopGetMain()' in LAUNCH_C and '[p ok:nil]' in LAUNCH_C and '[p cancel:nil]' in LAUNCH_C
+            'getenv("DAISY_TEST_DRIVE")' in LAUNCH_C and '__attribute__((constructor)) static void drive_start' in LAUNCH_C and 'CFRunLoopGetMain()' in LAUNCH_C and 'drive_end(NSModalResponseOK)' in LAUNCH_C and 'drive_end(NSModalResponseCancel)' in LAUNCH_C
+            and ' ok:nil]' not in LAUNCH_C and ' cancel:nil]' not in LAUNCH_C and '@catch' in LAUNCH_C
             and '[NSApp terminate:nil]' in LAUNCH_C and 'kCFRunLoopCommonModes' in LAUNCH_C, '')
         la, lg = launch_java('app.Main', True), launch_java('app.Main', False)
         arm('an AWT program: main runs on a second thread named main while the first thread parks in the run loop',
