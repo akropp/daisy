@@ -748,6 +748,7 @@ NATIVE(user32, SetClassLongA, 3) { WINAPI64 int64_t (*f)(void *, int, int64_t) =
 /* GetObject: BITMAP, DIBSECTION, LOGBRUSH and EXTLOGPEN hold pointers or handles; pens, fonts and palettes do not */
 static uint64_t getobj(uint32_t *a, const char *nm) {
     WINAPI64 int (*f)(void *, int, void *) = nfn("gdi32.dll", nm); WINAPI64 uint32_t (*ty)(void *) = nfn("gdi32.dll", "GetObjectType");
+    if (!a[0]) return 0;   /* no object: 0, as Windows answers (MFC asks about a bitmap it failed to load) */
     void *h = P(a[0]); int n = (int)a[1]; uint8_t *out = P(a[2]); uint32_t t = ty(h); const lay *l = 0;
     if (t == 7) l = n >= L("DIBSECTION")->s32 ? L("DIBSECTION") : L("BITMAP");
     else if (t == 2) l = L("LOGBRUSH");
