@@ -75,6 +75,7 @@ void *lx_guest_malloc(uint64_t n);
 /* one system call by its name (linux/lx_sysnr.h), for any Linux ABI: the x86-64 entry above and, later, the arm64
    one map their own numbers to the same names */
 int64_t lx_sys(int id, const uint64_t *a, cpu_t *c);
+int lx_quiet_enosys(int id);   /* ENOSYS on purpose: no "not in the layer" line (lx_sys.c) */
 
 /* process facts the system calls answer with */
 extern char lx_exe[1024];            /* the Mac program's own path: what /proc/self/exe names */

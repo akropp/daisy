@@ -1337,9 +1337,9 @@ SYSCALLS = [
     ('clock_getres', 229, 114, T, 1), ('clock_nanosleep', 230, 115, T, 1), ('exit_group', 231, 94, D, 1),
     ('tgkill', 234, 131, T, 1), ('openat', 257, 56, T, 1), ('mkdirat', 258, 34, T, 1), ('newfstatat', 262, 79, T, 1),
     ('unlinkat', 263, 35, T, 1), ('renameat', 264, 38, T, 1), ('readlinkat', 267, 78, E, 1), ('faccessat', 269, 48, T, 1),
-    ('ppoll', 271, 73, T, 1), ('set_robust_list', 273, 99, E, 1), ('epoll_create1', 291, 20, E, 0),
-    ('dup3', 292, 24, T, 1), ('pipe2', 293, 59, T, 1), ('eventfd2', 290, 19, E, 0), ('prlimit64', 302, 261, T, 1),
-    ('getrandom', 318, 278, D, 1), ('memfd_create', 319, 279, E, 0), ('statx', 332, 291, T, 0), ('rseq', 334, 293, R, 1),
+    ('ppoll', 271, 73, T, 1), ('set_robust_list', 273, 99, E, 1), ('epoll_create1', 291, 20, E, 1),
+    ('dup3', 292, 24, T, 1), ('pipe2', 293, 59, T, 1), ('eventfd2', 290, 19, E, 1), ('prlimit64', 302, 261, T, 1),
+    ('getrandom', 318, 278, D, 1), ('memfd_create', 319, 279, E, 1), ('statx', 332, 291, T, 1), ('rseq', 334, 293, R, 1),
     ('clone3', 435, 435, E, 1), ('faccessat2', 439, 439, T, 1),
     # sockets, timers, timerfd and sigtimedwait (linux/lx_common.c; the i386 layer shares it)
     ('socketpair', 53, 199, T, 1), ('bind', 49, 200, T, 1), ('listen', 50, 201, D, 1), ('accept', 43, 202, T, 1),
@@ -1349,6 +1349,29 @@ SYSCALLS = [
     ('timer_gettime', 224, 108, E, 1), ('timer_getoverrun', 225, 109, E, 1), ('timer_delete', 226, 111, E, 1),
     ('timerfd_create', 283, 85, E, 1), ('timerfd_settime', 286, 86, E, 1), ('timerfd_gettime', 287, 87, E, 1),
     ('rt_sigtimedwait', 128, 137, E, 1),
+    # what GLib, GIO, GTK and the libraries under them ask (mousepad's closure, 2026-12-08); numbers from Debian 13's
+    # linux-libc-dev (x86_64-linux-gnu/asm/unistd_64.h, asm-generic/unistd.h)
+    ('statfs', 137, 43, T, 1), ('fstatfs', 138, 44, T, 1), ('ftruncate', 77, 46, D, 1), ('truncate', 76, 45, D, 1),
+    ('fchmod', 91, 52, D, 1), ('chmod', 90, None, D, 1), ('fchmodat', 268, 53, T, 1), ('fchown', 93, 55, D, 1),
+    ('chown', 92, None, D, 1), ('lchown', 94, None, D, 1), ('fchownat', 260, 54, T, 1), ('fdatasync', 75, 83, T, 1),
+    ('sync', 162, 81, D, 1), ('syncfs', 306, 267, T, 1), ('link', 86, None, D, 1), ('linkat', 265, 37, T, 1),
+    ('symlink', 88, None, D, 1), ('symlinkat', 266, 36, D, 1), ('utimensat', 280, 88, T, 1), ('renameat2', 316, 276, T, 1),
+    ('flock', 73, 32, D, 1), ('fchdir', 81, 50, D, 1), ('sendfile', 40, 71, E, 1), ('fadvise64', 221, 223, E, 1), ('fallocate', 285, 47, R, 1),
+    ('setxattr', 188, 5, T, 1), ('lsetxattr', 189, 6, T, 1), ('fsetxattr', 190, 7, T, 1), ('getxattr', 191, 8, T, 1),
+    ('lgetxattr', 192, 9, T, 1), ('fgetxattr', 193, 10, T, 1), ('listxattr', 194, 11, T, 1), ('llistxattr', 195, 12, T, 1),
+    ('flistxattr', 196, 13, T, 1), ('removexattr', 197, 14, T, 1), ('lremovexattr', 198, 15, T, 1), ('fremovexattr', 199, 16, T, 1),
+    ('eventfd', 284, None, E, 1), ('epoll_create', 213, None, E, 1), ('epoll_ctl', 233, 21, E, 1), ('epoll_wait', 232, None, E, 1),
+    ('epoll_pwait', 281, 22, E, 1), ('epoll_pwait2', 441, 441, E, 1),
+    ('getresuid', 118, 148, E, 1), ('getresgid', 120, 150, E, 1), ('getgroups', 115, 158, D, 1), ('setsid', 112, 157, D, 1),
+    ('getpgid', 121, 155, D, 1), ('setpgid', 109, 154, D, 1), ('getsid', 124, 156, D, 1), ('getcpu', 309, 168, E, 1),
+    ('getrusage', 98, 165, T, 1), ('times', 100, 153, D, 1), ('getpriority', 140, 141, T, 1), ('setpriority', 141, 140, D, 1),
+    ('sched_getscheduler', 145, 120, E, 1), ('sched_getparam', 143, 121, E, 1), ('sched_setscheduler', 144, 119, E, 1),
+    ('mlock', 149, 228, E, 1), ('munlock', 150, 229, E, 1), ('getitimer', 36, 102, D, 1), ('setitimer', 38, 103, D, 1),
+    # refused on purpose, each caller having another way (linux/lx_sys.c lx_quiet_enosys): ENOSYS without a message
+    ('inotify_init', 253, None, R, 1), ('inotify_init1', 294, 26, R, 1), ('inotify_add_watch', 254, 27, R, 1),
+    ('inotify_rm_watch', 255, 28, R, 1), ('close_range', 436, 436, R, 1), ('copy_file_range', 326, 285, R, 1),
+    ('pidfd_open', 434, 434, R, 1), ('signalfd', 282, None, R, 1), ('signalfd4', 289, 74, R, 1), ('capget', 125, 90, R, 1),
+    ('splice', 275, 76, R, 1),
 ]
 # the ppc64 numbers of the same calls (arch/powerpc/kernel/syscalls/syscall.tbl, as Debian 13's linux-libc-dev
 # asm/unistd_64.h for powerpc64le lists them); riscv64 uses the generic numbering, the arm64 column above

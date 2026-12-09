@@ -15,6 +15,7 @@ void mx_window_show(mx_win *m, int show);
 void mx_window_title(mx_win *m, const char *utf8);
 void mx_window_frame(mx_win *m, int x, int y, int w, int h);
 void mx_window_destroy(mx_win *m);
+void mx_window_minimize(mx_win *m);
 void mx_window_present(mx_win *m, const uint32_t *px, int w, int h);   /* what the window shows */
 void mx_pump(double seconds);          /* run the Mac's events for up to seconds (0: what is waiting) */
 /* the Mac's pasteboard (DAISY_X11_PASTEBOARD names a private one instead of the general pasteboard: DAISY's tests).

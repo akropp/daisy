@@ -97,6 +97,13 @@ int64_t lxc_timerfd_settime(int fd, int flags, const struct timespec *val, const
 int64_t lxc_timerfd_gettime(int fd, struct timespec *val, struct timespec *ival);
 int64_t lxc_timerfd_read(int fd, void *buf, size_t n);
 void lxc_timerfd_close(int fd);
+/* eventfd: an 8-byte counter. Writes add to it, a read takes it (EFD_SEMAPHORE: one) and blocks or EAGAINs at zero;
+   it polls readable while above zero: a pipe holds one byte then (GLib's GWakeup waits on it with poll) */
+int64_t lxc_eventfd_create(uint64_t initval, int lflags);
+int lxc_is_eventfd(int fd);
+int64_t lxc_eventfd_read(int fd, void *buf, size_t n);
+int64_t lxc_eventfd_write(int fd, const void *buf, size_t n);
+void lxc_eventfd_close(int fd);
 
 /* ---------------------------------------------------------------- run-time code (DAISY-1.3.md, tools/codegen.py) */
 /* memory the program asked to be executable outside its libraries (mmap/mprotect with PROT_EXEC): noted here (the

@@ -13,6 +13,7 @@
 #include <dispatch/dispatch.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -657,6 +658,59 @@ void lxc_timerfd_close(int fd) {
     pthread_mutex_lock(&tm_mu); int k = fdmap[fd] - 1; fdmap[fd] = 0; drop(&tm[k]); pthread_mutex_unlock(&tm_mu);   /* the write end; the program closes its own */
 }
 
+/* ---------------------------------------------------------------- eventfd (lx_common.h) */
+typedef struct { int fd, wfd, nonblock, sem; uint64_t count; } lxefd;
+static lxefd ef[128]; static unsigned char efmap[1024];   /* fd -> slot + 1 */
+static pthread_mutex_t ef_mu = PTHREAD_MUTEX_INITIALIZER;
+int64_t lxc_eventfd_create(uint64_t init, int lflags) {
+    int p[2]; if (pipe(p) < 0) return -lxc_errno(errno);
+    if (p[0] >= 1024) { close(p[0]); close(p[1]); return -24; }
+    /* both ends non-blocking underneath: a blocking read waits in poll, so the counter's lock is never held asleep */
+    for (int k = 0; k < 2; k++) fcntl(p[k], F_SETFL, fcntl(p[k], F_GETFL) | O_NONBLOCK);
+    fcntl(p[1], F_SETFD, FD_CLOEXEC);
+    if (lflags & 0x80000) fcntl(p[0], F_SETFD, FD_CLOEXEC);                     /* EFD_CLOEXEC */
+    pthread_mutex_lock(&ef_mu); int k = 0; while (k < 128 && ef[k].fd) k++;
+    if (k < 128) { ef[k] = (lxefd){p[0], p[1], (lflags & 0x800) != 0, (lflags & 1) != 0, init}; efmap[p[0]] = (unsigned char)(k + 1); }
+    pthread_mutex_unlock(&ef_mu);
+    if (k == 128) { close(p[0]); close(p[1]); return -24; }
+    if (init) (void)!write(p[1], "e", 1);
+    return p[0];
+}
+int lxc_is_eventfd(int fd) { return fd >= 0 && fd < 1024 && efmap[fd]; }
+int64_t lxc_eventfd_read(int fd, void *buf, size_t n) {
+    if (n < 8) return -L_EINVAL;
+    for (;;) {
+        pthread_mutex_lock(&ef_mu);
+        if (!efmap[fd]) { pthread_mutex_unlock(&ef_mu); return -L_EBADF; }
+        lxefd *e = &ef[efmap[fd] - 1];
+        if (e->count) {
+            uint64_t v = e->sem ? 1 : e->count; e->count -= v;
+            if (!e->count) { char b[16]; while (read(fd, b, sizeof b) > 0) {} }   /* empty: no longer readable */
+            pthread_mutex_unlock(&ef_mu); memcpy(buf, &v, 8); return 8;
+        }
+        int nb = e->nonblock; pthread_mutex_unlock(&ef_mu);
+        if (nb) return -L_EAGAIN;
+        struct pollfd pf = {fd, POLLIN, 0}; if (poll(&pf, 1, -1) < 0 && errno != EINTR) return -lxc_errno(errno);
+    }
+}
+int64_t lxc_eventfd_write(int fd, const void *buf, size_t n) {
+    if (n < 8) return -L_EINVAL;
+    uint64_t v; memcpy(&v, buf, 8);
+    if (v == UINT64_MAX) return -L_EINVAL;
+    pthread_mutex_lock(&ef_mu);
+    if (!efmap[fd]) { pthread_mutex_unlock(&ef_mu); return -L_EBADF; }
+    lxefd *e = &ef[efmap[fd] - 1];
+    if (v > UINT64_MAX - 1 - e->count) { pthread_mutex_unlock(&ef_mu); return -L_EAGAIN; }   /* would pass the limit */
+    int was = e->count != 0; e->count += v;
+    if (!was && e->count) (void)!write(e->wfd, "e", 1);
+    pthread_mutex_unlock(&ef_mu);
+    return 8;
+}
+void lxc_eventfd_close(int fd) {
+    if (!lxc_is_eventfd(fd)) return;
+    pthread_mutex_lock(&ef_mu); lxefd *e = &ef[efmap[fd] - 1]; efmap[fd] = 0; close(e->wfd); memset(e, 0, sizeof *e); pthread_mutex_unlock(&ef_mu);
+}
+
 /* ---------------------------------------------------------------- run-time code */
 static const struct { const char *name; const char *pat[3]; int fallback; } GEN[] = {
     {"LuaJIT", {"LuaJIT 2."}, 1},
@@ -867,6 +921,20 @@ int main(int argc, char **argv) {
     arm_("a jump into memory the program made executable is explained: the library, its generator, how it asked",
          lxc_code_explain(0x7000000100ull, v8, strlen(v8), "libnode.so.72", why, sizeof why) && strstr(why, "libnode.so.72") && strstr(why, "V8") && strstr(why, "mprotect PROT_EXEC"));
     arm_("a jump anywhere else is not taken for run-time code (negative control)", !lxc_code_explain(0x7000010000ull, v8, strlen(v8), "x", why, sizeof why));
+    {   /* eventfd: a counter that reads back what was written, EAGAIN at zero, readable only above zero */
+        int64_t e = lxc_eventfd_create(0, 0x800); uint64_t v = 0, two = 2, three = 3;
+        int64_t r0 = lxc_eventfd_read((int)e, &v, 8);
+        lxc_eventfd_write((int)e, &two, 8); lxc_eventfd_write((int)e, &three, 8);
+        struct pollfd pf = {(int)e, POLLIN, 0}; int p1 = poll(&pf, 1, 0);
+        int64_t r1 = lxc_eventfd_read((int)e, &v, 8); pf.revents = 0; int p2 = poll(&pf, 1, 0);
+        arm_("eventfd: EAGAIN at zero, writes of 2 and 3 poll readable and read back as 5, then it no longer polls readable",
+             e >= 0 && r0 == -L_EAGAIN && p1 == 1 && r1 == 8 && v == 5 && p2 == 0);
+        lxc_eventfd_close((int)e); close((int)e);
+        int64_t s = lxc_eventfd_create(2, 0x800 | 1); uint64_t a1 = 0, a2 = 0, a3 = 0;
+        lxc_eventfd_read((int)s, &a1, 8); lxc_eventfd_read((int)s, &a2, 8);
+        arm_("eventfd EFD_SEMAPHORE: a count of 2 reads as 1, 1, then EAGAIN", a1 == 1 && a2 == 1 && lxc_eventfd_read((int)s, &a3, 8) == -L_EAGAIN);
+        lxc_eventfd_close((int)s); close((int)s);
+    }
     {   /* the XCB reply ring */
         unsigned *a = lxc_reply_new(8); a[0] = 0xabc; lxc_reply_keep(5, a);
         unsigned *g = lxc_reply_take(5, (void *(*)(uint64_t))malloc);

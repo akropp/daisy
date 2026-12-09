@@ -190,6 +190,7 @@ void mx_window_title(mx_win *m, const char *s) { [m->w setTitle:[NSString string
 void mx_window_frame(mx_win *m, int x, int y, int w, int h) {
     [m->w setFrame:[m->w frameRectForContentRect:NSMakeRect(x, screen_h - y - h, w < 1 ? 1 : w, h < 1 ? 1 : h)] display:NO];
 }
+void mx_window_minimize(mx_win *m) { if (!hidden) [m->w miniaturize:nil]; }
 void mx_window_destroy(mx_win *m) {
     [m->w setDelegate:nil]; [m->w orderOut:nil]; [m->w close];
     [m->w release]; [m->v release]; [m->d release]; free(m);

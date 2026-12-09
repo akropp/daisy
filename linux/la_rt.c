@@ -887,7 +887,7 @@ int la_svc(la_cpu *c, uint64_t next) {
 #endif
         }
     }
-    if (r == -38 && id != LX_rseq) {
+    if (r == -38 && !lx_quiet_enosys(id)) {
         static uint8_t told[1024];
         if (nr < 1024 && !told[nr]) {
             told[nr] = 1;

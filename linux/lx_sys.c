@@ -30,6 +30,10 @@
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/event.h>
+#include <sys/times.h>
+#include <sys/mount.h>
+#include <sys/xattr.h>
 
 enum { LX_EPERM = 1, LX_ENOENT = 2, LX_EBADF = 9, LX_EAGAIN = 11, LX_EFAULT = 14, LX_EEXIST = 17, LX_EINVAL = 22,
        LX_ENOTTY = 25, LX_ERANGE = 34, LX_ENOSYS = 38, LX_ETIMEDOUT = 110 };
@@ -448,21 +452,147 @@ static int64_t lx_poll(struct pollfd *fds, int n, int timeout) {
     return r < 0 ? -lx_errno(errno) : r;
 }
 
+/* ---------------------------------------------------------------- files: statfs, statx, times, xattrs */
+/* struct statfs, 64-bit Linux (x86-64 and the generic layout alike): 120 bytes. f_type: ext4's magic on a local
+   volume, NFS's on a remote one (GLib asks it to tell local from remote) */
+static int64_t put_statfs(uint8_t *o, const struct statfs *s) {
+    memset(o, 0, 120);
+    w64(o, (s->f_flags & MNT_LOCAL) ? 0xEF53 : 0x6969); w64(o + 8, s->f_bsize); w64(o + 16, s->f_blocks); w64(o + 24, s->f_bfree);
+    w64(o + 32, s->f_bavail); w64(o + 40, s->f_files); w64(o + 48, s->f_ffree);
+    w32(o + 56, (uint32_t)s->f_fsid.val[0]); w32(o + 60, (uint32_t)s->f_fsid.val[1]); w64(o + 64, 255); w64(o + 72, s->f_bsize);
+    w64(o + 80, ((s->f_flags & MNT_RDONLY) ? 1 : 0) | ((s->f_flags & MNT_NOSUID) ? 2 : 0) | ((s->f_flags & MNT_NODEV) ? 4 : 0)
+                | ((s->f_flags & MNT_NOEXEC) ? 8 : 0) | 1024 /* ST_VALID */);
+    return 0;
+}
+/* struct statx (256 bytes). The device is given as the major and minor that Linux's makedev turns back into the same
+   number stat() reports, so a program comparing the two (GLib) sees one device */
+static int64_t do_statx(int fd, const char *path, uint64_t lflags, uint8_t *o) {
+    struct stat s; int r;
+    if ((lflags & 0x1000) && (!path || !*path)) r = fstat(fd, &s);
+    else r = fstatat(fd, path, &s, at_flags(lflags));
+    if (r < 0) return -lx_errno(errno);
+    memset(o, 0, 256);
+    uint64_t d = (uint64_t)(uint32_t)s.st_dev, rd = (uint64_t)(uint32_t)s.st_rdev;
+    w32(o, 0x7ff | 0x800);                                   /* STATX_BASIC_STATS | STATX_BTIME */
+    w32(o + 4, (uint32_t)s.st_blksize); w32(o + 16, s.st_nlink); w32(o + 20, s.st_uid); w32(o + 24, s.st_gid);
+    o[28] = (uint8_t)s.st_mode; o[29] = (uint8_t)(s.st_mode >> 8);
+    w64(o + 32, s.st_ino); w64(o + 40, (uint64_t)s.st_size); w64(o + 48, (uint64_t)s.st_blocks);
+    const struct timespec *t[4] = {&s.st_atimespec, &s.st_birthtimespec, &s.st_ctimespec, &s.st_mtimespec};
+    for (int k = 0; k < 4; k++) { w64(o + 64 + 16 * k, (uint64_t)t[k]->tv_sec); w32(o + 72 + 16 * k, (uint32_t)t[k]->tv_nsec); }
+    w32(o + 128, (uint32_t)(((rd >> 8) & 0xfff))); w32(o + 132, (uint32_t)((rd & 0xff) | ((rd >> 12) & ~0xffull)));
+    w32(o + 136, (uint32_t)(((d >> 8) & 0xfff))); w32(o + 140, (uint32_t)((d & 0xff) | ((d >> 12) & ~0xffull)));
+    return 0;
+}
+/* utimensat: UTIME_NOW and UTIME_OMIT are (1 << 30) - 1 and - 2 on Linux, -1 and -2 on macOS */
+static int64_t do_utimensat(int fd, const char *path, const uint8_t *tv, uint64_t lflags) {
+    struct timespec t[2], *tp = 0;
+    if (tv) {
+        for (int k = 0; k < 2; k++) {
+            int64_t sec; int64_t ns; memcpy(&sec, tv + 16 * k, 8); memcpy(&ns, tv + 16 * k + 8, 8);
+            t[k].tv_sec = sec; t[k].tv_nsec = ns == (1 << 30) - 1 ? UTIME_NOW : ns == (1 << 30) - 2 ? UTIME_OMIT : ns;
+        }
+        tp = t;
+    }
+    int r = path ? utimensat(fd, path, tp, at_flags(lflags)) : futimens(fd, tp);   /* no path: the descriptor (futimens) */
+    return r < 0 ? -lx_errno(errno) : 0;
+}
+static int xattr_flags(uint64_t l) { return (l & 1 ? XATTR_CREATE : 0) | (l & 2 ? XATTR_REPLACE : 0); }
+static int64_t xr(ssize_t r) { return r < 0 ? -(errno == ENOATTR ? 61 : lx_errno(errno)) : r; }   /* ENOATTR is Linux's ENODATA */
+
+/* ---------------------------------------------------------------- epoll on kqueue */
+/* An epoll descriptor is a kqueue. epoll_ctl's interests are kept here (descriptor, events, the program's 64-bit
+   data) and become EVFILT_READ / EVFILT_WRITE filters: EPOLLET is EV_CLEAR, EPOLLONESHOT is EV_DISPATCH (off after one
+   report until EPOLL_CTL_MOD). epoll_wait merges each descriptor's filters into one struct epoll_event: 12 bytes,
+   packed, on x86-64; 16 (events, padding, data) in the generic layout. A descriptor closed is dropped from every set. */
+typedef struct { int ep, fd; uint32_t ev; uint64_t data; } epent;
+static epent *eps; static int neps, caps;
+static pthread_mutex_t ep_mu = PTHREAD_MUTEX_INITIALIZER;
+static int ep_size(void) { return lx_abi_a64 || lx_abi_rv || lx_abi_mips || lx_abi_ppc ? 16 : 12; }
+static epent *ep_find(int ep, int fd) { for (int k = 0; k < neps; k++) if (eps[k].ep == ep && eps[k].fd == fd) return &eps[k]; return 0; }
+static void ep_forget(int fd) {   /* close: the descriptor leaves every set, and a kqueue closing takes its interests */
+    pthread_mutex_lock(&ep_mu);
+    for (int k = 0; k < neps; ) if (eps[k].fd == fd || eps[k].ep == fd) eps[k] = eps[--neps]; else k++;
+    pthread_mutex_unlock(&ep_mu);
+}
+static int ep_apply(int ep, int fd, uint32_t ev, int del) {
+    struct kevent ch[2]; unsigned short fl = (ev & (1u << 31) ? EV_CLEAR : 0) | (ev & (1u << 30) ? EV_DISPATCH : 0);
+    EV_SET(&ch[0], fd, EVFILT_READ, !del && (ev & 0x2003) ? EV_ADD | EV_ENABLE | fl : EV_DELETE, 0, 0, (void *)(intptr_t)fd);
+    EV_SET(&ch[1], fd, EVFILT_WRITE, !del && (ev & 4) ? EV_ADD | EV_ENABLE | fl : EV_DELETE, 0, 0, (void *)(intptr_t)fd);
+    int bad = 0;
+    for (int k = 0; k < 2; k++) {
+        struct kevent out;
+        if (kevent(ep, &ch[k], 1, &out, 1, &(struct timespec){0, 0}) > 0 && (out.flags & EV_ERROR) && out.data && out.data != ENOENT) bad = (int)out.data;
+        else if ((ch[k].flags & EV_ADD) && kevent(ep, &ch[k], 1, 0, 0, 0) < 0) bad = errno;
+    }
+    return bad;
+}
+static int64_t ep_ctl(int ep, int op, int fd, const uint8_t *e) {
+    uint32_t ev = 0; uint64_t data = 0;
+    if (e) { memcpy(&ev, e, 4); memcpy(&data, e + (ep_size() == 16 ? 8 : 4), 8); }
+    pthread_mutex_lock(&ep_mu);
+    epent *x = ep_find(ep, fd); int64_t r = 0;
+    if (op == 1) {                                              /* EPOLL_CTL_ADD */
+        if (x) r = -17;                                         /* EEXIST */
+        else {
+            if (neps == caps) { caps = caps ? caps * 2 : 64; eps = realloc(eps, sizeof *eps * (size_t)caps); }
+            int b = ep_apply(ep, fd, ev, 0);
+            if (b) r = -lx_errno(b); else eps[neps++] = (epent){ep, fd, ev, data};
+        }
+    } else if (op == 3) {                                       /* EPOLL_CTL_MOD */
+        if (!x) r = -2;                                         /* ENOENT */
+        else { ep_apply(ep, fd, 0, 1); int b = ep_apply(ep, fd, ev, 0); if (b) r = -lx_errno(b); else { x->ev = ev; x->data = data; } }
+    } else if (op == 2) {                                       /* EPOLL_CTL_DEL */
+        if (!x) r = -2; else { ep_apply(ep, fd, 0, 1); *x = eps[--neps]; }
+    } else r = -22;
+    pthread_mutex_unlock(&ep_mu);
+    return r;
+}
+static int64_t ep_wait(int ep, uint8_t *out, int max, const struct timespec *ts) {
+    if (max <= 0) return -22;
+    struct kevent kv[128]; int n = max * 2 > 128 ? 128 : max * 2;
+    int got = kevent(ep, 0, 0, kv, n, ts);
+    if (got < 0) return -lx_errno(errno);
+    int sz = ep_size(), m = 0; int fds[128]; uint32_t evs[128];
+    for (int k = 0; k < got; k++) {
+        int fd = (int)kv[k].ident; uint32_t e = 0;
+        if (kv[k].flags & EV_ERROR) e |= 8;                                      /* EPOLLERR */
+        else if (kv[k].filter == EVFILT_READ) e |= 1 | ((kv[k].flags & EV_EOF) ? 0x10 | 0x2000 : 0);   /* IN, HUP, RDHUP */
+        else if (kv[k].filter == EVFILT_WRITE) e |= 4 | ((kv[k].flags & EV_EOF) ? 0x10 : 0);
+        int j = 0; while (j < m && fds[j] != fd) j++;
+        if (j == m) { if (m == max) continue; fds[m] = fd; evs[m++] = 0; }
+        evs[j] |= e;
+    }
+    pthread_mutex_lock(&ep_mu);
+    for (int k = 0; k < m; k++) {
+        epent *x = ep_find(ep, fds[k]); uint64_t data = x ? x->data : 0; uint32_t e = evs[k] & (x ? (x->ev | 0x18) : 0xffffffffu);
+        uint8_t *o = out + (size_t)k * sz; memset(o, 0, (size_t)sz); memcpy(o, &e, 4); memcpy(o + (sz == 16 ? 8 : 4), &data, 8);
+    }
+    pthread_mutex_unlock(&ep_mu);
+    return m;
+}
+static int64_t ep_wait_ms(int ep, uint8_t *out, int max, int ms) {
+    struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000};
+    return ep_wait(ep, out, max, ms < 0 ? 0 : &t);
+}
+
 /* ---------------------------------------------------------------- the calls */
 
 int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
     if (LX_GLIBC()) { int64_t r; if (vcall(id, a, &r)) return r; }
     switch (id) {
     /* files */
-    case LX_read: if (lxc_is_timerfd(I(0))) return lxc_timerfd_read(I(0), P(1), a[2]); RET(read(I(0), P(1), a[2]));
-    case LX_write: RET(write(I(0), P(1), a[2]));
+    case LX_read:
+        if (lxc_is_timerfd(I(0))) return lxc_timerfd_read(I(0), P(1), a[2]);
+        if (lxc_is_eventfd(I(0))) return lxc_eventfd_read(I(0), P(1), a[2]);
+        RET(read(I(0), P(1), a[2]));
+    case LX_write: if (lxc_is_eventfd(I(0))) return lxc_eventfd_write(I(0), P(1), a[2]); RET(write(I(0), P(1), a[2]));
     case LX_pread64: RET(pread(I(0), P(1), a[2], (off_t)a[3]));
     case LX_pwrite64: RET(pwrite(I(0), P(1), a[2], (off_t)a[3]));
     case LX_readv: RET(readv(I(0), P(1), I(2)));      /* struct iovec is the same: pointer, length */
     case LX_writev: RET(writev(I(0), P(1), I(2)));
     case LX_open: { int s = special(S(0)); if (s != -2) RET(s); RET(open(PK(0), open_flags(a[1]), (int)a[2])); }
     case LX_openat: { int s = special(S(1)); if (s != -2) RET(s); RET(openat(dfd(a[0]), PK(1), open_flags(a[2]), (int)a[3])); }
-    case LX_close: if (I(0) >= 0 && I(0) < 1024 && dirs[I(0)]) { closedir(dirs[I(0)]); dirs[I(0)] = 0; } lxc_timerfd_close(I(0)); RET(close(I(0)));
+    case LX_close: if (I(0) >= 0 && I(0) < 1024 && dirs[I(0)]) { closedir(dirs[I(0)]); dirs[I(0)] = 0; } lxc_timerfd_close(I(0)); lxc_eventfd_close(I(0)); ep_forget(I(0)); RET(close(I(0)));
     case LX_lseek:   /* a directory rewound to its start reads again from the first entry */
         if (I(0) >= 0 && I(0) < 1024 && dirs[I(0)] && a[1] == 0 && a[2] == 0) { rewinddir(dirs[I(0)]); return 0; }
         RET(lseek(I(0), (off_t)a[1], I(2)));
@@ -748,10 +878,121 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
         return 0;
     }
     case LX_getrandom: arc4random_buf(P(0), a[1]); return (int64_t)a[1];
+    /* files: what GLib, GIO and GTK ask beyond the above (mousepad's closure, docs/LINUX.md 5b) */
+    case LX_statx: return do_statx(dfd(a[0]), PK(1), a[2], P(4));
+    case LX_statfs: { struct statfs s; if (statfs(PK(0), &s) < 0) return -lx_errno(errno); return put_statfs(P(1), &s); }
+    case LX_fstatfs: { struct statfs s; if (fstatfs(I(0), &s) < 0) return -lx_errno(errno); return put_statfs(P(1), &s); }
+    case LX_ftruncate: RET(ftruncate(I(0), (off_t)a[1]));
+    case LX_truncate: RET(truncate(PK(0), (off_t)a[1]));
+    case LX_fchmod: RET(fchmod(I(0), (mode_t)a[1]));
+    case LX_chmod: RET(chmod(PK(0), (mode_t)a[1]));
+    case LX_fchmodat: RET(fchmodat(dfd(a[0]), PK(1), (mode_t)a[2], 0));
+    case LX_fchown: RET(fchown(I(0), (uid_t)a[1], (gid_t)a[2]));
+    case LX_chown: RET(chown(PK(0), (uid_t)a[1], (gid_t)a[2]));
+    case LX_lchown: RET(lchown(PK(0), (uid_t)a[1], (gid_t)a[2]));
+    case LX_fchownat: RET(fchownat(dfd(a[0]), PK(1), (uid_t)a[2], (gid_t)a[3], at_flags(a[4])));
+    case LX_fdatasync: RET(fsync(I(0)));
+    case LX_sync: sync(); return 0;
+    case LX_syncfs: sync(); return 0;
+    case LX_link: RET(link(PK(0), S(1)));
+    case LX_linkat: RET(linkat(dfd(a[0]), PK(1), dfd(a[2]), S(3), (a[4] & 0x400) ? AT_SYMLINK_FOLLOW : 0));
+    case LX_symlink: RET(symlink(S(0), S(1)));                  /* the target is the link's text: never mapped */
+    case LX_symlinkat: RET(symlinkat(S(0), dfd(a[1]), S(2)));
+    case LX_utimensat: return do_utimensat(dfd(a[0]), a[1] ? PK(1) : 0, P(2), a[3]);
+    case LX_renameat2: {   /* RENAME_NOREPLACE (1): renameatx_np's RENAME_EXCL; RENAME_EXCHANGE (2): RENAME_SWAP */
+        if (a[4] & ~3ull) return -22;
+        unsigned fl = (a[4] & 1 ? RENAME_EXCL : 0) | (a[4] & 2 ? RENAME_SWAP : 0);
+        RET(renameatx_np(dfd(a[0]), PK(1), dfd(a[2]), S(3), fl));
+    }
+    case LX_flock: RET(flock(I(0), I(1)));
+    case LX_fchdir: RET(fchdir(I(0)));
+    case LX_sendfile: {   /* in to out by read and write (from *offset when given, which moves on; else from in's position) */
+        int64_t *off = P(2); size_t left = a[3], done = 0; char b[65536];
+        while (left) {
+            size_t c = left < sizeof b ? left : sizeof b;
+            ssize_t r = off ? pread(I(1), b, c, (off_t)*off) : read(I(1), b, c);
+            if (r < 0) { if (done) break; return -lx_errno(errno); }
+            if (!r) break;
+            ssize_t w = write(I(0), b, (size_t)r);
+            if (w < 0) { if (done) break; return -lx_errno(errno); }
+            done += (size_t)w; left -= (size_t)w; if (off) *off += w;
+            if (w < r) { if (!off) lseek(I(1), (off_t)(w - r), SEEK_CUR); break; }
+        }
+        return (int64_t)done;
+    }                       /* LOCK_SH/EX/NB/UN are the same numbers */
+    case LX_fadvise64: return 0;                                 /* advice only */
+    case LX_fallocate: return -95;                               /* EOPNOTSUPP: glibc's posix_fallocate then writes the blocks itself */
+    case LX_setxattr: return xr(setxattr(PK(0), S(1), P(2), a[3], 0, xattr_flags(a[4])));
+    case LX_lsetxattr: return xr(setxattr(PK(0), S(1), P(2), a[3], 0, xattr_flags(a[4]) | XATTR_NOFOLLOW));
+    case LX_fsetxattr: return xr(fsetxattr(I(0), S(1), P(2), a[3], 0, xattr_flags(a[4])));
+    case LX_getxattr: return xr(getxattr(PK(0), S(1), P(2), a[3], 0, 0));
+    case LX_lgetxattr: return xr(getxattr(PK(0), S(1), P(2), a[3], 0, XATTR_NOFOLLOW));
+    case LX_fgetxattr: return xr(fgetxattr(I(0), S(1), P(2), a[3], 0, 0));
+    case LX_listxattr: return xr(listxattr(PK(0), P(1), a[2], 0));   /* NUL-separated names, as Linux has them */
+    case LX_llistxattr: return xr(listxattr(PK(0), P(1), a[2], XATTR_NOFOLLOW));
+    case LX_flistxattr: return xr(flistxattr(I(0), P(1), a[2], 0));
+    case LX_removexattr: return xr(removexattr(PK(0), S(1), 0));
+    case LX_lremovexattr: return xr(removexattr(PK(0), S(1), XATTR_NOFOLLOW));
+    case LX_fremovexattr: return xr(fremovexattr(I(0), S(1), 0));
+    case LX_memfd_create: {   /* an unlinked file in the temporary folder: it truncates, maps and reads back as memfd does */
+        char t[PATH_MAX]; const char *d = getenv("TMPDIR"); snprintf(t, sizeof t, "%s/lx-memfd.XXXXXX", d && *d ? d : "/tmp");
+        int fd = mkstemp(t); if (fd < 0) return -lx_errno(errno);
+        unlink(t); if (a[1] & 1) fcntl(fd, F_SETFD, FD_CLOEXEC);  /* MFD_CLOEXEC */
+        return fd;
+    }
+    /* descriptors: eventfd, epoll */
+    case LX_eventfd: return lxc_eventfd_create(a[0], 0);
+    case LX_eventfd2: return lxc_eventfd_create(a[0], I(1));
+    case LX_epoll_create: case LX_epoll_create1: {
+        int k = kqueue(); if (k < 0) return -lx_errno(errno);
+        if (id == LX_epoll_create1 && (a[0] & 0x80000)) fcntl(k, F_SETFD, FD_CLOEXEC);   /* EPOLL_CLOEXEC */
+        return k;
+    }
+    case LX_epoll_ctl: return ep_ctl(I(0), I(1), I(2), P(3));
+    case LX_epoll_wait: case LX_epoll_pwait: return ep_wait_ms(I(0), P(1), I(2), I(3));   /* pwait's signal mask: not applied */
+    case LX_epoll_pwait2: {
+        const int64_t *t = P(3); struct timespec ts; if (t) { ts.tv_sec = t[0]; ts.tv_nsec = t[1]; }
+        return ep_wait(I(0), P(1), I(2), t ? &ts : 0);
+    }
+    /* identity, processes, scheduling */
+    case LX_getresuid: { uint32_t *o0 = P(0), *o1 = P(1), *o2 = P(2); if (o0) *o0 = getuid(); if (o1) *o1 = geteuid(); if (o2) *o2 = geteuid(); return 0; }
+    case LX_getresgid: { uint32_t *o0 = P(0), *o1 = P(1), *o2 = P(2); if (o0) *o0 = getgid(); if (o1) *o1 = getegid(); if (o2) *o2 = getegid(); return 0; }
+    case LX_getgroups: RET(getgroups(I(0), P(1)));             /* gid_t is 32 bits on both */
+    case LX_setsid: RET(setsid());
+    case LX_getpgid: RET(getpgid(I(0)));
+    case LX_setpgid: RET(setpgid(I(0), I(1)));
+    case LX_getsid: RET(getsid(I(0)));
+    case LX_getcpu: { uint32_t *cpu = P(0), *node = P(1); if (cpu) *cpu = 0; if (node) *node = 0; return 0; }
+    case LX_getrusage: RET(getrusage(I(0) == 1 ? RUSAGE_SELF : I(0), P(1)));   /* struct rusage: the same layout; THREAD: the process */
+    case LX_times: { struct tms *t = P(0); clock_t c = times(t); RET(c); }
+    case LX_getpriority: { errno = 0; int v = getpriority(I(0), (id_t)a[1]); if (v == -1 && errno) return -lx_errno(errno); return 20 - v; }   /* the kernel's 20 - nice */
+    case LX_setpriority: RET(setpriority(I(0), (id_t)a[1], I(2)));
+    case LX_sched_getscheduler: return 0;                        /* SCHED_OTHER */
+    case LX_sched_getparam: if (P(1)) *(int32_t *)P(1) = 0; return 0;
+    case LX_sched_setscheduler: return a[1] == 0 ? 0 : -1;       /* SCHED_OTHER only (EPERM otherwise) */
+    case LX_mlock: case LX_munlock: return 0;
+    case LX_getitimer: RET(getitimer(I(0), P(1)));              /* struct itimerval: two timevals on both */
+    case LX_setitimer: RET(setitimer(I(0), P(1), P(2)));
+    /* not on a Mac, and each caller has a way without it: answered ENOSYS without the "not in the layer" line. GLib's
+       file monitor falls back to polling without inotify (g_inotify_file_monitor_is_supported); GLib's spawn closes
+       descriptors itself without close_range; its child watch takes waitpid without pidfd_open; GLib's file copy reads
+       and writes without copy_file_range; GLib's unix signals use a pipe, not signalfd */
+    case LX_inotify_init: case LX_inotify_init1: case LX_inotify_add_watch: case LX_inotify_rm_watch:
+    case LX_close_range: case LX_copy_file_range: case LX_pidfd_open: case LX_signalfd: case LX_signalfd4: case LX_capget:
+        return -LX_ENOSYS;
+    case LX_splice: return -22;                                  /* EINVAL, as Linux says for a descriptor splice cannot take: GLib copies by read/write */
     default: return -LX_ENOSYS;
     }
 }
 
+/* calls answered ENOSYS on purpose (each caller has another way): no "not in the Linux layer" line for them */
+int lx_quiet_enosys(int id) {
+    switch (id) {
+    case LX_rseq: case LX_inotify_init: case LX_inotify_init1: case LX_inotify_add_watch: case LX_inotify_rm_watch:
+    case LX_close_range: case LX_copy_file_range: case LX_pidfd_open: case LX_signalfd: case LX_signalfd4: case LX_capget: return 1;
+    default: return 0;
+    }
+}
 /* the calls Linux restarts after a SA_RESTART handler when a signal cut them short (EINTR) */
 static int restartable(int id) {
     switch (id) {
@@ -781,7 +1022,7 @@ int lx_syscall(cpu_t *c, uint64_t next) {
         lx_deliver(c, t, c->eip, -1);
         return 1;
     }
-    if (r == -LX_ENOSYS && !(id == LX_rseq)) {
+    if (r == -LX_ENOSYS && !lx_quiet_enosys(id)) {
         static uint8_t told[1024];
         if (nr < 1024 && !told[nr]) {
             told[nr] = 1;

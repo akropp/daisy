@@ -4,6 +4,8 @@
 #   hello   static, fixed-address and static-pie: system calls, brk, mmap, fs:, files, XDG
 #   thread  static-pie: clone and clone3 threads with their own TLS, a futex join, lock xadd, fork + wait4
 #   xstate  static-pie: fxsave/fxrstor and xsave/xrstor layouts and round trips (glibc's lazy resolver uses them)
+#   fscalls static-pie: what GLib/GIO/GTK ask beyond hello (statx, statfs, ftruncate, fchmod, utimensat, renameat2,
+#           flock, xattrs, eventfd2, epoll, memfd_create, getresuid, getcpu; inotify and close_range refused quietly)
 #   sig     static-pie: SIGSEGV retry (a used and a dead load), SIGFPE skip, kill/tgkill, sigprocmask, sigaltstack, alarm, rt_sigreturn
 #   dyn     a dynamic PIE with two shared libraries, linked at build time (versions, init order, TLS, ifunc)
 #   hello32 i386, static fixed-address and static-pie: the 32-bit lifter and the i386 layer (int 0x80, gs:, mmap2, stat64)
@@ -32,11 +34,11 @@ run() {   # run <name> <mac program> [args]: the common check
 
 mk clang $CF -fno-pic -c "$D/tests/linux/hello.c" -o "$W/hello-exec.o"
 mk "$LLD" -static -o "$W/hello-exec" "$W/hello-exec.o"
-for t in hello thread sig xstate; do
+for t in hello thread sig xstate fscalls; do
     mk clang $CF -fPIE -c "$D/tests/linux/$t.c" -o "$W/$t-pie.o"
     mk "$LLD" -static -pie --no-dynamic-linker -o "$W/$t-pie" "$W/$t-pie.o"
 done
-for k in hello-exec hello-pie thread-pie sig-pie xstate-pie; do
+for k in hello-exec hello-pie thread-pie sig-pie xstate-pie fscalls-pie; do
     "$PY" -I -B "$D/tools/elf2mac.py" identify "$W/$k"; echo
     "$PY" -I -B "$D/tools/elf2mac.py" build "$W/$k" "$W/mac-$k" --name "$k" --arch "$HA"
     if [ "$k" = sig-pie ]; then run "$k" "$W/mac-$k/$k"; else run "$k" "$W/mac-$k/$k" first-arg; fi   # sig: an argument = its negative control

@@ -1821,6 +1821,93 @@ static int x_mb_text_list_to_text_property(Display *dp, char **list, int n, int 
     (void)dp; (void)style; return x_string_list_to_text_property(list, n, tp) ? Success : XNoMemory;
 }
 
+/* ---------------------------------------------------------------- what GTK 3, GDK and cairo ask beyond the above */
+/* measured with tools/lx_census.py on mousepad's closure (Debian 13, 2026-12-08): the libX11 calls it imports that the
+   layer did not answer. The display has no internal connections (it is in-process), so a connection watch is accepted
+   and never called; extensions a library registers itself (cairo's close-display hook) get codes of their own; the
+   XKB extension is reported absent (XkbQueryExtension False), so GDK keeps the core keyboard map, and the rest of the
+   Xkb calls answer "no" safely if asked anyway */
+static Status x_add_connection_watch(Display *dp, void *proc, XPointer data) { (void)dp; (void)proc; (void)data; return 1; }
+static void x_remove_connection_watch(Display *dp, void *proc, XPointer data) { (void)dp; (void)proc; (void)data; }
+static void x_process_internal_connection(Display *dp, int fd) { (void)dp; (void)fd; }
+static XExtCodes *x_add_extension(Display *dp) {
+    (void)dp; static int next = 128; XExtCodes *c = calloc(1, sizeof *c);
+    c->extension = next++; c->major_opcode = 0; c->first_event = 0; c->first_error = 0; return c;
+}
+static XExtCodes *x_init_extension(Display *dp, const char *name) { (void)dp; (void)name; return 0; }   /* not present */
+static void *x_eset(Display *dp, int ext, void *proc) { (void)dp; (void)ext; (void)proc; return 0; }   /* XESet*: the previous hook (none) */
+static Cursor x_create_pixmap_cursor(Display *dp, Pixmap s, Pixmap m, XColor *fg, XColor *bg, unsigned x, unsigned y) {
+    (void)dp; (void)s; (void)m; (void)fg; (void)bg; (void)x; (void)y; return next_id++;
+}
+static Status x_query_best_cursor(Display *dp, Drawable d, unsigned w, unsigned h, unsigned *rw, unsigned *rh) { (void)dp; (void)d; *rw = w; *rh = h; return 1; }
+static long x_max_request_size(Display *dp) { return ((_XPrivDisplay)dp)->max_request_size; }
+static long x_extended_max_request_size(Display *dp) { (void)dp; return 0; }   /* no BIG-REQUESTS: the plain size above */
+static unsigned long x_next_request(Display *dp) { (void)dp; return serial + 1; }
+static unsigned long x_last_known_request(Display *dp) { (void)dp; return serial; }
+static Bool x_get_event_data(Display *dp, void *cookie) { (void)dp; (void)cookie; return False; }   /* no generic (XI2) events */
+static void x_free_event_data(Display *dp, void *cookie) { (void)dp; (void)cookie; }
+static void *x_get_motion_events(Display *dp, Window w, Time a, Time b, int *n) { (void)dp; (void)w; (void)a; (void)b; *n = 0; return 0; }
+/* the modifier map XCB answers too: Shift, Lock, Control (Command), Mod1 (Option), Mod2 (Num Lock), Mod4 (Super) */
+static XModifierKeymap *x_get_modifier_mapping(Display *dp) {
+    (void)dp; static const KeySym want[8][2] = {{0xffe1, 0xffe2}, {0xffe5, 0}, {0xffe3, 0xffe4}, {0xffe9, 0xffea}, {0xff7f, 0}, {0, 0}, {0xffeb, 0xffec}, {0, 0}};
+    XModifierKeymap *m = calloc(1, sizeof *m); m->max_keypermod = 2; m->modifiermap = calloc(16, 1);
+    for (int i = 0; i < 8; i++) for (int j = 0; j < 2; j++)
+        if (want[i][j]) for (unsigned k = 8; k < 256; k++) if (keysym_of(k, 0) == want[i][j]) { m->modifiermap[i * 2 + j] = (KeyCode)k; break; }
+    return m;
+}
+static int x_free_modifiermap(XModifierKeymap *m) { if (m) { free(m->modifiermap); free(m); } return 1; }
+static int x_refresh_keyboard_mapping(XMappingEvent *e) { (void)e; return 1; }
+/* WM_NORMAL_HINTS read back as XSizeHints (the property is 18 longs: flags, then the fields in order) */
+static Status x_get_wm_normal_hints(Display *dp, Window w, XSizeHints *h, long *supplied) {
+    drawable *d = find(w); prop *p = d ? find_prop(d, XA_WM_NORMAL_HINTS) : 0;
+    (void)dp; if (supplied) *supplied = 0;
+    if (!p || p->format != 32 || p->n < 15) return 0;
+    long *l = (long *)p->data; memset(h, 0, sizeof *h);
+    h->flags = l[0]; h->x = (int)l[1]; h->y = (int)l[2]; h->width = (int)l[3]; h->height = (int)l[4]; h->min_width = (int)l[5];
+    h->min_height = (int)l[6]; h->max_width = (int)l[7]; h->max_height = (int)l[8]; h->width_inc = (int)l[9]; h->height_inc = (int)l[10];
+    h->min_aspect.x = (int)l[11]; h->min_aspect.y = (int)l[12]; h->max_aspect.x = (int)l[13]; h->max_aspect.y = (int)l[14];
+    if (p->n >= 18) { h->base_width = (int)l[15]; h->base_height = (int)l[16]; h->win_gravity = (int)l[17]; }
+    if (supplied) *supplied = p->n >= 18 ? 0x3ff : 0x0ff;
+    return 1;
+}
+static int x_grab_key(void) { return 1; }                       /* XGrabKey, XUngrabKey, XGrabServer, XUngrabServer */
+static Status x_iconify_window(Display *dp, Window w, int screen) { (void)dp; (void)screen; drawable *d = find(w); if (d && d->mac) mx_window_minimize(d->mac); return 1; }
+static Status x_withdraw_window(Display *dp, Window w, int screen) { (void)screen; return x_unmap(dp, w); }
+static Status x_reconfigure_wm_window(Display *dp, Window w, int screen, unsigned m, XWindowChanges *c) { (void)screen; return x_configure_window(dp, w, m, c); }
+static int x_reparent_window(Display *dp, Window w, Window parent, int x, int y) {
+    (void)dp; drawable *d = find(w); if (!d) return 1;
+    d->parent = parent; d->x = x; d->y = y;
+    if (wants(d, StructureNotifyMask)) { XEvent e; base_event(&e, ReparentNotify, w); e.xreparent.event = w; e.xreparent.window = w; e.xreparent.parent = parent; e.xreparent.x = x; e.xreparent.y = y; push_event(&e); }
+    return 1;
+}
+static int x_restack_windows(Display *dp, Window *ws, int n) { (void)dp; (void)ws; (void)n; return 1; }
+static int x_screen_number_of_screen(Screen *s) { (void)s; return 0; }
+static int x_set_window_background_pixmap(Display *dp, Window w, Pixmap p) { (void)dp; (void)p; drawable *d = find(w); if (d) d->has_bg = 0; return 1; }
+static void x_mb_set_wm_properties(Display *dp, Window w, const char *name, const char *icon, char **argv, int argc, XSizeHints *nh, XWMHints *wh, XClassHint *ch) {
+    x_utf8_set_wm_properties(dp, w, name, icon, argv, argc, nh, wh, ch);   /* the locale is UTF-8 */
+    if (name) x_store_name(dp, w, name);
+}
+/* a text property as a list of strings (the locale is UTF-8, so STRING and UTF8_STRING read the same) */
+static int x_mb_text_property_to_text_list(Display *dp, const XTextProperty *tp, char ***list, int *count) {
+    (void)dp; *list = 0; *count = 0;
+    if (!tp || !tp->value || tp->format != 8) return XNoMemory;
+    int n = 1; for (unsigned long k = 0; k < tp->nitems; k++) if (!tp->value[k]) n++;
+    char **l = calloc((size_t)n + 1, sizeof *l); const char *s = (const char *)tp->value; int j = 0;
+    for (unsigned long k = 0; j < n; ) { size_t len = strnlen(s + k, tp->nitems - k); l[j++] = strndup(s + k, len); k += len + 1; if (k > tp->nitems) break; }
+    *list = l; *count = j; return Success;
+}
+/* XKB: absent (the core keyboard map is the one there is) */
+static Bool x_xkb_library_version(int *major, int *minor) { if (major) *major = 1; if (minor) *minor = 0; return True; }
+static Bool x_xkb_query_extension(Display *dp, int *op, int *ev, int *err, int *major, int *minor) {
+    (void)dp; (void)op; (void)ev; (void)err; (void)major; (void)minor; return False;
+}
+static Bool x_false(void) { return False; }                     /* XkbSelectEvents, XkbSelectEventDetails, XkbBell */
+static void *x_null(void) { return 0; }                         /* XkbGetMap */
+static Status x_bad_implementation(void) { return BadImplementation; }   /* XkbGetUpdatedMap, XkbGetNames, XkbGetState, XkbGetControls */
+static void x_nothing_v(void) {}                                /* XkbFreeKeyboard */
+static unsigned x_xkb_keysym_to_modifiers(Display *dp, KeySym ks) { (void)dp; (void)ks; return 0; }
+static void xc_prefetch_max_request(xcb_connection_t *c) { (void)c; }
+
 /* ---------------------------------------------------------------- the test hook */
 /* DAISY_X11_TEST="<ms>:<step>,<step>,...": DAISY's own test runs drive the program from inside, after <ms>; unset,
    nothing runs. The steps go into the program's own event queue only (never to the Mac's), run in pump() on the
@@ -1999,6 +2086,27 @@ static const struct { const char *lib, *name; void *fn; } table[] = {
     {"x11", "XStringToKeysym", x_string_to_keysym}, {"x11", "XKeysymToString", x_keysym_to_string},
     {"x11", "XDisplayKeycodes", x_display_keycodes}, {"x11", "XGetKeyboardMapping", x_get_keyboard_mapping},
     {"x11", "XAutoRepeatOn", x_ok}, {"x11", "XAutoRepeatOff", x_ok}, {"x11", "XkbSetDetectableAutoRepeat", x_ok},
+    {"x11", "XAddConnectionWatch", x_add_connection_watch}, {"x11", "XRemoveConnectionWatch", x_remove_connection_watch},
+    {"x11", "XProcessInternalConnection", x_process_internal_connection}, {"x11", "XAddExtension", x_add_extension},
+    {"x11", "XInitExtension", x_init_extension}, {"x11", "XESetCloseDisplay", x_eset}, {"x11", "XESetCreateGC", x_eset},
+    {"x11", "XESetCopyGC", x_eset}, {"x11", "XESetFreeGC", x_eset}, {"x11", "XESetFlushGC", x_eset}, {"x11", "XESetError", x_eset},
+    {"x11", "XCreatePixmapCursor", x_create_pixmap_cursor}, {"x11", "XQueryBestCursor", x_query_best_cursor},
+    {"x11", "XMaxRequestSize", x_max_request_size}, {"x11", "XExtendedMaxRequestSize", x_extended_max_request_size},
+    {"x11", "XNextRequest", x_next_request}, {"x11", "XLastKnownRequestProcessed", x_last_known_request},
+    {"x11", "XGetEventData", x_get_event_data}, {"x11", "XFreeEventData", x_free_event_data}, {"x11", "XGetMotionEvents", x_get_motion_events},
+    {"x11", "XGetModifierMapping", x_get_modifier_mapping}, {"x11", "XFreeModifiermap", x_free_modifiermap},
+    {"x11", "XRefreshKeyboardMapping", x_refresh_keyboard_mapping}, {"x11", "XGetWMNormalHints", x_get_wm_normal_hints},
+    {"x11", "XGrabKey", x_grab_key}, {"x11", "XUngrabKey", x_grab_key}, {"x11", "XGrabServer", x_grab_key}, {"x11", "XUngrabServer", x_grab_key},
+    {"x11", "XIconifyWindow", x_iconify_window}, {"x11", "XWithdrawWindow", x_withdraw_window},
+    {"x11", "XReconfigureWMWindow", x_reconfigure_wm_window}, {"x11", "XReparentWindow", x_reparent_window},
+    {"x11", "XRestackWindows", x_restack_windows}, {"x11", "XScreenNumberOfScreen", x_screen_number_of_screen},
+    {"x11", "XSetWindowBackgroundPixmap", x_set_window_background_pixmap}, {"x11", "XmbSetWMProperties", x_mb_set_wm_properties},
+    {"x11", "XmbTextPropertyToTextList", x_mb_text_property_to_text_list}, {"x11", "Xutf8TextPropertyToTextList", x_mb_text_property_to_text_list},
+    {"x11", "XkbLibraryVersion", x_xkb_library_version}, {"x11", "XkbQueryExtension", x_xkb_query_extension},
+    {"x11", "XkbSelectEvents", x_false}, {"x11", "XkbSelectEventDetails", x_false}, {"x11", "XkbBell", x_false},
+    {"x11", "XkbGetMap", x_null}, {"x11", "XkbGetUpdatedMap", x_bad_implementation}, {"x11", "XkbGetNames", x_bad_implementation},
+    {"x11", "XkbGetState", x_bad_implementation}, {"x11", "XkbGetControls", x_bad_implementation}, {"x11", "XkbFreeKeyboard", x_nothing_v},
+    {"x11", "XkbKeysymToModifiers", x_xkb_keysym_to_modifiers}, {"xcb", "xcb_prefetch_maximum_request_length", xc_prefetch_max_request},
     {"x11", "XSetLocaleModifiers", x_set_locale_modifiers}, {"x11", "XSupportsLocale", x_ok}, {"x11", "XGetDefault", x_get_default},
     {"x11", "XResourceManagerString", absent0}, {"x11", "XrmInitialize", x_nothing}, {"x11", "XGetErrorText", x_get_error_text},
     {"x11", "XOpenIM", absent0}, {"x11", "XFilterEvent", x_zero}, {"x11", "XFreeStringList", x_free_font_names},

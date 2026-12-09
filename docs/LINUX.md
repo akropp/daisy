@@ -647,6 +647,25 @@ packages (45 MB): 72 modules, nothing unresolved, once the following were in pla
 - **Next (not done):** the X11 layer's coverage of what GTK 3 calls at run time (XKB, visuals with depth 32,
   properties, selections, XIM answered absent), measured on the first run with DAISY_X11_TRACE=1; GDK's async requests
   (`_XGetRequest` answered 0) if a path reaches them.
+- **After the first run (2026-12-08, M4, rc 79 at XAddConnectionWatch).** One batch from that run's stops and an offline
+  census of the closure (tools/lx_census.py for X; every libc wrapper the closure imports checked against the 64-bit
+  table). System calls added: statx (its device given as the major and minor that makedev turns back into stat's
+  st_dev), statfs and fstatfs (ext4's magic on a local volume, NFS's on a remote one), eventfd and eventfd2 (an 8-byte
+  counter over a pipe, readable while above zero: GLib's GWakeup), epoll on kqueue (ET = EV_CLEAR, ONESHOT =
+  EV_DISPATCH, the 12-byte packed event on x86-64), memfd_create (an unlinked temporary file), ftruncate/truncate,
+  fchmod/chmod/fchmodat, the chown family, fdatasync, sync/syncfs, link/linkat, symlink/symlinkat, utimensat (UTIME_NOW
+  and UTIME_OMIT renumbered), renameat2 (NOREPLACE, EXCHANGE), flock, fchdir, sendfile (read and write), the xattr
+  family (ENOATTR as ENODATA), getresuid/getresgid, getgroups, the session and group calls, getcpu, getrusage, times,
+  get/setpriority, the scheduler queries, mlock, itimers, fadvise64 (advice only), fallocate (EOPNOTSUPP: glibc writes
+  the blocks). Refused on purpose, ENOSYS with no "not in the layer" line, each caller having another way: inotify (GLib's
+  file monitor polls instead), close_range, copy_file_range, pidfd_open, signalfd, capget; splice answers EINVAL (GLib
+  copies by read and write). X: connection watches (accepted, never called: the display is in-process), XAddExtension
+  and XESet* (cairo's close hook), XInitExtension (absent), the modifier map, XGetWMNormalHints, pixmap cursors, request
+  sizes and serials, XI2 event data (none), iconify/withdraw/reparent/restack, XmbSetWMProperties and the text list,
+  XKB reported absent (the core keyboard map) with its other calls answering "no". The census's remaining list is the
+  XInput, RandR, RENDER, SHAPE and MIT-SHM calls, whose libraries are absent stand-ins answering 0 (each extension's
+  query says "not present" first). Not in the table yet (no caller expected): waitid, recvmmsg/sendmmsg, mount and the
+  namespace calls, setuid and friends. Proof: tests/linux/fscalls.c in the x86-64 suite (a no-libc probe of each call).
 
 ## 5c. Qt 5 and Qt 6 (begun 2026-12-09, JuffEd and FeatherPad)
 
