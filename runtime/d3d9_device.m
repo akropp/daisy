@@ -348,7 +348,14 @@ COM(IDirect3D9, CreateDevice, 7) {
 }
 
 #define DEV device *d = g_dev; (void)d
-COM(IDirect3DDevice9, QueryInterface, 3) { PUTOBJ(a[2], a[0]); return 0; }
+/* This device is not a Direct3D 9Ex one, and must say so: D3DX asks (IID_IDirect3DDevice9Ex) and, told yes, refuses
+   every managed-pool texture as an invalid call (SFMB's D3DXCreateTexture came back empty and the game read through
+   it). A successful query also takes a reference, which the asker releases. */
+COM(IDirect3DDevice9, QueryInterface, 3) {
+    static const uint8_t ex[16] = {0xce, 0x10, 0x8b, 0xb1, 0x49, 0x26, 0x5a, 0x40, 0x87, 0x0f, 0x95, 0xf7, 0x77, 0xd4, 0x31, 0x3a};
+    if (a[1] && !memcmp(P(a[1]), ex, 16)) { if (a[2]) *(uint32_t *)P(a[2]) = 0; return 0x80004002; }   /* E_NOINTERFACE */
+    ((uint32_t *)P(a[0]))[CO_REF]++; PUTOBJ(a[2], a[0]); return 0;
+}
 COM(IDirect3DDevice9, AddRef, 1) { return ++((uint32_t *)P(a[0]))[CO_REF]; }
 COM(IDirect3DDevice9, Release, 1) { uint32_t *o = P(a[0]); return o[CO_REF] ? --o[CO_REF] : 0; }
 COM(IDirect3DDevice9, TestCooperativeLevel, 1) { return D3D_OK; }
