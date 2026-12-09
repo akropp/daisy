@@ -306,6 +306,13 @@ BOTH(21, setsockopt, 5, {
     int lvl = a[1], opt = a[2];
     if (lvl == 0xffff && opt == 0x80) { uint16_t *w = P(a[3]); struct linger lg = {w[0], w[1]}; setsockopt(a[0], SOL_SOCKET, SO_LINGER, &lg, sizeof lg); return 0; }
     if (lvl == 0xffff && opt == 0xfffffffb) return 0;    /* SO_DONTLINGER */
+    /* SO_SNDTIMEO / SO_RCVTIMEO: Windows gives milliseconds in a DWORD, this system wants a timeval. Passed through,
+       it was refused and the refusal ignored, so a receive with a time limit waited for ever (a program that asks
+       a time server at start hung on a lost reply). */
+    if (lvl == 0xffff && (opt == 0x1005 || opt == 0x1006) && a[4] >= 4) {
+        uint32_t ms = *(uint32_t *)P(a[3]); struct timeval tv = {ms / 1000, (ms % 1000) * 1000};
+        setsockopt(a[0], SOL_SOCKET, opt == 0x1005 ? SO_SNDTIMEO : SO_RCVTIMEO, &tv, sizeof tv); return 0;
+    }
     if (setsockopt(a[0], lvl, opt, P(a[3]), a[4])) { if (errno == ENOPROTOOPT || errno == EINVAL) return 0; wsa_err(); return 0xffffffff; }
     return 0;
 })
