@@ -623,6 +623,25 @@ nested `a64_go` (as `a64_call64`).
   SDL_vasprintf), which the bridge cannot hand to the Mac's SDL, are answered by the program's own glibc (`GUEST_LIBC`:
   the stub jumps to it through its PLT).
 
+## 5b. GTK 3 (begun 2026-12-09, mousepad)
+
+What a Debian GTK 3 program needs on the Mac, found by linking mousepad (Debian 13, amd64) offline with its 133
+packages (45 MB): 72 modules, nothing unresolved, once the following were in place.
+- **Done:** the X extensions the X11 layer does not offer are absent libraries (XFixes, Xcursor, Damage, Composite,
+  Xinerama, xcb RENDER and MIT-SHM, Xlib-xcb, SM, ICE, XScreenSaver, XTest; `ABSENT_PREFIX` names what each answers), so
+  GDK and cairo learn they are not there and take core Xlib (core cursors, one screen, images through XPutImage/MIT-SHM).
+  Xlib's internals and XSync that GDK and cairo import but the bridge's headers do not declare (`_XReply`, `_XGetRequest`,
+  `XESetCloseDisplay`, `XSynchronize`, `XSync*`, `xcb_send_request` and the like) answer 0 (`BRIDGE_ZERO`). The runtime
+  sets, when unset, GDK_BACKEND=x11, NO_AT_BRIDGE=1, GTK_A11Y=none, GTK_IM_MODULE=gtk-im-context-simple and
+  GSETTINGS_BACKEND=keyfile. libsystemd0 and libxkbcommon0 are fetched (DT_NEEDED), daemons are not.
+  Fonts: fontconfig reads /etc/fonts and /usr/share/fonts from the package through the path map; its cache goes to
+  XDG_CACHE_HOME. D-Bus: with no session bus GApplication runs non-unique.
+- **Next (not done):** GSettings schemas compiled at conversion (mousepad needs `org.xfce.mousepad` in
+  gschemas.compiled, which Debian's postinst makes: a GVDB writer, or the converted glib-compile-schemas run once);
+  gdk-pixbuf's loaders.cache likewise (and the loader modules in the build set: `--dlopen`); librsvg for the symbolic
+  icons; the X11 layer's coverage of what GTK 3 calls at run time (XKB, visuals with depth 32, properties, selections,
+  XIM answered absent), measured on the first run; GDK's async requests (`_XGetRequest` answered 0) if a path reaches them.
+
 ## 6. Display, graphics, sound, input, fonts
 
 | Linux | onto | reuse in DAISY |

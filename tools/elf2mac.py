@@ -850,15 +850,16 @@ DEBIAN_SNAPSHOT = '20261121T120000Z'
 DEBIAN_INDEX = {'amd64': 'be3d7d96a040eda0505c1808cccc67f183bbc05dff0842c50f88e6c396557412',
                 'arm64': '5b9a010e6730e4019e90fcb81c92ad59f061955890d691b7d111637d3f8d3dab'}
 DEB_SKIP = {
-    # the userland kit's glibc set, and what only system tools use
+    # the userland kit's glibc set, and system daemons and tools no program links (libraries stay: libsystemd0 and
+    # libxkbcommon0 are DT_NEEDED by libdbus and GTK)
     'libc6', 'libgcc-s1', 'libstdc++6', 'libc-bin', 'libc-l10n', 'locales', 'gcc-14-base', 'debconf', 'dpkg', 'adduser',
     'init-system-helpers', 'sensible-utils', 'debianutils', 'lsb-base', 'sysvinit-utils', 'dbus', 'dbus-bin', 'dbus-daemon',
-    'dbus-session-bus-common', 'dbus-system-bus-common', 'systemd', 'libsystemd0', 'libudev1', 'udev', 'perl-base',
+    'dbus-session-bus-common', 'dbus-system-bus-common', 'systemd', 'systemd-sysv', 'udev', 'perl-base',
     # the bridges (BRIDGES) and absent stand-ins (ABSENT_LIBS): the Mac's libraries answer them
     'libsdl2-2.0-0', 'libgl1', 'libglx0', 'libopengl0', 'libegl1', 'libglx-mesa0', 'libegl-mesa0', 'libgl1-mesa-dri',
     'libvulkan1', 'mesa-vulkan-drivers', 'libgles2', 'libx11-6', 'libxext6', 'libxi6', 'libxrandr2', 'libxrender1', 'libxcb1',
     'libasound2t64', 'libasound2-data', 'libpulse0', 'libdrm2', 'libgbm1', 'libwayland-client0', 'libwayland-cursor0',
-    'libwayland-egl1', 'libwayland-server0', 'libdecor-0-0', 'libxkbcommon0'}
+    'libwayland-egl1', 'libwayland-server0', 'libdecor-0-0'}
 DEB_MAX_PACKAGES, DEB_MAX_BYTES = 400, 2 << 30
 
 
@@ -2064,7 +2065,32 @@ LIBC_SAME = {'SDL_sscanf': 'sscanf', 'SDL_vsscanf': 'vsscanf', 'SDL_snprintf': '
 ABSENT_LIBS = {'libwayland-client.so.0': 'Wayland (no compositor on the Mac: the program is given X11 instead)',
                'libwayland-cursor.so.0': 'Wayland cursors', 'libwayland-egl.so.1': 'Wayland EGL windows',
                'libwayland-server.so.0': 'a Wayland compositor', 'libgbm.so.1': 'GBM (Mesa\'s kernel buffers)',
-               'libdrm.so.2': 'DRM (the Linux kernel\'s GPU interface)'}
+               'libdrm.so.2': 'DRM (the Linux kernel\'s GPU interface)',
+               # X extensions the X11 layer does not offer: a toolkit asks and is told they are not there (GTK 3 and
+               # cairo then take Xlib's core requests): XFixes, Xcursor (core cursors instead), Damage, Composite,
+               # Xinerama (one screen), xcb's RENDER and MIT-SHM, and X session management
+               'libXfixes.so.3': 'XFixes', 'libXcursor.so.1': 'Xcursor (core cursors instead)', 'libXdamage.so.1': 'Damage',
+               'libXcomposite.so.1': 'Composite', 'libXinerama.so.1': 'Xinerama (one screen)', 'libxcb-render.so.0': 'xcb RENDER',
+               'libxcb-shm.so.0': 'xcb MIT-SHM', 'libX11-xcb.so.1': 'Xlib-xcb', 'libSM.so.6': 'X session management',
+               'libICE.so.6': 'X inter-client exchange', 'libXss.so.1': 'the screen saver extension', 'libXtst.so.6': 'XTest'}
+# what an unversioned import of an absent library is called (its functions and data): the stand-in answers these
+ABSENT_PREFIX = {'libXfixes.so.3': ('XFixes',), 'libXcursor.so.1': ('Xcursor',), 'libXdamage.so.1': ('XDamage',),
+                 'libXcomposite.so.1': ('XComposite',), 'libXinerama.so.1': ('Xinerama',), 'libxcb-render.so.0': ('xcb_render',),
+                 'libxcb-shm.so.0': ('xcb_shm',), 'libX11-xcb.so.1': ('XGetXCBConnection', 'XSetEventQueueOwner'),
+                 'libSM.so.6': ('Smc', 'Sms'), 'libICE.so.6': ('Ice', '_Ice'), 'libXss.so.1': ('XScreenSaver',), 'libXtst.so.6': ('XTest',)}
+# names a bridged library's users import that its headers do not declare: Xlib's internals and XSync (which GTK 3 and
+# cairo reach for) answer 0 here, as the absent libraries do: functions that return 0, data that is zero
+BRIDGE_ZERO = {
+    'libX11.so.6': (('_XReply', '_XRead', '_XRead32', '_XReadPad', '_XEatData', '_XEatDataWords', '_XGetRequest', '_XSend',
+                     '_XData32', '_XDeqAsyncHandler', '_XGetAsyncReply', '_XSetLastRequestRead', '_XReadEvents',
+                     'XESetCloseDisplay', 'XESetEventToWire', 'XESetWireToEvent', 'XSynchronize', '_XFlush', '_XEventsQueued'),
+                    ('_XLockMutex_fn', '_XUnlockMutex_fn', '_Xglobal_lock')),
+    'libXext.so.6': (('XSyncQueryExtension', 'XSyncInitialize', 'XSyncCreateCounter', 'XSyncDestroyCounter', 'XSyncSetCounter',
+                      'XSyncIntToValue', 'XSyncIntsToValue', 'XSyncValueHigh32', 'XSyncValueLow32', 'XextAddDisplay',
+                      'XextCreateExtension', 'XextFindDisplay', 'XextRemoveDisplay', 'XextDestroyExtension'), ()),
+    'libxcb.so.1': (('xcb_send_request', 'xcb_send_request_with_fds', 'xcb_wait_for_reply', 'xcb_poll_for_reply',
+                     'xcb_get_reply_fds', 'xcb_get_maximum_request_length'), ('xcb_big_requests_id',)),
+}
 
 
 _ASM_SYM = re.compile(r'[A-Za-z_][A-Za-z0-9_.$]{0,255}')
@@ -2266,12 +2292,15 @@ def make_bridge(soname, spec, kit, ids, work, versions=None, mach='x86_64'):
             fw.append((nm, GUEST_LIBC[nm])); continue
         k = len(ids); ids.append((nm, api[nm][0], api[nm][1], spec['name']))
         fs.append((nm, stub_code(mach, 'bridge', LX_BRIDGE_NR + k)))
+    zf, zd = BRIDGE_ZERO.get(soname, ((), ()))
+    fs += [(n, stub_code(mach, 'zero')) for n in zf if n not in api]          # BRIDGE_ZERO: declared nowhere, answer 0
+    zobj = [(n, 64) for n in zd if n not in api]
     os.makedirs(work, exist_ok=True); so = os.path.join(work, soname)
     # the symbol versions the program's references ask for (ALSA_0.9, PULSE_0, ...): each name in its node, a node for
     # every version asked for, the rest in the last one, so ld.so finds every version it checks for
     vv = {nm: v for nm, v in versions.items() if nm in api} if versions else None
     if versions: vv.update({f'__lx_version_{k}': v for k, v in enumerate(sorted(set(versions.values()) - set(vv.values())))})
-    open(so, 'wb').write(elf_so(mach, soname, fs, [], (vv if versions else None), 'LX_BRIDGE', fw))
+    open(so, 'wb').write(elf_so(mach, soname, fs, zobj, (vv if versions else None), 'LX_BRIDGE', fw))
     return so, len(api), sum(1 for v in api.values() if v[1])
 
 
@@ -2417,7 +2446,8 @@ class Link:
                     for k, (nm, val, sz, typ, bind, shn) in enumerate(m.syms):
                         vi = m.versym[k] & 0x7fff
                         if not shn and nm and vi in m.vneed and m.vneed[vi][0] == n: want[nm] = (m.vneed[vi][1], typ, sz)
-                        elif not shn and nm and vi <= 1 and n in m.e.needed and nm.startswith(('wl_', 'gbm_', 'drm')): want.setdefault(nm, (None, typ, sz))
+                        elif not shn and nm and vi <= 1 and n in m.e.needed and nm.startswith(ABSENT_PREFIX.get(n, ('wl_', 'gbm_', 'drm'))):
+                            want.setdefault(nm, (None, typ, sz))
                 p = make_absent(n, want, os.path.join(self.work, 'absent'), self.mach)
                 self.absent.append((n, ABSENT_LIBS[n], len(want)))
             else:
@@ -5114,6 +5144,11 @@ def stub_arms(arm, d):
             f'fills with the C library\'s vsnprintf; bridged and zero stubs and a data symbol beside it',
             target == 'vsnprintf' and slot == off and (info & 0xffffffff) == (6 if mach == 'x86_64' else 1025)
             and syms['vsnprintf'][1] == 0 and syms['t_obj'][1] != 0 and 't_br' in syms, (mach, target, hex(off), slot and hex(slot)))
+    arm('every absent X extension has the names it answers (ABSENT_PREFIX), every zero-answered name is a bridged '
+        'library\'s (BRIDGE_ZERO), and a zero stub answers 0 on both machines',
+        set(ABSENT_PREFIX) <= set(ABSENT_LIBS) and set(BRIDGE_ZERO) <= set(BRIDGES)
+        and stub_code('x86_64', 'zero') == b'\x31\xc0\xc3' and stub_code('arm64', 'zero') == struct.pack('<II', 0xd2800000, 0xd65f03c0), '')
+
 
 def glift_reach_arms(arm, d):
     global H

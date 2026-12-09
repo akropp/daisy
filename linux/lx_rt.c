@@ -111,6 +111,12 @@ static void xdg(const char *name) {
     for (unsigned k = 0; k < sizeof v / sizeof *v; k++)
         if (!getenv(v[k].var)) { snprintf(p, sizeof p, v[k].fmt, home, name); setenv(v[k].var, p, 0); }
     if (!getenv("XDG_RUNTIME_DIR") && getenv("TMPDIR")) setenv("XDG_RUNTIME_DIR", getenv("TMPDIR"), 0);
+    /* GTK and GLib on the Mac (each only when the user has not set it): the X11 backend (Wayland is an absent library),
+       no accessibility bus (there is no AT-SPI daemon to reach), GTK's own input method (no ibus), settings in a key
+       file under XDG_CONFIG_HOME (the dconf module talks to a daemon that is not there) */
+    static const char *const gtk[][2] = {{"GDK_BACKEND", "x11"}, {"NO_AT_BRIDGE", "1"}, {"GTK_A11Y", "none"},
+                                         {"GTK_IM_MODULE", "gtk-im-context-simple"}, {"GSETTINGS_BACKEND", "keyfile"}};
+    for (unsigned k = 0; k < sizeof gtk / sizeof *gtk; k++) setenv(gtk[k][0], gtk[k][1], 0);
 }
 
 /* ---------------------------------------------------------------- a program linked with libraries (lx_link) */
