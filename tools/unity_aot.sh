@@ -417,7 +417,8 @@ if [ -n "$BCL" ]; then
     if [ "$DRY" = 1 ]; then run python3 -I -B "$H/tools/unity.py" legacy-bcl "$MANAGED" "$CACHE/build/$BRANCH/classlibs/$BCL" "$OUT/managed-in"
     else
         python3 -I -B "$H/tools/unity.py" legacy-bcl "$MANAGED" "$CACHE/build/$BRANCH/classlibs/$BCL" "$OUT/managed-in" > "$OUT/bcl.json" || die "legacy-bcl failed"
-        say "class library: $(python3 -I -c 'import json,sys; j=json.load(open(sys.argv[1])); print(f"{len(j[\"replace\"])} framework assemblies replaced, {len(j[\"add\"])} added, {len(j[\"keep\"])} of the game kept")' "$OUT/bcl.json")"
+        # (no backslash inside an f-string: the Mac's own python3 is 3.9, which refuses one, and this line said nothing)
+        say "class library: $(python3 -I -c 'import json,sys; j=json.load(open(sys.argv[1])); print("%d framework assemblies replaced, %d added, %d of the game kept" % (len(j["replace"]), len(j["add"]), len(j["keep"])))' "$OUT/bcl.json")"
         cp -R "$CACHE/build/$BRANCH/classlibs/etc" "$OUT/etc"
     fi
     MANAGED="$OUT/managed-in"
