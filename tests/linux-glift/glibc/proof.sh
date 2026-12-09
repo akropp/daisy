@@ -17,6 +17,7 @@ case "$mach" in riscv64|ppc64le|mips64el|mipsel) ;; *) echo "proof: riscv64, ppc
 case "$kind" in static|dynamic) ;; *) echo "proof: static or dynamic" >&2; exit 2;; esac
 work=${3:-$top/build/glift-$mach-$kind-proof}; arch=${4:-$(uname -m)}; PY=${DAISY_PY:-python3}
 mkdir -p "$work"; work=$(cd "$work" && pwd)
+bash "$top/tools/preflight.sh" "$top" "$work" || exit 1   # an absolute, fresh work folder (logs stay in it), bash, disk
 sw=$(sysctl -n vm.swapusage | awk '{gsub("M","",$3); gsub("M","",$6); if ($3 > 0) printf "%d", 100 * $6 / $3; else print 0}')
 fr=$(memory_pressure | awk -F': ' '/free percentage/ {gsub("%","",$2); print $2}')
 echo "proof: $mach $kind; swap ${sw}% used, ${fr}% free; python $("$PY" -c 'import sys; print(sys.version.split()[0])'); arch $arch"

@@ -6,7 +6,8 @@
 set -e
 W="${1:?work folder}"; D="$(cd "$(dirname "$0")/../../.." && pwd)"; PY="${DAISY_PY:-python3}"
 HA=x86_64; [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && HA=arm64
-mkdir -p "$W/pkg/usr/bin"
+mkdir -p "$W/pkg/usr/bin"; W="$(cd "$W" && pwd)"
+bash "$D/tools/preflight.sh" "$D" "$W" capstone $( [ -z "${2:-}" ] && echo lld ) || exit 1   # an absolute, fresh work folder (logs stay in it), bash, disk, capstone; lld unless a prebuilt dyn32 is given
 export DAISY_LINUX_KIT32="${DAISY_LINUX_KIT32:-$W/kit32}" DAISY_LIFT_CACHE="${DAISY_LIFT_CACHE:-$W/liftcache}"
 "$PY" -I -B -c "import sys; sys.path.insert(0, '$D/tools'); import elf2mac as E; print(E.userland_kit(pkgs=E.USERLAND32))"
 K="$DAISY_LINUX_KIT32/usr/lib/i386-linux-gnu"

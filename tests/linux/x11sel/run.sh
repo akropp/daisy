@@ -7,7 +7,8 @@
 # headers it is an error, never a layer compiled to nothing (which once passed a "compiles clean" check).
 set -e
 here=$(cd "$(dirname "$0")" && pwd); top=$(cd "$here/../../.." && pwd)
-W=${1:-$top/build/x11sel}; mkdir -p "$W"; PY=${DAISY_PY:-python3}
+W=${1:-$top/build/x11sel}; mkdir -p "$W"; W=$(cd "$W" && pwd); PY=${DAISY_PY:-python3}
+bash "$top/tools/preflight.sh" "$top" "$W" || exit 1   # an absolute, fresh work folder (logs stay in it), bash, disk
 hc=${DAISY_X11_HEADERS:-$HOME/Library/Caches/DAISY/linux-kit/x11-headers}
 inc=${DAISY_X11_INC:-$hc/usr/include}
 if [ ! -e "$inc/X11/Xlib.h" ]; then

@@ -13,7 +13,8 @@
 # Needs: clang, ld.lld, a Python with capstone (DAISY_PY). Small: tiny compiles and tiny lifts, one at a time.
 set -e
 W="${1:?work folder}"; D="$(cd "$(dirname "$0")/../.." && pwd)"; PY="${DAISY_PY:-python3}"
-mkdir -p "$W"
+mkdir -p "$W"; W="$(cd "$W" && pwd)"
+bash "$D/tools/preflight.sh" "$D" "$W" capstone $( [ -z "${DAISY_PREBUILT:-}" ] && echo lld ) || exit 1   # an absolute, fresh work folder (logs stay in it), bash, disk, capstone; lld unless DAISY_PREBUILT
 # DAISY_PREBUILT=1: the Linux programs were compiled on another Mac into this same work folder (an Intel Mac has no
 # ld.lld): every compile line is skipped and the rest runs as it is. Builds are for this Mac's processor.
 mk() { [ -n "$DAISY_PREBUILT" ] || "$@"; }

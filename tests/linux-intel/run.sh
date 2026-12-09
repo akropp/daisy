@@ -18,8 +18,8 @@
 # An app passes when it is still running after APP_SECS seconds (default 30) and its log has no memory fault, crash or
 # missing-library line; it is then stopped. Apps draw windows: run this from a logged-in session on the Mac (Terminal,
 # or Screen Sharing), not from a plain ssh shell, or the app rows read FAIL for want of a window server.
-# Needs: the Mac's clang, ld.lld (DAISY_LLVM: an LLVM folder with bin/ld.lld; default ~/toolchains/llvm-22.1.8, then
-# Homebrew's), a Python with capstone (DAISY_PY), network access to snapshot.debian.org, and SDL2 for Blob Wars
+# Needs (tools/preflight.sh checks them first, and that the work folder is absolute and fresh): the Mac's clang, ld.lld
+# (DAISY_LLVM: an LLVM folder with bin/ld.lld; else ~/toolchains/llvm-22.1.8, ~/toolchains/llvm-mingw-20261202, Homebrew's), a Python with capstone (DAISY_PY), network access to snapshot.debian.org, and SDL2 for Blob Wars
 # (DAISY_SDL2, else /usr/local/lib/libSDL2-2.0.0.dylib). ONLY=<row name substring> runs the matching rows only.
 # Exit status 0 only when every row is PASS.
 set -u
@@ -27,8 +27,13 @@ D="$(cd "$(dirname "$0")/../.." && pwd)"; cd "$D" || exit 2
 W="${1:-$D/build/linux-intel}"; mkdir -p "$W"; W="$(cd "$W" && pwd)"
 PY="${DAISY_PY:-python3}"; export DAISY_PY="$PY"; APP_SECS="${APP_SECS:-30}"; ONLY="${ONLY:-}"
 if [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then echo "run.sh: this is Apple silicon; run it on the Intel Mac"; exit 2; fi
-LL="${DAISY_LLVM:-$HOME/toolchains/llvm-22.1.8}"
-for b in "$LL/bin" /usr/local/opt/llvm/bin /usr/local/opt/lld/bin; do [ -x "$b/ld.lld" ] && { export PATH="$b:$PATH"; break; }; done
+# ld.lld: the first of DAISY_LLVM, ~/toolchains/llvm-22.1.8, ~/toolchains/llvm-mingw-20261202 (what the Mac Pro has),
+# Homebrew's. Only ld.lld is put on PATH, through a folder of its own (a toolchain's clang - llvm-mingw's targets
+# Windows - must not replace the Mac's), and DAISY_LLVM names that folder for preflight and the scripts below.
+for b in ${DAISY_LLVM:+"$DAISY_LLVM/bin"} "$HOME/toolchains/llvm-22.1.8/bin" "$HOME/toolchains/llvm-mingw-20261202/bin" /usr/local/opt/llvm/bin /usr/local/opt/lld/bin; do
+    if [ -x "$b/ld.lld" ]; then mkdir -p "$W/lld/bin"; ln -sf "$b/ld.lld" "$W/lld/bin/ld.lld"; export DAISY_LLVM="$W/lld" PATH="$W/lld/bin:$PATH"; break; fi
+done
+bash "$D/tools/preflight.sh" "$D" "$W" capstone lld gui || exit 1
 echo "run.sh: $(sw_vers -productVersion) $(uname -m); python $("$PY" -c 'import sys; print(sys.version.split()[0])'); ld.lld $(command -v ld.lld || echo MISSING); work $W"
 LOGS="$W/logs"; mkdir -p "$LOGS"; ROWS=()
 

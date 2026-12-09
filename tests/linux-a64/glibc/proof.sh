@@ -11,6 +11,7 @@ set -e
 here=$(cd "$(dirname "$0")" && pwd); top=$(cd "$here/../../.." && pwd)
 work=${1:-$top/build/a64-glibc-proof}; arch=${2:-$(uname -m)}; PY=${DAISY_PY:-python3}
 mkdir -p "$work"; work=$(cd "$work" && pwd)
+bash "$top/tools/preflight.sh" "$top" "$work" $( [ "${DAISY_A64_REBUILD:-0}" = 1 ] && echo lld ) || exit 1   # an absolute, fresh work folder (logs stay in it), bash, disk; lld only to rebuild
 sw=$(sysctl -n vm.swapusage | awk '{gsub("M","",$3); gsub("M","",$6); if ($3 > 0) printf "%d", 100 * $6 / $3; else print 0}')
 fr=$(memory_pressure | awk -F': ' '/free percentage/ {gsub("%","",$2); print $2}')
 echo "proof: swap ${sw}% used, ${fr}% free; python $("$PY" -c 'import sys; print(sys.version.split()[0])'); arch $arch"
