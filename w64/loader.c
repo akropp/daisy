@@ -47,12 +47,10 @@ int w64_has_luajit(void) {
     return found;
 }
 #define AT(m, rva, T) ((T *)(uintptr_t)((m)->base + (rva)))
-#ifdef DAISY_MANAGED
-/* a .NET program's threads are started by its runtime, not by CreateThread: each gets its thread block on first use */
+/* every thread gets its thread block on first use: a .NET runtime, Unity's Mono (its Finalizer and GC threads) and
+   any Mac library start threads that never went through CreateThread. Without this, GetCurrentThreadId on Mono's
+   Finalizer thread read 0x48 off a NULL block and Jenga died on Intel after ~40 s. */
 uint8_t *w64_teb(void) { void w64_thread_attach(void); uint8_t *t = pthread_getspecific(g_key); if (!t) { w64_thread_attach(); t = pthread_getspecific(g_key); } return t; }
-#else
-uint8_t *w64_teb(void) { return pthread_getspecific(g_key); }
-#endif
 static void w64_thread_notify(uint32_t reason);
 
 static uint8_t w64_peb[0x1000];
