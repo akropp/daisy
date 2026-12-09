@@ -709,6 +709,14 @@ packages (45 MB): 72 modules, nothing unresolved, once the following were in pla
   are the system's (OpenGL.framework) or the layer's own (X11, ALSA, PulseAudio); EGL has no Mac library DAISY ships.
   GTK 3 printing: the Print to File back-end is linked (PDF, PostScript, SVG through cairo); CUPS's is not, and GTK
   skips a back-end that does not load, so the dialog lists no printers from it rather than failing.
+- **Fast rebuild (2026-12-08).** The x86-64 route's program unit (the program and the package's libraries, placed for
+  it) is in the lift cache too, keyed on every module's bytes and place, discovery's starting points inside them and
+  the relocated image they hold, beside the lifter fingerprint (lift_a64.py, lx_cpu.h, the runtime headers, the
+  discovery code, the compiler and flags). A change to the Linux layer alone (linux/*.c and .m, the X11 layer) changes
+  none of that: a conversion again reuses every lifted object and only compiles the layer, links and signs. The build
+  says "lift: N of N units reused from the cache". Debian packages fetched for a .deb's closure are kept by their
+  SHA-256 (~/Library/Caches/DAISY/debs, DAISY_DEB_CACHE; checked again on use), so the closure is not downloaded
+  again either.
 
 ## 5c. Qt 5 and Qt 6 (begun 2026-12-09, JuffEd and FeatherPad)
 

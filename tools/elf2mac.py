@@ -917,6 +917,25 @@ def deb_closure(depends, idx, prov, skip=DEB_SKIP):
     return out, missing
 
 
+DEB_CACHE = os.environ.get('DAISY_DEB_CACHE') or os.path.expanduser('~/Library/Caches/DAISY/debs')
+
+
+def deb_cache_get(sha, size):
+    """a Debian package fetched before, by the SHA-256 the pinned index gives it (checked again: a cache is not trusted)"""
+    if not sha: return None
+    f = os.path.join(DEB_CACHE, sha[:2], sha)
+    if not os.path.isfile(f) or os.path.getsize(f) != size: return None
+    b = open(f, 'rb').read()
+    return b if hashlib.sha256(b).hexdigest() == sha else None
+
+
+def deb_cache_put(sha, b):
+    f = os.path.join(DEB_CACHE, sha[:2], sha)
+    try:
+        os.makedirs(os.path.dirname(f), exist_ok=True); open(f + '.tmp', 'wb').write(b); os.replace(f + '.tmp', f)
+    except OSError: pass   # a cache that cannot be written only means the next conversion fetches it again
+
+
 def deb_deps(info, R, fetch=None, where=None):
     """the packages a .deb needs (deb_closure of its Depends) fetched from the pinned Debian 13 snapshot, each checked
     against the index's SHA-256, and unpacked into the same folder: a Linux "/" holding the program, its data and its
@@ -948,9 +967,11 @@ def deb_deps(info, R, fetch=None, where=None):
     for d in pkgs:
         n = int(d.get('Size') or 0)
         url = f'https://snapshot.debian.org/archive/debian/{DEBIAN_SNAPSHOT}/{d["Filename"]}'
-        b = fetch(url) if fetch else get(url, n)
+        b = deb_cache_get(d.get('SHA256'), n) if not fetch else None
+        if b is None: b = fetch(url) if fetch else get(url, n)
         if len(b) != n or hashlib.sha256(b).hexdigest() != d.get('SHA256'):
             raise SystemExit(f'elf2mac: {d["Package"]} from the Debian snapshot is not the file its index names (size or SHA-256 differs)')
+        if not fetch: deb_cache_put(d['SHA256'], b)
         _deb_data(io.BytesIO(b), R)
         done.append(f'{d["Package"]} {d["Version"]}')
     if done: print(f'elf2mac: {len(done)} Debian 13 packages it needs, fetched and checked: {", ".join(done)}')
@@ -971,11 +992,14 @@ def deb_fetch_named(arch, out, names, keep=False, fetch=None, where=None):
     for n in names:
         d = idx.get(n) or idx[prov[n]]; size = int(d.get('Size') or 0)
         url = f'https://snapshot.debian.org/archive/debian/{DEBIAN_SNAPSHOT}/{d["Filename"]}'
-        if fetch: b = fetch(url)
+        b = deb_cache_get(d.get('SHA256'), size) if not fetch else None
+        if b is not None: pass
+        elif fetch: b = fetch(url)
         else:
             with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'DAISY'}), timeout=600) as r: b = r.read(size + 1)
         if len(b) != size or hashlib.sha256(b).hexdigest() != d.get('SHA256'):
             raise SystemExit(f'elf2mac: {d["Package"]} from the Debian snapshot is not the file its index names (size or SHA-256 differs)')
+        if not fetch: deb_cache_put(d['SHA256'], b)
         if keep:
             f = os.path.join(out, os.path.basename(d['Filename'])); open(f + '.tmp', 'wb').write(b); os.replace(f + '.tmp', f); done.append(f)
         else:
@@ -3514,7 +3538,7 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
         return o
 
     fp = lift_fingerprint() if link and cache else None
-    lifted, prefixes, pe = [], [], None
+    lifted, prefixes, pe, reused, t_lift = [], [], None, [], time.time()
     for prefix, mods, cacheable in (link.units() if link else [('lxa', None, False)]):
         prefixes.append(prefix)
         udir = os.path.join(src, prefix); os.makedirs(udir)
@@ -3527,12 +3551,28 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
             lo_, hi_ = m.lo + m.bias - LX_BASE, m.hi + m.bias - LX_BASE
             disc = hashlib.sha256(' '.join(map(str, sorted(x for x in link.seeds if lo_ <= x < hi_))).encode()).hexdigest()
             cdir = os.path.join(LIFT_CACHE, hashlib.sha256(f'{fp} {arch} {disc} {hashlib.sha256(m.e.b).hexdigest()} {m.slot:#x}'.encode()).hexdigest()[:32])
+        elif link and fp and mods:
+            # the program's own unit (it and the package's libraries, placed for this program): cached too, so a
+            # conversion again after a change to the Linux layer alone (linux/*.c, the X11 layer: compiled apart from
+            # the lifted code) reuses it whole - minutes instead of the lift. Its key: every module's bytes and place,
+            # discovery's starting points inside them, and the image those spans hold after the link's relocations
+            # (what discovery reads pointers from)
+            h = hashlib.sha256(f'{fp} {arch} program-unit'.encode())
+            for m in mods:
+                lo_, hi_ = m.lo + m.bias - LX_BASE, m.hi + m.bias - LX_BASE
+                h.update(f' {m.name} {m.bias:#x} {hashlib.sha256(m.e.b).hexdigest()} '.encode())
+                h.update(' '.join(map(str, sorted(x for x in link.seeds if lo_ <= x < hi_))).encode())
+                h.update(hashlib.sha256(bytes(link.img[lo_:hi_])).digest())
+            cdir = os.path.join(LIFT_CACHE, h.hexdigest()[:32])
+        if cdir:
             meta = os.path.join(cdir, 'unit.json')
             if os.path.isfile(meta):
                 info = json.load(open(meta))
                 lifted += [os.path.join(cdir, f) for f in info['objects']]
-                print(f'{m.name}: lifted code from the cache ({info["instructions"]} instructions in {info["blocks"]} blocks)')
-                continue
+                what_ = mods[0].name if len(mods) == 1 else f'unit {prefix} ({len(mods)} modules: {mods[0].name} and its package\'s libraries)'
+                print(f'{what_}: lifted code from the cache ({info["instructions"]} instructions in {info["blocks"]} blocks, '
+                      f'{len(info["objects"])} objects reused, not lifted again)')
+                reused.append(prefix); continue
         t0 = time.time()
         only = [(m.lo + m.bias - LX_BASE, m.hi + m.bias - LX_BASE) for m in mods] if link else None
         rw = DiscElf(link or elf, LX_BASE, only=only); rw.discover()
@@ -3557,6 +3597,8 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
                            blocks=lf.stats['blocks']), open(os.path.join(tmp, 'unit.json'), 'w'))
             shutil.rmtree(cdir, ignore_errors=True); os.makedirs(os.path.dirname(cdir), exist_ok=True); os.replace(tmp, cdir)
         lifted += objs
+    if link: print(f'lift: {len(reused)} of {len(prefixes)} units reused from the cache, {len(prefixes) - len(reused)} lifted, in {time.time() - t_lift:.0f} s'
+                   + (' (only the Linux layer is compiled and linked again)' if reused and len(reused) == len(prefixes) else ''))
     if pe is None: pe = link
     img = link.img if link else pe.img
     # the image as chunks (each module's own span; the slots between them stay unmapped zero pages at run time)
