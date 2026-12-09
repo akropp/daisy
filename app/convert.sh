@@ -343,13 +343,39 @@ if [ -d "$MA/Contents/MacOS" ] && [ "$HOSTARCH" = arm64 ]; then
         D="$OUT/$t"; B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1; : > "$B/build.log"
         trap 'rm -rf "$B"' EXIT
         echo "STAGE Rewriting $m64main for Apple silicon"; echo "PROGRESS 10"
-        if ! MACOSX_DEPLOYMENT_TARGET=11.0 "$PY" -I -B "$K/kit/tools/build_m64.py" "$MA/Contents/MacOS/$m64main" "$B/m64" >> "$B/build.log" 2>&1; then
+        # the app's other x86-64 code: plug-ins and libraries it loads by itself (dlopen, NSBundle) go in with the program
+        # (build_m64 carries the libraries it links already); other programs in it (helpers, XPC services) are
+        # rewritten one by one below
+        m64with=(); m64helpers=()
+        while IFS= read -r -d '' f; do
+            [ "$f" = "$MA/Contents/MacOS/$m64main" ] && continue
+            fk=$(file -b "$f")
+            case "$fk" in *arm64*) continue;; esac   # it has Apple silicon code already: it runs as it is
+            case "$fk" in
+                *executable*x86_64*|*x86_64*executable*) m64helpers+=("$f");;
+                *bundle*x86_64*|*x86_64*bundle*|*dynamically\ linked\ shared\ library*x86_64*|*x86_64*dynamically\ linked\ shared\ library*) m64with+=(--with "$f");;
+            esac
+        done < <(find "$MA/Contents" -type f -perm -u+x -print0 2>/dev/null; find "$MA/Contents" -type f \( -name '*.dylib' -o -name '*.so' \) -print0 2>/dev/null)
+        if ! MACOSX_DEPLOYMENT_TARGET=11.0 "$PY" -I -B "$K/kit/tools/build_m64.py" "$MA/Contents/MacOS/$m64main" "$B/m64" ${m64with[@]+"${m64with[@]}"} >> "$B/build.log" 2>&1; then
             cp "$B/build.log" "$K/last-build.log" 2>/dev/null
             grep -m3 -E 'build_m64:|error' "$B/build.log"; echo "FAILED: this Intel Mac app could not be rewritten for Apple silicon yet"; exit 1
         fi
         echo "STAGE Building the Mac app"; echo "PROGRESS 90"
         cp -R "$MA" "$B/$t.app" && cp "$B/m64/program" "$B/$t.app/Contents/MacOS/$m64main" && mkdir -p "$B/$t.app/Contents/Resources" \
             && cp "$B/m64/program.img" "$B/$t.app/Contents/Resources/m64.img" || { echo "FAILED: could not assemble the app"; exit 1; }
+        for f in "$B"/m64/program.[0-9]*.img; do [ -f "$f" ] || continue; k=${f##*/program.}; cp "$f" "$B/$t.app/Contents/Resources/m64.$k"; done
+        hk=0
+        for f in ${m64helpers[@]+"${m64helpers[@]}"}; do
+            hk=$((hk + 1)); rel=${f#"$MA/"}; hn=$(basename "$f")
+            echo "STAGE Rewriting $hn for Apple silicon"
+            if MACOSX_DEPLOYMENT_TARGET=11.0 "$PY" -I -B "$K/kit/tools/build_m64.py" "$f" "$B/m64h$hk" >> "$B/build.log" 2>&1; then
+                hr="$(dirname "$B/$t.app/$rel")/../Resources"; mkdir -p "$hr" && cp "$B/m64h$hk/program" "$B/$t.app/$rel" \
+                    && cp "$B/m64h$hk/program.img" "$hr/$hn.m64.img" && for g in "$B/m64h$hk"/program.[0-9]*.img; do [ -f "$g" ] || continue; cp "$g" "$hr/$hn.m64.${g##*/program.}"; done
+            else
+                echo "WARNING: $rel (a helper program in the app) could not be rewritten: the app runs without it"; grep -m2 'build_m64:' "$B/build.log" | tail -1
+            fi
+            rm -rf "$B/m64h$hk"
+        done
         # the Intel-only switches an app may carry: they would send macOS to Rosetta for an arm64 program
         for k in LSArchitecturePriority LSRequiresNativeExecution; do /usr/libexec/PlistBuddy -c "Delete :$k" "$B/$t.app/Contents/Info.plist" >/dev/null 2>&1; done
         cp "$B/build.log" "$K/last-build.log" 2>/dev/null

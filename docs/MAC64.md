@@ -48,7 +48,7 @@ python3 pe2mac/macho64.py <program>           what the front end reads from a pr
 |---|---|---|
 | 1 | a command-line C/ObjC program and a simple Cocoa app (window, view subclass, delegate, timer); `tests/mac64` | written; the unit test passes (16 arms); the lifted runs wait for the M4 |
 | 2 | exceptions through the program's frames; signals delivered at the next dispatch or loop back-edge with an x86-64 ucontext; typed callbacks (function pointers whose prototype the SDK spells, blocks with a signature) | written; the unit test passes 21 arms (an NSException landing in the program's @catch, one passing to the Mac's caller, a signal raised mid-call, a rect-taking callback typed vs untyped) |
-| 3 | the app's own libraries and frameworks (x86_64 dylibs in the bundle: lifted with the program, one image each), plug-ins and bundles loaded at run time (`dlopen` of an x86_64 Mach-O) | |
+| 3 | the app's own libraries and frameworks (x86_64 dylibs in the bundle: lifted with the program, one image each), plug-ins and bundles loaded at run time (`dlopen` of an x86_64 Mach-O), helper programs in the app | written; `tests/mac64/l1` (a library by `@rpath`, a plug-in bundle by `dlopen` and `NSBundle`) |
 | 4 | C++ programs: the x86-64 libc++ ABI differs from arm64's (std::string's layout), so libc++ is lifted with the program as arm2x86 does the reverse | |
 | 5 | AVX (the lifter's VEX forms are there; `a64_cpuid` offers SSE4.2 until then), Metal and OpenGL apps, JIT-using apps (refused by name: they write code while running) | |
 
@@ -67,10 +67,27 @@ python3 pe2mac/macho64.py <program>           what the front end reads from a pr
   the mcontext are taken. A fault in the program's code goes to its SIGSEGV/SIGBUS handler, if it has one. A blocking
   call with SA_RESTART restarts before the handler runs (on an Intel Mac the handler runs during the call).
 
-## 4. Known limits
+## 4. The app's own libraries, plug-ins and helpers (batch 3)
+
+- `tools/build_m64.py` follows the program's load commands (`@rpath` with every `LC_RPATH` on the chain,
+  `@executable_path`, `@loader_path`, absolute paths outside the system): every x86-64 library it finds is lifted
+  with the program as an image of its own, at its own span (the program at 0x500000000000, each next one on a 16 MB
+  boundary after the last). `--with <file>` adds a library or bundle the program only loads while it runs;
+  `app/convert.sh` passes every x86-64 bundle and library in the app that way.
+- Binds between the program's own images are written at build time from the images' export tries (two-level
+  namespace: the library ordinal names the image; flat and weak lookups search them all); only the Mac's symbols are
+  bound when it starts. Each image is initialized after the ones it links: Objective-C (a class may subclass one of
+  another image), then its initializers. Thread-local variables are per image.
+- `dlopen` of one of them (by its path, its `@rpath` name, or its file name) maps, binds and initializes it and the
+  images it links, and answers a handle `dlsym` looks up in the image's exports; `dlsym(RTLD_DEFAULT)` looks in the
+  program's loaded images first. `-[NSBundle load]`, `loadAndReturnError:`, `isLoaded`, `principalClass` and
+  `classNamed:` answer for a bundle whose executable is one of them. Any other path goes to the Mac.
+- Other programs in the app (a helper in `Contents/MacOS`, an XPC service, a login item) are rewritten one by one,
+  each with its image in the `Resources` beside it (`<name>.m64.img`).
+
+## 5. Known limits
 
 - A C++ catch of a base class of the thrown type is not matched (only the exact type, `...`, and Objective-C classes).
 - C++ programs in general: batch 4 (libc++'s layouts).
-- An app whose program links libraries of its own (`@rpath`, `@executable_path`) is refused by name.
 - Struct arguments to untyped callbacks (function pointers stored in structures and called by the Mac) are not
   converted.

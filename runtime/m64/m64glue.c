@@ -33,12 +33,13 @@ void m64_die(const char *fmt, ...) {
     if (n > 0) { write(2, "m64: ", 5); write(2, b, n < (int)sizeof b ? (size_t)n : sizeof b - 1); write(2, "\n", 1); }
     _exit(70);
 }
-int m64_in_image(uint64_t a) { return a - m64_img.base < m64_img.size; }
+int m64_in_image(uint64_t a) { return m64_image_of(a) != 0; }
 
 /* ---------------------------------------------------------------- the block map */
 typedef void (*blk_t)(cpu_t *);
 static blk_t block_at(uint64_t a) {
-    const a64_mod64 *m = m64_img.code;
+    const m64_image *I = m64_image_of(a);
+    const a64_mod64 *m = I ? I->code : 0;
     if (!m || !m->count || a < m->map[0].orig) return 0;
     uint32_t lo = 0, hi = m->count;
     while (lo < hi) { uint32_t k = (lo + hi) / 2; if (m->map[k].orig < a) lo = k + 1; else hi = k; }
@@ -196,8 +197,8 @@ static void native(cpu_t *c, uint64_t a) {
     nat n;
     int known = nat_get(a, &n);
     if (known && n.raw) { n.raw(c, a); return; }   /* a raw handler sets eip itself */
-    if (known && n.sig >= 0 && (uint32_t)n.sig < m64_img.nsig) {
-        const m64_sig *s = &m64_img.sigs[n.sig];
+    if (known && n.sig >= 0 && (uint32_t)n.sig < m64_prog.nsig) {
+        const m64_sig *s = &m64_prog.sigs[n.sig];
         if (m64_trace) fprintf(stderr, "m64: call %s from %#llx\n", s->name, (unsigned long long)LD64(0, c->r[4]));
         m64_call_host(c, (void *)(uintptr_t)a, s->enc, s->n, s->variadic, s->fmt, s->fmtkind, s->cb);
     } else {

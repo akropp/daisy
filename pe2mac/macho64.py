@@ -23,6 +23,7 @@ CPU_X86_64 = 0x01000007
 LC_SEGMENT_64, LC_SYMTAB, LC_DYSYMTAB, LC_LOAD_DYLIB, LC_FUNCTION_STARTS = 0x19, 0x2, 0xb, 0xc, 0x26
 LC_DYLD_INFO, LC_DYLD_INFO_ONLY, LC_MAIN, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB = 0x22, 0x80000022, 0x80000028, 0x80000018, 0x8000001f
 LC_LAZY_LOAD_DYLIB, LC_LOAD_UPWARD_DYLIB, LC_DYLD_CHAINED_FIXUPS, LC_RPATH = 0x20, 0x80000023, 0x80000034, 0x8000001c
+LC_DYLD_EXPORTS_TRIE, LC_ID_DYLIB = 0x80000033, 0xd
 S_NON_LAZY_SYMBOL_POINTERS, S_LAZY_SYMBOL_POINTERS, S_MOD_INIT_FUNC_POINTERS = 0x6, 0x7, 0x9
 S_THREAD_LOCAL_REGULAR, S_THREAD_LOCAL_ZEROFILL, S_THREAD_LOCAL_VARIABLES, S_INIT_FUNC_OFFSETS = 0x11, 0x12, 0x13, 0x16
 S_ATTR_PURE_INSTRUCTIONS, S_ATTR_SOME_INSTRUCTIONS = 0x80000000, 0x400
@@ -68,7 +69,7 @@ class MachO64:
         magic, cpu, _, self.ftype, ncmds, _, self.flags, _ = struct.unpack_from('<IiiIIIII', b, 0)
         if magic != 0xfeedfacf or cpu != CPU_X86_64: raise SystemExit(f'{path}: not a 64-bit Intel (x86_64) Mach-O file')
         self.segs, self.sects, self.dylibs, self.rpaths = [], [], [], []
-        self.main_off = None; self.symtab = self.dyld_info = self.chained = self.fstarts = None
+        self.main_off = None; self.symtab = self.dyld_info = self.chained = self.fstarts = self.etrie = None; self.install_name = None
         p = 32
         for _ in range(ncmds):
             cmd, size = struct.unpack_from('<II', b, p)
@@ -85,6 +86,8 @@ class MachO64:
             elif cmd in (LC_DYLD_INFO, LC_DYLD_INFO_ONLY): self.dyld_info = struct.unpack_from('<10I', b, p + 8)
             elif cmd == LC_DYLD_CHAINED_FIXUPS: self.chained = struct.unpack_from('<II', b, p + 8)
             elif cmd == LC_FUNCTION_STARTS: self.fstarts = struct.unpack_from('<II', b, p + 8)
+            elif cmd == LC_DYLD_EXPORTS_TRIE: self.etrie = struct.unpack_from('<II', b, p + 8)
+            elif cmd == LC_ID_DYLIB: self.install_name = cstr(b, p + struct.unpack_from('<I', b, p + 8)[0])
             elif cmd == LC_MAIN: self.main_off = struct.unpack_from('<Q', b, p + 8)[0]
             elif cmd in (LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LAZY_LOAD_DYLIB, LC_LOAD_UPWARD_DYLIB):
                 self.dylibs.append((cstr(b, p + struct.unpack_from('<I', b, p + 8)[0]), cmd == LC_LOAD_WEAK_DYLIB))
@@ -101,6 +104,7 @@ class MachO64:
         self.text_vm = text[1] if text else self.base
         self.entry = self.text_vm + self.main_off if self.main_off is not None else None
         self.binds, self.rebases = [], []      # binds: (address, symbol, addend, weak); rebases: pointer addresses
+        self.bind_lib = {}                     # bind address -> library ordinal (1.. the n-th LC_LOAD_DYLIB, 0 self, -1 main, -2 flat, -3 weak)
         if self.chained: self._chained()
         if self.dyld_info: self._dyld_info()
         self.code = [(s['addr'], s['addr'] + s['size']) for s in self.sects
@@ -140,25 +144,26 @@ class MachO64:
                 for _ in range(n): self.rebases.append(a); a += 8 + s
             else: raise SystemExit(f'{self.path}: rebase opcode {op:#x}')
         for off, sz, lazy in ((bi_off, bi_sz, False), (lb_off, lb_sz, True)):
-            p, end, a, sym, add, weak = off, off + sz, 0, None, 0, False
+            p, end, a, sym, add, weak, lib = off, off + sz, 0, None, 0, False, 1
             while sz and p < end:
                 op, imm = b[p] & 0xf0, b[p] & 0x0f; p += 1
                 if op == 0x00:
                     if not lazy: break
                     continue                                # a lazy stream: one entry per symbol
-                elif op in (0x10, 0x30): pass               # library ordinal (two-level namespace: dlsym finds it)
-                elif op == 0x20: _, p = uleb(b, p)
+                elif op == 0x10: lib = imm
+                elif op == 0x30: lib = 0 if not imm else (imm | 0xf0) - 256
+                elif op == 0x20: lib, p = uleb(b, p)
                 elif op == 0x40: sym = cstr(b, p); p += len(sym.encode()) + 1; weak = bool(imm & 1)
                 elif op == 0x50: pass
                 elif op == 0x60: add, p = sleb(b, p)
                 elif op == 0x70: o, p = uleb(b, p); a = seg(imm) + o
                 elif op == 0x80: o, p = uleb(b, p); a = (a + o) & 0xffffffffffffffff
-                elif op == 0x90: self.binds.append((a, sym, add, weak)); a += 8
-                elif op == 0xa0: self.binds.append((a, sym, add, weak)); o, p = uleb(b, p); a = (a + 8 + o) & 0xffffffffffffffff
-                elif op == 0xb0: self.binds.append((a, sym, add, weak)); a += 8 + imm * 8
+                elif op == 0x90: self.binds.append((a, sym, add, weak)); self.bind_lib[a] = lib; a += 8
+                elif op == 0xa0: self.binds.append((a, sym, add, weak)); self.bind_lib[a] = lib; o, p = uleb(b, p); a = (a + 8 + o) & 0xffffffffffffffff
+                elif op == 0xb0: self.binds.append((a, sym, add, weak)); self.bind_lib[a] = lib; a += 8 + imm * 8
                 elif op == 0xc0:
                     n, p = uleb(b, p); s, p = uleb(b, p)
-                    for _ in range(n): self.binds.append((a, sym, add, weak)); a += 8 + s
+                    for _ in range(n): self.binds.append((a, sym, add, weak)); self.bind_lib[a] = lib; a += 8 + s
                 else: raise SystemExit(f'{self.path}: bind opcode {op:#x}')
 
     # ---------- chained fixups (macOS 12 and later): pointers rebased here, binds recorded
@@ -168,11 +173,13 @@ class MachO64:
         if sfmt != 0: raise SystemExit(f'{self.path}: compressed chained-fixup symbols are not read')
         imports = []
         for k in range(nimp):
-            if ifmt == 1: v = struct.unpack_from('<I', b, d0 + imps + 4 * k)[0]; add = 0; weak = (v >> 8) & 1; name = v >> 9
-            elif ifmt == 2: v, add = struct.unpack_from('<Ii', b, d0 + imps + 8 * k); weak = (v >> 8) & 1; name = v >> 9
-            elif ifmt == 3: v, add = struct.unpack_from('<Qq', b, d0 + imps + 16 * k); weak = (v >> 16) & 1; name = v >> 32
+            if ifmt == 1: v = struct.unpack_from('<I', b, d0 + imps + 4 * k)[0]; add = 0; weak = (v >> 8) & 1; name = v >> 9; lib = v & 0xff
+            elif ifmt == 2: v, add = struct.unpack_from('<Ii', b, d0 + imps + 8 * k); weak = (v >> 8) & 1; name = v >> 9; lib = v & 0xff
+            elif ifmt == 3: v, add = struct.unpack_from('<Qq', b, d0 + imps + 16 * k); weak = (v >> 16) & 1; name = v >> 32; lib = v & 0xffff
             else: raise SystemExit(f'{self.path}: chained imports format {ifmt}')
-            imports.append((cstr(b, d0 + syms + name), add, bool(weak)))
+            if ifmt in (1, 2) and lib >= 0xf0: lib -= 256
+            if ifmt == 3 and lib >= 0xfff0: lib -= 65536
+            imports.append((cstr(b, d0 + syms + name), add, bool(weak), lib))
         si = d0 + starts; nseg = struct.unpack_from('<I', b, si)[0]
         for k in range(nseg):
             o = struct.unpack_from('<I', b, si + 4 + 4 * k)[0]
@@ -187,8 +194,8 @@ class MachO64:
                 while True:
                     v = self.u64(a); nxt = (v >> 51) & 0xfff
                     if v >> 63:
-                        name, add, weak = imports[v & 0xffffff]
-                        self.binds.append((a, name, add + ((v >> 24) & 0xff), weak)); self.put64(a, 0)
+                        name, add, weak, lib = imports[v & 0xffffff]
+                        self.binds.append((a, name, add + ((v >> 24) & 0xff), weak)); self.bind_lib[a] = lib; self.put64(a, 0)
                     else:
                         t = v & 0xfffffffff; hi = (v >> 36) & 0xff
                         self.put64(a, ((t if fmt == 2 else self.base + t) | hi << 56)); self.rebases.append(a)
@@ -196,6 +203,31 @@ class MachO64:
                     a += nxt * 4
 
     # ---------- what the program holds
+    def exports(self):
+        """{symbol: address} the image exports (its export trie: LC_DYLD_EXPORTS_TRIE or the dyld information's);
+        re-exports and resolver stubs are left out"""
+        if self.etrie: off, sz = self.etrie
+        elif self.dyld_info: off, sz = self.dyld_info[8], self.dyld_info[9]
+        else: return {}
+        b, out = self.b, {}
+        def walk(node, prefix, depth):
+            if depth > 128 or node >= sz: return
+            p = off + node
+            ts, p = uleb(b, p)
+            if ts:
+                q = p; fl, q = uleb(b, q)
+                if not fl & 0x08:                       # EXPORT_SYMBOL_FLAGS_REEXPORT
+                    addr, q = uleb(b, q)
+                    if not fl & 0x10: out[prefix] = self.base + addr   # not a stub-and-resolver
+            p += ts
+            n = b[p]; p += 1
+            for _ in range(n):
+                e = b.index(b'\0', p); edge = b[p:e].decode('utf-8', 'replace'); p = e + 1
+                child, p = uleb(b, p)
+                walk(child, prefix + edge, depth + 1)
+        if sz: walk(0, '', 0)
+        return out
+
     def function_starts(self):
         if not self.fstarts: return []
         off, sz = self.fstarts; p, a, out = off, self.text_vm, []
@@ -478,8 +510,8 @@ class MachO64:
             return 0
 
     def link_flags(self):
-        """the Mac libraries to link, from the libraries the program links; the program's own (@rpath, @executable_path,
-        a path outside the system) are named as unsupported"""
+        """the Mac libraries to link, from the libraries the image links, and the image's own (@rpath, @executable_path,
+        a path outside the system: tools/build_m64.py lifts those with it)"""
         fl, own = [], []
         for path, _ in self.dylibs:
             if path.startswith('/System/Library/Frameworks/') or path.startswith('/System/Library/PrivateFrameworks/'):

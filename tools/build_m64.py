@@ -1,119 +1,223 @@
 #!/usr/bin/env python3
-"""build_m64.py <x86_64 Mach-O program> <out dir> [--jobs N]: a 64-bit Intel Mac program rewritten for Apple silicon
-(docs/MAC64.md): <out>/program (arm64, the lifted code with the m64 runtime) and <out>/program.img (the program's image,
-mapped at its own addresses when it starts). Static: nothing is translated while the program runs.
+"""build_m64.py <x86_64 Mach-O program> <out dir> [--with <dylib or bundle>]... [--jobs N]: a 64-bit Intel Mac program
+rewritten for Apple silicon (docs/MAC64.md): <out>/program (arm64: the lifted code of the program and of its own
+libraries, with the m64 runtime) and one image file per x86-64 image (<out>/program.img for the program,
+<out>/program.<k>.img for the others), each mapped at its address when the program starts. Static: nothing is
+translated while the program runs.
 
-  1. pe2mac/macho64.py reads the program (segments, imports, Objective-C, thread-local variables) and finds its code;
-  2. pe2mac/lift_a64.py lifts that code to C (the 64-bit lifter Windows programs use, on the same x86-64 code);
-  3. tools/m64sigs.py writes the SDK's prototype of every function it imports, as type encodings;
-  4. clang compiles it all for arm64 with runtime/m64 and links the Mac libraries the program links.
-The program's own libraries (@rpath, @executable_path, frameworks in its bundle) are not carried yet: they are named."""
+  1. pe2mac/macho64.py reads the program and every library of its own it links (@rpath, @executable_path,
+     @loader_path, a framework in its bundle: any x86-64 image that is not the Mac's), and any further image named with
+     --with (a plug-in the program loads with dlopen, a bundle);
+  2. each image gets a span of its own from 0x500000000000 up (they are position-independent), its code is found and
+     lifted to C (pe2mac/lift_a64.py), and the binds between the program's own images are resolved here, from the
+     images' export tries: only symbols of the Mac's libraries are bound when it starts;
+  3. tools/m64sigs.py writes the SDK's prototype of every Mac function they import, as type encodings;
+  4. clang compiles it all for arm64 with runtime/m64 and links the Mac libraries they link."""
 import sys; sys.dont_write_bytecode = True
-import json, os, subprocess
+import json, os, struct, subprocess
 from concurrent.futures import ThreadPoolExecutor
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, H); sys.path.insert(0, H + '/tools'); sys.path.insert(0, H + '/pe2mac')
-from pe2mac.macho64 import MachO64, Disc  # noqa: E402
+from pe2mac.macho64 import MachO64, Disc, x86_64_slice  # noqa: E402
 
+# bound eagerly by the loader: the lazy binder is never reached
 SKIP = {'dyld_stub_binder'}
-# Where the image is mapped: the arm64 executable is position-independent and dyld places it just above the 4 GB page
-# zero, where an x86-64 program's own base (0x100000000) is, so the program moves (it is position-independent too:
-# every pointer in its data is in its rebase information, and its code reaches its data RIP-relative) to a span this
-# process never uses for anything else
-M64_BASE = 0x500000000000   # bound eagerly by the loader: the lazy binder is never reached
+# Where the images go: the arm64 executable is position-independent and dyld places it just above the 4 GB page zero,
+# where an x86-64 program's own base (0x100000000) is, so the program moves (it is position-independent too: every
+# pointer in its data is in its rebase information, and its code reaches its data RIP-relative) to a span this process
+# never uses for anything else; its libraries follow, each on a 16 MB boundary
+M64_BASE = 0x500000000000
+SYSTEM = ('/System/', '/usr/lib/', '/Library/Apple/')
 
 
 def q(s): return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
-def build(src, out, jobs=None, log=print):
+def is_x86_64(path):
+    try:
+        with open(path, 'rb') as f: head = f.read(16)
+        if head[:4] == b'\xcf\xfa\xed\xfe': return int.from_bytes(head[4:8], 'little') == 0x01000007
+        if head[:4] in (b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'):
+            x86_64_slice(open(path, 'rb').read(), path); return True
+    except (OSError, SystemExit, ValueError): return False
+    return False
+
+
+def resolve(path, loader, exe, rpaths):
+    """the file a load command names, or None (a library of the Mac's, or one that is not there)"""
+    sub = lambda p: p.replace('@executable_path', os.path.dirname(exe)).replace('@loader_path', os.path.dirname(loader))
+    if path.startswith('@rpath/'):
+        for r in rpaths:
+            c = os.path.join(sub(r), path[len('@rpath/'):])
+            if os.path.isfile(c): return os.path.realpath(c)
+        return None
+    if path.startswith(('@executable_path', '@loader_path')):
+        c = sub(path); return os.path.realpath(c) if os.path.isfile(c) else None
+    if path.startswith(SYSTEM): return None
+    return os.path.realpath(path) if os.path.isfile(path) else None
+
+
+def gather(src, extras, log):
+    """[(path, MachO64, dynamic, deps)]: the program first, then its own libraries (and the --with images), every image after
+    the ones it depends on; dynamic: loaded only when the program dlopens it"""
+    exe = os.path.realpath(src)
+    found, deps, dyn = {}, {}, {}
+    def visit(p, dynamic, chain_rpaths):
+        if p in found: dyn[p] = dyn[p] and dynamic; return
+        m = MachO64(p); found[p] = m; dyn[p] = dynamic; deps[p] = []
+        rps = m.rpaths + chain_rpaths
+        for lp, weak in m.dylibs:
+            r = resolve(lp, p, exe, rps)
+            if r and is_x86_64(r):
+                deps[p].append(r); visit(r, dynamic, rps)
+            elif not r and not lp.startswith(SYSTEM) and not weak:
+                log(f'build_m64: {os.path.basename(p)} links {lp}, which is not found next to it: the Mac is asked for it when it starts')
+    visit(exe, False, [])
+    for e in extras:
+        e = os.path.realpath(e)
+        if is_x86_64(e) and MachO64(e).ftype in (6, 8): visit(e, True, found[exe].rpaths)   # a dylib or a bundle
+        else: log(f'build_m64: {e} has no x86-64 code: left as it is')
+    order, seen = [], set()
+    def topo(p):
+        if p in seen: return
+        seen.add(p)
+        for d in deps[p]: topo(d)
+        order.append(p)
+    for p in list(found): topo(p)
+    order.remove(exe)
+    order = [exe] + order
+    ix = {p: k for k, p in enumerate(order)}
+    return [(p, found[p], dyn[p] if p != exe else False, [ix[d] for d in deps[p]]) for p in order]
+
+
+def build(src, out, jobs=None, log=print, extras=()):
     import lift_a64, m64sigs
     os.makedirs(out, exist_ok=True)
-    m = MachO64(src)
-    fl, own = m.link_flags()
-    if own: raise SystemExit('build_m64: the program links libraries of its own, which are not carried yet: ' + ', '.join(own))
-    if m.entry is None: raise SystemExit('build_m64: not a program (no LC_MAIN): a library or a plug-in is not carried yet')
-    fws = [fl[k + 1] for k, x in enumerate(fl) if x == '-framework']
-    nb = M64_BASE if m.is_pie() else m.base
-    if not m.is_pie(): log('build_m64: the program is not position-independent (no MH_PIE): it keeps its own base, which the Mac may not leave free')
-    slide = nb - m.base
-    d = Disc(m, nb); d.discover()
-    lf = lift_a64.Lifter(d, 64)
-    lf.safepoints = True     # loops poll for a signal waiting for the thread (runtime/m64/m64glue.c sig_deliver)
-    ld = os.path.join(out, 'lift'); os.makedirs(ld, exist_ok=True)
-    files = lf.emit('m64p', ld)
-    unl = {k: len(v) for k, v in lf.unimpl.items()}
-    log(f'build_m64: {os.path.basename(src)}: {d.stats["instructions"]} instructions from {d.stats["seeds"]} entries, '
-        f'{lf.stats["blocks"]} blocks, {sum(unl.values())} not lifted {dict(sorted(unl.items(), key=lambda kv: -kv[1])[:6]) if unl else ""}')
-    # the imports: their prototypes, then the loader's table
-    base = lambda s: (s[1:] if s.startswith('_') else s).split('$')[0]
-    names = sorted({base(s) for _, s, _, _ in m.binds if base(s) not in SKIP})
-    ix = m64sigs.generate(os.path.join(out, 'm64_sigs.m'), names, sorted(set(fws) | {'Foundation'}))
-    lazy = m.code_binds()
-    rows = []
-    for a0, s, add, weak in sorted(m.binds):
-        a = a0 + slide
-        nm = s[1:] if s.startswith('_') else s
-        if base(s) in SKIP: continue
-        sig = ix.get(base(s), -1)
-        flags = (1 if weak else 0) | (2 if sig >= 0 or a0 in lazy else 0)
-        rows.append(f'    {{{a:#x}ull, {q(nm)}, {add}, {flags}u, {sig}}},')
-    log(f'build_m64: {len(rows)} imports, {len(ix)} with an SDK prototype')
-    with open(os.path.join(out, 'program.img'), 'wb') as f: f.write(bytes(m.slid_image(slide)))
-    # unwinding: a rule for every call site the lifter saw (its return address), from the program's unwind information
-    ras = sorted({i.address + i.size - nb + m.base for i in d.insns.values() if i.mnemonic.startswith('call')})
-    rules = m.unwind_rules(ras)
-    urows = []
-    for ra in sorted(rules):
-        reg, off, sv, st, ls = rules[ra]
-        so = ', '.join(str(sv.get(r, 0x7fff)) for r in m.REGS)
-        urows.append(f'    {{{ra + slide:#x}ull, {st + slide:#x}ull, {ls + slide if ls else 0:#x}ull, {off}, {int(reg == "rbp")}, {{{so}}}}},')
-    log(f'build_m64: unwind rules for {len(rules)} of {len(ras)} call sites ({m.unwind_missing} without unwind information)')
-    mv = lambda a: a + slide if a else 0
-    ob = {k: (mv(a), n) for k, (a, n) in m.objc().items()}
-    t0 = m.tlv(); tl = (mv(t0[0]), t0[1], mv(t0[2]), t0[3], t0[4])
-    inits = [mv(a) for a in m.inits()]
-    g = ['/* generated by tools/build_m64.py - do not edit */', '#include "m64.h"', 'extern const m64_sig m64_sigs[];',
-         'extern const a64_mod64 m64p_mod;', 'static const m64_bind binds[] = {'] + rows + ['    {0, 0, 0, 0, -1}};',
-         'static const m64_urule urules[] = {'] + urows + ['    {0, 0, 0, 0, 0, {0}}};',
-         'static const uint64_t inits[] = {' + ', '.join(f'{a:#x}ull' for a in inits) + ('' if inits else '0') + '};',
-         'const m64_image m64_img = {',
-         f'    {q(os.path.basename(src))}, {nb:#x}ull, {m.size:#x}ull, {mv(m.entry):#x}ull, binds, {len(rows)}u, inits, {len(inits)}u,',
-         '    ' + ', '.join(f'{ob[k][0]:#x}ull, {ob[k][1]}ull' for k in ('__objc_classlist', '__objc_nlclslist', '__objc_catlist', '__objc_nlcatlist',
-                                                                     '__objc_selrefs', '__objc_protolist', '__objc_protorefs')) + ',',
-         '    ' + ', '.join(f'{v:#x}ull' for v in tl) + ',',
-         f'    &m64p_mod, m64_sigs, {len(ix)}u, urules, {len(urows)}u}};']
+    imgs = gather(src, extras, log)
+    deps = [x[3] for x in imgs]; imgs = [x[:3] for x in imgs]
+    if imgs[0][1].entry is None: raise SystemExit('build_m64: not a program (no LC_MAIN)')
+    # spans: the program at M64_BASE, each further image after the last on a 16 MB boundary
+    bases, nb = [], M64_BASE
+    for p, m, _ in imgs:
+        if not m.is_pie() and m.ftype == 2:
+            log(f'build_m64: {os.path.basename(p)} is not position-independent (no MH_PIE): it keeps its own base, which the Mac may not leave free')
+            bases.append(m.base)
+        else: bases.append(nb)
+        nb = (bases[-1] + m.size + 0x1ffffff) & ~0xffffff
+    slides = [b - m.base for b, (_, m, _) in zip(bases, imgs)]
+    exports = [{n: a + s for n, a in m.exports().items()} for (_, m, _), s in zip(imgs, slides)]
+    index = {p: k for k, (p, _, _) in enumerate(imgs)}
+    exe = imgs[0][0]
+    flags, fws = [], set()
+    for _, m, _ in imgs:
+        fl, _own = m.link_flags()
+        k = 0
+        while k < len(fl):
+            if fl[k] == '-framework':
+                if fl[k + 1] not in fws: fws.add(fl[k + 1]); flags += fl[k:k + 2]
+                k += 2; continue
+            if fl[k] not in flags: flags.append(fl[k])
+            k += 1
+    # each image: lifted, its unwind rules, its binds (to the program's own images here, to the Mac at start)
+    files, units, urows = [], [], []
+    for k, ((p, m, dynamic), base, slide) in enumerate(zip(imgs, bases, slides)):
+        d = Disc(m, base); d.discover()
+        lf = lift_a64.Lifter(d, 64)
+        lf.safepoints = True     # loops poll for a signal waiting for the thread (runtime/m64/m64glue.c sig_deliver)
+        ld = os.path.join(out, f'lift{k}'); os.makedirs(ld, exist_ok=True)
+        files += [(f, ['-I', ld]) for f in lf.emit(f'm64p{k}', ld)]
+        unl = {x: len(v) for x, v in lf.unimpl.items()}
+        log(f'build_m64: {os.path.basename(p)}{" (loaded by dlopen)" if dynamic else ""}: {d.stats["instructions"]} instructions from '
+            f'{d.stats["seeds"]} entries, {lf.stats["blocks"]} blocks at {base:#x}, {sum(unl.values())} not lifted'
+            f'{" " + str(dict(sorted(unl.items(), key=lambda kv: -kv[1])[:6])) if unl else ""}')
+        ras = sorted({i.address + i.size - base + m.base for i in d.insns.values() if i.mnemonic.startswith('call')})
+        rules = m.unwind_rules(ras)
+        for ra in sorted(rules):
+            reg, off, sv, st, ls = rules[ra]
+            so = ', '.join(str(sv.get(r, 0x7fff)) for r in m.REGS)
+            urows.append((ra + slide, f'    {{{ra + slide:#x}ull, {st + slide:#x}ull, {ls + slide if ls else 0:#x}ull, {off}, {int(reg == "rbp")}, {{{so}}}}},'))
+        if m.unwind_missing: log(f'build_m64: {os.path.basename(p)}: {m.unwind_missing} of {len(ras)} call sites have no unwind information')
+        img = m.slid_image(slide); binds = []
+        own = [resolve(lp, p, exe, m.rpaths + imgs[0][1].rpaths) for lp, _ in m.dylibs]
+        lazy = m.code_binds()
+        for a, s, add, weak in sorted(m.binds):
+            lib = m.bind_lib.get(a, 1)
+            mine = lib >= 1 and lib - 1 < len(own) and own[lib - 1] in index
+            cands = [index[own[lib - 1]]] if mine else [k] if lib == 0 else [0] if lib == -1 else list(range(len(imgs))) if lib in (-2, -3) else []
+            v = next((exports[j][s] for j in cands if s in exports[j]), None)
+            if v is not None: struct.pack_into('<Q', img, a - m.base, (v + add) & 0xffffffffffffffff)
+            elif mine:
+                if not weak: log(f'build_m64: {os.path.basename(p)} imports {s} from {os.path.basename(own[lib - 1])}, which does not export it')
+            else: binds.append((a + slide, s, add, weak, a in lazy))
+        with open(os.path.join(out, 'program.img' if k == 0 else f'program.{k}.img'), 'wb') as f: f.write(bytes(img))
+        units.append((p, m, dynamic, base, slide, binds))
+    # the Mac functions the images import: their prototypes
+    base_of = lambda s: (s[1:] if s.startswith('_') else s).split('$')[0]
+    names = sorted({base_of(s) for *_, binds in units for _, s, _, _, _ in binds if base_of(s) not in SKIP})
+    ix = m64sigs.generate(os.path.join(out, 'm64_sigs.m'), names, sorted(fws | {'Foundation'}))
+    g = ['/* generated by tools/build_m64.py - do not edit */', '#include "m64.h"', 'extern const m64_sig m64_sigs[];']
+    nbind = 0
+    for k, (p, m, dynamic, base, slide, binds) in enumerate(units):
+        rows = []
+        for a, s, add, weak, lazyb in binds:
+            if base_of(s) in SKIP: continue
+            nm = s[1:] if s.startswith('_') else s
+            sig = ix.get(base_of(s), -1)
+            rows.append(f'    {{{a:#x}ull, {q(nm)}, {add}, {(1 if weak else 0) | (2 if sig >= 0 or lazyb else 0)}u, {sig}}},')
+        nbind += len(rows)
+        mv = lambda a, slide=slide: a + slide if a else 0
+        ob = {n: (mv(a), c) for n, (a, c) in m.objc().items()}
+        t0 = m.tlv(); tl = (mv(t0[0]), t0[1], mv(t0[2]), t0[3], t0[4])
+        inits = [mv(a) for a in m.inits()]
+        ex = sorted((n[1:] if n.startswith('_') else n, a) for n, a in exports[k].items())
+        g += [f'extern const a64_mod64 m64p{k}_mod;', f'static const m64_bind binds{k}[] = {{'] + rows + ['    {0, 0, 0, 0, -1}};',
+              f'static const uint32_t deps{k}[] = {{' + ', '.join(f'{x}u' for x in deps[k]) + ('' if deps[k] else '0') + '};',
+              f'static const uint64_t inits{k}[] = {{' + ', '.join(f'{a:#x}ull' for a in inits) + ('' if inits else '0') + '};',
+              f'static const m64_export exports{k}[] = {{' + ''.join(f'{{{q(n)}, {a:#x}ull}}, ' for n, a in ex) + '{0, 0}};',
+              f'static const m64_image img{k} = {{',
+              f'    {q(os.path.basename(p))}, {q(os.path.relpath(p, os.path.dirname(exe)))}, {base:#x}ull, {m.size:#x}ull, {mv(m.entry) if k == 0 and m.entry else 0:#x}ull, binds{k}, {len(rows)}u, inits{k}, {len(inits)}u,',
+              '    ' + ', '.join(f'{ob[n][0]:#x}ull, {ob[n][1]}ull' for n in ('__objc_classlist', '__objc_nlclslist', '__objc_catlist', '__objc_nlcatlist',
+                                                                         '__objc_selrefs', '__objc_protolist', '__objc_protorefs')) + ',',
+              '    ' + ', '.join(f'{v:#x}ull' for v in tl) + ',',
+              f'    &m64p{k}_mod, exports{k}, {len(ex)}u, {int(dynamic)}u, {k}u, deps{k}, {len(deps[k])}u}};']
+    urows.sort()
+    g += ['static const m64_urule urules[] = {'] + [r for _, r in urows] + ['    {0, 0, 0, 0, 0, {0}}};',
+          'static const m64_image *const images[] = {' + ', '.join(f'&img{k}' for k in range(len(units))) + '};',
+          f'const m64_program m64_prog = {{images, {len(units)}u, m64_sigs, {len(ix)}u, urules, {len(urows)}u}};']
     open(os.path.join(out, 'm64_image.c'), 'w').write('\n'.join(g) + '\n')
+    log(f'build_m64: {len(units)} images, {nbind} imports from the Mac ({len(ix)} with an SDK prototype), {len(urows)} unwind rules')
     # compile and link
     rt = os.path.join(H, 'runtime')
     inc = ['-I', rt + '/m64', '-I', rt + '/arm64']
     cc = ['clang', '-arch', 'arm64', '-mmacosx-version-min=11.0', '-O2', '-w', '-fno-strict-aliasing', f'-ffile-prefix-map={H}=.', f'-ffile-prefix-map={out}=.']
-    srcs = [(f, ['-I', ld]) for f in files] + [(os.path.join(rt, 'm64', x), ['-fexceptions'] if x == 'm64glue.c' else []) for x in ('m64glue.c', 'm64abi.c', 'm64load.c', 'm64objc.m', 'm64exc.mm')] + \
+    srcs = files + [(os.path.join(rt, 'm64', x), ['-fexceptions'] if x == 'm64glue.c' else []) for x in ('m64glue.c', 'm64abi.c', 'm64load.c', 'm64objc.m', 'm64exc.mm')] + \
            [(os.path.join(out, 'm64_image.c'), []), (os.path.join(out, 'm64_sigs.m'), [])]
     def comp(job):
-        f, extra = job; o = os.path.join(out, 'obj', os.path.basename(f).rsplit('.', 1)[0] + '.o')
-        cx = [x.replace('clang', 'clang++') if k == 0 else x for k, x in enumerate(cc)] if f.endswith('.mm') else cc
+        f, extra = job
+        o = os.path.join(out, 'obj', (os.path.relpath(f, out) if f.startswith(out + os.sep) else os.path.basename(f)).replace(os.sep, '_').rsplit('.', 1)[0] + '.o')
+        cx = ['clang++'] + cc[1:] if f.endswith('.mm') else cc
         r = subprocess.run(cx + inc + extra + ['-c', f, '-o', o], capture_output=True, text=True)
         return o, r.returncode, r.stderr[-800:]
     os.makedirs(os.path.join(out, 'obj'), exist_ok=True)
     objs = []
-    with ThreadPoolExecutor(jobs or max(1, (os.cpu_count() or 2) - 1)) as ex:
-        for o, rc, err in ex.map(comp, srcs):
+    with ThreadPoolExecutor(jobs or max(1, (os.cpu_count() or 2) - 1)) as ex_:
+        for o, rc, err in ex_.map(comp, srcs):
             if rc: raise SystemExit(f'build_m64: {o}: {err}')
             objs.append(o)
     prog = os.path.join(out, 'program')
-    r = subprocess.run(['clang', '-arch', 'arm64', '-mmacosx-version-min=11.0', '-o', prog] + objs + fl + ['-framework', 'Foundation', '-lobjc', '-lffi', '-lc++'],
+    r = subprocess.run(['clang', '-arch', 'arm64', '-mmacosx-version-min=11.0', '-o', prog] + objs + flags + ['-framework', 'Foundation', '-lobjc', '-lffi', '-lc++'],
                        capture_output=True, text=True)
     if r.returncode: raise SystemExit('build_m64: link failed:\n' + '\n'.join(l for l in r.stderr.splitlines() if 'error' in l or 'ndefined' in l or '"_' in l)[:3000])
-    rep = dict(program=prog, image=prog + '.img', instructions=d.stats['instructions'], blocks=lf.stats['blocks'], unlifted=unl,
-               imports=len(rows), typed=len(ix), frameworks=fws, classes=ob['__objc_classlist'][1])
+    rep = dict(program=prog, images=[dict(path=p, base=hex(b), dynamic=dy) for (p, _, dy, b, _, _) in units], imports=nbind, typed=len(ix),
+               frameworks=sorted(fws), unwind_rules=len(urows))
     json.dump(rep, open(os.path.join(out, 'build_m64.json'), 'w'), indent=1)
-    log(f'build_m64: {prog} ({os.path.getsize(prog)} bytes) and its image ({m.size} bytes)')
+    log(f'build_m64: {prog} ({os.path.getsize(prog)} bytes)')
     return rep
 
 
 if __name__ == '__main__':
     a = sys.argv[1:]
-    jobs = None
+    jobs, extras = None, []
     if '--jobs' in a: k = a.index('--jobs'); jobs = int(a[k + 1]); del a[k:k + 2]
+    while '--with' in a: k = a.index('--with'); extras.append(a[k + 1]); del a[k:k + 2]
     if len(a) != 2: print(__doc__); sys.exit(2)
-    build(os.path.abspath(a[0]), os.path.abspath(a[1]), jobs)
+    build(os.path.abspath(a[0]), os.path.abspath(a[1]), jobs, extras=extras)

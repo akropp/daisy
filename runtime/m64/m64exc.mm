@@ -52,7 +52,7 @@ extern "C" int m64_guard(void (*f)(cpu_t *, uint64_t), cpu_t *c, uint64_t a) {
 
 /* ---------------------------------------------------------------- the call-site rules */
 static const m64_urule *rule_at(uint64_t ra) {
-    const m64_image *I = &m64_img;
+    const m64_program *I = &m64_prog;
     uint32_t lo = 0, hi = I->nurule;
     while (lo < hi) { uint32_t k = (lo + hi) / 2; if (I->urules[k].ra < ra) lo = k + 1; else hi = k; }
     return lo < I->nurule && I->urules[lo].ra == ra ? &I->urules[lo] : 0;

@@ -37,10 +37,12 @@ typedef struct { const char *name; const char *const *enc; uint16_t n, variadic;
    rsp-after-the-call (or rbp, cfa_rbp) + cfa_off; rbx rbp r12 r13 r14 r15 were saved at CFA + saved[k] (0x7fff: not
    saved); the function's start and its LSDA (0: none) */
 typedef struct { uint64_t ra, start, lsda; int32_t cfa_off; uint8_t cfa_rbp; int16_t saved[6]; } m64_urule;
+typedef struct { const char *name; uint64_t addr; } m64_export;
+/* one x86-64 image: the program, or a library or plug-in of its own (tools/build_m64.py) */
 typedef struct {
-    const char *name;                    /* the program's file name */
+    const char *name, *path;             /* the file's name, and its path from the program's folder (dlopen matches it) */
     uint64_t base, size;                 /* the image's span: every segment, contiguous */
-    uint64_t main_fn;                    /* LC_MAIN: main(argc, argv, envp, apple) */
+    uint64_t main_fn;                    /* LC_MAIN: main(argc, argv, envp, apple); the program only */
     const m64_bind *binds; uint32_t nbind;
     const uint64_t *inits; uint32_t ninit;           /* static initializers, in order */
     /* Objective-C metadata (address, count of pointers) */
@@ -49,10 +51,20 @@ typedef struct {
     /* thread-local variables: their descriptors (3 pointers each) and the template (initialized bytes then zeros) */
     uint64_t tlv, ntlv, tlv_init, tlv_init_size, tlv_size;
     const a64_mod64 *code;
+    const m64_export *exports; uint32_t nexport;     /* what it exports (dlsym), names without the underscore */
+    uint32_t dynamic;                    /* loaded only when the program dlopens it (a plug-in) */
+    uint32_t index;
+    const uint32_t *deps; uint32_t ndep; /* the images of the program's it links (their indexes) */
+} m64_image;
+/* the whole program: its images (the program first, then the rest with each after those it depends on), the
+   prototypes of the Mac functions they import, and the unwind rules of all their call sites (sorted) */
+typedef struct {
+    const m64_image *const *images; uint32_t nimage;
     const m64_sig *sigs; uint32_t nsig;
     const m64_urule *urules; uint32_t nurule;
-} m64_image;
-extern const m64_image m64_img;
+} m64_program;
+extern const m64_program m64_prog;
+const m64_image *m64_image_of(uint64_t a);   /* the image holding an address, or 0 */
 
 /* ---------------------------------------------------------------- m64glue.c */
 cpu_t *m64_cpu(void);
@@ -110,5 +122,9 @@ void *m64_typed_entry(uint64_t guest_fn, const char *types);
 uint64_t m64_typed_guest(uint64_t host_entry);   /* the program function behind a typed entry, or 0 */
 
 /* ---------------------------------------------------------------- m64objc.m */
-void m64_objc_load(void);
+void m64_objc_load(const m64_image *I);   /* one image's classes, categories, +load */
+void m64_objc_bundles(void);              /* NSBundle loads the program's own plug-ins (m64load.c) */
+int m64_find_path(const char *path);     /* an image of the program's by its path: its index, or -1 */
+int m64_load_path(const char *path);     /* the same, and loaded (with the images it links) */
+uint64_t m64_first_class(int k);         /* image k's first Objective-C class, or 0 */
 void m64_objc_init(void);   /* the message senders, before anything runs */

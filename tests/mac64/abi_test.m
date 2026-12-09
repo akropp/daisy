@@ -63,9 +63,13 @@ static a64_mod64 mod = {0, NMAP, 0, mapw, 0, 0};
 static m64_urule urule[1];
 static const m64_sig sigs[1];
 
-/* the runtime's m64_img, writable here (it is filled at start: the fake image's address is known only then); a const
-   object written through a cast would have its stores dropped by the compiler */
-m64_image m64_img_w __asm__("_m64_img");
+/* the runtime's m64_prog with one image, writable here (it is filled at start: the fake image's address is known only
+   then); a const object written through a cast would have its stores dropped by the compiler. m64load.c (which has
+   m64_image_of) is not linked: the test is its own loader */
+static m64_image img_w;
+static const m64_image *imgs_w[1] = {&img_w};
+m64_program m64_prog_w __asm__("_m64_prog");
+const m64_image *m64_image_of(uint64_t a) { return a - img_w.base < img_w.size ? &img_w : 0; }
 
 /* ---------------------------------------------------------------- host functions the "program" calls */
 static rect mkrect(double a, double b, double c, double d) { rect r = {a, b, c, d}; return r; }
@@ -99,8 +103,9 @@ int main(void) {
     /* the fake image: its code addresses, sorted, and the image record */
     for (unsigned k = 0; k < NMAP; k++) { mapw[k].orig = A(k + 1); mapw[k].fn = map[k].fn; }
     mod.base = (uint64_t)(uintptr_t)fake;
-    m64_image *I = &m64_img_w;
-    I->name = "abi_test"; I->base = (uint64_t)(uintptr_t)fake; I->size = sizeof fake; I->code = &mod; I->sigs = sigs; I->nsig = 0;
+    m64_image *I = &img_w; m64_program *P = &m64_prog_w;
+    I->name = "abi_test"; I->base = (uint64_t)(uintptr_t)fake; I->size = sizeof fake; I->code = &mod;
+    P->images = imgs_w; P->nimage = 1; P->sigs = sigs; P->nsig = 0;
     setvbuf(stdout, 0, _IONBF, 0);
     m64_fault_init();
     m64_jmp_init();
@@ -120,7 +125,7 @@ int main(void) {
         l[tto] = (uint8_t)(k - (tto + 1));
         urule[0].ra = A(6) + 5; urule[0].start = A(6); urule[0].lsda = (uint64_t)(uintptr_t)l; urule[0].cfa_off = 8; urule[0].cfa_rbp = 0;
         for (int j = 0; j < 6; j++) urule[0].saved[j] = 0x7fff;
-        I->urules = urule; I->nurule = 1;
+        P->urules = urule; P->nurule = 1;
     }
     { uint64_t h = A(8); memcpy(sigact, &h, 8); }
 

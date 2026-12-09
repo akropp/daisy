@@ -18,6 +18,8 @@
 #          quits (needs a logged-in session; skipped without a window server)
 #   o2     exceptions (batch 2): thrown by Foundation or by the program, caught by class and superclass, @finally,
 #          rethrow, and through a block Foundation runs
+#   l1     batch 3: a library of the program's own (@rpath) and a plug-in bundle (dlopen/dlsym, NSBundle), a class
+#          subclassed across images, the library's __thread variable, an exception thrown in the library
 # Prints PASS / FAIL / KNOWN-GAP / SKIP per test; the exit status is the number of failures.
 set -u
 H=$(cd "$(dirname "$0")/../.." && pwd); T="$H/tests/mac64"
@@ -64,5 +66,30 @@ one c1-13 c1.c 13.0 ""
 one o1 o1.m 11.0 "-framework Foundation"
 if [ "$gui" = 1 ]; then one app1 app1.m 11.0 "-framework Cocoa"; else echo "SKIP app1: no window server in this session (run it from a logged-in user's Terminal)"; fi
 one o2 o2.m 11.0 "-framework Foundation"
+# l1: the program's own library and a plug-in bundle (batch 3): built into a folder each (x86/, native/), the
+# rewritten program beside copies of them (as an app keeps them), the plug-in named with --with
+l1() {
+    local d="$W/l1" a ok=1; mkdir -p "$d"
+    for a in x86_64 arm64; do
+        local o="$d/$a"; mkdir -p "$o/lib" "$o/Plug.bundle/Contents/MacOS"
+        clang -arch $a -O1 -isysroot "$SDK" -mmacosx-version-min=11.0 -fobjc-arc -framework Foundation -dynamiclib -install_name @rpath/libl1.dylib \
+              -o "$o/lib/libl1.dylib" "$T/l1lib.m" >> "$d/build.log" 2>&1 || ok=0
+        clang -arch $a -O1 -isysroot "$SDK" -mmacosx-version-min=11.0 -fobjc-arc -framework Foundation -Wl,-rpath,@executable_path/lib \
+              -o "$o/prog" "$T/l1.m" "$o/lib/libl1.dylib" >> "$d/build.log" 2>&1 || ok=0
+        clang -arch $a -O1 -isysroot "$SDK" -mmacosx-version-min=11.0 -fobjc-arc -framework Foundation -bundle -Wl,-rpath,@loader_path/../../../lib \
+              -o "$o/Plug.bundle/Contents/MacOS/Plug" "$T/l1plug.m" "$o/lib/libl1.dylib" >> "$d/build.log" 2>&1 || ok=0
+        printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>Plug</string><key>CFBundleIdentifier</key><string>test.l1.plug</string><key>NSPrincipalClass</key><string>L1Plug</string></dict></plist>\n' \
+            > "$o/Plug.bundle/Contents/Info.plist"
+    done
+    [ $ok = 1 ] || { fail "l1: the test programs did not build ($(grep -m2 error "$d/build.log" | tr '\n' ' '))"; return; }
+    if ! python3 -B "$H/tools/build_m64.py" "$d/x86_64/prog" "$d/out" --with "$d/x86_64/Plug.bundle/Contents/MacOS/Plug" > "$d/m64.log" 2>&1; then
+        fail "l1: build_m64 failed: $(tail -3 "$d/m64.log" | tr '\n' ' ' | cut -c1-300)"; return; fi
+    cp -R "$d/x86_64/lib" "$d/x86_64/Plug.bundle" "$d/out/"
+    (cd "$d" && bounded 60 ./arm64/prog > native.out 2> native.err); local nrc=$?
+    (cd "$d" && bounded 60 ./out/program > m64.out 2> m64.err); local mrc=$?
+    if [ "$nrc" = "$mrc" ] && cmp -s "$d/native.out" "$d/m64.out"; then pass "l1: $(wc -l < "$d/m64.out" | tr -d ' ') lines identical, exit $mrc, $(grep -c 'instructions from' "$d/m64.log") images"
+    else fail "l1: exit $mrc (native $nrc); first difference: $(diff "$d/native.out" "$d/m64.out" | head -4 | tr '\n' ' ' | cut -c1-300); stderr: $(grep -m2 'm64:' "$d/m64.err" | tr '\n' ' ' | cut -c1-300)"; fi
+}
+l1
 echo "mac64: $FAILS failed (work: $W)"
 exit "$FAILS"

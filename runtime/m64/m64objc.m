@@ -126,8 +126,8 @@ static void add_methods(Class k, uint64_t ml) {
     }
 }
 
-void m64_objc_load(void) {
-    const m64_image *I = &m64_img;
+void m64_objc_load(const m64_image *I) {
+    free(g_cls); g_cls = 0;
     /* selectors first: the program's code and its method lists name them */
     for (uint64_t i = 0; i < I->nselref; i++) {
         uint64_t a = I->selrefs + 8 * i;
@@ -279,4 +279,46 @@ void m64_objc_init(void) {
         {"class_addMethod", raw_add_method}, {"class_replaceMethod", raw_add_method}, {"method_setImplementation", raw_set_imp},
     };
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) m64_raw_name(t[i].n, t[i].f);
+}
+
+/* ---------------------------------------------------------------- NSBundle and the program's plug-ins */
+/* A plug-in bundle of the program's (Contents/PlugIns, a bundle it loads by path) holds x86-64 code the Mac's dyld
+   cannot load: -[NSBundle load] for one of those loads the lifted image instead (m64load.c), and the bundle answers
+   isLoaded, principalClass and classNamed: from it. Any other bundle is the Mac's as before. */
+static char g_bkey;
+static int lifted_index(NSBundle *b) { NSString *p = b.executablePath; return p ? m64_find_path(p.fileSystemRepresentation) : -1; }
+static BOOL bundle_load(NSBundle *b) {
+    if (objc_getAssociatedObject(b, &g_bkey)) return YES;
+    int k = m64_load_path(b.executablePath.fileSystemRepresentation);
+    if (k <= 0) return NO;
+    objc_setAssociatedObject(b, &g_bkey, @(k), OBJC_ASSOCIATION_RETAIN);
+    [[NSNotificationCenter defaultCenter] postNotificationName:NSBundleDidLoadNotification object:b userInfo:nil];
+    return YES;
+}
+static void swap_imp(SEL s, id block, IMP *old) {
+    Method m = class_getInstanceMethod([NSBundle class], s);
+    if (m) *old = method_setImplementation(m, imp_implementationWithBlock(block));
+}
+static IMP o_load, o_loaderr, o_isloaded, o_principal, o_named;
+void m64_objc_bundles(void) {
+    swap_imp(@selector(load), ^BOOL(NSBundle *b) {
+        if (lifted_index(b) > 0) return bundle_load(b);
+        return ((BOOL (*)(id, SEL))o_load)(b, @selector(load)); }, &o_load);
+    swap_imp(@selector(loadAndReturnError:), ^BOOL(NSBundle *b, NSError **e) {
+        if (lifted_index(b) > 0) return bundle_load(b);
+        return ((BOOL (*)(id, SEL, NSError **))o_loaderr)(b, @selector(loadAndReturnError:), e); }, &o_loaderr);
+    swap_imp(@selector(isLoaded), ^BOOL(NSBundle *b) {
+        if (objc_getAssociatedObject(b, &g_bkey)) return YES;
+        return ((BOOL (*)(id, SEL))o_isloaded)(b, @selector(isLoaded)); }, &o_isloaded);
+    swap_imp(@selector(principalClass), ^Class(NSBundle *b) {
+        if (lifted_index(b) > 0) {
+            if (!bundle_load(b)) return Nil;
+            NSString *n = b.infoDictionary[@"NSPrincipalClass"];
+            Class k = n ? NSClassFromString(n) : Nil;
+            return k ? k : (Class)(uintptr_t)m64_first_class(lifted_index(b));
+        }
+        return ((Class (*)(id, SEL))o_principal)(b, @selector(principalClass)); }, &o_principal);
+    swap_imp(@selector(classNamed:), ^Class(NSBundle *b, NSString *n) {
+        if (lifted_index(b) > 0) return bundle_load(b) ? NSClassFromString(n) : Nil;
+        return ((Class (*)(id, SEL, NSString *))o_named)(b, @selector(classNamed:), n); }, &o_named);
 }
