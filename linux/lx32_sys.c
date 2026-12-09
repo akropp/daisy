@@ -382,7 +382,10 @@ static int vcall(uint32_t nr, const uint32_t *a, int64_t *r) {
             memset((uint8_t *)G2H(at) + n, 0, len - n);
             *r = at; return 1;
         }
-        if (!(fl & 0x10) && (fl & 0x20) && vpend && (uint64_t)len + 0x10000 >= vpend->hi - vpend->lo && len <= (vpend->hi - vpend->lo) + (64u << 20)) {
+        /* ld.so's reservation is PROT_NONE (_dl_map_segment); its own allocations (link maps, from its minimal malloc) are
+           read-write anonymous maps, which for a library under 64 KB (libwebpdemux, 28 KB) passed the length test and were
+           handed the library's placed span: its segments then overwrote the new link map (l_ld, l_addr) */
+        if (!(fl & 0x10) && (fl & 0x20) && a[2] == 0 && vpend && (uint64_t)len + 0x10000 >= vpend->hi - vpend->lo && len <= (vpend->hi - vpend->lo) + (64u << 20)) {
             const lx32_mod *m = vpend; vpend = 0;   /* the reservation for the library just opened: its placed span */
             if ((uint64_t)m->lo + len > m->hi && nvslack < 64) { vslack[nvslack].lo = m->hi; vslack[nvslack].hi = m->lo + len; nvslack++; }
             *r = m->lo; return 1;
