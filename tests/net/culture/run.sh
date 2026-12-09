@@ -5,7 +5,8 @@
 # to read the language file's own name) and nothing is thrown for it. Needs the .NET SDK (dotnet) and net/bin built.
 set -u
 H=$(cd "$(dirname "$0")/../../.." && pwd); T="$H/tests/net/culture"
-W=${1:-$(mktemp -d "${TMPDIR:-/private/var/tmp}/culture.XXXXXX")}; mkdir -p "$W"
+W=${1:-$(mktemp -d "${TMPDIR:-/private/var/tmp}/culture.XXXXXX")}; mkdir -p "$W"; W=$(cd "$W" && pwd -P)
+bash "$H/tools/preflight.sh" "$H" "$W" dotnet || exit 2   # the machine ready before a long run (tools/preflight.sh)
 NB=${DAISY_NET_BIN:-$H/net/bin}
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 command -v dotnet >/dev/null || { echo "SKIP: no dotnet"; exit 0; }

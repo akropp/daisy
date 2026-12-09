@@ -24,6 +24,7 @@ SHA=f9984b6ba51a02bb8f880c538b28e2c7d6a3b7a22257a166cc3e1d55a133ab34
 uid=$(id -u)
 launchctl print "gui/$uid" >/dev/null 2>&1 || { echo "transmission: nobody is logged in at this Mac's screen (gui/$uid): a window cannot open"; exit 2; }
 mkdir -p "$O"; O=$(cd "$O" && pwd -P)
+bash "$H/tools/preflight.sh" "$H" "$O" capstone gui || exit 2   # the machine ready before a long run (tools/preflight.sh)
 rm -rf "$O/games" "$O/apps" "$O/work" "$O/DAISY.app"; mkdir -p "$O/games" "$O/apps" "$O/work"
 FAILS=0
 pass() { echo "PASS $*"; }

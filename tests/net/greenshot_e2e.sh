@@ -17,12 +17,14 @@
 # Prints PASS/FAIL per step; the exit status is the number of failures.
 set -u
 OSA=${GS_OSASCRIPT:-/usr/bin/osascript}   # the script's own check runs a stand-in here
-APP=${1:?usage: greenshot_e2e.sh <Greenshot.app> [seconds]}; LIMIT=${2:-480}; NPLUG=${GS_PLUGINS:-12}
+APP=${1:?usage: greenshot_e2e.sh <Greenshot.app> [seconds] [work dir]}; LIMIT=${2:-480}; NPLUG=${GS_PLUGINS:-12}
+CK=$(cd "$(dirname "$0")/../.." && pwd)
 exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist" 2>/dev/null)
 bin="$APP/Contents/MacOS/$exe"
 [ -n "$exe" ] && [ -x "$bin" ] || { echo "FAIL no program in $APP"; exit 1; }
 if pgrep -x "$exe" >/dev/null; then echo "FAIL $exe is already running (Greenshot runs one copy); quit it first"; exit 1; fi
-W=$(mktemp -d "${TMPDIR:-/private/var/tmp}/gs-e2e.XXXXXX") || exit 1
+W=${3:-$(mktemp -d "${TMPDIR:-/private/var/tmp}/gs-e2e.XXXXXX")} || exit 1; mkdir -p "$W"; W=$(cd "$W" && pwd -P)
+bash "$CK/tools/preflight.sh" "$CK" "$W" gui || exit 2   # the machine ready before the run (tools/preflight.sh)
 H="$W/home"; LOG="$W/run.log"
 SANDBOX=0; codesign -d --entitlements - "$APP" 2>/dev/null | grep -q 'com.apple.security.app-sandbox' && SANDBOX=1
 if [ $SANDBOX = 1 ]; then

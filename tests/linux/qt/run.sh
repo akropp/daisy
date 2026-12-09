@@ -16,7 +16,8 @@
 #   shown        (a session with a window server, or this user at the console) the same, with the window on screen
 set -u
 H=$(cd "$(dirname "$0")/../../.." && pwd)
-W=${1:-$(mktemp -d "${TMPDIR:-/private/var/tmp}/qt.XXXXXX")}; mkdir -p "$W"; W=$(cd "$W" && pwd); shift || true
+W=${1:-$(mktemp -d "${TMPDIR:-/private/var/tmp}/qt.XXXXXX")}; mkdir -p "$W"; W=$(cd "$W" && pwd -P); shift || true
+bash "$H/tools/preflight.sh" "$H" "$W" capstone lld || exit 2   # the machine ready before a long run (tools/preflight.sh)
 APPS=(juffed featherpad); [ $# -gt 0 ] && APPS=("$@")
 [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] || { echo "SKIP: not an Apple silicon Mac"; exit 0; }
 PY=python3; FAILS=0

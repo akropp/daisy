@@ -14,7 +14,8 @@
 # Prints PASS / FAIL / SKIP per check; the exit status is the number of failures.
 set -u
 H=$(cd "$(dirname "$0")/../.." && pwd); S="$H/tests/mac64/rt"
-W=${1:-$(mktemp -d "${TMPDIR:-/private/var/tmp}/rt.XXXXXX")}; mkdir -p "$W"; W=$(cd "$W" && pwd)
+W=${1:-$(mktemp -d "${TMPDIR:-/private/var/tmp}/rt.XXXXXX")}; mkdir -p "$W"; W=$(cd "$W" && pwd -P)
+bash "$H/tools/preflight.sh" "$H" "$W" capstone || exit 2   # the machine ready before a long run (tools/preflight.sh)
 [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] || { echo "SKIP: not an Apple silicon Mac"; exit 0; }
 python3 -c 'import capstone' 2>/dev/null || { echo "FAIL: Python's capstone module is missing (pip3 install capstone)"; exit 1; }
 SDK=$(xcrun --sdk macosx --show-sdk-path); PY=python3; export PY
