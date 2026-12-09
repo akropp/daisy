@@ -33,7 +33,7 @@ printf 'Main-Class: SwingPad\n' > "$O/manifest.txt"
 # DAISY.app with this checkout's Java route in it
 cp -R "$APP" "$O/DAISY.app" || exit 1
 R="$O/DAISY.app/Contents/Resources"
-cp "$H/app/convert.sh" "$R/convert.sh" && cp "$H/tools/java2mac.py" "$H/tools/intake.py" "$R/kit/tools/" || exit 1
+cp "$H/app/convert.sh" "$R/convert.sh" && chmod +x "$R/convert.sh" && cp "$H/tools/java2mac.py" "$H/tools/intake.py" "$R/kit/tools/" || exit 1
 echo "swingapp: converting with $R/convert.sh (native-image: several minutes)"
 set -m
 DAISY_TITLE=SwingPad DAISY_GAMES="$O/games" DAISY_APPS="$O/apps" DAISY_WORK="$O/work" "$R/convert.sh" "$O/drop/SwingPad" > "$O/convert.log" 2>&1 &
