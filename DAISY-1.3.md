@@ -54,7 +54,7 @@ The release check is `tests/regress13/run.sh --final` on an Apple-silicon Mac an
 | route | state | proven on | proof, or what is open | doc |
 |---|---|---|---|---|
 | games on LWJGL 3 (Windows/Linux natives swapped for the Mac's) | DONE | Apple silicon | Mindustry; on Intel its run was cut short and is to run again | JAVA.md |
-| AWT and Swing programs (Liberica Native Image Kit Full) | WRITTEN | - | SwingPad through DAISY.app on Apple silicon, sandboxed and with full access: window, menus, typing, fonts, clipboard, saves, the system file panels shown and answered; the last round (save and open paths after the panel) and Intel not yet run. On macOS 27 the save panel takes a name only from a person: that check is reported UNKNOWN | JAVA.md |
+| AWT and Swing programs (Liberica Native Image Kit Full) | DONE | Apple silicon | SwingPad through DAISY.app, sandboxed and with full access: window, menus, typing, fonts, clipboard, saves, Save As / Save / Open through the system panels, FileDialog, Quit through its handler, exit 0 (20 checks each). On macOS 27 the save panel takes a name only from a person: that check is UNKNOWN. Intel not yet run | JAVA.md |
 | libGDX games | WRITTEN | - | GdxProbe (window, GL pixel, keys, OpenAL, saves, quit), shipped with Windows and Linux natives only; not yet run | JAVA.md |
 | a sandboxed Java app starts (the program is the bundle's executable) and writes beside its files (its DAISY folder) | DONE / WRITTEN | Apple silicon | the launch proven with SwingPad; the writable working folder is new, run with GdxProbe | JAVA.md |
 

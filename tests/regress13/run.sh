@@ -73,6 +73,16 @@ H=$(cd "$(dirname "$0")/../.." && pwd)
 # the system's own tools first: a user folder on PATH may hold its own "env" or "grep" (one such env ran nothing and
 # returned 0); compilers and validators from other folders are still found after these
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+# ld.lld for the Linux suites (their test programs' link): on PATH, else DAISY_LLVM's, else a toolchain under
+# ~/toolchains (llvm-mingw ships one), else Homebrew's. Only ld.lld itself goes on the suites' PATH (a toolchain's own
+# clang must never stand in for the Mac's); none found leaves the suites that link UNKNOWN and --final refuses to start
+LLD=$(command -v ld.lld 2>/dev/null)
+if [ -z "$LLD" ]; then
+    for c in ${DAISY_LLVM:+"$DAISY_LLVM/bin/ld.lld"} "$HOME"/toolchains/*/bin/ld.lld /opt/homebrew/opt/lld/bin/ld.lld \
+             /opt/homebrew/opt/llvm/bin/ld.lld /usr/local/opt/lld/bin/ld.lld /usr/local/opt/llvm/bin/ld.lld; do
+        [ -x "$c" ] && "$c" --version >/dev/null 2>&1 && { LLD="$c"; break; }
+    done
+fi
 DRY=""; WORK=""; ONLY=""; CT=3600; RT=60; SUITES=1; HEAVY=""; KEEP=""; FINAL=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -208,7 +218,7 @@ suite_list() {   # name <tab> status (run|UNKNOWN: why|SKIP: why)
     if [ -d "$KIT/tools" ]; then
         for t in "$KIT"/tools/*.py; do grep -q -- "--selftest" "$t" 2>/dev/null && printf 'selftest-%s\trun\n' "$(basename "$t" .py)"; done
     else printf 'kit-selftests\tUNKNOWN: no kit/tools in the app\n'; fi
-    if command -v ld.lld >/dev/null 2>&1 || [ -n "$DAISY_PREBUILT" ]; then printf 'linux\trun\n'
+    if [ -n "$LLD" ] || [ -n "$DAISY_PREBUILT" ]; then printf 'linux\trun\n'
     else printf 'linux\tUNKNOWN: no ld.lld on this Mac (DAISY_PREBUILT=1 with programs built elsewhere)\n'; fi
     if command -v javac >/dev/null 2>&1 || [ -x "$JAVA_HOME/bin/javac" ]; then printf 'java\trun\n'
     else printf 'java\tUNKNOWN: no JDK (javac) on PATH or JAVA_HOME\n'; fi
@@ -217,7 +227,7 @@ suite_list() {   # name <tab> status (run|UNKNOWN: why|SKIP: why)
     else printf 'unity-ftnptr\tSKIP: builds x86_64 only (the Intel Mac runs it)\nunity-tls_bridge\tSKIP: builds x86_64 only (the Intel Mac runs it)\n'; fi
     if [ -n "$HEAVY" ]; then
         printf 'a64-glibc-proof\trun\n'
-        if command -v ld.lld >/dev/null 2>&1; then printf 'i386-glibc-proof\trun\n'
+        if [ -n "$LLD" ]; then printf 'i386-glibc-proof\trun (ld.lld %s)\n' "$LLD"
         else printf 'i386-glibc-proof\tUNKNOWN: no ld.lld on this Mac to link the i386 test program\n'; fi
         printf 'arm32-glibc-proof\trun\n'
         for m in riscv64 ppc64le mips64el mipsel; do printf 'glift-%s-glibc-proof\trun\n' "$m"; done
@@ -288,9 +298,13 @@ fi
 # (the glibc proofs lift with it), and the DAISY.app matching this checkout; a NO stops here, nothing run
 if [ -n "$FINAL" ]; then
     jc=$(command -v javac 2>/dev/null); [ -n "$jc" ] || jc=$(find "$HOME/Library/Caches/DAISY/java" -path '*/bin/javac' 2>/dev/null | head -1)
-    PATH="${JAVA_HOME:+$JAVA_HOME/bin:}${jc:+$(dirname "$jc"):}$PATH" DAISY_PY="$APY" /bin/bash "$H/tools/preflight.sh" "$H" "$WORK" javac gui capstone "app=$APP" || { echo "run.sh: the machine is not ready (above): nothing was run"; exit 3; }
+    PATH="${JAVA_HOME:+$JAVA_HOME/bin:}${jc:+$(dirname "$jc"):}$PATH" DAISY_PY="$APY" DAISY_LLVM="${LLD:+$(dirname "$(dirname "$LLD")")}" \
+        /bin/bash "$H/tools/preflight.sh" "$H" "$WORK" javac gui capstone lld "app=$APP" || { echo "run.sh: the machine is not ready (above): nothing was run"; exit 3; }
 fi
 mkdir -p "$WORK/items" "$WORK/controls" "$WORK/kit" "$WORK/bin" "$WORK/suites" || exit 3
+if [ -n "$LLD" ] && ! command -v ld.lld >/dev/null 2>&1; then
+    mkdir -p "$WORK/lld-bin" && ln -sf "$LLD" "$WORK/lld-bin/ld.lld" && export PATH="$WORK/lld-bin:$PATH"
+fi
 : > "$RES"
 { echo "corpus $CORPUS"; echo "app $APP ($( [ -f "$APP/Contents/Info.plist" ] && /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null))"
   echo "checkout $(git -C "$H" rev-parse --short HEAD 2>/dev/null) ($(git -C "$H" status --porcelain 2>/dev/null | wc -l | tr -d ' ') changed files)"

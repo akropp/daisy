@@ -28,7 +28,7 @@ for n in "$@"; do case "$n" in
   lld) L="${DAISY_LLVM:+$DAISY_LLVM/bin/ld.lld}"; [ -n "$L" ] && [ -x "$L" ] || L=$(command -v ld.lld) || true
        [ -n "$L" ] && "$L" --version >/dev/null 2>&1 || bad "ld.lld not found (set DAISY_LLVM)"; ok "ld.lld $L";;
   dotnet) command -v dotnet >/dev/null || [ -x "$HOME/.dotnet/dotnet" ] || bad "dotnet missing"; ok "dotnet";;
-  javac) command -v javac >/dev/null || ls "$HOME"/Library/Caches/DAISY/java/*/Contents/Home/bin/javac >/dev/null 2>&1 || bad "no javac"; ok "javac";;
+  javac) command -v javac >/dev/null || find "$HOME/Library/Caches/DAISY/java" -maxdepth 6 -path '*/bin/javac' -type f 2>/dev/null | grep -q . || bad "no javac"; ok "javac";;
   mingw) [ -x "${DAISY_MINGW_BIN:-/nonexistent}/i686-w64-mingw32-gcc" ] || command -v i686-w64-mingw32-gcc >/dev/null || bad "no i686 mingw (set DAISY_MINGW_BIN)"; ok "mingw";;
   gui) [ "$(stat -f %Su /dev/console)" = "$(id -un)" ] || bad "no console session for $(id -un): window tests would be skipped"; ok "console user $(id -un)";;
   app=*) A="${n#app=}"; [ -x "$A/Contents/Resources/convert.sh" ] || [ -f "$A/Contents/Resources/convert.sh" ] || bad "no DAISY.app at $A"
