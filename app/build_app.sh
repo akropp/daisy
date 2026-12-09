@@ -102,7 +102,7 @@ cat > "$C/Info.plist" <<'P'
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>DAISY</string><key>CFBundleIdentifier</key><string>systems.nullmoth.daisy</string>
 <key>CFBundleName</key><string>DAISY</string><key>CFBundleDisplayName</key><string>DAISY</string><key>CFBundleIconFile</key><string>daisy</string>
-<key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>1.2</string><key>CFBundleVersion</key><string>3</string>
+<key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>1.3</string><key>CFBundleVersion</key><string>4</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string><key>NSHighResolutionCapable</key><true/>
 <key>NSHumanReadableCopyright</key><string>NullMoth</string>
 <key>CFBundleDocumentTypes</key><array><dict><key>CFBundleTypeName</key><string>Windows game</string><key>CFBundleTypeRole</key><string>Viewer</string><key>LSHandlerRank</key><string>None</string><key>LSItemContentTypes</key><array><string>public.item</string><string>public.folder</string></array></dict></array>

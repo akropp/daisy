@@ -1,7 +1,5 @@
-# DAISY 1.3 release notes (DRAFT: not published)
+# DAISY 1.3 release notes
 
-Draft from every change since 1.2 (`git log 886245e..cleanup-s2`). Before release: confirm each "new" item against the
-final regression (`tests/regress13/run.sh --final` on both kinds of Mac) and drop or mark what did not pass.
 Items marked *(early)* are in DAISY but have not yet been tested on many real programs.
 
 ## The big ones
@@ -63,6 +61,8 @@ Items marked *(early)* are in DAISY but have not yet been tested on many real pr
 - WPF: windows, text and layout *(early)*.
 - Greenshot: settings saved, global hot keys, images through the Mac pasteboard, other apps' windows, notifications
   *(early)*.
+- A plug-in whose assembly was renamed after its windows were designed still opens them (Greenshot's Confluence
+  plug-in).
 
 ## Unity games
 
@@ -75,7 +75,8 @@ Items marked *(early)* are in DAISY but have not yet been tested on many real pr
 ## Java programs and games
 
 - Compiled ahead of time with GraalVM Native Image; Swing and AWT programs with Liberica Native Image Kit Full.
-- LWJGL's Mac libraries replace a game's Windows and Linux ones.
+- LWJGL's Mac libraries replace a game's Windows and Linux ones. LWJGL and libGDX libraries ship inside the converted
+  app, so a sandboxed game starts without unpacking them first.
 - Swing and AWT: the window on the main thread as on macOS, resource bundles, the clipboard, the system open and save
   panels for JFileChooser, Quit through the program's handler *(early)*.
 - The converted app is the program itself, so the App Sandbox starts it; it runs in its own DAISY folder, where it can
@@ -101,6 +102,7 @@ Items marked *(early)* are in DAISY but have not yet been tested on many real pr
 - Old 32-bit Mac programs, VST and Audio Unit plug-ins on Apple silicon.
 - Intel-only 64-bit Mac apps rewritten to arm64: Cocoa apps, exceptions, signals, callbacks, their own libraries,
   plug-ins and helper programs *(early)*.
+- Apps that use curl, SQLite or bzip2 pass every argument of their variable-argument calls (`curl_easy_setopt`).
 
 ## Audio plug-ins
 
@@ -117,6 +119,7 @@ Items marked *(early)* are in DAISY but have not yet been tested on many real pr
 - Converted apps run sandboxed with access to their own files and files you choose; the network and microphone only
   for programs that use them; Full access per game.
 - The host chip is read from the processor, not the model name.
+- The malware scanner inside DAISY is signed the way macOS 27 requires, so it starts there.
 - Converted apps are named after the program, never a build folder or an installer.
 - The bundled Python opens zstd packages; DAISY.app's build pins its compiler and Python versions.
 
