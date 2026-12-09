@@ -180,6 +180,10 @@ W64(gdiplus, GdipCreateBitmapFromFile, int, const uint16_t *f, gpimg **o) {
     NSData *d = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:h]]; if (!d) return 10;   /* FileNotFound */
     *o = gp_decode(d.bytes, d.length); return *o ? 0 : 2;
 }
+/* an image from a file by the Image name (CImage::Load, MFC's ribbon and toolbar pictures); colour management is not applied */
+W64(gdiplus, GdipLoadImageFromFile, int, const uint16_t *f, gpimg **o) { return w_gdiplus_GdipCreateBitmapFromFile(f, o); }
+W64(gdiplus, GdipLoadImageFromFileICM, int, const uint16_t *f, gpimg **o) { return w_gdiplus_GdipCreateBitmapFromFile(f, o); }
+W64(gdiplus, GdipCreateBitmapFromFileICM, int, const uint16_t *f, gpimg **o) { return w_gdiplus_GdipCreateBitmapFromFile(f, o); }
 W64(gdiplus, GdipCreateBitmapFromScan0, int, int w, int h, int stride, uint32_t fmt, const uint8_t *bits, gpimg **o) {
     if (!o) return 2; *o = gp_new(w, h, fmt ? fmt : 0x26200A); if (!*o) return 2; gpimg *m = *o; uint32_t *px = gp_px(m);
     if (bits && (fmt == 0x26200A || fmt == 0xE200B || fmt == 0x22009) && stride && (stride < 0 ? -stride : stride) >= w * 4) {
@@ -201,6 +205,14 @@ W64(gdiplus, GdipCreateBitmapFromHBITMAP, int, gobj *hb, void *pal, gpimg **o) {
 W64(gdiplus, GdipCloneBitmapAreaI, int, int x, int y, int w, int h, uint32_t fmt, gpimg *s, gpimg **o) {
     if (!GI(s) || !o || x < 0 || y < 0 || x + w > s->w || y + h > s->h) return 2; *o = gp_new(w, h, fmt ? fmt : s->fmt); if (!*o) return 2;
     for (int r = 0; r < h; r++) { const uint32_t *sp = gp_row(s, y + r) + x; uint32_t *dp = gp_row(*o, r); for (int c = 0; c < w; c++) dp[c] = s->raw && !s->ng ? pm(sp[c]) : sp[c]; } return 0;
+}
+/* a GDI bitmap holding a copy of the image (CImage::Load keeps this and throws the GDI+ image away): 32-bit, top down,
+   premultiplied as the image is kept; the background colour only matters to a caller that ignores alpha */
+W64(gdiplus, GdipCreateHBITMAPFromBitmap, int, gpimg *m, gobj **o, uint32_t bg) {
+    if (!GI(m) || !o) return 2;
+    gobj *b = bmp(m->w, -m->h, 32); if (!b) return 3;
+    for (int y = 0; y < m->h; y++) { uint32_t *d = (uint32_t *)(b->bits + (size_t)y * b->stride), *r = gp_row(m, y); for (int x = 0; x < m->w; x++) d[x] = m->raw ? pm(r[x]) : r[x]; }
+    *o = b; return 0;
 }
 W64(gdiplus, GdipCloneImage, int, gpimg *s, gpimg **o) { if (!GI(s)) return 2; return w_gdiplus_GdipCloneBitmapAreaI(0, 0, s->w, s->h, s->fmt, s, o); }
 W64(gdiplus, GdipDisposeImage, int, gpimg *m) { if (!GI(m)) return 2; m->magic = 0; w_gdi32_DeleteObject(m->b); free(m->lk); free(m); return 0; }
