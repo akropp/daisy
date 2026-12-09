@@ -31,7 +31,7 @@ static unsigned xstate(NSEventModifierFlags f, NSUInteger buttons) {
     return s;
 }
 
-@interface MXView : NSView { @public uint64_t xid; }
+@interface MXView : NSView <NSDraggingSource> { @public uint64_t xid; int dragging_out; }
 @end
 @implementation MXView
 - (BOOL)isFlipped { return YES; }
@@ -70,7 +70,52 @@ static unsigned xstate(NSEventModifierFlags f, NSUInteger buttons) {
 }
 - (void)motion:(NSEvent *)e { NSPoint p = [self at:e]; x11_motion(xid, xstate([e modifierFlags], [NSEvent pressedMouseButtons]), (int)p.x, (int)p.y); }
 - (void)mouseMoved:(NSEvent *)e { [self motion:e]; }
-- (void)mouseDragged:(NSEvent *)e { [self motion:e]; }
+- (void)mouseDragged:(NSEvent *)e {
+    [self motion:e];
+    /* a drag the program started (XDND) that leaves its window becomes the Mac's drag: Finder and other apps take it */
+    NSPoint p = [self at:e]; char *uris = 0, *text = 0;
+    if (dragging_out || NSPointInRect(p, [self bounds]) || !x11_drag_out(xid, &uris, &text)) return;
+    NSMutableArray *items = [NSMutableArray array];
+    if (uris) for (NSString *ln in [[NSString stringWithUTF8String:uris] componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+        NSString *t = [ln stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (![t length] || [t hasPrefix:@"#"]) continue;
+        NSURL *u = [NSURL URLWithString:t]; if (!u) continue;
+        NSDraggingItem *it = [[[NSDraggingItem alloc] initWithPasteboardWriter:u] autorelease];
+        [it setDraggingFrame:NSMakeRect(p.x - 16, p.y - 16, 32, 32) contents:[[NSWorkspace sharedWorkspace] iconForFile:[u path] ?: @"/"]];
+        [items addObject:it];
+    }
+    if (![items count] && text) {
+        NSDraggingItem *it = [[[NSDraggingItem alloc] initWithPasteboardWriter:[NSString stringWithUTF8String:text] ?: @""] autorelease];
+        [it setDraggingFrame:NSMakeRect(p.x - 16, p.y - 16, 32, 32) contents:nil];
+        [items addObject:it];
+    }
+    free(uris); free(text);
+    if (![items count]) return;
+    dragging_out = 1;
+    [self beginDraggingSessionWithItems:items event:e source:self];
+}
+- (NSDragOperation)draggingSession:(NSDraggingSession *)s sourceOperationMaskForDraggingContext:(NSDraggingContext)c {
+    (void)s; (void)c; return NSDragOperationCopy;
+}
+- (void)draggingSession:(NSDraggingSession *)s endedAtPoint:(NSPoint)at operation:(NSDragOperation)op {
+    (void)s; (void)op; dragging_out = 0;
+    NSPoint p = [self convertPoint:[[self window] convertPointFromScreen:at] fromView:nil];
+    x11_drag_out_done(xid, (int)p.x, (int)p.y);
+}
+/* a drop from the Mac: files (as file:// URIs, one per line) and text, to the program through XDND */
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)i { (void)i; return x11_drop_accepts(xid) ? NSDragOperationCopy : NSDragOperationNone; }
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)i { (void)i; return x11_drop_accepts(xid) ? NSDragOperationCopy : NSDragOperationNone; }
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)i {
+    NSPasteboard *pb = [i draggingPasteboard];
+    NSArray *urls = [pb readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    NSMutableString *u = [NSMutableString string];
+    for (NSURL *f in urls) [u appendFormat:@"%@\r\n", [f absoluteString]];   /* text/uri-list: CRLF after each */
+    NSString *t = [pb stringForType:NSPasteboardTypeString];
+    NSPoint p = [self convertPoint:[i draggingLocation] fromView:nil];
+    if (![u length] && !t) return NO;
+    x11_drop(xid, (int)p.x, (int)p.y, [u length] ? [u UTF8String] : 0, t ? [t UTF8String] : 0);
+    return YES;
+}
 - (void)rightMouseDragged:(NSEvent *)e { [self motion:e]; }
 - (void)otherMouseDragged:(NSEvent *)e { [self motion:e]; }
 - (void)mouseEntered:(NSEvent *)e { NSPoint p = [self at:e]; x11_crossing(xid, 1, (int)p.x, (int)p.y); }
@@ -124,6 +169,7 @@ mx_win *mx_window_new(uint64_t xid, int x, int y, int w, int h) {
     m->v.layer.contentsGravity = kCAGravityTopLeft;
     m->v.layer.magnificationFilter = kCAFilterNearest;
     [m->w setContentView:m->v];
+    [m->v registerForDraggedTypes:@[NSPasteboardTypeFileURL, NSPasteboardTypeString]];
     m->d = [[MXDelegate alloc] init]; m->d->xid = xid; [m->w setDelegate:m->d];
     [m->w setAcceptsMouseMovedEvents:YES];
     return m;
@@ -262,20 +308,53 @@ void *mx_gl_override(const char *name) {
     return 0;
 }
 
-/* the Mac's pasteboard, as text: what the X clipboard (CLIPBOARD) holds when no window of the program owns it, and
-   where a copy in the program goes (lx_x11.c, the selection bridge) */
+/* the Mac's pasteboard: what the X clipboard (CLIPBOARD) holds when no window of the program owns it, and where a copy
+   in the program goes (lx_x11.c, the selection bridge). DAISY_X11_PASTEBOARD: a named pasteboard of its own, so a test
+   never reads or replaces what the person copied */
+static NSPasteboard *pboard(void) {
+    const char *n = getenv("DAISY_X11_PASTEBOARD");
+    return n && *n ? [NSPasteboard pasteboardWithName:[NSString stringWithUTF8String:n]] : [NSPasteboard generalPasteboard];
+}
 char *mx_paste_get(void) {
     @autoreleasepool {
-        NSString *t = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+        NSString *t = [pboard() stringForType:NSPasteboardTypeString];
         return t ? strdup([t UTF8String]) : 0;
     }
 }
-void mx_paste_set(const char *utf8, int n) {
+void mx_paste_set(const char *utf8, int n) { mx_paste_put(utf8, (size_t)(n < 0 ? 0 : n), 0, 0, 0, 0); }
+int mx_paste_kinds(void) {
     @autoreleasepool {
-        NSString *t = [[NSString alloc] initWithBytes:utf8 length:(NSUInteger)(n < 0 ? 0 : n) encoding:NSUTF8StringEncoding];
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        [pb clearContents]; if (t) [pb setString:t forType:NSPasteboardTypeString];
-        [t release];
+        NSPasteboard *pb = pboard(); int k = 0;
+        if ([pb availableTypeFromArray:@[NSPasteboardTypeString]]) k |= MX_TEXT;
+        if ([pb availableTypeFromArray:@[NSPasteboardTypeHTML]]) k |= MX_HTML;
+        if ([pb availableTypeFromArray:@[NSPasteboardTypePNG, NSPasteboardTypeTIFF]]) k |= MX_PNG;
+        return k;
     }
 }
-long mx_paste_count(void) { return (long)[[NSPasteboard generalPasteboard] changeCount]; }
+unsigned char *mx_paste_data(int kind, size_t *n) {
+    @autoreleasepool {
+        NSPasteboard *pb = pboard(); NSData *d = nil; *n = 0;
+        if (kind == MX_TEXT) { NSString *t = [pb stringForType:NSPasteboardTypeString]; d = [t dataUsingEncoding:NSUTF8StringEncoding]; }
+        else if (kind == MX_HTML) d = [pb dataForType:NSPasteboardTypeHTML];
+        else if (kind == MX_PNG) {
+            d = [pb dataForType:NSPasteboardTypePNG];
+            if (!d) {   /* a TIFF (what most Mac apps copy a picture as) re-encoded: X programs ask for image/png */
+                NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+                NSBitmapImageRep *r = tiff ? [NSBitmapImageRep imageRepWithData:tiff] : nil;
+                d = r ? [r representationUsingType:NSBitmapImageFileTypePNG properties:@{}] : nil;
+            }
+        }
+        if (!d) return 0;
+        unsigned char *b = malloc([d length] + 1); memcpy(b, [d bytes], [d length]); b[[d length]] = 0; *n = [d length];
+        return b;
+    }
+}
+void mx_paste_put(const char *text, size_t tn, const char *html, size_t hn, const unsigned char *png, size_t pn) {
+    @autoreleasepool {
+        NSPasteboard *pb = pboard(); [pb clearContents];
+        if (text && tn) { NSString *t = [[[NSString alloc] initWithBytes:text length:tn encoding:NSUTF8StringEncoding] autorelease]; if (t) [pb setString:t forType:NSPasteboardTypeString]; }
+        if (html && hn) [pb setData:[NSData dataWithBytes:html length:hn] forType:NSPasteboardTypeHTML];
+        if (png && pn) [pb setData:[NSData dataWithBytes:png length:pn] forType:NSPasteboardTypePNG];
+    }
+}
+long mx_paste_count(void) { return (long)[pboard() changeCount]; }

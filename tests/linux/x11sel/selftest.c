@@ -1,0 +1,213 @@
+/* tests/linux/x11sel/selftest.c: the X11 layer's selections, clipboard and drag and drop, driven the way GTK and Qt
+   drive them, on this Mac (run.sh builds it with linux/lx_x11.c, lx_x11mac.m and lx_common.c and Debian's X11
+   headers). The program side here is a small toolkit: it owns selections and answers SelectionRequests (INCR past
+   100 KB, as GTK does past its request size), and asks for conversions and reads INCR answers. The Mac's pasteboard is
+   a private named one (DAISY_X11_PASTEBOARD), never the person's; windows are hidden (DAISY_X11_HIDDEN). Exit 0 when
+   every arm passes. */
+#include <X11/Xlib.h>
+#include <X11/Xatom.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "lx_x11.h"
+
+void *lx_x11_sym(const char *lib, const char *name);
+uint64_t lx_bridge_stub(const char *name) { (void)name; return 0; }
+void *lx_guest_malloc(uint64_t n) { return malloc(n); }
+
+#define MAC_CLIP_WIN 0x1ffffeu
+#define MAC_DND_WIN 0x1ffffdu
+static int fails;
+static void arm(const char *name, int ok, const char *got) { printf("%s  %s%s%s\n", ok ? "ok   " : "FAIL ", name, ok || !got ? "" : "   got: ", ok || !got ? "" : got); if (!ok) fails++; }
+
+static Display *dpy;
+static Atom (*InternAtom)(Display *, const char *, Bool);
+static int (*ChangeProperty)(Display *, Window, Atom, Atom, int, int, const unsigned char *, int);
+static int (*GetWindowProperty)(Display *, Window, Atom, long, long, Bool, Atom, Atom *, int *, unsigned long *, unsigned long *, unsigned char **);
+static int (*DeleteProperty)(Display *, Window, Atom);
+static Status (*SendEvent)(Display *, Window, Bool, long, XEvent *);
+static int (*NextEvent)(Display *, XEvent *);
+static int (*Pending)(Display *);
+static int (*SelectInput)(Display *, Window, long);
+static int (*SetSelectionOwner)(Display *, Atom, Window, Time);
+static Window (*GetSelectionOwner)(Display *, Atom);
+static int (*ConvertSelection)(Display *, Atom, Atom, Atom, Window, Time);
+static Atom A(const char *n) { return InternAtom(dpy, n, False); }
+
+/* what the toolkit side offers when it owns a selection */
+typedef struct { Atom target; const unsigned char *d; size_t n; } offer;
+static offer offers[8]; static int noffers;
+static struct { Window req; Atom pa, type; const unsigned char *d; size_t n, off; int on; } out;   /* our INCR to a requestor */
+static int incr_used;
+
+/* the toolkit's event handling: answer SelectionRequests (TARGETS and each offer; INCR past 100 KB), feed our INCR */
+static XEvent last_client; static int nclient;
+static void handle(XEvent *e) {
+    if (e->type == SelectionRequest) {
+        XSelectionRequestEvent *r = &e->xselectionrequest; int ok = 0;
+        if (r->target == A("TARGETS")) {
+            long l[9]; int n = 0; l[n++] = (long)A("TARGETS");
+            for (int k = 0; k < noffers; k++) l[n++] = (long)offers[k].target;
+            ChangeProperty(dpy, r->requestor, r->property, XA_ATOM, 32, PropModeReplace, (unsigned char *)l, n); ok = 1;
+        } else for (int k = 0; k < noffers; k++) if (offers[k].target == r->target) {
+            if (offers[k].n > 100000) {
+                long sz = (long)offers[k].n; SelectInput(dpy, r->requestor, PropertyChangeMask);
+                ChangeProperty(dpy, r->requestor, r->property, A("INCR"), 32, PropModeReplace, (unsigned char *)&sz, 1);
+                out.req = r->requestor; out.pa = r->property; out.type = r->target; out.d = offers[k].d; out.n = offers[k].n; out.off = 0; out.on = 1;
+                incr_used++;
+            } else ChangeProperty(dpy, r->requestor, r->property, r->target, 8, PropModeReplace, offers[k].d, (int)offers[k].n);
+            ok = 1;
+        }
+        XEvent n; memset(&n, 0, sizeof n); n.type = SelectionNotify; n.xselection.requestor = r->requestor; n.xselection.selection = r->selection;
+        n.xselection.target = r->target; n.xselection.property = ok ? r->property : None; n.xselection.time = r->time;
+        SendEvent(dpy, r->requestor, False, 0, &n);
+    } else if (e->type == PropertyNotify && out.on && e->xproperty.window == out.req && e->xproperty.atom == out.pa && e->xproperty.state == PropertyDelete) {
+        size_t c = out.n - out.off; if (c > 100000) c = 100000;
+        ChangeProperty(dpy, out.req, out.pa, out.type, 8, PropModeReplace, out.d + out.off, (int)c);
+        out.off += c; if (!c) out.on = 0;
+    } else if (e->type == ClientMessage) { last_client = *e; nclient++; }
+}
+static void run(int rounds) { for (int k = 0; k < rounds; k++) { while (Pending(dpy)) { XEvent e; NextEvent(dpy, &e); handle(&e); } usleep(2000); } }
+
+/* the toolkit as a requestor: convert, then read the answer (INCR pieces too) */
+static unsigned char *convert(Window w, Atom sel, Atom target, size_t *n, Atom *type_out) {
+    Atom pa = A("TEST_PROP"); *n = 0; if (type_out) *type_out = None;
+    ConvertSelection(dpy, sel, target, pa, w, CurrentTime);
+    for (int k = 0; k < 500; k++) {
+        XEvent e; if (!Pending(dpy)) { usleep(2000); continue; }
+        NextEvent(dpy, &e);
+        if (e.type != SelectionNotify || e.xselection.requestor != w) { handle(&e); continue; }
+        if (e.xselection.property == None) return 0;
+        Atom type; int fmt; unsigned long nn, after; unsigned char *d = 0;
+        GetWindowProperty(dpy, w, pa, 0, 1L << 28, True, AnyPropertyType, &type, &fmt, &nn, &after, &d);
+        if (type_out) *type_out = type;
+        if (type != A("INCR")) { *n = fmt == 32 ? nn * sizeof(long) : nn; return d; }
+        free(d); unsigned char *buf = 0; size_t len = 0;
+        for (int j = 0; j < 5000; j++) {   /* each NewValue: read with delete, to the empty end */
+            XEvent p; if (!Pending(dpy)) { usleep(1000); continue; }
+            NextEvent(dpy, &p);
+            if (p.type != PropertyNotify || p.xproperty.window != w || p.xproperty.atom != pa || p.xproperty.state != PropertyNewValue) { handle(&p); continue; }
+            GetWindowProperty(dpy, w, pa, 0, 1L << 28, True, AnyPropertyType, &type, &fmt, &nn, &after, &d);
+            if (!nn) { free(d); *n = len; return buf ? buf : calloc(1, 1); }
+            buf = realloc(buf, len + nn + 1); memcpy(buf + len, d, nn); len += nn; buf[len] = 0; free(d);
+        }
+        free(buf); return 0;
+    }
+    return 0;
+}
+
+int main(void) {
+    char pbn[64]; snprintf(pbn, sizeof pbn, "daisy-x11-selftest-%d", getpid());
+    setenv("DAISY_X11_PASTEBOARD", pbn, 1); setenv("DAISY_X11_HIDDEN", "1", 1);
+    Display *(*XOpenDisplay_)(const char *) = lx_x11_sym("x11", "XOpenDisplay");
+    Window (*XCreateSimpleWindow_)(Display *, Window, int, int, unsigned, unsigned, unsigned, unsigned long, unsigned long) = lx_x11_sym("x11", "XCreateSimpleWindow");
+    int (*XDestroyWindow_)(Display *, Window) = lx_x11_sym("x11", "XDestroyWindow");
+    InternAtom = lx_x11_sym("x11", "XInternAtom"); ChangeProperty = lx_x11_sym("x11", "XChangeProperty");
+    GetWindowProperty = lx_x11_sym("x11", "XGetWindowProperty"); DeleteProperty = lx_x11_sym("x11", "XDeleteProperty");
+    SendEvent = lx_x11_sym("x11", "XSendEvent"); NextEvent = lx_x11_sym("x11", "XNextEvent"); Pending = lx_x11_sym("x11", "XPending");
+    SelectInput = lx_x11_sym("x11", "XSelectInput"); SetSelectionOwner = lx_x11_sym("x11", "XSetSelectionOwner");
+    GetSelectionOwner = lx_x11_sym("x11", "XGetSelectionOwner"); ConvertSelection = lx_x11_sym("x11", "XConvertSelection");
+    arm("the layer hands out XSetSelectionOwner, XGetSelectionOwner and XConvertSelection (GTK's selection calls)",
+        SetSelectionOwner && GetSelectionOwner && ConvertSelection, 0);
+    if (!SetSelectionOwner || !GetSelectionOwner || !ConvertSelection) { printf("FAIL: %d failed\n", fails); return 1; }
+    dpy = XOpenDisplay_(0);
+    Window w = XCreateSimpleWindow_(dpy, DefaultRootWindow(dpy), 0, 0, 200, 100, 0, 0, 0);
+    Window w2 = XCreateSimpleWindow_(dpy, DefaultRootWindow(dpy), 0, 0, 50, 50, 0, 0, 0);
+    SelectInput(dpy, w, PropertyChangeMask); SelectInput(dpy, w2, PropertyChangeMask);
+    char got[160];
+
+    /* copy out: text, HTML and a 600 KB picture (INCR) onto the Mac's pasteboard together */
+    static unsigned char png[600000]; for (size_t k = 0; k < sizeof png; k++) png[k] = (unsigned char)(k * 7 + 3);
+    memcpy(png, "\x89PNG\r\n\x1a\n", 8);
+    const char *txt = "copied from X", *html = "<b>copied</b> from X";
+    offers[0] = (offer){A("UTF8_STRING"), (const unsigned char *)txt, strlen(txt)};
+    offers[1] = (offer){A("text/html"), (const unsigned char *)html, strlen(html)};
+    offers[2] = (offer){A("image/png"), png, sizeof png}; noffers = 3;
+    SetSelectionOwner(dpy, A("CLIPBOARD"), w, CurrentTime);
+    run(300);
+    size_t tn = 0, hn = 0, pn = 0; unsigned char *t = mx_paste_data(MX_TEXT, &tn), *h = mx_paste_data(MX_HTML, &hn), *p = mx_paste_data(MX_PNG, &pn);
+    snprintf(got, sizeof got, "text %zu, html %zu, png %zu bytes, INCR used %d", tn, hn, pn, incr_used);
+    arm("copy out: the program's text, HTML and a 600 KB PNG (sent INCR, in 100 KB pieces) reach the Mac's pasteboard together",
+        t && tn == strlen(txt) && !memcmp(t, txt, tn) && h && hn == strlen(html) && !memcmp(h, html, hn) && p && pn == sizeof png && !memcmp(p, png, pn) && incr_used == 1, got);
+    free(t); free(h); free(p);
+    arm("the program still owns CLIPBOARD after its own copy reached the pasteboard", GetSelectionOwner(dpy, A("CLIPBOARD")) == w, 0);
+
+    /* another Mac app copies: the program is told (SelectionClear), the Mac owns CLIPBOARD; paste in, 700 KB INCR */
+    static char big[700001]; for (size_t k = 0; k < 700000; k++) big[k] = (char)('a' + k % 26); big[700000] = 0;
+    const char *mh = "<i>from the Mac</i>";
+    mx_paste_put(big, 700000, mh, strlen(mh), 0, 0);
+    Window o = GetSelectionOwner(dpy, A("CLIPBOARD"));
+    int cleared = 0; for (int k = 0; k < 50 && !cleared; k++) { while (Pending(dpy)) { XEvent e; NextEvent(dpy, &e); if (e.type == SelectionClear && e.xselectionclear.window == w) cleared = 1; else handle(&e); } usleep(1000); }
+    arm("a copy in another Mac app ends the program's ownership (SelectionClear) and the Mac owns CLIPBOARD", o == MAC_CLIP_WIN && cleared, 0);
+    size_t n = 0; unsigned char *tg = convert(w, A("CLIPBOARD"), A("TARGETS"), &n, 0);
+    int has_u = 0, has_h = 0, has_p = 0;
+    for (size_t k = 0; tg && k < n / sizeof(long); k++) { Atom a = (Atom)((long *)tg)[k]; has_u |= a == A("UTF8_STRING"); has_h |= a == A("text/html"); has_p |= a == A("image/png"); }
+    free(tg);
+    arm("paste in: TARGETS lists what the pasteboard holds (text and HTML) and not what it lacks (no image/png)", has_u && has_h && !has_p, 0);
+    Atom ty = 0; unsigned char *pt = convert(w, A("CLIPBOARD"), A("UTF8_STRING"), &n, &ty);
+    snprintf(got, sizeof got, "%zu bytes, first type %s", n, ty == A("INCR") ? "INCR" : "not INCR");
+    arm("paste in: 700 KB of text comes as INCR (over 256 KB), piece by piece as the program deletes the property, whole", pt && n == 700000 && !memcmp(pt, big, n) && ty == A("INCR"), got);
+    free(pt);
+    unsigned char *ph = convert(w, A("CLIPBOARD"), A("text/html"), &n, 0);
+    arm("paste in: the pasteboard's HTML as text/html", ph && n == strlen(mh) && !memcmp(ph, mh, n), 0);
+    free(ph);
+    arm("negative control: image/png the pasteboard does not hold is refused (property None)", !convert(w, A("CLIPBOARD"), A("image/png"), &n, 0), 0);
+
+    /* PRIMARY: kept in the layer, never on the pasteboard; it outlives its owner window */
+    long before = mx_paste_count();
+    const char *sel = "selected words";
+    offers[0] = (offer){A("UTF8_STRING"), (const unsigned char *)sel, strlen(sel)}; noffers = 1;
+    SetSelectionOwner(dpy, XA_PRIMARY, w2, CurrentTime);
+    run(100);
+    XDestroyWindow_(dpy, w2);
+    Window po = GetSelectionOwner(dpy, XA_PRIMARY);
+    unsigned char *pp = convert(w, XA_PRIMARY, A("UTF8_STRING"), &n, 0);
+    char *pb = mx_paste_get();
+    arm("PRIMARY: the selection is kept in the layer after its window is gone (middle-click still pastes it), and the Mac's pasteboard is untouched",
+        po == MAC_CLIP_WIN && pp && n == strlen(sel) && !memcmp(pp, sel, n) && mx_paste_count() == before && pb && strlen(pb) == 700000, 0);
+    free(pp); free(pb);
+
+    /* a drop from the Mac: XdndEnter, XdndPosition, the program's Status, XdndDrop, the uri-list, XdndFinished */
+    arm("negative control: a window without XdndAware takes no drop", !x11_drop_accepts(w), 0);
+    long v = 5; ChangeProperty(dpy, w, A("XdndAware"), XA_ATOM, 32, PropModeReplace, (unsigned char *)&v, 1);
+    arm("a window with XdndAware takes drops", x11_drop_accepts(w) == 1, 0);
+    nclient = 0; x11_drop(w, 10, 20, "file:///Volumes/Data/a.txt\r\n", 0);
+    run(5);
+    int entered = 0; XEvent pos = last_client;
+    if (nclient >= 2 && pos.xclient.message_type == A("XdndPosition")) entered = 1;
+    Window src = (Window)pos.xclient.data.l[0];
+    XEvent st; memset(&st, 0, sizeof st); st.type = ClientMessage; st.xclient.window = src; st.xclient.message_type = A("XdndStatus"); st.xclient.format = 32;
+    st.xclient.data.l[0] = (long)w; st.xclient.data.l[1] = 1; st.xclient.data.l[4] = (long)A("XdndActionCopy");
+    nclient = 0; SendEvent(dpy, src, False, 0, &st); run(5);
+    int dropped = nclient == 1 && last_client.xclient.message_type == A("XdndDrop");
+    unsigned char *ul = convert(w, A("XdndSelection"), A("text/uri-list"), &n, 0);
+    snprintf(got, sizeof got, "enter+position %d, drop %d, uri-list %zu bytes", entered, dropped, n);
+    arm("a drop from the Mac: XdndEnter and XdndPosition, then XdndDrop once the program accepts, and the files as text/uri-list",
+        entered && src == MAC_DND_WIN && dropped && ul && n == strlen("file:///Volumes/Data/a.txt\r\n"), got);
+    free(ul);
+    XEvent fin = st; fin.xclient.message_type = A("XdndFinished"); SendEvent(dpy, src, False, 0, &fin); run(2);
+    arm("XdndFinished ends the drop: XdndSelection is no longer the Mac's", GetSelectionOwner(dpy, A("XdndSelection")) != MAC_DND_WIN, 0);
+
+    /* a drag out of the program: its XdndSelection data is fetched and handed to the Mac while button 1 is held */
+    const char *uri = "file:///Volumes/Data/out.txt\r\n";
+    offers[0] = (offer){A("text/uri-list"), (const unsigned char *)uri, strlen(uri)};
+    offers[1] = (offer){A("UTF8_STRING"), (const unsigned char *)"out", 3}; noffers = 2;
+    SelectInput(dpy, w, PropertyChangeMask | ButtonPressMask | ButtonReleaseMask);
+    x11_button(w, 1, 1, Button1Mask, 5, 5);
+    SetSelectionOwner(dpy, A("XdndSelection"), w, CurrentTime);
+    run(50);
+    char *ou = 0, *ot = 0; int dout = x11_drag_out(w, &ou, &ot);
+    arm("a drag out: the program's uri-list and text are handed to the Mac while its button is held",
+        dout && ou && !strcmp(ou, uri) && ot && !strcmp(ot, "out"), 0);
+    free(ou); free(ot);
+    x11_drag_out_done(w, 300, 300);
+    int released = 0; while (Pending(dpy)) { XEvent e; NextEvent(dpy, &e); if (e.type == ButtonRelease) released = 1; }
+    char *u2 = 0, *t2 = 0;
+    arm("the Mac's drag over: the program gets its button release, and no drag is offered after", released && !x11_drag_out(w, &u2, &t2), 0);
+    free(u2); free(t2);
+
+    printf("%s: %d failed\n", fails ? "FAIL" : "PASS", fails);
+    return fails != 0;
+}

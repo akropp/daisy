@@ -816,8 +816,22 @@ as "A" with Shift; WM_NAME; MIT-SHM into a pixmap 00ff80; RENDER absent), `glxpr
 cleared to 4080bf with a green quad, the same from glReadPixels and from XGetImage after glXSwapBuffers, framebuffer 0
 after the program's own), `xcbprog.c` (the same window model through XCB). Negative control: XkbGetKeyboard stops the
 program by name.
-Not yet: child windows composited into their parent (toolkits draw everything in one top-level, mostly), the
-clipboard and selections (XSetSelectionOwner, XConvertSelection to NSPasteboard), cursors (XDefineCursor answers but
+**Selections, the clipboard, drag and drop (2026-12-08, `tests/linux/x11sel`, 15 arms, PASS on Apple silicon).**
+Xlib (GTK's XSetSelectionOwner, XGetSelectionOwner, XConvertSelection) and XCB (Qt's) share one owner table. The Mac
+is two windows of the layer: the pasteboard (an X client and owner) and the source of a drop. When the program takes
+CLIPBOARD, PRIMARY or XdndSelection, the layer asks the owner at once, as a clipboard manager does: TARGETS, then text
+(UTF8_STRING first), and for CLIPBOARD also text/html and image/png, each into its own property; an INCR answer (ICCCM
+2.7.2; GTK past 256 KB) is read piece by piece, at most 256 MB. CLIPBOARD's kinds go onto NSPasteboard together
+(string, HTML, PNG). PRIMARY stays in the layer, never on the pasteboard, and still answers once its window is gone.
+Paste in: with no owner in the program (or after another Mac app copied: SelectionClear), the pasteboard answers
+TARGETS, text, text/html and image/png (a TIFF re-encoded as PNG), past 256 KB as INCR. A drop from the Mac (files as a
+text/uri-list, or text) goes to an XdndAware window as XdndEnter and XdndPosition, then XdndDrop once its XdndStatus
+accepts; a drag the program starts (XdndSelection taken with button 1 held) becomes the Mac's drag when it leaves the
+window, and its end is the program's button release. Command is X's Control (Command-C/V). Tests use a private
+pasteboard (DAISY_X11_PASTEBOARD) and DAISY_X11_TEST's steps (p/P, h/H, i/I, s, d). Not done: the Mac's drag is only
+proven up to the hand-over (a session on screen needs a person), drag motion inside the window before the drop (one
+Position at the drop point), MULTIPLE and TIMESTAMP targets, rich text other than HTML.
+Not yet: child windows composited into their parent (toolkits draw everything in one top-level, mostly), cursors (XDefineCursor answers but
 shows the Mac's arrow), XIM/XIC input methods (XOpenIM answers NULL, so programs fall back to XLookupString), Xft and
 XRender (programs ask and fall back to core drawing), the rest of XCB's requests, multiple screens, colormaps other
 than TrueColor, GC clipping and line styles, XKB, a window shown on screen proven by a test (the tests keep windows

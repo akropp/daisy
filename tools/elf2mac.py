@@ -6692,6 +6692,15 @@ def selftest():
         cpuid = cpu32[cpu32.index('void a64_cpuid'):cpu32.index('uint64_t a64_rdtsc')]
         arm('the i386 cpuid offers no RTM/HLE or PKU (leaf 7 is not answered), so glibc never picks xbegin or rdpkru',
             'leaf == 7' not in cpuid and 'leaf == 0) { a = 7' in cpuid and '1u << 11' not in cpuid, cpuid[:120])
+        # the X11 layer's selections, clipboard and drag and drop (tests/linux/x11sel): built with the kit's X11 headers
+        # when this Mac has them (a converted Linux program brought them), hidden windows, a private pasteboard
+        xi = os.environ.get('DAISY_X11_INC') or os.path.join(KIT_DIR, 'usr', 'include')
+        if os.path.exists(os.path.join(xi, 'X11', 'Xlib.h')):
+            r = subprocess.run(['sh', os.path.join(H, 'tests', 'linux', 'x11sel', 'run.sh'), os.path.join(d, 'x11sel')], capture_output=True,
+                               text=True, timeout=300, env=dict(os.environ, DAISY_X11_INC=xi))
+            arm('the X11 layer: copy out (text, HTML, PNG by INCR) and paste in (INCR) with the Mac pasteboard, PRIMARY kept apart, XDND both ways',
+                r.returncode == 0 and 'x11sel: PASS' in r.stdout and r.stdout.count('\nok') >= 14, [ln for ln in r.stdout.splitlines() if 'FAIL' in ln] or r.stdout[-300:] + r.stderr[-300:])
+        else: print('UNKNOWN the X11 layer selftest (tests/linux/x11sel): no X11 headers here (DAISY_X11_INC, or the kit\'s)')
         # the shared layer (linux/lx_common.c): its own C selftest, built and run here (a small host compile)
         cbin = os.path.join(d, 'lxc_selftest')
         r = subprocess.run(['clang', '-O1', '-DLXC_SELFTEST', os.path.join(H, 'linux', 'lx_common.c'), '-o', cbin], capture_output=True, text=True)
