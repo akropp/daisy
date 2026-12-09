@@ -636,11 +636,17 @@ packages (45 MB): 72 modules, nothing unresolved, once the following were in pla
   GSETTINGS_BACKEND=keyfile. libsystemd0 and libxkbcommon0 are fetched (DT_NEEDED), daemons are not.
   Fonts: fontconfig reads /etc/fonts and /usr/share/fonts from the package through the path map; its cache goes to
   XDG_CACHE_HOME. D-Bus: with no session bus GApplication runs non-unique.
-- **Next (not done):** GSettings schemas compiled at conversion (mousepad needs `org.xfce.mousepad` in
-  gschemas.compiled, which Debian's postinst makes: a GVDB writer, or the converted glib-compile-schemas run once);
-  gdk-pixbuf's loaders.cache likewise (and the loader modules in the build set: `--dlopen`); librsvg for the symbolic
-  icons; the X11 layer's coverage of what GTK 3 calls at run time (XKB, visuals with depth 32, properties, selections,
-  XIM answered absent), measured on the first run; GDK's async requests (`_XGetRequest` answered 0) if a path reaches them.
+- **Done (batch 2):** what Debian's maintainer scripts make, made at unpack (`deb_postinst`): the GSettings schemas
+  compiled by `tools/gschema.py` (a GVDB writer in Python: the same file layout as GLib's compiler, keys as children of
+  the item "", enums and choices as strinfo tables, ranges; GLib's own gsettings reads all 92 keys of mousepad's and
+  GTK's schemas back identical to glib-compile-schemas' file, and the same enum and range answers), and gdk-pixbuf's
+  loaders.cache naming librsvg's svg loader (fetched with a GTK or gdk-pixbuf program: Debian recommends it), which the
+  build set then takes in (a dlopen name read from the package's .cache files). png and jpeg are built into gdk-pixbuf.
+  DAISY_X11_TRACE=1 names each X function the program calls that the X11 layer does not carry (answered 0, or missing),
+  once, as it is first called; =2 names every one.
+- **Next (not done):** the X11 layer's coverage of what GTK 3 calls at run time (XKB, visuals with depth 32,
+  properties, selections, XIM answered absent), measured on the first run with DAISY_X11_TRACE=1; GDK's async requests
+  (`_XGetRequest` answered 0) if a path reaches them.
 
 ## 6. Display, graphics, sound, input, fonts
 

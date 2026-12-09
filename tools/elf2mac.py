@@ -923,6 +923,10 @@ def deb_deps(info, R, fetch=None, where=None):
     idx, prov = deb_index(arch, fetch, where)
     pk = (info.get('pre-depends') + ', ' if info.get('pre-depends') else '') + (info.get('depends') or '')
     pkgs, missing = deb_closure(pk, idx, prov)
+    # a GTK or gdk-pixbuf program draws its icons from SVG (Adwaita's symbolic icons): librsvg's pixbuf loader, which
+    # Debian has as a recommendation, comes along (deb_postinst lists it in loaders.cache)
+    if {d['Package'] for d in pkgs} & {'libgtk-3-0t64', 'libgdk-pixbuf-2.0-0'} and 'librsvg2-common' in idx:
+        pkgs, missing = deb_closure(pk + ', librsvg2-common', idx, prov)
     if missing: print(f'elf2mac: Debian 13 has no package for {", ".join(missing)} (needed by {info.get("package")})')
     total = sum(int(d.get('Size') or 0) for d in pkgs)
     if total > DEB_MAX_BYTES: raise SystemExit(f'elf2mac: its Debian dependencies are {total >> 20} MB, over {DEB_MAX_BYTES >> 20} MB')
@@ -938,7 +942,38 @@ def deb_deps(info, R, fetch=None, where=None):
         _deb_data(io.BytesIO(b), R)
         done.append(f'{d["Package"]} {d["Version"]}')
     if done: print(f'elf2mac: {len(done)} Debian 13 packages it needs, fetched and checked: {", ".join(done)}')
+    deb_postinst(R.root)
     return done
+
+
+# the svg loader's line in gdk-pixbuf's loaders.cache (librsvg's fill_info: scalable and thread-safe, its MIME types,
+# extensions and the two signatures gdk-pixbuf sniffs)
+PIXBUF_SVG = ('"svg" 6 "rsvg" "Scalable Vector Graphics" "LGPL"\n'
+              '"image/svg+xml" "image/svg" "image/svg-xml" "image/vnd.adobe.svg+xml" "text/xml-svg" "image/svg+xml-compressed" ""\n'
+              '"svg" "svgz" "svg.gz" ""\n" <svg" "*    " 100\n" <!DOCTYPE svg" "*             " 100\n\n')
+
+
+def deb_postinst(root):
+    """what Debian's maintainer scripts would make in a package folder, made here: the compiled GSettings schemas
+    (tools/gschema.py) and gdk-pixbuf's loaders.cache (the svg loader; png and jpeg are built into gdk-pixbuf). Each
+    step says what it did; a schema GLib's own tool would be needed for is named, not guessed."""
+    sd = os.path.join(root, 'usr', 'share', 'glib-2.0', 'schemas')
+    if os.path.isdir(sd) and any(f.endswith('.gschema.xml') for f in os.listdir(sd)):
+        sys.path.insert(0, os.path.join(H, 'tools'))
+        import gschema
+        try:
+            b = gschema.compile_schemas(sd)
+            open(os.path.join(sd, 'gschemas.compiled.tmp'), 'wb').write(b); os.replace(os.path.join(sd, 'gschemas.compiled.tmp'), os.path.join(sd, 'gschemas.compiled'))
+            print(f'elf2mac: GSettings schemas compiled ({len(b)} bytes)')
+        except (gschema.Bad, ValueError, KeyError) as ex:
+            print(f'elf2mac: GSettings schemas not compiled: {ex}')
+    for top, dirs, files in os.walk(os.path.join(root, 'usr', 'lib')):
+        if os.path.basename(top) == 'loaders' and 'gdk-pixbuf-2.0' in top:
+            svg = next((f for f in files if f.startswith('libpixbufloader') and 'svg' in f and f.endswith('.so')), None)
+            if svg:
+                rel = '/' + os.path.relpath(os.path.join(top, svg), root)
+                open(os.path.join(os.path.dirname(top), 'loaders.cache'), 'w').write(f'"{rel}"\n' + PIXBUF_SVG)
+                print(f'elf2mac: gdk-pixbuf loaders.cache written ({rel})')
 
 
 def unpack(path, out, deps=False, deb_fetch=None):
@@ -2600,7 +2635,7 @@ class Link:
         for top, _, files in os.walk(self.root):
             for fn in files:
                 p = os.path.join(top, fn)
-                if fn.endswith(('.desktop', '.conf', '.ini', '.cfg', '.json', '.xml')) and os.path.isfile(p) and os.path.getsize(p) < (1 << 20):
+                if fn.endswith(('.desktop', '.conf', '.ini', '.cfg', '.json', '.xml', '.cache')) and os.path.isfile(p) and os.path.getsize(p) < (1 << 20):
                     texts.append((open(p, 'rb').read(), os.path.relpath(p, self.root)))
         for b, where in texts:
             for n in pat.findall(b):
@@ -5150,6 +5185,52 @@ def stub_arms(arm, d):
         and stub_code('x86_64', 'zero') == b'\x31\xc0\xc3' and stub_code('arm64', 'zero') == struct.pack('<II', 0xd2800000, 0xd65f03c0), '')
 
 
+
+def gtk_arms(arm, d):
+    """what a GTK program's Debian packages would have made at install: the compiled GSettings schemas (read back by
+    GLib's own gsettings when this Mac has it: the same values, enums and ranges as GLib's own compiler gives) and
+    gdk-pixbuf's loaders.cache naming the svg loader (which the build set then takes in)"""
+    sys.path.insert(0, os.path.join(H, 'tools'))
+    import gschema
+    sd = os.path.join(d, 'gsch'); os.makedirs(sd)
+    xml = """<schemalist gettext-domain="t">
+  <enum id="t.Mode"><value nick="off" value="0"/><value nick="on" value="7"/></enum>
+  <schema id="t.app" path="/t/app/"><child name="win" schema="t.app.win"/>
+    <key name="mode" enum="t.Mode"><default>'on'</default></key>
+    <key name="width" type="u"><range min="1" max="9000"/><default>640</default></key>
+    <key name="recent" type="as"><default>['a', "b c"]</default></key>
+    <key name="pos" type="(ii)"><default>(-1, 2)</default></key>
+    <key name="ok" type="b"><default>true</default></key>
+    <key name="name" type="s"><choices><choice value="x"/><choice value="y"/></choices><default>'y'</default></key>
+  </schema>
+  <schema id="t.app.win" path="/t/app/win/"><key name="max" type="b"><default>false</default></key></schema>
+</schemalist>"""
+    open(os.path.join(sd, 't.gschema.xml'), 'w').write(xml)
+    b = gschema.compile_schemas(sd)
+    arm('GSettings schemas compile without GLib: a GVDB file ("GVariant" header, root table of schemas)', b[:8] == b'GVariant' and len(b) > 200, len(b))
+    gs = shutil.which('gsettings')
+    if not gs:
+        print('UNKNOWN the compiled schemas were not read back: no GLib gsettings on this Mac (brew install glib)')
+    else:
+        open(os.path.join(sd, 'gschemas.compiled'), 'wb').write(b)
+        q = lambda *a: subprocess.run([gs, '--schemadir', sd] + list(a), capture_output=True, text=True,
+                                      env=dict(os.environ, GSETTINGS_BACKEND='memory')).stdout.strip()
+        got = q('list-recursively').splitlines()
+        want = ["t.app mode 'on'", 't.app width uint32 640', "t.app recent ['a', 'b c']", 't.app pos (-1, 2)', 't.app ok true',
+                "t.app name 'y'", 't.app.win max false']
+        arm('GLib\'s own gsettings reads every key back from the file written here (enum, uint32, string array, tuple, '
+            'boolean, choices, a child schema)', sorted(got) == sorted(want), got)
+        arm('the enum and range tables are GLib\'s (gsettings range: enum \'off\' \'on\'; range u 1 9000) and the child is listed',
+            q('range', 't.app', 'mode').split() == ['enum', "'off'", "'on'"] and q('range', 't.app', 'width').split() == ['range', 'u', '1', '9000']
+            and q('list-children', 't.app').split() == ['win', 't.app.win'], (q('range', 't.app', 'mode'), q('list-children', 't.app')))
+    rt = os.path.join(d, 'gtkroot'); ld = os.path.join(rt, 'usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders')
+    os.makedirs(ld); open(os.path.join(ld, 'libpixbufloader_svg.so'), 'wb').write(b'\x7fELF')
+    import contextlib
+    with contextlib.redirect_stdout(io.StringIO()): deb_postinst(rt)
+    cache = open(os.path.join(os.path.dirname(ld), 'loaders.cache')).read()
+    arm('gdk-pixbuf\'s loaders.cache is written naming the svg loader by its path in the package (the build set reads '
+        '.cache files for dlopen names)', cache.startswith('"/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader_svg.so"\n"svg" 6'), cache[:120])
+
 def glift_reach_arms(arm, d):
     global H
     """code a loaded pointer reaches, not a decoded call: a far call (auipc + jalr) names its target an entry; the stub
@@ -6633,6 +6714,7 @@ def selftest():
         glift_mips_arms(arm, d, 'arm64' if os.uname().machine == 'arm64' else 'x86_64')
         glift_reach_arms(arm, d)
         stub_arms(arm, d)
+        gtk_arms(arm, d)
         glift_mipsel_arms(arm, d, 'arm64' if os.uname().machine == 'arm64' else 'x86_64')
         mmx_layout_arm(arm, d)
         mmx_lifted_arm(arm, d)

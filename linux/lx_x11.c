@@ -1219,11 +1219,21 @@ static const struct { const char *lib, *name; void *fn; } table[] = {
 };
 /* RENDER, XInput2, RandR and the rest of the "absent" libraries: every function answers 0 (False, NULL, none found)
    unless named above, which is how a program learns an extension is not there */
+/* DAISY_X11_TRACE=1: each X function the program calls that the layer does not carry is named once, as it is first
+   called (the bridge resolves a name then): answered 0, or missing (the bridge stops on it). =2 names every function. */
+static int x11_trace(void) { static int t = -1; if (t < 0) { const char *e = getenv("DAISY_X11_TRACE"); t = e ? atoi(e) : 0; } return t; }
 void *lx_x11_sym(const char *lib, const char *name) {
     int glx = !strncmp(name, "glX", 3);
     for (unsigned k = 0; k < sizeof table / sizeof *table; k++)
-        if (!strcmp(table[k].name, name) && (glx || !strcmp(table[k].lib, lib) || !strcmp(lib, "absent") || !strcmp(lib, "x11") || !strcmp(lib, "xext"))) return table[k].fn;
-    if (!strcmp(lib, "absent") || !strcmp(lib, "xext")) return (void *)absent0;   /* XShape, XSync, DPMS...: not there */
+        if (!strcmp(table[k].name, name) && (glx || !strcmp(table[k].lib, lib) || !strcmp(lib, "absent") || !strcmp(lib, "x11") || !strcmp(lib, "xext"))) {
+            if (x11_trace() > 1) fprintf(stderr, "x11: %s %s\n", lib, name);
+            return table[k].fn;
+        }
+    if (!strcmp(lib, "absent") || !strcmp(lib, "xext")) {                       /* XShape, XSync, DPMS...: not there */
+        if (x11_trace()) fprintf(stderr, "x11: %s %s: not in the layer, answered 0\n", lib, name);
+        return (void *)absent0;
+    }
+    if (x11_trace()) fprintf(stderr, "x11: %s %s: not in the layer, missing\n", lib, name);
     return 0;
 }
 /* the layer's GL overrides first (framebuffer 0 is the GLX drawable's), then Apple's */
