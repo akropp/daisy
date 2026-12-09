@@ -8,7 +8,7 @@ kernel's own headers, as Debian ships them (no number from memory). From the pin
     powerpc64le's unistd_64.h (PPC64_NR): the package carries every architecture's numbers.
 Prints each table's count and any number that differs or name the header lacks; exit 0 only when none does."""
 import sys; sys.dont_write_bytecode = True
-import glob, hashlib, io, lzma, os, re, tarfile, urllib.request
+import glob, hashlib, io, lzma, os, re, urllib.request
 H = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); sys.path.insert(0, os.path.join(H, 'tools'))
 import elf2mac as E  # noqa: E402
 

@@ -15,7 +15,6 @@ retries it or skips it). Registers are loaded into SSA values once at the top; b
 the registers written since the last such point and the instruction's pc go back to la_cpu (dirty-flow analysis below),
 so a fault's signal frame holds the program's state at the faulting instruction. Loop back-edges test lx_sig_flag so
 an asynchronous signal is taken promptly."""
-import re
 import struct
 
 LA_BASE = 0x10000000000          # 1 TB, the base of every Linux route (tools/elf2mac.py LX_BASE)
@@ -233,7 +232,7 @@ class Region:
                   f'  %i_{r} = load {ty}, ptr %a_{r}', f'  store {ty} %i_{r}, ptr %r_{r}']
         L += [f'  %pc0p = getelementptr i8, ptr %cpu, i64 {isa.OFF_PC}', '  %pc0 = load i64, ptr %pc0p']
         ent = sorted(a for a in self.inside if a in self.entries)
-        L.append(f'  switch i64 %pc0, label %nocode [' + ' '.join(f'i64 {k(a)}, label %L{a:x}' for a in ent) + ']')
+        L.append('  switch i64 %pc0, label %nocode [' + ' '.join(f'i64 {k(a)}, label %L{a:x}' for a in ent) + ']')
         L += ['nocode:', '  call void @la_nocode(ptr %cpu, i64 %pc0)', '  unreachable']
         for k_, (ins, c, res) in enumerate(ctxs):
             L += self._insn(ins, c, res, din[k_], used)
@@ -362,7 +361,7 @@ def module_head(isa, arch):
     # lx_sig_flag (linux/la_rt.c): some thread may have a deliverable signal; !0: a loop's check is rarely taken.
     # Everything a module defines is its own (internal) or a region (R_<address>, unique per unit's addresses)
     flag = 'lx32_sig_flag' if WINDOW else 'lx_sig_flag'
-    return (f'target triple = "{triple}"\n' + '\n'.join(RT_DECL + isa.DECL) + f'\n@lx_sig_flag = external global i32\n'.replace('lx_sig_flag', flag)
+    return (f'target triple = "{triple}"\n' + '\n'.join(RT_DECL + isa.DECL) + '\n@lx_sig_flag = external global i32\n'.replace('lx_sig_flag', flag)
             + ('@pe2_mem = external global ptr\n!1 = !{}\n' if WINDOW else '') + '!0 = !{!"branch_weights", i32 1, i32 4000}\n')
 
 

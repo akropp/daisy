@@ -325,7 +325,7 @@ def build_luajit(arch, out):
             with open(os.path.join(w, 'src', 'luaconf.h'), 'a') as f: f.write('\n#include "daisy_lj.h"\n')
             env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET='13.0')
             cmd = ['make', '-C', os.path.join(w, 'src'), f'-j{min(4, os.cpu_count() or 1)}', 'BUILDMODE=dynamic', 'libluajit.so',
-                   f'TARGET_FLAGS=-arch {arch}', f'HOST_CC=clang', 'XCFLAGS=-DLUAJIT_DISABLE_JIT -DLUAJIT_NO_UNWIND',
+                   f'TARGET_FLAGS=-arch {arch}', 'HOST_CC=clang', 'XCFLAGS=-DLUAJIT_DISABLE_JIT -DLUAJIT_NO_UNWIND',
                    'HOST_XCFLAGS=-DDAISY_NO_HOOKS', 'TARGET_DYNXLDOPTS=-undefined dynamic_lookup -install_name @rpath/libluajit-daisy.dylib']
             r = subprocess.run(cmd, capture_output=True, text=True, env=env)
             so = os.path.join(w, 'src', 'libluajit.so')

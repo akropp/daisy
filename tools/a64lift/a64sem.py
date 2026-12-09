@@ -9317,7 +9317,7 @@ def selftest():
     arm('R18 `smstart za` touches ONLY the tile, leaving the vector file alone', _sme_delta('smstart\tza'), (0, 0, 1))
     arm('R18 the streaming EXIT zeroes the vector file too - measured twice, once by an all-false p0 making a real st1b write nothing', _sme_delta('smstop')[:2], (32, 16))
     _pa = _r9('fadd\tz0.s, p0/m, z0.s, z1.s')
-    arm('R18 a .s predicate reads every FOURTH bit of p0, not the low 16', ('i32 0, i32 4, i32 8, i32 12' in _pa, f'bitcast i64 %' in _pa), (True, True))
+    arm('R18 a .s predicate reads every FOURTH bit of p0, not the low 16', ('i32 0, i32 4, i32 8, i32 12' in _pa, 'bitcast i64 %' in _pa), (True, True))
     arm('R18 ptrue writes the measured byte-lane mask for its element width', (str(SVE_PTRUE_PAT['b']) in _r9('ptrue\tp0.b'), str(SVE_PTRUE_PAT['d']) in _r9('ptrue\tp3.d')), (True, True))
     arm('R18 /m merges into the old destination and /z zeroes the inactive lanes', ('select' in _pa and 'zeroinitializer' not in _pa.split('select')[1].split('\n')[0], 'zeroinitializer' in _r9('fadd\tz0.s, p0/z, z0.s, z1.s').split('select')[1]), (True, True))
     arm('R18 fdivr reverses its operands - it must not lift identically to fdiv', _r9('fdivr\tz0.s, p0/m, z0.s, z1.s') != _r9('fdiv\tz0.s, p0/m, z0.s, z1.s'), True)

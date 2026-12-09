@@ -17,7 +17,7 @@ import sys
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from pe2mac.rewrite import Rewriter, JCC, LOOPS, X   # noqa: E402
+from pe2mac.rewrite import Rewriter, JCC, X   # noqa: E402
 
 S_NON_LAZY, S_LAZY, S_STUBS = 6, 7, 8
 INDIRECT_LOCAL, INDIRECT_ABS = 0x80000000, 0x40000000

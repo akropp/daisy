@@ -5,7 +5,7 @@ of the app (one xz part and one uncompressed, small files spliced, one written i
 holding both (the app's refs in a plain summary, the runtime's behind summary.idx and a gzip subsummary), a
 .flatpakrepo and a .flatpakref naming it by file:// URL. For tools/elf2mac.py's selftest (flatpak arms)."""
 import sys; sys.dont_write_bytecode = True
-import gzip, hashlib, lzma, os, struct, subprocess, zlib
+import gzip, hashlib, lzma, os, subprocess, zlib
 
 SIGNER = None    # (GNUPGHOME, key uid): sign the summaries and the bundle's commit with GnuPG (set by --sign)
 

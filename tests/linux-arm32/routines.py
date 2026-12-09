@@ -8,7 +8,7 @@ Light: one small compile. The addresses belong to that ld.so; another file is re
 Exit 0 when every answer is right."""
 import hashlib
 LDSO_SHA256 = '91c054573d3755f9f53ca77145d5414b8198726dfc99ea92b5801f9c86812d00'
-import sys, os, random, struct, subprocess
+import sys, os, random, subprocess
 H = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(H, 'tools', 'a32lift')); import la32 as L
 import tempfile

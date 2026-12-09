@@ -7,7 +7,7 @@ arm64 Mac with the feature) and lifted (the arm64 slice here; the x86_64 slice u
 x0-x5, v0-v3, NZCV and the 256 bytes of memory the instructions may touch are compared. One JSON line per feature:
 {feature, lifts, native, same, x86_same, why}. A feature this Mac lacks has native false (no reference here)."""
 import sys; sys.dont_write_bytecode = True
-import os, json, random, subprocess
+import os, json, subprocess
 H = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(H, 'tools', 'a64lift'))
 import la64  # noqa: E402

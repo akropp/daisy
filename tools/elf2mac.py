@@ -31,7 +31,7 @@
 Nothing here runs the program's code at build time, and nothing translates at run time: the program's x86-64 code
 becomes C, and an arm64 program's code LLVM IR, compiled once by clang into the Mac program."""
 import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
-import os, io, re, glob, json, hashlib, time, struct, stat, subprocess, tarfile, gzip, bz2, lzma, shutil, tempfile
+import os, io, re, glob, json, hashlib, time, struct, subprocess, tarfile, gzip, bz2, lzma, shutil, tempfile
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # ================================================================ ELF
@@ -1373,7 +1373,7 @@ SYSCALLS = [
     ('timer_gettime', 224, 108, E, 1), ('timer_getoverrun', 225, 109, E, 1), ('timer_delete', 226, 111, E, 1),
     ('timerfd_create', 283, 85, E, 1), ('timerfd_settime', 286, 86, E, 1), ('timerfd_gettime', 287, 87, E, 1),
     ('rt_sigtimedwait', 128, 137, E, 1),
-    # what GLib, GIO, GTK and the libraries under them ask (mousepad's closure, 2026-12-08); numbers from Debian 13's
+    # what GLib, GIO, GTK and the libraries under them ask (mousepad's closure); numbers from Debian 13's
     # linux-libc-dev (x86_64-linux-gnu/asm/unistd_64.h, asm-generic/unistd.h)
     ('statfs', 137, 43, T, 1), ('fstatfs', 138, 44, T, 1), ('ftruncate', 77, 46, D, 1), ('truncate', 76, 45, D, 1),
     ('fchmod', 91, 52, D, 1), ('chmod', 90, None, D, 1), ('fchmodat', 268, 53, T, 1), ('fchown', 93, 55, D, 1),
@@ -2014,7 +2014,7 @@ C_TYPES = {'Uint8': 'b', 'Sint8': 'B', 'char': 'B', 'signed char': 'B', 'unsigne
            'void': 'v', 'wchar_t': 'i', 'uint8_t': 'b', 'int8_t': 'B', 'uint16_t': 'h', 'int16_t': 'H', 'uint32_t': 'u',
            'int32_t': 'i', 'uint64_t': 'p', 'int64_t': 'p', 'long int': 'p', 'signed long int': 'p', 'unsigned long int': 'p',
            'long long int': 'p', 'signed long long int': 'p', 'unsigned long long int': 'p', 'signed int': 'i', 'short int': 'H',
-           'unsigned short int': 'h', 'signed char': 'B', 'unsigned long long': 'p', 'bool': 'b', '_Bool': 'b',
+           'unsigned short int': 'h', 'bool': 'b', '_Bool': 'b',
            'ssize_t': 'p', 'off_t': 'p', 'time_t': 'p', 'pid_t': 'i', 'uid_t': 'u', 'gid_t': 'u', 'mode_t': 'u',
            'Bool': 'i', 'Status': 'i'}   # (Xlib.h #defines these two, and preprocessor lines are not read)
 
@@ -2372,7 +2372,7 @@ def elf_so(mach, soname, funcs, objs, versions=None, catchall='LX_BRIDGE', forwa
     slot ld.so fills (GLOB_DAT). Returns its bytes."""
     em, flags = {'riscv64': (243, 5), 'ppc64le': (21, 2), 'x86_64': (62, 0), 'arm64': (183, 0)}[mach]   # RVC + double; ELFv2
     fwd = list(forwards)
-    if fwd and mach not in ('x86_64', 'arm64'): raise SystemExit(f'elf2mac: forwarding stubs are written for x86-64 and arm64 only')
+    if fwd and mach not in ('x86_64', 'arm64'): raise SystemExit('elf2mac: forwarding stubs are written for x86-64 and arm64 only')
     fsize = 6 if mach == 'x86_64' else 12               # jmp *slot(%rip) | adrp x16; ldr x16, [x16, #lo]; br x16
     funcs = list(funcs) + [(n, b'\0' * fsize) for n, _ in fwd]
     dynstr = bytearray(b'\0'); stroff = {}
@@ -4232,7 +4232,7 @@ def lift_classes32():
         def i_xsavec(self, i, o):
             # the compacted form: x87 and SSE (all a64_cpuid offers) sit where the standard form puts them; XCOMP_BV
             # says compacted (bit 63) with the components saved
-            return self.i_xsave(i, o)[:-1] + [f'ST64(M, fxa + 520, (1ull << 63) | rfbm); ST64(M, fxa + 512, LD64(M, fxa + 512) | rfbm); }}']
+            return self.i_xsave(i, o)[:-1] + ['ST64(M, fxa + 520, (1ull << 63) | rfbm); ST64(M, fxa + 512, LD64(M, fxa + 512) | rfbm); }']
         i_xsaveopt = L.Lifter.i_xsave
 
         def emit(self, prefix, outdir, shard_blocks=4000):
@@ -5161,7 +5161,7 @@ def glift_arms(arm, d):
     frame on tiny instruction lists (and its two switches turned off as negative controls), the lui move of a
     fixed-address riscv64 program, the probes lifted and run here (and a planted wrong semantics caught), the system
     call numbers, the routes, and one lift of every instruction shape in Debian's libraries when the kit is here"""
-    import contextlib, importlib
+    import contextlib
     sys.path.insert(0, os.path.join(H, 'tools', 'glift'))
     import core as gc, rv64, ppc64
     host = 'arm64' if os.uname().machine == 'arm64' else 'x86_64'
@@ -5613,7 +5613,7 @@ def glift_reach_arms(arm, d):
     global H
     """code a loaded pointer reaches, not a decoded call: a far call (auipc + jalr) names its target an entry; the stub
     sections (riscv64 .plt, ppc64 .glink lazy stubs) are entries; and the negative control: without them, the same
-    addresses are not (what the m6 glibc proofs stopped on: no lifted code at a PLT stub and at a .glink stub)"""
+    addresses are not (without them the glibc proofs stop: no lifted code at a PLT stub and at a .glink stub)"""
     sys.path.insert(0, os.path.join(H, 'tools', 'glift'))
     import core as gc, rv64, ppc64
     b = bytes.fromhex('97f0fdff' + 'e780c01f')                            # auipc ra, -0x21; jalr ra, 0x1fc(ra) (libc 0x482f4)
@@ -5672,17 +5672,17 @@ def glift_reach_arms(arm, d):
     bias, lo_, _, img, _, _ = mips64.image(e_, data)
     v0 = struct.unpack_from('<Q', img0, got['addr'] - lo_ + slot)[0]; v1 = struct.unpack_from('<Q', img, got['addr'] - lo_ + slot)[0]
     arm('mips64el, a fixed-address glibc program: a GOT page entry past the program\'s end (0xf0000, for __malloc_initialized '
-        'at 0xeb170) moves with it; the data scan alone leaves it (negative control: the m6 fault at 0xeb170)',
+        'at 0xeb170) moves with it; the data scan alone leaves it (negative control: the fault at 0xeb170 without it)',
         v1 == 0xf0000 + bias and v0 == 0xf0000, (hex(v0), hex(v1)))
     mips64.STARTS.clear(); mips64._FILES.clear()
     dis = {x: i for x, n, i in mips64.disassemble(g, 0)}
     arm('mips64el, a fixed-address glibc program: a data word holding an unaligned value inside the code no longer restarts '
-        'the sweep out of step (0xa6870, the m6 stop, decodes as its ld)', 0xa6870 in dis and dis[0xa6870].name == 'ld'
+        'the sweep out of step (0xa6870 decodes as its ld)', 0xa6870 in dis and dis[0xa6870].name == 'ld'
         and not any(x & 3 for x in dis), (dis.get(0xa6870), sum(1 for x in dis if x & 3)))
     gm = os.path.join(H, 'tests', 'linux-glift', 'glibc', 'prebuilt', 'mipsel', 'gprog-static')
     mips64.STARTS.clear(); mips64._FILES.clear()
     dm = {x: i for x, n, i in mips64.disassemble(gm, 0)}
-    arm('mipsel: a start that names a branch\'s delay slot keeps the pair (0x881e0, bgez with its slot, the m6 stop after '
+    arm('mipsel: a start that names a branch\'s delay slot keeps the pair (0x881e0, bgez with its slot, reached after '
         'ptmalloc_init returns) and decodes the slot on its own too', 0x881e0 in dm and dm[0x881e0].name == 'bgez' and 0x881e4 in dm,
         (dm.get(0x881e0), dm.get(0x881e4)))
     mips64.STARTS.clear(); mips64._FILES.clear()
@@ -5697,7 +5697,7 @@ def glift_reach_arms(arm, d):
             0x1e728 in mips64.STARTS and 0x1e728 in gc.data_code_words(open(ld, 'rb').read()), sorted(mips64.STARTS)[:4])
         at_ = {x for x, n, _ in dis if n not in mips64.DATA}
         cp = mips64.code_pointers(dis, at_)
-        arm('mips64el ld.so: functions reached as a GOT page word plus an offset ($gp in $7 in a leaf: 0x174d0, the m6 stop) '
+        arm('mips64el ld.so: functions reached as a GOT page word plus an offset ($gp in $7 in a leaf: 0x174d0) '
             'are code pointers', 0x174d0 in cp, len(cp))
         mips64.STARTS.clear(); mips64._FILES.clear()
 
@@ -6322,7 +6322,7 @@ def a64_sig_arms(arm, pd, host):
     ir, tab = mods[0][1], mods[-1][1]
     pre = ir[:ir.index('= load i64, ptr %t') if '= load i64, ptr %t' in ir else len(ir)]
     arm('before a load the lift stores the registers written since the last fault point and the load\'s own pc',
-        f'store i64 28676, ptr' in ir and re.search(r'%f\d+_x19 = load i64, ptr %x19', ir) is not None, '')
+        'store i64 28676, ptr' in ir and re.search(r'%f\d+_x19 = load i64, ptr %x19', ir) is not None, '')
     arm('a fault point, the instruction after it and an svc are entry points (a handler resumes there; SA_RESTART reruns the svc)',
         all(f'i64 {x}, ptr @R_7000' in tab for x in (0x7004, 0x7008, 0x700c)), '')
     arm('a loop\'s back-edge checks lx_sig_flag and leaves through la_go when a signal waits',

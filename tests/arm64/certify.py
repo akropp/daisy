@@ -581,7 +581,7 @@ def avx_cases(add):
         add(f'v{op} ymm1, ymm2'); add(f'v{op} xmm1, xmm2')
         if op not in ('movaps', 'movdqa', 'movapd'):
             add(f'v{op} ymm1, {y}')
-    for t in (f'vmovaps ymm1, ymmword ptr [rbx + 24]', f'vmovups {y}, ymm1', 'vmovaps ymmword ptr [rbx + 24], ymm1',
+    for t in ('vmovaps ymm1, ymmword ptr [rbx + 24]', f'vmovups {y}, ymm1', 'vmovaps ymmword ptr [rbx + 24], ymm1',
               'vmovdqu xmmword ptr [rbx + 3], xmm1', f'vlddqu ymm1, {y}', 'vmovntdq ymmword ptr [rbx + 24], ymm1',
               'vpshufd ymm1, ymm2, 0x1b', 'vpshuflw ymm1, ymm2, 0x1b', 'vpshufhw ymm1, ymm2, 0x93', f'vpshufd xmm1, {x}, 0x4e',
               'vshufps ymm1, ymm2, ymm3, 0xb1', 'vshufpd ymm1, ymm2, ymm3, 5', 'vshufpd ymm1, ymm2, ymm3, 0xa',

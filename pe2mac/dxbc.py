@@ -2,7 +2,7 @@
   dxbc.py <in.dxbc> <out.metal> <function name>      also writes <out>.json (what binds where)
   dxbc.py --list <in.dxbc>                           instruction names, for checking against the disassembly
 Values are kept as raw 32-bit words (uint4), as in the original; anything not handled stops the build with its name."""
-import struct, sys, json, re
+import struct, sys, json
 OPS = '''add and break breakc call callc case continue continuec cut default deriv_rtx deriv_rty discard div dp2 dp3 dp4 else emit emit_then_cut endif endloop
 endswitch eq exp frc ftoi ftou ge iadd if ieq ige ilt imad imax imin imul ine ineg ishl ishr itof label ld ld_ms log loop lt mad min max customdata mov movc mul ne
 nop not or resinfo ret retc round_ne round_ni round_pi round_z rsq sample sample_c sample_c_lz sample_l sample_d sample_b sqrt switch sincos udiv ult uge umul umad umax

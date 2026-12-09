@@ -8,7 +8,7 @@ intake.py --selftest: synthetic game folders, one named arm per rule.
 Linux programs (an ELF, an AppImage, .deb, .rpm, snap, makeself .run, or a tarball/folder holding ELF programs and no
 Windows one) are unpacked and ranked by elf2mac.py; the JSON then says kind "linux" (docs/LINUX.md section 8)."""
 import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
-import sys, os, re, subprocess, json, glob, struct, shutil, zlib, zipfile, io
+import sys, os, re, subprocess, json, glob, struct, shutil, zlib, zipfile
 # never the game, whatever else says so: removing, repairing or installing Windows parts, crash and cheat services
 HARDEST = {'unins', 'redist', 'vcredist', 'dxsetup', 'prereq', 'dotnet', 'easyanticheat', 'eac_', 'battleye', 'beservice', '_be.exe', 'start_protected_game'}
 SKIP = ('unins', 'crash', 'redist', 'setup', 'vcredist', 'dxsetup', 'prereq', 'dotnet', 'launcher', 'config', 'updater', 'server', 'editor', 'helper', 'touchup', 'start_protected_game', 'easyanticheat', 'eac_', 'battleye', 'beservice', '_be.exe')

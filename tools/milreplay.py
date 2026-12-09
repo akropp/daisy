@@ -14,7 +14,7 @@ Selftest: python3 tools/milreplay.py --selftest
 
 Names follow dotnet/wpf release/8.0 (WpfGfx/include/Generated/wgx_command_types.h, wgx_resource_types.h), the release
 the .NET 8 desktop runtime is built from. A number with no name prints as MilCmd#<hex>, never as another name."""
-import collections, os, struct, sys, tempfile
+import collections, struct, sys
 
 # MilCmd<name> by value (sparse: the enum skips values)
 CMDS = dict((int(k, 16), v) for k, v in (x.split(':') for x in """

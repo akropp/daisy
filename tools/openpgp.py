@@ -461,7 +461,7 @@ def selftest():
     arm('the same subkey without its back-signature (0x19) is not a signing key', not ok_(keyring(ring(0x02, False)), ed_doc))
     arm('the same subkey bound for encryption only (flags 0x0c) is not a signing key', not ok_(keyring(ring(0x0c, True)), ed_doc))
     try: verify(rsa_keys, pkt(2, sig_ok[:12]), data); e1 = 'no error'
-    except Bad as ex: e1 = 'Bad'
+    except Bad: e1 = 'Bad'
     except Exception as ex: e1 = type(ex).__name__
     try: keyring(pkt(6, rsa_body[:9])); e2 = 'no error'
     except Bad: e2 = 'Bad'

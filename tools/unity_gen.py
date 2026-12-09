@@ -610,9 +610,9 @@ def fp_c(g, dok, pool):
     function; a pointer the scripts made here goes back to the Mac function it was bound to"""
     ents = [f'{{{cstr(tn)}, dpool_{d}, rpool_{g.shapes[s]}}}' for tn, (d, s) in sorted(dok.items())]
     pools = [f'{{g_dp{i}, dp{i}_tab}}' for i in g.dshapes.values()]
-    return (f'static const struct {{ const char *name; uint64_t (*out)(uint64_t); uint64_t (*in)(uint64_t); }} fp_tab[] = {{\n    '
+    return ('static const struct { const char *name; uint64_t (*out)(uint64_t); uint64_t (*in)(uint64_t); } fp_tab[] = {\n    '
             + ',\n    '.join(ents or ['{0, 0, 0}']) + '\n};\n'
-            + f'static const struct {{ const void **slots; const void *const *tab; }} dp_all[] = {{' + ', '.join(pools or ['{0, 0}']) + '};\n'
+            + 'static const struct { const void **slots; const void *const *tab; } dp_all[] = {' + ', '.join(pools or ['{0, 0}']) + '};\n'
             + f'#define FP_POOL {pool}\n' + r'''
 static int fp_find(const char *type) {   /* the runtime joins nested types with '+', the census with '/' */
     char k[512]; size_t j = 0; for (; type[j] && j < sizeof k - 1; j++) k[j] = type[j] == '+' ? '/' : type[j]; k[j] = 0;

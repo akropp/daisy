@@ -19,7 +19,7 @@ What it does:
      jars is registered (all constructors, methods and fields); LWJGL ships its own Native Image configuration.
   5. native-image -> <out>/<name>, with the libraries beside it and the program's data folder as its working folder.
 """
-import argparse, hashlib, json, os, platform, re, shutil, subprocess, sys, tarfile, urllib.request, zipfile
+import argparse, hashlib, json, os, re, shutil, subprocess, sys, tarfile, urllib.request, zipfile
 
 GRAAL = '21.0.2'   # GraalVM for JDK 21: Native Image with LWJGL 3.3 support
 GRAAL_URL = ('https://github.com/graalvm/graalvm-ce-builds/releases/download/jdk-{v}/'
@@ -302,7 +302,7 @@ static int drive_is_panel(NSWindow *w) {
 static int drive_is_open(NSWindow *w) { return [w isKindOfClass:[NSOpenPanel class]] || strstr(object_getClassName(w), "OpenPanel") != NULL; }
 /* every call into a panel is checked and guarded: a test hook must never end the program. On macOS 27 the system
    panels are remote (another process draws them) even without the sandbox, and -ok: and -cancel: throw "not
-   implemented" (m6: NSGenericException from -[NSSavePanel ok:] ended the program). A panel is answered as its buttons
+   implemented" (an NSGenericException from -[NSSavePanel ok:] ends the program). A panel is answered as its buttons
    end it: the modal session stopped with OK or Cancel; stopModalWithCode: takes effect after the next event, so one
    is posted. */
 static void drive_call(NSWindow *w, SEL s, id arg) {
@@ -348,9 +348,9 @@ static void drive(CFRunLoopTimerRef t, void *i) {
         }
     } @catch (NSException *x) { fprintf(stderr, "daisy-drive: the drive threw %s (the program goes on)\n", [[x reason] UTF8String] ?: "?"); } }
 }
-/* the drive starts when this library loads, on the first thread's run loop whoever runs it: on the m6 the program's
-   main did not start on the first thread (the kit runs AppKit there itself), park() was never called, and a drive
-   that started in park() never ran (no helper line, the first panel left open until the program's watchdog) */
+/* the drive starts when this library loads, on the first thread's run loop whoever runs it: the program's
+   main does not start on the first thread (the kit runs AppKit there itself), so park() may never be called, and a
+   drive started in park() would never run (the first panel left open until the program's watchdog) */
 __attribute__((constructor)) static void drive_start(void) {
     drive_dir = getenv("DAISY_TEST_DRIVE");
     if (!drive_dir || !*drive_dir) return;
@@ -1019,8 +1019,8 @@ def main(argv):
     # native-image runs cc itself; a Mac whose developer tools are not the selected ones (SDKROOT names the SDK) needs
     # the SDK said, for its C probes and for the link
     if os.environ.get('SDKROOT'):
-        cmd += [f"-H:CCompilerOption=-isysroot", f"-H:CCompilerOption={os.environ['SDKROOT']}",
-                f"-H:NativeLinkerOption=-isysroot", f"-H:NativeLinkerOption={os.environ['SDKROOT']}"]
+        cmd += ["-H:CCompilerOption=-isysroot", f"-H:CCompilerOption={os.environ['SDKROOT']}",
+                "-H:NativeLinkerOption=-isysroot", f"-H:NativeLinkerOption={os.environ['SDKROOT']}"]
     print(f'java2mac: {n} classes reachable by name; compiling (native-image)'); sys.stdout.flush()
     # A class that keeps an Unsafe offset in a field (a buffer's address field) has to be initialized while the
     # image is built, where native-image recomputes the offset for the image; it names each such field, so the

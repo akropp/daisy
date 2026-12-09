@@ -3,7 +3,7 @@
 Modules are prepared here; the Mac code is compiled on this Mac (DAISY_HOST=local, the default) or on the test Mac named in DAISY_HOST.
 DAISY_DATA: the folder of the developer's own build data (system DLLs, shader tools); the app passes each path itself."""
 import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
-import sys, os, subprocess, shutil, hashlib
+import sys, os, subprocess, shutil
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, H + '/pe2mac'); import pe64
 folder, exe, name = sys.argv[1:4]; opt = lambda k, d='': sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
 # --arch x86_64 (the default): the program's code is kept byte for byte and runs in place (Rosetta on Apple silicon).
@@ -332,7 +332,7 @@ if host == 'local':   # build on this Mac: the app and the program's files go to
         for _f in (_d, f'{L}/{name}.app'):
             _c = subprocess.run(['codesign', '-s', '-', '-f', _f], capture_output=True, text=True)
             if _c.returncode: sys.exit(f'daisy64: codesign {_f}: {_c.stderr.strip()}')
-        print(f'LuaJIT: the Mac build (JIT compiled out) in the app', flush=True)
+        print('LuaJIT: the Mac build (JIT compiled out) in the app', flush=True)
     if UNITY:
         # the runtime into the app's Frameworks (the bridge opens it there), each image beside its assembly in the
         # game's copy (the runtime opens <assembly>.dylib). An assembly with no image would stop the game at load,

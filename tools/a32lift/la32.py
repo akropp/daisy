@@ -811,7 +811,7 @@ class Lifter:
         if nm in ('mrc', 'mcr'): return self.cp15(b, i, nm)
         if nm == 'mrs':
             b.flagr('N', 'Z', 'C', 'V')
-            return b.w(b.rn(i, ops[0].reg), f'(fN << 31 | fZ << 30 | fC << 29 | fV << 28 | c->q << 27 | c->ge << 16 | 0x10u)')
+            return b.w(b.rn(i, ops[0].reg), '(fN << 31 | fZ << 30 | fC << 29 | fV << 28 | c->q << 27 | c->ge << 16 | 0x10u)')
         if nm == 'msr': return self.msr(b, i)
         if nm in ('udf', 'bkpt'):
             # a program handler takes it (lr32_trap enters it, c->r[15] the handler); without one the process stops there
@@ -1335,7 +1335,7 @@ def _snip(hexs, thumb):
 
 
 def selftest(run=True):
-    import subprocess, tempfile, shutil as _sh
+    import tempfile, shutil as _sh
     bad = []
 
     def arm(name, ok, got=''):
@@ -1475,7 +1475,7 @@ def _semantic(arm, T):
         raise ValueError(k_)
     for name, k, init, want in cases:
         q = name.replace('"', "'").replace('\\', '')
-        lines.append(f'  memset(c, 0, sizeof *c); memset(pe2_mem, 0, 0x10000); load(); c->r[14] = 0xfffffff0u; lr32_clrex();')
+        lines.append('  memset(c, 0, sizeof *c); memset(pe2_mem, 0, 0x10000); load(); c->r[14] = 0xfffffff0u; lr32_clrex();')
         for k_, v in init.items(): lines.append(f'  {lval(k_)} = {v:#x}ull;')
         lines.append(f'  {fname(k)}(c); bad = 0;')
         for k_, v in want.items(): lines.append(f'  chk("{q}", "{k_}", {lval(k_)}, {v:#x}ull);')

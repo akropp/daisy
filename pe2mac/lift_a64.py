@@ -26,7 +26,7 @@ import sys
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from pe2mac.rewrite import PE, Rewriter, Slim, flow_mn, JCC, LOOPS, UNSUPPORTED  # noqa: E402
+from pe2mac.rewrite import PE, Rewriter, JCC, LOOPS, UNSUPPORTED  # noqa: E402
 from pe2mac.rewrite import flow_mn as _flow_mn  # noqa: E402
 
 
@@ -1057,7 +1057,7 @@ class Lifter:
         else:
             dst, src = 'ST(0)', f'ST({self.reg(o[0].reg)[3]})'
         x, y = (src, dst) if rev else (dst, src)
-        e = f'x87_mul(c->fcw, a_, b_)' if opn == '*' else f'x87_div(c->fcw, a_, b_)' if opn == '/' else f'a_ {opn} b_'
+        e = 'x87_mul(c->fcw, a_, b_)' if opn == '*' else 'x87_div(c->fcw, a_, b_)' if opn == '/' else f'a_ {opn} b_'
         # x87_fix: an invalid operation (0/0, inf - inf, 0 * inf) gives the negative indefinite, and of two NaN
         # operands the x87's choice, not arm64's (the one difference the certifier found: fdivrp of 0 by 0)
         return [f'{{ double a_ = {x}, b_ = {y}; double v = x87_fix({e}, a_, b_); {dst} = v; }}'] + (['fpop(c);'] if pop else [])
@@ -1170,7 +1170,7 @@ class Lifter:
     # the local and cpu_t (capstone does not list these registers as operands).
     def xstate_x87(self, ea, save):
         if save:
-            return [f'{{ uint8_t tw = 0; for (int k = 0; k < 8; k++) tw |= (c->ftag[k] ? 0 : 1) << k;',
+            return ['{ uint8_t tw = 0; for (int k = 0; k < 8; k++) tw |= (c->ftag[k] ? 0 : 1) << k;',
                     f'ST16(M, {ea}, c->fcw); ST16(M, {ea} + 2, fsw_read(c)); ST8(M, {ea} + 4, tw); ST8(M, {ea} + 5, 0); ST16(M, {ea} + 6, 0);',
                     f'ST64(M, {ea} + 8, 0); ST64(M, {ea} + 16, 0);',
                     f'for (int k = 0; k < 8; k++) {{ memset(MEM({ea} + 32 + 16 * k), 0, 16); f80_store(MEM({ea} + 32 + 16 * k), ST(k)); }} }}']
@@ -1400,7 +1400,7 @@ class Lifter:
         return ['{'] + pre + [f'xmm_t d_; d_.q[0] = {d}.q[{k & 1}]; d_.q[1] = {s}.q[{(k >> 1) & 1}]; {d} = d_; }}']
     def i_pshufd(self, i, o):
         pre, s = self.xsrc(o[1]); d = self.xr(o[0]); k = o[2].imm
-        return ['{'] + pre + [f'xmm_t d_; ' + ' '.join(f'd_.d[{j}] = {s}.d[{(k >> (2 * j)) & 3}];' for j in range(4)) + f' {d} = d_; }}']
+        return ['{'] + pre + ['xmm_t d_; ' + ' '.join(f'd_.d[{j}] = {s}.d[{(k >> (2 * j)) & 3}];' for j in range(4)) + f' {d} = d_; }}']
     def i_pshuflw(self, i, o):
         pre, s = self.xsrc(o[1]); d = self.xr(o[0]); k = o[2].imm
         return ['{'] + pre + [f'xmm_t d_ = {s}; ' + ' '.join(f'd_.w[{j}] = {s}.w[{(k >> (2 * j)) & 3}];' for j in range(4)) + f' {d} = d_; }}']
@@ -1544,7 +1544,6 @@ class Lifter:
     def i_pcmpeqq(self, i, o): return self.xbin(o, ('q', 2), '{d} == {s} ? ~0ull : 0')
     def i_pcmpgtq(self, i, o): return self.xbin(o, ('sq', 2), '{d} > {s} ? -1ll : 0')
     def i_pmuldq(self, i, o): return self.xop(o, 16, 'd_.sq[0] = (int64_t){d}.sd[0] * {s}.sd[0]; d_.sq[1] = (int64_t){d}.sd[2] * {s}.sd[2];')
-    def i_packusdw(self, i, o): return self.pack(o, 'sd', 4, 'w', 'sat_u16')
     def pmov(self, o, sf, df, n):
         # the source is the low n lanes: 16 / size-ratio bytes from memory
         size = n * {'b': 1, 'sb': 1, 'w': 2, 'sw': 2, 'd': 4, 'sd': 4}[sf]

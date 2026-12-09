@@ -7,7 +7,7 @@ whole compile). A step whose inputs changed in any byte has another key and is m
   DAISY_BUILD_CACHE_GB=<n>     the most it holds (default 12); the least recently used go first
   buildcache.py --selftest"""
 import sys; sys.dont_write_bytecode = True
-import hashlib, json, os, shutil, tempfile, time
+import hashlib, os, shutil, tempfile, time
 
 def root():
     r = os.environ.get('DAISY_BUILD_CACHE') or os.path.expanduser('~/Library/Caches/DAISY/build')

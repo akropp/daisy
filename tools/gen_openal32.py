@@ -50,12 +50,12 @@ for e in '|'.join(SIGS.split('\n')).split('|'):
     ctype = ', '.join(CT[x] for x in args) or 'void'
     call = []
     for k, x in enumerate(args):
-        call.append({'i': f'(int32_t)a[{k}]', 'f': f'al_f(a + {k})', 'd': f'0', 'p': f'PN(a[{k}])', 's': f'PN(a[{k}])',
+        call.append({'i': f'(int32_t)a[{k}]', 'f': f'al_f(a + {k})', 'd': '0', 'p': f'PN(a[{k}])', 's': f'PN(a[{k}])',
                      'h': f'p_of(a[{k}])'}[x])
     fp = f'static {CT[r]} (*f)({ctype}); if (!f) f = alf("{name}"); if (!f) return 0;'
     c = f'f({", ".join(call)})'
     body = {'v': f'{c}; return 0;', 'i': f'return (uint32_t){c};', 'f': f'return ret_double((double){c});',
-            'd': f'return ret_double({c});', 'p': f'return 0;', 's': f'return al_str({c}, 0);',
+            'd': f'return ret_double({c});', 'p': 'return 0;', 's': f'return al_str({c}, 0);',
             'h': f'return h_of({c});', 'z': '(void)f; return 0;   /* no extension entry points */',
             'S': f'int q = (int32_t)a[1]; return al_str({c}, !a[0] && (q == 0x1005 || q == 0x310 || q == 0x1013));'}[r]
     out.append(f'CDECL(openal32, {name}) {{ {fp} {body} }}')
