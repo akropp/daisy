@@ -363,6 +363,14 @@ findmono() { for x in "$1"/bin/*mono-bdwgc "$1"/bin/*mono-boehm "$1"/bin/*mono-s
 # of the shared clone would stop its out-of-tree runtime builds). The C# compiler is bootstrapped with monolite, the
 # prebuilt compiler Mono publishes for this corlib version (fetched by the fork's own make get-monolite-latest);
 # the runtime that runs it is this copy's own, with its JIT: a build tool that never ships.
+# the lines that say why the class library stopped (a sources list naming a missing file, a compiler error), from its
+# logs, so the failure names the file instead of pointing at a log
+classlib_errors() {
+    local e; e=$(grep -hE 'error CS|[Ee]rror\(s\) in file|not found|does not exist|No such file|cannot find|Error [0-9]+' \
+        "$OUT/logs/make-classlibs.log" "$OUT/logs/make-classlibs-$BCL.log" 2>/dev/null | head -20 || true)
+    [ -n "$e" ] && printf '\n%s' "$e"
+    return 0
+}
 classlibs() {
     local cs="$CACHE/src/$BRANCH-classlibs" pro="$CACHE/build/$BRANCH/classlibs" key
     local cc="$CLANG -arch $HOSTARCH -isysroot $SDK -mmacosx-version-min=$MINOS"
@@ -387,7 +395,11 @@ classlibs() {
       runlog "$OUT/logs/monolite.log" make get-monolite-latest &&
       runlog "$OUT/logs/make-classlibs.log" make -j"$JOBS" native_unit_test_dirs= managed_unit_test_dirs= &&
       # the profile for the Windows players (HOST_PLATFORM=win32), as Unity's build.pl makes it after the main build
-      runlog "$OUT/logs/make-classlibs-$BCL.log" make -C mcs -j"$JOBS" HOST_PLATFORM="${BCL##*-}" ) || die "the class library failed: see $OUT/logs/*classlibs*.log and monolite.log"
+      # only this profile (PROFILE=unityjit, HOST_PLATFORM=win32 -> lib/unityjit-win32), and no test assemblies
+      # (NO_TEST): from mcs's top with no PROFILE every profile was made again, and a test assembly's sources list
+      # (System_xtest.dll.sources) names a file this fork's commit does not have, which stopped the whole build
+      runlog "$OUT/logs/make-classlibs-$BCL.log" make -C mcs -j"$JOBS" PROFILE="${BCL%-*}" HOST_PLATFORM="${BCL##*-}" NO_TEST=1 ) \
+        || die "the class library failed: see $OUT/logs/*classlibs*.log and monolite.log$(classlib_errors)"
     if [ "$DRY" != 1 ]; then
         [ -f "$cs/mcs/class/lib/$BCL/mscorlib.dll" ] || die "the class library build made no $BCL/mscorlib.dll (see $OUT/logs/make-classlibs-$BCL.log)"
         mkdir -p "$pro/$BCL" "$pro/etc/mono/4.5"

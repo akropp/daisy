@@ -123,7 +123,79 @@ def types_of(names, frameworks, clang='clang'):
         return out
 
 
-def generate(out_m, names, frameworks, clang='clang', literal=None):
+# ---- SIMD vectors. clang's @encode of a vector is empty ("" for simd_float3, "{?=[4]}" for simd_float4x4, "{?=}" for
+# a quaternion), and an Objective-C method with one has an encoding the runtime cannot read ("16@0:8"). The runtime
+# writes a vector as "x<bytes>" (runtime/m64/m64abi.c): a plain vector's size comes from sizeof in the table (M64E);
+# a matrix (columns of one vector type), a quaternion, and ModelIO's structures of vectors are named here.
+VEC_ELEM = {'float': 4, 'double': 8, 'half': 2, 'int': 4, 'uint': 4, 'short': 2, 'ushort': 2, 'char': 1, 'uchar': 1, 'long': 8, 'ulong': 8}
+VEC_STRUCTS = {'simd_quatf': '{?=x16}', 'simd_quatd': '{?=x32}', 'MDLAxisAlignedBoundingBox': '{?=x16x16}',
+               'MDLVoxelIndexExtent': '{?=x16x16}'}
+VEC_TYPE = re.compile(r'\b(?:simd|vector|matrix)_\w*\d\b|\bsimd_quat[fd]\b|\b(?:' + '|'.join(VEC_STRUCTS) + r')\b')
+def _bare(t):
+    return re.sub(r'\b(const|volatile|_Nonnull|_Nullable|_Null_unspecified|__nonnull|__nullable|nonnull|nullable|__kindof|struct)\b', '', t).strip()
+def vec_literal(t):
+    """the runtime's encoding for a matrix or a structure of vectors (a C type's spelling), or None"""
+    b = _bare(t)
+    if b in VEC_STRUCTS: return VEC_STRUCTS[b]
+    m = re.fullmatch(r'(?:simd|matrix)_(float|double|half)(\d)x(\d)', b)
+    if m:
+        es, cols, rows = VEC_ELEM[m.group(1)], int(m.group(2)), int(m.group(3))
+        return '{?=[%dx%d]}' % (cols, es * (4 if rows == 3 else rows))
+    return None
+def enc_expr(t):
+    """one type's encoding in the table: a literal for the named vector structures, M64E(T) for the rest"""
+    v = vec_literal(t)
+    if v: return '"' + v + '"'
+    if _bare(t) == 'instancetype': return '"@"'
+    # a header's own spelling of an Objective-C type: its nullability words are not part of a type name in @encode
+    t = ' '.join(re.sub(r'\b(nullable|nonnull|null_unspecified|null_resettable|__kindof)\b', '', t).split())
+    return f'M64E({t})'
+def objc_vec_methods(frameworks, selectors):
+    """[(selector, [result, argument types...])] of the Objective-C methods and properties in the frameworks' headers
+    that take or give a SIMD vector, for the selectors the program uses: their runtime encodings cannot be read"""
+    root = os.path.join(sdk(), 'System', 'Library', 'Frameworks'); out, seen = [], set()
+    strip = re.compile(r'\b[A-Z][A-Z0-9_]{2,}\s*\((?:[^()]|\([^()]*\))*\)|\b(?:NS|API|CF|MTL|SCN|MDL|SK|GK)_[A-Z_]+\b')
+    for fw in frameworks:
+        hd = os.path.join(root, fw + '.framework', 'Headers')
+        if not os.path.isdir(hd): continue
+        for h in sorted(os.listdir(hd)):
+            if not h.endswith('.h'): continue
+            try: text = open(os.path.join(hd, h), errors='replace').read()
+            except OSError: continue
+            for d in re.findall(r'^[ \t]*((?:[-+]\s*\(|@property\b)[^;{]*)[;{]', text, re.M):
+                d = strip.sub('', ' '.join(d.split()))
+                if not VEC_TYPE.search(d): continue
+                if d.startswith('@property'):
+                    m = re.match(r'@property\s*(?:\(([^)]*)\))?\s*(.*?)(\w+)\s*$', d)
+                    if not m or not m.group(2).strip(): continue
+                    attrs = [a.strip() for a in (m.group(1) or '').split(',')]; ty = m.group(2).strip()
+                    name = m.group(3)
+                    get = next((a.split('=', 1)[1].strip() for a in attrs if a.startswith('getter')), name)
+                    cands = [(get, [ty])]
+                    if 'readonly' not in attrs:
+                        st = next((a.split('=', 1)[1].strip() for a in attrs if a.startswith('setter')), 'set' + name[:1].upper() + name[1:] + ':')
+                        cands.append((st, ['void', ty]))
+                else:
+                    m = re.match(r'[-+]\s*\(([^)]*(?:\([^)]*\)[^)]*)*)\)\s*(.*)$', d)
+                    if not m: continue
+                    ret, rest = m.group(1), m.group(2)
+                    parts = re.findall(r'(\w+)\s*:\s*\(([^)]*(?:\([^)]*\)[^)]*)*)\)\s*\w+', rest)
+                    if parts: sel, args = ''.join(p + ':' for p, _ in parts), [a for _, a in parts]
+                    else:
+                        mm = re.match(r'(\w+)', rest)
+                        if not mm: continue
+                        sel, args = mm.group(1), []
+                    cands = [(sel, [ret] + args)]
+                for sel, tys in cands:
+                    if selectors is not None and sel not in selectors: continue
+                    if sel in seen: continue   # the first declaration of a selector stands for it
+                    seen.add(sel)
+                    out.append((sel, tys[:1] + ['id', 'SEL'] + tys[1:]))
+    return out
+
+cid = lambda n: re.sub(r'\W', '_', n)   # a row's name as the identifier its comment marks it by
+
+def generate(out_m, names, frameworks, clang='clang', literal=None, selectors=None):
     """writes the table; returns {name: index}. literal: {name: [encodings]} given as encoding strings already (C++
     functions of the program's libc++ with a long double, tools/cxx_kit.py), not prototypes to read from the SDK"""
     tys = types_of(names, frameworks, clang)
@@ -135,6 +207,9 @@ def generate(out_m, names, frameworks, clang='clang', literal=None):
         fi, fk = fmt_of(n, ps, var)
         rows.append((n, r, ps, var, fi, fk))
     for n, e in sorted((literal or {}).items()): rows.append((n, e[0], list(e[1:]), False, -1, 0))
+    vm = objc_vec_methods(frameworks, selectors)
+    for sel, tys in vm: rows.append(('objc:' + sel, tys[0], tys[1:], False, -1, 0))
+    if vm: print(f'm64sigs: {len(vm)} methods with SIMD vectors typed from the headers', file=sys.stderr)
     hdr = header_lines(frameworks)
     def cbtype(p):
         # a function-pointer argument's own prototype (qsort's comparison): its encodings run together, the callback's
@@ -145,17 +220,19 @@ def generate(out_m, names, frameworks, clang='clang', literal=None):
     def write(rows):
         # a SIMD vector's @encode is empty (clang has no letter for one): "x" says so, and the runtime stops a call with
         # one by name instead of reading the next encoding as this one's rest
-        lines = ['/* generated by tools/m64sigs.py - do not edit */'] + hdr + ['#include "m64.h"',
-                 '#define M64E(T) (sizeof(@encode(T)) > 1 ? @encode(T) : "x")']
+        # complex.h (through simd, Accelerate) defines I, which m64.h uses as a parameter name
+        lines = ['/* generated by tools/m64sigs.py - do not edit */'] + hdr + ['#undef I', '#include "m64.h"',
+                 '#define M64E(T) (sizeof(@encode(T)) > 1 ? @encode(T) : sizeof(T) == 2 ? "x2" : sizeof(T) == 4 ? "x4" : sizeof(T) == 8 ? "x8" : \\',
+                 '    sizeof(T) == 16 ? "x16" : sizeof(T) == 32 ? "x32" : sizeof(T) == 64 ? "x64" : "x")']
         for k, (n, r, ps, var, fi, fk) in enumerate(rows):
             if n in (literal or {}):
-                lines.append(f'static const char *const e{k}[] = {{' + ', '.join('"' + x + '"' for x in [r] + ps) + '};   /* ' + n + ' */'); continue
-            lines.append(f'static const char *const e{k}[] = {{' + ', '.join(f'M64E({x})' for x in [r] + ps) + '};   /* ' + n + ' */')
+                lines.append(f'static const char *const e{k}[] = {{' + ', '.join('"' + x + '"' for x in [r] + ps) + '};   /* ' + cid(n) + ' */'); continue
+            lines.append(f'static const char *const e{k}[] = {{' + ', '.join(enc_expr(x) for x in [r] + ps) + '};   /* ' + cid(n) + ' */')
             cbs = [cbtype(x) for x in ps] if n not in (literal or {}) else []
             # (@encode is an expression, not a string literal: the callback's encodings are a list the runtime joins)
             for j, cb in enumerate(cbs):
-                if cb: lines.append(f'static const char *const c{k}_{j + 1}[] = {{' + ', '.join(f'M64E({x})' for x in cb) + ', 0};   /* ' + n + ' */')
-            if any(cbs): lines.append(f'static const char *const *const c{k}[] = {{0, ' + ', '.join(f'c{k}_{j + 1}' if c else '0' for j, c in enumerate(cbs)) + '};   /* ' + n + ' */')
+                if cb: lines.append(f'static const char *const c{k}_{j + 1}[] = {{' + ', '.join(enc_expr(x) for x in cb) + ', 0};   /* ' + cid(n) + ' */')
+            if any(cbs): lines.append(f'static const char *const *const c{k}[] = {{0, ' + ', '.join(f'c{k}_{j + 1}' if c else '0' for j, c in enumerate(cbs)) + '};   /* ' + cid(n) + ' */')
         lines.append('const m64_sig m64_sigs[] = {')
         for k, (n, r, ps, var, fi, fk) in enumerate(rows):
             has = n not in (literal or {}) and any(cbtype(x) for x in ps)
@@ -177,7 +254,7 @@ def generate(out_m, names, frameworks, clang='clang', literal=None):
             if mm: drop.add(mm.group(1))
         if not drop: raise SystemExit('m64sigs: the table did not compile:\n' + r.stderr[-1500:])
         print(f'm64sigs: {len(drop)} prototypes cannot be written back as encodings, those functions are called untyped: {", ".join(sorted(drop))}', file=sys.stderr)
-        rows = [x for x in rows if x[0] not in drop]
+        rows = [x for x in rows if cid(x[0]) not in drop]
     return {x[0]: k for k, x in enumerate(rows)}
 
 

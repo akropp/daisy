@@ -142,6 +142,9 @@ typedef struct { cpu_t *c; cpu_t *save; level *up; int done; } callguard;
 static void callguard_end(callguard *g) { if (!g->done) { t_lv = g->up; *g->c = *g->save; } }
 /* st(0) as the call left it: a long double result is there, and the caller's x87 file is put back below */
 __thread double m64_call_st0;
+/* the xmm registers' upper halves: in, for a callback's 16-byte vectors (set just before the call, read once); out,
+   xmm0's and xmm1's, for a vector result */
+__thread const uint64_t *m64_call_fahi; __thread uint64_t m64_call_xhi[2];
 uint64_t m64_call(uint64_t fn, int ni, const uint64_t *ia, int nf, const uint64_t *fa, int ns, const uint64_t *sa,
                   uint64_t *x0, uint64_t *x1, uint64_t *rdx) {
     cpu_t *c = m64_cpu(); cpu_t save = *c;
@@ -154,7 +157,8 @@ uint64_t m64_call(uint64_t fn, int ni, const uint64_t *ia, int nf, const uint64_
     for (int k = 0; k < ns; k++) ST64(0, sp + 8ull * (uint64_t)((ni > 6 ? ni - 6 : 0) + k), sa[k]);
     static const int gpr[6] = {7, 6, 2, 1, 8, 9};
     for (int k = 0; k < 6; k++) c->r[gpr[k]] = k < ni ? ia[k] : 0;
-    for (int k = 0; k < 8; k++) { c->x[k].q[0] = k < nf ? fa[k] : 0; c->x[k].q[1] = 0; }
+    const uint64_t *hi = m64_call_fahi; m64_call_fahi = 0;
+    for (int k = 0; k < 8; k++) { c->x[k].q[0] = k < nf ? fa[k] : 0; c->x[k].q[1] = hi && k < nf ? hi[k] : 0; }
     c->r[0] = (uint64_t)(nf < 8 ? nf : 8);       /* al: the vector registers a variadic callee reads */
     sp -= 8; ST64(0, sp, (uint64_t)(uintptr_t)m64_end);
     c->r[4] = sp; c->eip = fn; c->df = 0; c->depth++;
@@ -169,6 +173,7 @@ uint64_t m64_call(uint64_t fn, int ni, const uint64_t *ia, int nf, const uint64_
     if (rdx) *rdx = c->r[2];
     uint32_t mx = c->mxcsr; uint16_t cw = c->fcw;
     m64_call_st0 = c->ftag[c->top] ? 0.0 : c->st[c->top];
+    m64_call_xhi[0] = c->x[0].q[1]; m64_call_xhi[1] = c->x[1].q[1];
     *c = save; c->mxcsr = mx; c->fcw = cw;
     cg.done = 1;
     return r;

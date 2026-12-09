@@ -3,7 +3,8 @@
    pe2mac/lift_a64.py writes them), and "program calls" set up cpu_t as an x86-64 caller would.
 
      clang++ -x objective-c++ -arch arm64 -c runtime/m64/m64exc.mm -I runtime/m64 -I runtime/arm64 -o m64exc.o
-     clang -arch arm64 -fexceptions -I runtime/m64 -I runtime/arm64 tests/mac64/abi_test.m runtime/m64/m64glue.c runtime/m64/m64abi.c \
+     clang -arch arm64 -fexceptions -I runtime/m64 -I runtime/arm64 tests/mac64/abi_test.m tests/mac64/abi_cxx.cpp runtime/m64/m64glue.c runtime/m64/m64abi.c \
+         runtime/m64/m64objc.m runtime/m64/m64posix.c \
          m64exc.o -framework Foundation -lffi -lobjc -lc++ -o abi_test && ./abi_test
 
    Each arm names what it proves and prints the values it compared. */
@@ -16,6 +17,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <simd/simd.h>
+#undef I   /* complex.h (through simd) defines I; main() names the image I */
+#include <sys/stat.h>
+#include <dirent.h>
 
 typedef struct { double x, y; } pt;
 typedef struct { double x, y, w, h; } rect;
@@ -71,12 +76,62 @@ static void G10(cpu_t *c) { c->r[7] = SIGUSR2; push_call(c, A(11), (uint64_t)(ui
 static void G11(cpu_t *c) { ret(c); MUSTTAIL return a64_go(c); }
 /* G12: double f(rect r): SysV passes the 32-byte rect in memory, above the return address */
 static void G12(cpu_t *c) { rect r; memcpy(&r, (void *)(uintptr_t)(c->r[4] + 8), sizeof r); setxd(c, 0, r.x + 2 * r.y + 3 * r.w + 4 * r.h); ret(c); MUSTTAIL return a64_go(c); }
-static const a64_entry64 map[] = {{0, G1}, {0, G2}, {0, G3}, {0, G4}, {0, G5}, {0, G6}, {0, G7}, {0, G8}, {0, G9}, {0, G10}, {0, G11}, {0, G12}, {0, G13}};
+/* batch 7: nested typed calls from a callback, an exception specification, SIMD vectors both ways, objc_msgSend_fpret
+   to nil, +load's order, the 32-bit-inode stat and readdir */
+static double sumrect(rect r) { return r.x + r.y + r.w + r.h; }
+/* G14: double cb(void), which makes a typed call of its own (sumrect, its rect in memory) while the Mac's outer_big
+   still holds its own rect argument */
+static void G14(cpu_t *c) {
+    uint64_t sp0 = c->r[4], sp = ((sp0 - 256) & ~15ull) - 8; rect q = {100, 200, 300, 400};
+    ST64(0, sp, 0x1234); memcpy((void *)(uintptr_t)(sp + 8), &q, sizeof q); c->r[4] = sp;
+    static const char *const e[] = {"d", "{rect=dddd}"};
+    m64_call_host(c, (void *)sumrect, e, 2, 0, -1, 0, 0);
+    c->r[4] = sp0; ret(c); MUSTTAIL return a64_go(c);
+}
+static double outer_big(rect r, double (*cb)(void)) { double v = cb(); return r.x + 2 * r.y + 3 * r.w + 4 * r.h + v; }
+/* G15: F2 calls throw_it with an empty exception specification (throw()); G16: its landing pad */
+static void G15(cpu_t *c) { push_call(c, A(15) + 5, (uint64_t)(uintptr_t)throw_it); MUSTTAIL return a64_go(c); }
+static uint64_t spec_rdx; static char spec_class[64];
+/* (a real program calls __cxa_call_unexpected here, which ends it; the test notes what it was handed and returns) */
+static void G16(cpu_t *c) { spec_rdx = c->r[2]; snprintf(spec_class, sizeof spec_class, "%s", c->r[0] ? "an exception" : "none"); ret(c); MUSTTAIL return a64_go(c); }
+/* G17: simd_float4 f(simd_float4 a, float k) = a * k + 1: a in all of xmm0, k in xmm1, the result in all of xmm0 */
+static void G17(cpu_t *c) { float a[4], k; memcpy(a, &c->x[0], 16); memcpy(&k, &c->x[1], 4); for (int i = 0; i < 4; i++) a[i] = a[i] * k + 1; memcpy(&c->x[0], a, 16); ret(c); MUSTTAIL return a64_go(c); }
+/* G18: simd_float4x4 f(simd_float4 d) = diag(d): SysV returns the 64 bytes in memory (rdi), d in xmm0 */
+static void G18(cpu_t *c) { float d[4], m[16] = {0}; memcpy(d, &c->x[0], 16); for (int i = 0; i < 4; i++) m[5 * i] = d[i]; memcpy((void *)(uintptr_t)c->r[7], m, 64); c->r[0] = c->r[7]; ret(c); MUSTTAIL return a64_go(c); }
+/* G19/G20: [nil fpretMessage] through objc_msgSend_fpret; G21/G22: the same through _fp2ret */
+static uint64_t key_fpret, key_fp2ret, key_stat, key_readdir; static int fp_top0, fp_ok, fp2_ok;
+static void G19(cpu_t *c) { c->r[7] = 0; c->r[6] = (uint64_t)(uintptr_t)sel_registerName("value"); fp_top0 = c->top; push_call(c, A(20), key_fpret); MUSTTAIL return a64_go(c); }
+static void G20(cpu_t *c) { fp_ok = c->top == ((fp_top0 - 1) & 7) && !c->ftag[c->top] && c->st[c->top] == 0.0; ret(c); MUSTTAIL return a64_go(c); }
+static void G21(cpu_t *c) { c->r[7] = 0; c->r[6] = (uint64_t)(uintptr_t)sel_registerName("value"); fp_top0 = c->top; push_call(c, A(22), key_fp2ret); MUSTTAIL return a64_go(c); }
+static void G22(cpu_t *c) { fp2_ok = c->top == ((fp_top0 - 2) & 7) && !c->ftag[c->top] && !c->ftag[(c->top + 1) & 7] && c->st[c->top] == 0.0 && c->st[(c->top + 1) & 7] == 0.0; ret(c); MUSTTAIL return a64_go(c); }
+/* G23: stat(path, buf) as a program built for 10.5 imports it (plain "stat"); G25: readdir(dir) the same */
+static uint64_t g_path, g_buf, g_dir;
+static void G23(cpu_t *c) { c->r[7] = g_path; c->r[6] = g_buf; push_call(c, A(24), key_stat); MUSTTAIL return a64_go(c); }
+static void G24(cpu_t *c) { ret(c); MUSTTAIL return a64_go(c); }
+static void G25(cpu_t *c) { c->r[7] = g_dir; push_call(c, A(24), key_readdir); MUSTTAIL return a64_go(c); }
+/* host functions with vectors */
+static simd_float4 vmix(simd_float4 a, simd_float4 b, float k) { return a + b * k; }
+static simd_float4x4 vmat(simd_float4 d) { return simd_diagonal_matrix(d); }
+static double vdot(simd_double4 a, simd_quatf q) { return a.x + 2 * a.y + 3 * a.z + 4 * a.w + 10 * q.vector.x + 100 * q.vector.w; }
+/* +load's order */
+@interface LBase : NSObject @end
+@implementation LBase @end
+@interface LSub : LBase @end
+@implementation LSub @end
+@interface LOther : NSObject @end
+@implementation LOther @end
+/* this test is its own loader: m64objc.m's calls into m64load.c answer nothing */
+int m64_find_path(const char *p) { (void)p; return -1; }
+int m64_load_path(const char *p) { (void)p; return -1; }
+uint64_t m64_first_class(int k) { (void)k; return 0; }
+static const char *const vsel_enc[] = {"x16", "@", ":"};
+static const a64_entry64 map[] = {{0, G1}, {0, G2}, {0, G3}, {0, G4}, {0, G5}, {0, G6}, {0, G7}, {0, G8}, {0, G9}, {0, G10}, {0, G11}, {0, G12}, {0, G13},
+                                  {0, G14}, {0, G15}, {0, G16}, {0, G17}, {0, G18}, {0, G19}, {0, G20}, {0, G21}, {0, G22}, {0, G23}, {0, G24}, {0, G25}};
 #define NMAP (sizeof map / sizeof *map)
 static a64_entry64 mapw[NMAP];
 static a64_mod64 mod = {0, NMAP, 0, mapw, 0, 0};
-static m64_urule urule[1];
-static const m64_sig sigs[1];
+static m64_urule urule[2];
+static const m64_sig sigs[1] = {{"objc:vpos", vsel_enc, 3, 0, -1, 0, 0}};
 
 /* the runtime's m64_prog with one image, writable here (it is filled at start: the fake image's address is known only
    then); a const object written through a cast would have its stores dropped by the compiler. m64load.c (which has
@@ -120,7 +175,7 @@ int main(void) {
     mod.base = (uint64_t)(uintptr_t)fake;
     m64_image *I = &img_w; m64_program *P = &m64_prog_w;
     I->name = "abi_test"; I->base = (uint64_t)(uintptr_t)fake; I->size = sizeof fake; I->code = &mod;
-    P->images = imgs_w; P->nimage = 1; P->sigs = sigs; P->nsig = 0;
+    P->images = imgs_w; P->nimage = 1; P->sigs = sigs; P->nsig = 1;
     setvbuf(stdout, 0, _IONBF, 0);
     m64_fault_init();
     m64_jmp_init();
@@ -337,6 +392,112 @@ int main(void) {
         void *e = m64_typed_entry(A(13), "!{nt=q}16q8");
         long v = m64t_call_nt(e, 7);
         arm("a C++ override returning a class through memory: Apple's x8 becomes the program's rdi, built in place", v == 21, "%ld", v);
+    }
+    /* 27. a callback that makes its own typed call while the Mac's outer call still holds a structure argument */
+    {
+        rect r = {1, 2, 3, 4}; uint64_t stk[4]; memcpy(stk, &r, sizeof r);
+        static const char *const e[] = {"d", "{rect=dddd}", "^?"}; static const char *const cbd[] = {"d", 0};
+        static const char *const *const cbs[] = {0, 0, cbd};
+        cpu_t *c = prep(stk, 4); c->r[7] = A(14);
+        m64_call_host(c, (void *)outer_big, e, 3, 0, -1, 0, cbs);
+        double v = xd(c, 0);
+        arm("a nested typed call from a callback leaves the outer call's arguments and result alone", v == 30 + 1000, "%g (want 1030)", v);
+    }
+    /* 28. an exception specification that does not list the exception: the landing pad gets the negative selector */
+    {
+        throw_cxx = 0;
+        uint8_t *l = fake + 0x2100; int k = 0;
+        l[k++] = 0xff; l[k++] = 0x00; int tto = k++; l[k++] = 0x01; int csl = k++;
+        int cs0 = k; l[k++] = 0x00; l[k++] = 0x40; l[k++] = 0x80; l[k++] = 0x02; l[k++] = 0x01;   /* start 0, len 64, lp 0x100 (A(16)), action 1 */
+        l[csl] = (uint8_t)(k - cs0);
+        l[k++] = 0x7f; l[k++] = 0x00;                                     /* filter -1 (an exception specification), no next */
+        l[tto] = (uint8_t)(k - (tto + 1));                                /* no type entries: ttbase here */
+        l[k++] = 0x00;                                                    /* the specification's list at ttbase + 0: empty, throw() */
+        urule[1].ra = A(15) + 5; urule[1].start = A(15); urule[1].lsda = (uint64_t)(uintptr_t)l; urule[1].cfa_off = 8; urule[1].cfa_rbp = 0;
+        for (int j = 0; j < 6; j++) urule[1].saved[j] = 0x7fff;
+        m64_prog_w.nurule = 2;
+        m64_call(A(15), 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        arm("throw(): an exception the specification does not list lands with selector -1 (the program calls __cxa_call_unexpected there)",
+            (int64_t)spec_rdx == -1 && !strcmp(spec_class, "an exception"), "rdx %lld class %s", (long long)(int64_t)spec_rdx, spec_class);
+        m64_prog_w.nurule = 1;
+    }
+    /* 29. a Mac function with SIMD vectors: two whole xmm registers and a float in, a whole xmm out */
+    {
+        static const char *const e[] = {"x16", "x16", "x16", "f"};
+        cpu_t *c = prep(0, 0); simd_float4 a = {1, 2, 3, 4}, b = {10, 20, 30, 40}; float k = 0.5f;
+        memcpy(&c->x[0], &a, 16); memcpy(&c->x[1], &b, 16); c->x[2].q[0] = 0; c->x[2].q[1] = 0; memcpy(&c->x[2], &k, 4);
+        m64_call_host(c, (void *)vmix, e, 4, 0, -1, 0, 0);
+        float o[4]; memcpy(o, &c->x[0], 16);
+        arm("simd_float4 vmix(simd_float4, simd_float4, float): xmm0/xmm1 whole become q0/q1, q0 comes back whole in xmm0",
+            o[0] == 6 && o[1] == 12 && o[2] == 18 && o[3] == 24, "%g %g %g %g", o[0], o[1], o[2], o[3]);
+    }
+    /* 30. a matrix result: Apple's q0-q3 into the program's 64-byte buffer (rdi) */
+    {
+        static const char *const e[] = {"{?=[4x16]}", "x16"};
+        float m[16] = {0}; cpu_t *c = prep(0, 0); simd_float4 d = {2, 3, 4, 5};
+        c->r[7] = (uint64_t)(uintptr_t)m; memcpy(&c->x[0], &d, 16);
+        m64_call_host(c, (void *)vmat, e, 2, 0, -1, 0, 0);
+        arm("simd_float4x4 vmat(simd_float4): the four columns come back in q0-q3 and land in the program's buffer",
+            m[0] == 2 && m[5] == 3 && m[10] == 4 && m[15] == 5 && m[1] == 0 && c->r[0] == (uint64_t)(uintptr_t)m, "%g %g %g %g", m[0], m[5], m[10], m[15]);
+    }
+    /* 31. a 32-byte vector (in the program's memory, 32-aligned; by reference to Apple) and a quaternion (one xmm) */
+    {
+        static const char *const e[] = {"d", "x32", "{?=x16}"};
+        uint64_t sp = ((uint64_t)(uintptr_t)&gstack[2048]) & ~15ull; int pad = (int)((((sp + 8 + 31) & ~31ull) - (sp + 8)) / 8);
+        uint64_t stk[8] = {0}; simd_double4 a = {1, 2, 3, 4}; memcpy(&stk[pad], &a, 32);
+        cpu_t *c = prep(stk, pad + 4); simd_quatf q = simd_quaternion(5.f, 0.f, 0.f, 7.f); memcpy(&c->x[0], &q, 16);
+        m64_call_host(c, (void *)vdot, e, 3, 0, -1, 0, 0);
+        double v = xd(c, 0);
+        arm("double vdot(simd_double4, simd_quatf): the 32-byte vector from the program's stack goes by reference, the quaternion in q0",
+            v == 30 + 50 + 700, "%g (want 780)", v);
+    }
+    /* 32. the Mac calling the program with vectors: a whole xmm in and out */
+    {
+        simd_float4 (*f)(simd_float4, float) = (simd_float4 (*)(simd_float4, float))m64_typed_entry(A(17), "x16x16f");
+        simd_float4 r = f((simd_float4){1, 2, 3, 4}, 2);
+        arm("a program function taking and giving simd_float4, called by the Mac: q0 and s1 in, q0 out", r[0] == 3 && r[1] == 5 && r[2] == 7 && r[3] == 9,
+            "%g %g %g %g", r[0], r[1], r[2], r[3]);
+    }
+    /* 33. the Mac calling the program for a matrix: the program's memory result goes back in q0-q3 */
+    {
+        simd_float4x4 (*f)(simd_float4) = (simd_float4x4 (*)(simd_float4))m64_typed_entry(A(18), "{?=[4x16]}x16");
+        simd_float4x4 m = f((simd_float4){6, 7, 8, 9});
+        arm("a program function giving simd_float4x4, called by the Mac: its buffer comes back as q0-q3",
+            m.columns[0][0] == 6 && m.columns[1][1] == 7 && m.columns[2][2] == 8 && m.columns[3][3] == 9 && m.columns[0][1] == 0,
+            "%g %g %g %g", m.columns[0][0], m.columns[1][1], m.columns[2][2], m.columns[3][3]);
+    }
+    /* 34. a method's types the runtime cannot read ("16@0:8": a vector result) come from the headers' table */
+    {
+        const char *t = m64_vec_types("vpos", "16@0:8"), *u = m64_vec_types("count", "Q16@0:8");
+        arm("an unreadable method encoding is replaced by the SDK's signature for its selector; a readable one is kept",
+            t && !strcmp(t, "x16@:") && u && !strcmp(u, "Q16@0:8"), "%s / %s", t ? t : "(null)", u ? u : "(null)");
+    }
+    /* 35. objc_msgSend_fpret / _fp2ret to nil: 0.0 on the x87 stack, one value or two */
+    {
+        m64_objc_init(); key_fpret = m64_raw_key("objc_msgSend_fpret"); key_fp2ret = m64_raw_key("objc_msgSend_fp2ret");
+        m64_call(A(19), 0, 0, 0, 0, 0, 0, 0, 0, 0); m64_call(A(21), 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        arm("a message to nil through objc_msgSend_fpret pushes 0.0 (fldz), through _fp2ret two of them", fp_ok && fp2_ok, "fpret %d fp2ret %d", fp_ok, fp2_ok);
+    }
+    /* 36. +load's order: a superclass before its subclass whatever the list's order */
+    {
+        uint64_t cl[3] = {(uint64_t)(uintptr_t)[LSub class], (uint64_t)(uintptr_t)[LOther class], (uint64_t)(uintptr_t)[LBase class]}; int o[3] = {-1, -1, -1};
+        m64_load_order(cl, 3, o);
+        arm("+load: LBase (listed third) runs before LSub (listed first), LOther in between", o[0] == 2 && o[1] == 0 && o[2] == 1, "%d %d %d", o[0], o[1], o[2]);
+    }
+    /* 37. stat and readdir as a program built for 10.5 imports them: the 32-bit-inode layouts */
+    {
+        m64_posix_init(); key_stat = m64_raw_key("stat"); key_readdir = m64_raw_key("readdir");
+        uint8_t b[120]; memset(b, 0xee, sizeof b); struct stat st; stat("/usr/lib", &st);
+        g_path = (uint64_t)(uintptr_t)"/usr/lib"; g_buf = (uint64_t)(uintptr_t)b;
+        uint64_t r = m64_call(A(23), 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        uint32_t ino; uint16_t mode; int64_t size; memcpy(&ino, b + 4, 4); memcpy(&mode, b + 8, 2); memcpy(&size, b + 72, 8);
+        DIR *d1 = opendir("/usr/lib"), *d2 = opendir("/usr/lib"); struct dirent *h = readdir(d2);
+        g_dir = (uint64_t)(uintptr_t)d1; uint64_t e = m64_call(A(25), 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        const uint8_t *od = (const uint8_t *)(uintptr_t)e; int namok = od && h && od[7] == h->d_namlen && !memcmp(od + 8, h->d_name, h->d_namlen);
+        arm("stat and readdir (plain names): the program's 120-byte stat and 264-byte dirent are filled in their old layout",
+            r == 0 && ino == (uint32_t)st.st_ino && mode == st.st_mode && size == st.st_size && b[119] == 0 && namok,
+            "rc %llu ino %u/%u mode %o size %lld name %s", (unsigned long long)r, ino, (uint32_t)st.st_ino, mode, (long long)size, od ? (const char *)od + 8 : "(none)");
+        closedir(d1); closedir(d2);
     }
     printf("abi_test: %d ok, %d failed\n", oks, fails);
     return fails != 0;

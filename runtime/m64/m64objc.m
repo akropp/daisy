@@ -50,7 +50,8 @@ static uint64_t fix_methods(uint64_t ml) {
             name = R64(e + (int64_t)on); types = e + 4 + (int64_t)ot; imp = oi ? e + 8 + (int64_t)oi : 0;
         } else { name = R64(e); types = R64(e + 8); imp = R64(e + 16); }
         SEL s = sel_registerName((const char *)(uintptr_t)name);
-        uint64_t host = imp && m64_in_image(imp) ? (uint64_t)(uintptr_t)m64_typed_entry(imp, (const char *)(uintptr_t)types) : imp;
+        /* a method with a SIMD vector: typed from the SDK's headers for its selector (m64abi.c m64_vec_types) */
+        uint64_t host = imp && m64_in_image(imp) ? (uint64_t)(uintptr_t)m64_typed_entry(imp, m64_vec_types((const char *)(uintptr_t)name, (const char *)(uintptr_t)types)) : imp;
         uint64_t o = out + 8 + 24ull * i;
         W64(o, (uintptr_t)s); W64(o + 8, types); W64(o + 16, host);
     }
@@ -126,6 +127,17 @@ static void add_methods(Class k, uint64_t ml) {
     }
 }
 
+/* the order +load runs in: a superclass's before its subclasses', as the Objective-C runtime orders them (the list
+   is in the compiler's order: a subclass written first ran first, before the superclass it may rely on) */
+void m64_load_order(const uint64_t *cls, int n, int *order) {
+    char done[4096]; int no = 0; memset(done, 0, (size_t)(n < 4096 ? n : 4096));
+    for (int i = 0; i < n && i < 4096; i++) {
+        int chain[64], c = 0;                       /* this class and its superclasses in the list, not yet placed */
+        for (Class k = (Class)(uintptr_t)cls[i]; k && c < 64; k = class_getSuperclass(k))
+            for (int j = 0; j < n; j++) if (cls[j] == (uint64_t)(uintptr_t)k && !done[j]) { chain[c++] = j; break; }
+        while (c > 0) { int j = chain[--c]; if (!done[j]) { done[j] = 1; order[no++] = j; } }
+    }
+}
 void m64_objc_load(const m64_image *I) {
     free(g_cls); g_cls = 0;
     /* selectors first: the program's code and its method lists name them */
@@ -152,18 +164,11 @@ void m64_objc_load(const m64_image *I) {
     /* +load: the classes in the non-lazy list, then the categories in theirs, each its own implementation, called
        through the runtime with the class as the receiver */
     for (uint64_t i = 0; i < I->nnlcls && nl < 4096; i++) loads[nl++] = R64(I->nlclslist + 8 * i);
-    /* a superclass's +load before its subclasses', as the Objective-C runtime orders them (the list is in the
-       compiler's order: a subclass written first ran first, before the superclass it may rely on) */
-    char done[4096]; memset(done, 0, (size_t)nl);
+    int order[4096]; m64_load_order(loads, nl, order);
     for (int i = 0; i < nl; i++) {
-        int chain[64], n = 0;                       /* this class and its superclasses in the list, not yet run */
-        for (Class k = (Class)(uintptr_t)loads[i]; k && n < 64; k = class_getSuperclass(k))
-            for (int j = 0; j < nl; j++) if (loads[j] == (uint64_t)(uintptr_t)k && !done[j]) { chain[n++] = j; break; }
-        while (n > 0) {
-            int j = chain[--n]; if (done[j]) continue; done[j] = 1;
-            uint64_t mro = RO(R64(loads[j])); uint64_t imp = find_load(R64(mro + 32));
-            if (imp) ((void (*)(id, SEL))(uintptr_t)imp)((id)(uintptr_t)loads[j], sel_registerName("load"));
-        }
+        int j = order[i];
+        uint64_t mro = RO(R64(loads[j])); uint64_t imp = find_load(R64(mro + 32));
+        if (imp) ((void (*)(id, SEL))(uintptr_t)imp)((id)(uintptr_t)loads[j], sel_registerName("load"));
     }
     for (uint64_t i = 0; i < I->nnlcat; i++) {
         uint64_t cat = R64(I->nlcatlist + 8 * i); Class k = (Class)(uintptr_t)R64(cat + 8);
@@ -217,7 +222,7 @@ static int fmt_arg(const char *sel, int *kind, int *nilterm) {
     return 2 + colons;
 }
 static void send(cpu_t *c, id self, SEL s, Class lookup, void *fn) {
-    const char *t = types_of(lookup, s, self);
+    const char *t = m64_vec_types(sel_getName(s), types_of(lookup, s, self));
     if (!t) { m64_call_generic(c, fn); return; }
     int kind, nilterm, f = fmt_arg(sel_getName(s), &kind, &nilterm);
     if (m64_trace) fprintf(stderr, "m64: [%s %s] %s\n", class_getName(lookup), sel_getName(s), t);
@@ -279,14 +284,14 @@ static void raw_super2_stret(cpu_t *c, uint64_t fn) { (void)fn; super_send(c, c-
 /* class_addMethod(cls, sel, imp, types) and class_replaceMethod: the program's function becomes a typed entry */
 static void raw_add_method(cpu_t *c, uint64_t fn) {
     uint64_t imp = c->r[2]; const char *types = (const char *)(uintptr_t)c->r[1];
-    if (m64_in_image(imp) && types) c->r[2] = (uint64_t)(uintptr_t)m64_typed_entry(imp, types);
+    if (m64_in_image(imp) && types) c->r[2] = (uint64_t)(uintptr_t)m64_typed_entry(imp, m64_vec_types(sel_getName((SEL)(uintptr_t)c->r[6]), types));
     m64_call_generic(c, (void *)(uintptr_t)fn);
     pop_ret(c);
 }
 /* method_setImplementation(m, imp) */
 static void raw_set_imp(cpu_t *c, uint64_t fn) {
     uint64_t imp = c->r[6];
-    if (m64_in_image(imp)) c->r[6] = (uint64_t)(uintptr_t)m64_typed_entry(imp, method_getTypeEncoding((Method)(uintptr_t)c->r[7]));
+    if (m64_in_image(imp)) c->r[6] = (uint64_t)(uintptr_t)m64_typed_entry(imp, m64_vec_types(sel_getName(method_getName((Method)(uintptr_t)c->r[7])), method_getTypeEncoding((Method)(uintptr_t)c->r[7])));
     m64_call_generic(c, (void *)(uintptr_t)fn);
     uint64_t old = c->r[0]; c->r[0] = m64_guest_of(old);
     pop_ret(c);

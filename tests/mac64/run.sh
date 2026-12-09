@@ -44,6 +44,7 @@ fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
 # the unit test first: it needs no lifter and no capstone run
 if clang++ -x objective-c++ -arch arm64 -O1 -w -I "$H/runtime/m64" -I "$H/runtime/arm64" -c "$H/runtime/m64/m64exc.mm" -o "$W/m64exc.o" > "$W/abi_test.build.log" 2>&1 \
    && clang -arch arm64 -O1 -w -fexceptions -fobjc-exceptions -I "$H/runtime/m64" -I "$H/runtime/arm64" "$T/abi_test.m" "$T/abi_cxx.cpp" "$H/runtime/m64/m64glue.c" "$H/runtime/m64/m64abi.c" \
+        "$H/runtime/m64/m64objc.m" "$H/runtime/m64/m64posix.c" \
         "$W/m64exc.o" -framework Foundation -lffi -lobjc -lc++ -o "$W/abi_test" >> "$W/abi_test.build.log" 2>&1 && bounded 60 "$W/abi_test" > "$W/abi_test.out" 2>&1; then
     pass "abi: $(tail -1 "$W/abi_test.out")"
 else fail "abi: $(grep -m3 -E 'FAIL|error|fault' "$W/abi_test.out" "$W/abi_test.build.log" | tr '\n' ' ')"; fi

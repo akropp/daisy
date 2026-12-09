@@ -83,7 +83,8 @@ int m64_in_image(uint64_t a);
 void m64_die(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
 /* a host function the program may call by its address: run by the adapter for its signature (sig < 0: untyped) */
 void m64_native_add(uint64_t host_fn, int32_t sig);
-void m64_native_typed(uint64_t host_fn, int32_t sig);   /* the same, unless already known (dlsym's results) */
+void m64_native_typed(uint64_t host_fn, int32_t sig);
+const char *m64_vec_types(const char *sel, const char *types);   /* a method's types, from the SDK's headers when a SIMD vector left the runtime's unreadable */   /* the same, unless already known (dlsym's results) */
 /* a function of ours the program calls with its own registers (setjmp, the message senders) */
 typedef void (*m64_raw)(cpu_t *c, uint64_t fn);
 void m64_raw_add(uint64_t host_fn, m64_raw f);
@@ -138,6 +139,7 @@ uint64_t m64_typed_guest(uint64_t host_entry);   /* the program function behind 
 
 /* ---------------------------------------------------------------- m64objc.m */
 void m64_objc_load(const m64_image *I);   /* one image's classes, categories, +load */
+void m64_load_order(const uint64_t *cls, int n, int *order);   /* +load's order: superclasses first */
 void m64_objc_bundles(void);              /* NSBundle loads the program's own plug-ins (m64load.c) */
 void m64_test_start(void);              /* M64_TEST: DAISY's own tests drive the app from inside (m64test.m) */
 int m64_avx(void);                       /* AVX offered (every image lifted its VEX code) */
@@ -148,4 +150,5 @@ extern uint32_t m64_cpu_model[4], m64_cpu_features2[3];
 int m64_find_path(const char *path);     /* an image of the program's by its path: its index, or -1 */
 int m64_load_path(const char *path);     /* the same, and loaded (with the images it links) */
 uint64_t m64_first_class(int k);         /* image k's first Objective-C class, or 0 */
+void m64_posix_init(void);   /* m64posix.c: 32-bit-inode stat, readdir, statfs for programs built for 10.5 */
 void m64_objc_init(void);   /* the message senders, before anything runs */
