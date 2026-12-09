@@ -175,6 +175,25 @@ static void map_tree(uint32_t k) {
     bind_image(I);
 }
 static char **g_argv, **g_envp, **g_apple; static int g_argc;
+extern const char *const m64_preload[], *const m64_env[];
+/* the arm64 libraries of the app's its images link (tools/build_m64.py arm64_deps), loaded before binding so their
+   symbols are found; and the environment the program starts with (KEY=VALUE, put before a value it has) */
+static void preload(void) {
+    for (int i = 0; m64_env[i]; i++) {
+        const char *e = strchr(m64_env[i], '='); if (!e) continue;
+        char k[128]; size_t n = (size_t)(e - m64_env[i]); if (n >= sizeof k) continue; memcpy(k, m64_env[i], n); k[n] = 0;
+        const char *old = getenv(k); char v[4096];
+        snprintf(v, sizeof v, "%s%s%s", e + 1, old && *old ? " " : "", old ? old : "");
+        setenv(k, v, 1);
+    }
+    char self[2048], p[2400];
+    if (self_path(self, sizeof self)) return;
+    char *s = strrchr(self, '/'); if (s) *s = 0;
+    for (int i = 0; m64_preload[i]; i++) {
+        snprintf(p, sizeof p, "%s/%s", self, m64_preload[i]);
+        if (!dlopen(p, RTLD_NOW | RTLD_GLOBAL)) m64_die("the app's library %s (arm64) could not be loaded: %s", m64_preload[i], dlerror());
+    }
+}
 /* Objective-C and the initializers: the images it links first */
 static void init_tree(uint32_t k) {
     if (g_ready[k]) return;
@@ -263,6 +282,7 @@ static void start(int argc, char **argv, char **envp, char **apple) {
     m64_cpu_init();
     m64_jit_init();
     m64_raw_name("dlopen", raw_dlopen); m64_raw_name("dlsym", raw_dlsym); m64_raw_name("dlclose", raw_dlclose);
+    preload();
     /* every image the program links (not its plug-ins): mapped and bound, then initialized */
     pthread_mutex_lock(&g_loadm);
     for (uint32_t k = 0; k < m64_prog.nimage; k++) if (!m64_prog.images[k]->dynamic) map_tree(k);

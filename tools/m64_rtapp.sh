@@ -29,7 +29,10 @@ done < <(list libraries)
 while IFS= read -r f; do
     [ -n "$f" ] || continue
     k=$((k + 1)); hn=$(basename "$f"); echo "STAGE Rewriting $hn for Apple silicon"
-    if MACOSX_DEPLOYMENT_TARGET=11.0 "$PY" -I -B "$T/build_m64.py" "$f" "$W/p$k" >&2; then
+    # a runtime kept inside the program (packaged Node, Mono linked into a launcher): the environment that keeps it off
+    # its JIT (rt_swap.py's "env")
+    envs=(); while IFS= read -r e; do [ -n "$e" ] && envs+=(--env "$e"); done < <("$PY" -I -c 'import json,sys; [print(x) for x in json.load(open(sys.argv[1]))["env"].get(sys.argv[2], [])]' "$W/rt.json" "$f")
+    if MACOSX_DEPLOYMENT_TARGET=11.0 "$PY" -I -B "$T/build_m64.py" "$f" "$W/p$k" ${envs[@]+"${envs[@]}"} >&2; then
         hr="$(dirname "$f")/../Resources"; mkdir -p "$hr" && cp "$W/p$k/program" "$f" && cp "$W/p$k/program.img" "$hr/$hn.m64.img" || bad=1
         for g in "$W/p$k"/program.[0-9]*.img; do [ -f "$g" ] && cp "$g" "$hr/$hn.m64.${g##*/program.}"; done
         if [ -f "$W/p$k/libdaisycxx.dylib" ]; then mkdir -p "$(dirname "$f")/../Frameworks"; cp "$W/p$k/libdaisycxx.dylib" "$(dirname "$f")/../Frameworks/"; fi

@@ -56,6 +56,18 @@ def resolve(path, loader, exe, rpaths):
     return os.path.realpath(path) if os.path.isfile(path) else None
 
 
+def arm64_deps(imgs, exe):
+    """libraries of the app's the images link that are arm64 already (a runtime tools/rt_swap.py replaced: Mono's
+    libmonosgen in a Xamarin.Mac app): the arm64 program loads them itself before binding (their paths from the
+    program's folder)"""
+    out = []
+    for p, m, _ in imgs:
+        for lp, weak in m.dylibs:
+            r = resolve(lp, p, exe, m.rpaths + imgs[0][1].rpaths)
+            if r and not is_x86_64(r) and os.path.relpath(r, os.path.dirname(exe)) not in out: out.append(os.path.relpath(r, os.path.dirname(exe)))
+    return out
+
+
 def gather(src, extras, log):
     """[(path, MachO64, dynamic, deps)]: the program first, then its own libraries (and the --with images), every image after
     the ones it depends on; dynamic: loaded only when the program dlopens it"""
@@ -97,7 +109,7 @@ def lib_base(path):
     return 0x600000000000 + (zlib.crc32(f'{os.path.basename(path)}:{st.st_size}'.encode()) % 2048) * 0x200000000
 
 
-def build(src, out, jobs=None, log=print, extras=(), library=False):
+def build(src, out, jobs=None, log=print, extras=(), library=False, env=()):
     import lift_a64, m64sigs
     os.makedirs(out, exist_ok=True)
     imgs = gather(src, extras, log)
@@ -223,6 +235,11 @@ def build(src, out, jobs=None, log=print, extras=(), library=False):
         g += ['const uint64_t m64_new_guest[6] = {' + ', '.join(f'{a:#x}ull' for a in newrepl) + '};']
         log(f'build_m64: the program replaces operator new/delete ({", ".join(n[1:] for n, a in zip(NEWS, newrepl) if a)}): the library allocates through it')
     urows.sort()
+    pre = arm64_deps(imgs, exe)
+    if pre: log(f'build_m64: arm64 libraries of the app\'s loaded first: {", ".join(pre)}')
+    g += ['const char *const m64_preload[] = {' + ''.join(q(x) + ', ' for x in pre) + '0};',
+          # environment the program starts with (NODE_OPTIONS=--jitless for a packaged Node): put before any value it has
+          'const char *const m64_env[] = {' + ''.join(q(x) + ', ' for x in env) + '0};']
     g += ['static const m64_urule urules[] = {'] + [r for _, r in urows] + ['    {0, 0, 0, 0, 0, {0}}};',
           'static const m64_image *const images[] = {' + ', '.join(f'&img{k}' for k in range(len(units))) + '};',
           f'const m64_program m64_prog = {{images, {len(units)}u, m64_sigs, {len(ix)}u, urules, {len(urows)}u}};']
@@ -284,5 +301,7 @@ if __name__ == '__main__':
     while '--with' in a: k = a.index('--with'); extras.append(a[k + 1]); del a[k:k + 2]
     lib = '--library' in a
     if lib: a.remove('--library')
+    env = []
+    while '--env' in a: k = a.index('--env'); env.append(a[k + 1]); del a[k:k + 2]
     if len(a) != 2: print(__doc__); sys.exit(2)
-    build(os.path.abspath(a[0]), os.path.abspath(a[1]), jobs, extras=extras, library=lib)
+    build(os.path.abspath(a[0]), os.path.abspath(a[1]), jobs, extras=extras, library=lib, env=env)

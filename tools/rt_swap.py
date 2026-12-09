@@ -12,7 +12,15 @@ answer is the runtime built for arm64, not the x86-64 one rewritten:
             when that exact one has no arm64 build, which is said)
   dotnet    a self-contained .NET app (libcoreclr.dylib and libhostfxr.dylib beside its assemblies): Microsoft's
             osx-arm64 runtime pack of the same version from NuGet
-  node      a node executable the app carries as a helper: Node.js of the same version
+  node      a node executable the app carries as a helper: Node.js of the same version. A Node with the app packed
+            inside it (pkg, nexe: the program's JavaScript or V8 bytecode appended to that very binary) is not
+            swapped: the binary is rewritten as a program like any other, and starts with NODE_OPTIONS=--jitless, so V8
+            runs everything in its interpreter (pkg's bytecode was made by the x86-64 V8 inside it, which only that
+            same V8 accepts; its JIT would ask for executable memory, which is refused)
+  mono      Mono in a Xamarin.Mac app: libmonosgen-2.0.dylib (its MonoBundle) becomes Mono 6.12's arm64 build (the
+            only Mono release with one; the app's class library must be 6.12's: its corlib version is checked); a
+            Mono linked into the launcher itself is rewritten with the launcher and starts with
+            MONO_ENV_OPTIONS=--interpreter (Mono's own interpreter, no JIT)
 
 What stays x86-64 after the swap - the app's own native modules (.node), JNI libraries, a jpackage or .NET apphost
 launcher - is rewritten by tools/build_m64.py: a library loaded by the swapped runtime with --library (its exports
@@ -41,6 +49,11 @@ PINS = {
     'OpenJDK17U-jre_x64_mac_hotspot_17.0.11_9.tar.gz': '232c40bebd6ddbb673862e86e7e6e09bcfe399e5a53c8a6b77bf1ceab8edefd0',
     'OpenJDK17U-jdk_aarch64_mac_hotspot_17.0.11_9.tar.gz': '09a162c58dd801f7cfacd87e99703ed11fb439adc71cfa14ceb2d3194eaca01c',
 }
+# Mono publishes no checksum for its packages: this one is pinned here, by size and SHA-256 measured from a download
+# (rt_swap.py hash <url> prints both); unpinned, it is refused
+MONO_PKG = dict(url='https://download.mono-project.com/archive/6.12.0/macos-10-universal/MonoFramework-MDK-6.12.0.206.macos10.xamarin.universal.pkg',
+                size=370007450, sha256=None)
+MONO_CORLIB = '1A5E0066-58DC-428A-B21C-0AD6CDAE2789'   # Mono 6.12's corlib version (mono/mini/main.c MONO_CORLIB_VERSION)
 
 
 def say(m): print(f'rt_swap: {m}', file=sys.stderr, flush=True)
@@ -136,6 +149,14 @@ def fetch_node(ver, arch, cache=None, get=None):
     return download(base + name, name, sha256_check(m.group(1)), cache, get)
 
 
+def fetch_mono(cache=None, get=None):
+    if not MONO_PKG['sha256']:
+        raise SystemExit('rt_swap: Mono 6.12 (arm64) is not pinned yet: Mono publishes no checksum; pin it in rt_swap.py MONO_PKG '
+                         f'from "rt_swap.py hash {MONO_PKG["url"]}"')
+    return download(MONO_PKG['url'], os.path.basename(MONO_PKG['url']),
+                    lambda p: (os.path.getsize(p) == MONO_PKG['size'] and _sha(p).hexdigest() == MONO_PKG['sha256'], f'the pin in rt_swap.py ({MONO_PKG["sha256"][:16]}...)'), cache, get)
+
+
 def fetch_dotnet(ver, cache=None, get=None):
     pid = 'microsoft.netcore.app.runtime.osx-arm64'
     reg = json.loads(_get(f'https://api.nuget.org/v3/registration5-semver1/{pid}/{ver}.json'))
@@ -203,11 +224,19 @@ def detect(app):
                     ver = next((k.split('/')[1] for k in libs if k.lower().startswith('runtimepack.microsoft.netcore.app.runtime.osx-')), ver)
             found.append(dict(kind='dotnet', version=ver, path=d))
     for p, k in x86_files(C):
+        if os.path.basename(p) == 'libmonosgen-2.0.dylib':
+            b = open(p, 'rb').read(); m = re.search(rb'(\d+\.\d+\.\d+\.\d+) \((?:[\w./-]+)', b)
+            found.append(dict(kind='mono', version=m.group(1).decode() if m else 'unknown', path=p))
+            continue
         if k != 'exe' or 'Electron Framework.framework' in p: continue
         b = open(p, 'rb').read()
+        if b'mono_jit_init' in b and b'mono_runtime_invoke' in b and os.path.isdir(os.path.join(C, 'MonoBundle')):
+            found.append(dict(kind='mono-static', version='linked in', path=p)); continue
         m = re.search(rb'https://nodejs\.org/download/release/v(\d+\.\d+\.\d+)/', b)
         if m and b'node_module_version' in b:
-            found.append(dict(kind='node', version=m.group(1).decode(), path=p, packaged=b'PAYLOAD_POSITION' in b or b'// Pkg' in b))
+            found.append(dict(kind='node', version=m.group(1).decode(), path=p, packaged=b'PAYLOAD_POSITION' in b or b'// Pkg' in b or b'<nexe~~sentinel>' in b))
+    # a launcher that names Mono's API because it links the libmonosgen being swapped is not Mono linked in
+    if any(r['kind'] == 'mono' for r in found): found = [r for r in found if r['kind'] != 'mono-static']
     return found
 
 
@@ -274,8 +303,34 @@ def swap_dotnet(app, rt, get=None):
     return f'.NET {rt["version"]} for arm64'
 
 
+def swap_mono(app, rt, get=None):
+    mb = os.path.dirname(rt['path'])
+    corlib = next((os.path.join(d, f) for d, _, fs in os.walk(os.path.dirname(mb)) for f in fs if f == 'mscorlib.dll'), None)
+    if corlib and MONO_CORLIB.encode('utf-16le') not in open(corlib, 'rb').read() and MONO_CORLIB.encode() not in open(corlib, 'rb').read():
+        raise SystemExit(f'rt_swap: this Xamarin.Mac app was built on Mono {rt["version"]}, whose class library is not 6.12\'s; '
+                         'Mono 6.12 is the only Mono with an arm64 build, and it does not run another version\'s mscorlib')
+    pk = fetch_mono(get=get)
+    w = tempfile.mkdtemp(prefix='mono-', dir=CACHE)
+    try:
+        subprocess.run(['pkgutil', '--expand-full', pk, os.path.join(w, 'x')], check=True, capture_output=True)
+        lib = next(os.path.join(d, f) for d, _, fs in os.walk(os.path.join(w, 'x')) for f in fs if f == 'libmonosgen-2.0.1.dylib' or f == 'libmonosgen-2.0.dylib')
+        subprocess.run(['lipo', lib, '-thin', 'arm64', '-output', rt['path']], check=True)
+        # its companions in the bundle, by name, when the package has an arm64 one
+        for f in os.listdir(mb):
+            if f.endswith('.dylib') and f != os.path.basename(rt['path']) and 'x86_64' in macho_archs(os.path.join(mb, f)):
+                src = next((os.path.join(d, f) for d, _, fs in os.walk(os.path.join(w, 'x')) for g in fs if g == f), None)
+                if src and 'arm64' in macho_archs(src): subprocess.run(['lipo', src, '-thin', 'arm64', '-output', os.path.join(mb, f)], check=True)
+    finally:
+        shutil.rmtree(w, ignore_errors=True)
+    return f'Mono {rt["version"]} -> Mono 6.12.0.206 for arm64'
+
+
+def swap_mono_static(app, rt, get=None):
+    return f'Mono linked into {os.path.basename(rt["path"])}: rewritten with it, started with MONO_ENV_OPTIONS=--interpreter'
+
+
 def swap_node(app, rt, get=None):
-    if rt.get('packaged'): raise SystemExit(f'rt_swap: {rt["path"]} is Node with the app packed inside it (pkg/nexe): its own format, not swapped yet')
+    if rt.get('packaged'): return f'Node {rt["version"]} with the app packed inside ({os.path.basename(rt["path"])}): rewritten, started with NODE_OPTIONS=--jitless'
     tp = fetch_node(rt['version'], 'arm64', get=get)
     with tarfile.open(tp) as tf:
         m = next(x for x in tf.getmembers() if x.name.endswith('/bin/node'))
@@ -284,7 +339,7 @@ def swap_node(app, rt, get=None):
     return f'Node {rt["version"]} for arm64'
 
 
-SWAP = {'electron': swap_electron, 'jre': swap_jre, 'dotnet': swap_dotnet, 'node': swap_node}
+SWAP = {'electron': swap_electron, 'jre': swap_jre, 'dotnet': swap_dotnet, 'node': swap_node, 'mono': swap_mono, 'mono-static': swap_mono_static}
 
 
 def swap(app, dry=False, get=None):
@@ -296,7 +351,12 @@ def swap(app, dry=False, get=None):
     left = x86_files(os.path.join(app, 'Contents')) if not dry else []
     main = plistlib.load(open(os.path.join(app, 'Contents', 'Info.plist'), 'rb')).get('CFBundleExecutable')
     mp = os.path.join(app, 'Contents', 'MacOS', main or '')
-    return dict(runtimes=rts, swapped=done,
+    # programs that keep their runtime inside them: the environment that keeps it off its JIT
+    env = {}
+    for rt in rts:
+        if rt['kind'] == 'node' and rt.get('packaged'): env[rt['path']] = ['NODE_OPTIONS=--jitless']
+        if rt['kind'] == 'mono-static': env[rt['path']] = ['MONO_ENV_OPTIONS=--interpreter']
+    return dict(runtimes=rts, swapped=done, env=env,
                 main_native=bool(main) and 'arm64' in macho_archs(mp) and 'x86_64' not in macho_archs(mp),
                 libraries=[p for p, k in left if k in ('lib', 'bundle')],
                 programs=[p for p, k in left if k == 'exe'])
@@ -341,6 +401,24 @@ def selftest():
         got = {(r['kind'], r['version']) for r in detect(os.path.join(t, 'E.app'))}
         arm('Electron, a bundled JRE and a self-contained .NET runtime are found with their versions',
             got == {('electron', '28.3.3'), ('jre', '17.0.11+9'), ('dotnet', '8.0.6')}, got)
+        # programs that keep their runtime inside: a packaged Node and a Xamarin.Mac launcher with Mono linked in (small
+        # x86-64 programs holding the strings detection reads)
+        x = os.path.join(t, 'X.app', 'Contents'); os.makedirs(os.path.join(x, 'MacOS')); os.makedirs(os.path.join(x, 'MonoBundle'))
+        src = os.path.join(t, 's.c')
+        for name, text in (('Packed', 'https://nodejs.org/download/release/v18.5.0/ node_module_version // PAYLOAD_POSITION //'),
+                           ('XamApp', 'mono_jit_init mono_runtime_invoke')):
+            open(src, 'w').write(f'const char s[] = "{text}"; int main(void) {{ return s[0]; }}\n')
+            subprocess.run(['clang', '-arch', 'x86_64', src, '-o', os.path.join(x, 'MacOS', name)], capture_output=True)
+        plistlib.dump({'CFBundleExecutable': 'XamApp'}, open(os.path.join(x, 'Info.plist'), 'wb'))
+        if os.path.isfile(os.path.join(x, 'MacOS', 'XamApp')):
+            got = {(r['kind'], r.get('packaged', False)) for r in detect(os.path.join(t, 'X.app'))}
+            arm('a packaged Node and a launcher with Mono linked in are found', got == {('node', True), ('mono-static', False)}, got)
+            r = swap(os.path.join(t, 'X.app'))
+            arm('both are left to be rewritten as programs, with NODE_OPTIONS=--jitless and MONO_ENV_OPTIONS=--interpreter',
+                sorted(sum(r['env'].values(), [])) == ['MONO_ENV_OPTIONS=--interpreter', 'NODE_OPTIONS=--jitless'] and len(r['programs']) == 2, r)
+        else: arm('the x86-64 fixtures built (clang)', False)
+        try: fetch_mono() if not MONO_PKG['sha256'] else None
+        except SystemExit as e: arm('Mono 6.12 is refused until it is pinned (Mono publishes no checksum)', 'not pinned' in str(e), e)
         os.makedirs(os.path.join(t, 'Plain.app', 'Contents', 'MacOS'))
         arm('negative control: an app with none of them has nothing to swap', detect(os.path.join(t, 'Plain.app')) == [], detect(os.path.join(t, 'Plain.app')))
     print(f'rt_swap selftest: {fails[0]} failed'); return 1 if fails[0] else 0
@@ -350,6 +428,10 @@ def main(a):
     if a[:1] == ['--selftest']: return selftest()
     if a[:1] == ['detect'] and len(a) == 2: print(json.dumps(detect(a[1]), indent=1)); return 0
     if a[:1] == ['swap'] and len(a) >= 2: print(json.dumps(swap(a[1], dry='--dry-run' in a), indent=1)); return 0
+    if a[:1] == ['hash'] and len(a) == 2:
+        with tempfile.TemporaryDirectory() as t:
+            p = os.path.join(t, 'f'); urllib.request.urlretrieve(a[1], p)
+            print(f'size={os.path.getsize(p)} sha256={_sha(p).hexdigest()}'); return 0
     if a[:1] == ['fetch'] and len(a) == 4:
         k, v, arch = a[1:]
         p = {'electron': lambda: fetch_electron(v, arch), 'jre': lambda: fetch_java(v, arch, 'jre')[0], 'jdk': lambda: fetch_java(v, arch, 'jdk')[0],

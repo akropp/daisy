@@ -153,8 +153,16 @@ while running cannot be run as it is. What is done instead:
    host, faults that are not its own passed to the host's handler (V8's, HotSpot's) - and a launcher (jpackage's, a
    .NET apphost) as a program. `tests/mac64/rt_test.sh` converts an Intel Electron app with an N-API module and an
    Intel jpackage-shaped Java app with a JNI library and compares each with its native build.
-   Not swapped yet: Mono (classic) runtimes inside Xamarin.Mac apps, and Node with the app packed inside its binary
-   (pkg, nexe); Python in an app (py2app, PyInstaller) has no JIT and is lifted with the app as its library.
+   - **Mono in a Xamarin.Mac app**: a `libmonosgen-2.0.dylib` in its MonoBundle becomes Mono 6.12's arm64 build (the
+     only Mono with one; the app's mscorlib must carry 6.12's corlib version, else it stops by name), loaded by the
+     rewritten launcher before it binds (`build_m64` loads an app library that is arm64 already itself); a Mono linked
+     into the launcher is rewritten with it and starts with `MONO_ENV_OPTIONS=--interpreter`. Mono publishes no
+     checksum, so its package is pinned in rt_swap.py from a measured download, and refused until it is.
+   - **Node with the app packed inside** (pkg, nexe): pkg's payload is often V8 bytecode that only the x86-64 V8 in
+     that binary accepts, so the binary is not swapped but rewritten as a program, starting with
+     `NODE_OPTIONS=--jitless`: V8 runs in its interpreter (its JIT would ask for executable memory). A large rewrite;
+     `RT_PKG=1 tests/mac64/rt_test.sh` runs it.
+   Python in an app (py2app, PyInstaller) has no JIT and is lifted with the app as its library.
 
 ## 8. Known limits
 - Struct arguments to untyped callbacks (function pointers stored in structures and called by the Mac) are not
