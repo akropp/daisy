@@ -343,9 +343,12 @@ classlibs() {
     run rm -rf "$cs" "$pro"; run mkdir -p "$pro"
     run cp -R "$SRC" "$cs"
     say "class library $BCL: configure, the runtime and mcs with monolite (this takes a while once)"
+    # the C errors clang 16 and later make of old C (Xcode's clang 17: boehm-gc.c passes MonoObject ** for void **),
+    # the same relaxations the 32-bit runtime build gets: this runtime is a build tool, its code is the fork's as it is
+    local CLRELAX="-Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=incompatible-function-pointer-types -Wno-error=implicit-function-declaration -Wno-error=implicit-int"
     local gcf; gcf=$(gcflags "$cs") || exit 1   # read before the cd, outside the subshell: a die there would only end it
     ( cd "$cs" 2>/dev/null || [ "$DRY" = 1 ]
-      runlog "$OUT/logs/configure-classlibs.log" env CC="$cc" CXX="${cc/clang/clang++}" CFLAGS="-O1 -g -Wno-error=int-conversion -Wno-error=incompatible-function-pointer-types" \
+      runlog "$OUT/logs/configure-classlibs.log" env CC="$cc" CXX="${cc/clang/clang++}" CFLAGS="-O1 -g $CLRELAX" \
           ./configure --prefix="$pro/prefix" --disable-nls --disable-btls --disable-dtrace --enable-unity-define=yes --with-unityjit=yes $gcf &&
       runlog "$OUT/logs/monolite.log" make get-monolite-latest &&
       runlog "$OUT/logs/make-classlibs.log" make -j"$JOBS" native_unit_test_dirs= managed_unit_test_dirs= &&
