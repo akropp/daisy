@@ -173,6 +173,7 @@ static uint32_t call_native(cpu_t *c, uint32_t t) {
     }
     uint32_t idx = off / 16, ab = pe2_argbytes[idx];
     t_last_native = idx + 1;
+    { extern __thread uint32_t pe2_nat_ret; pe2_nat_ret = LD32(M, esp); }   /* the caller, for PE2_TRACE_NAT */
     memcpy(pe2_teb + TEB_ECX, &c->r[ECX], 4);           /* thiscall natives read their object here */
     if (ab & 0xe0000000u) {
         if (ab & (1u << 29)) { memcpy(pe2_teb + TEB_ARG0, &c->x[0].g[0], 8); memcpy(pe2_teb + TEB_ARG1, &c->x[1].g[0], 8); }

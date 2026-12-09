@@ -85,6 +85,8 @@ static uint32_t clr_native_entry(const uint8_t *img, uint32_t opt) {
 
 static void fatal(const char *fmt, const char *a) { fprintf(stderr, "pe2: "); fprintf(stderr, fmt, a); fputc('\n', stderr); exit(70); }
 
+__thread uint32_t pe2_nat_ret;   /* arm64: the program address the current native call returns to (0 when unknown) */
+
 static int g_tracenat = -1;
 static __thread uint32_t t_lastnat;   /* the last Windows function this thread called: the crash report names it */
 static uint64_t dispatch(uint32_t idx, uint32_t *args);
@@ -119,7 +121,8 @@ static uint64_t dispatch(uint32_t idx, uint32_t *args) {
     static int pre = -1; if (pre < 0) pre = getenv("PE2_TRACE_PRE") != 0;   /* also name the call before it runs (a call that crashes) */
     if (pre) fprintf(stderr, "[%u] > %s\n", *teb32(TEB_TID), g_nat[idx].name);
     uint64_t r = g_nat[idx].fn(args);
-    fprintf(stderr, "[%u] %s(%#x, %#x, %#x, %#x) = %#llx\n", *teb32(TEB_TID), g_nat[idx].name, args[0], args[1], args[2], args[3], r);
+    if (pe2_nat_ret) fprintf(stderr, "[%u] %s(%#x, %#x, %#x, %#x) = %#llx from %#x\n", *teb32(TEB_TID), g_nat[idx].name, args[0], args[1], args[2], args[3], r, pe2_nat_ret);
+    else fprintf(stderr, "[%u] %s(%#x, %#x, %#x, %#x) = %#llx\n", *teb32(TEB_TID), g_nat[idx].name, args[0], args[1], args[2], args[3], r);
     return r;
 }
 
