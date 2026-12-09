@@ -592,7 +592,8 @@ def selftest():
         lsys = open(os.path.join(H, 'linux', 'lx_sys.c')).read(); k32 = open(os.path.join(H, 'w64', 'k32.c')).read(); nat = open(os.path.join(H, 'w64', 'natives.c')).read()
         arm('VirtualAlloc (writable code) and VirtualProtect (execute) go through the named check; Linux notes PROT_EXEC and denies LuaJIT its code-memory hint',
             'w64_codegen(a, n, p, "VirtualAlloc"' in k32 and 'w64_codegen((uint64_t)p, n, prot, "VirtualProtect"' in nat
-            and lsys.count('lxc_code_note(') == 2 and 'luajit_near(a[0])' in lsys, '')
+            and lsys.count('lxc_code_note(') >= 2 and 'lxc_code_note(a[0], a[1], "mprotect PROT_EXEC")' in lsys and '"mmap PROT_' in lsys and 'luajit_near(a[0])' in lsys,
+            lsys.count('lxc_code_note('))   # mmap's notes (one per mmap path) and mprotect's
         arm('the Mac build compiles the JIT out and pins the Windows buffer size and search paths',
             'LUAL_BUFFERSIZE 512' in DAISY_LJ_H and 'LUA_CPATH_DEFAULT "./?.dll' in DAISY_LJ_H and '#define fopen daisy_lj_fopen' in DAISY_LJ_H
             and 'LUAJIT_DISABLE_JIT' in open(__file__).read(), '')

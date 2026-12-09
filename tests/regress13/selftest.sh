@@ -31,7 +31,7 @@ ln -s /usr/bin/python3 "$R/py/$HOSTARCH/bin/python3"
 cat > "$R/convert.sh" <<'EOF'
 #!/bin/bash
 in="$1"; n=$(basename "$in")
-if [ -e "$in/regress-eicar.pak" ]; then
+if [ -e "$in/regress-eicar.dll" ]; then
     mkdir -p "$DAISY_TMP/copy" && cp -R "$in" "$DAISY_TMP/copy/"      # as an unpacking step would
     echo "FAILED: $n holds known malware (the EICAR test file)"; exit 1
 fi
@@ -71,7 +71,7 @@ arm 'a conversion that left a child running still passes on its evidence; the ch
 arm 'a program that dies by a signal is a FAIL' $([ "$(st crash)" = FAIL ] && grep -q 'linux/crash.*signal' "$W/results.tsv"; echo $?) "$(st crash)"
 arm 'a program that runs until stopped, with nothing to show, is UNKNOWN' $([ "$(st gui)" = UNKNOWN ]; echo $?) "$(st gui)"
 arm 'the EICAR control stops by name' $([ "$(st '(EICAR control)')" = STOP-BY-NAME ]; echo $?) "$(st '(EICAR control)')"
-n=$(find "$W" -name regress-eicar.pak | wc -l | tr -d ' ')
+n=$(find "$W" -name regress-eicar.dll | wc -l | tr -d ' ')
 arm 'no EICAR file is left under the work folder (with --keep, and after the stub copied it into the sandbox)' $([ "$n" = 0 ]; echo $?) "$n left"
 arm 'no process the conversions or programs started is left running (hang, orphan, gui and their children)' $([ "$(alive)" = 0 ]; echo $?) "$(alive) alive"
 arm 'the exit status is 1 (something failed)' $([ $rc = 1 ]; echo $?) "rc $rc"

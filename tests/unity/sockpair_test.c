@@ -19,6 +19,10 @@
 void *w64_native_fn(const char *a, const char *b) { (void)a; (void)b; return 0; }
 void w64_thread_attach(void) {}
 int w64_wide(const uint16_t *w, char *o, int n) { (void)w; (void)o; (void)n; return 0; }
+/* net.c reports overlapped completions through k32.c (w64_io_done) and drops a closed socket's port tie
+   (w64_iocp_forget); this test makes no overlapped call */
+int w64_io_done(uint64_t h, uint64_t *ov, uint32_t n, uint32_t st) { (void)h; (void)ov; (void)n; return st == 0; }
+void w64_iocp_forget(uint64_t h) { (void)h; }
 typedef struct { uint32_t n; uint64_t s[64]; } wset;
 typedef struct { uint64_t fd; int16_t ev, rev; } wpoll;
 uint64_t w_wsock32_socket(int, int, int); int w_wsock32_setsockopt(uint64_t, int, int, const void *, int);

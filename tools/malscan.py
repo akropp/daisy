@@ -42,10 +42,25 @@ def code_files(path):
             if n >= 50000: return
 
 
+def meta_of(rule):
+    """a matched rule's metadata as a dict, whatever shape yr prints it in: a dict, [key, value] pairs, or objects with
+    an identifier (or key, name) and a value (one yr release printed these; read as pairs, each became {"identifier":
+    "value"} and the family fell back to the rule's name, so the M4's selftest failed)"""
+    meta = rule.get('meta') or []
+    if isinstance(meta, dict): return {k: v for k, v in meta.items() if isinstance(k, str)}
+    m = {}
+    for x in meta:
+        if isinstance(x, (list, tuple)) and len(x) == 2 and isinstance(x[0], str): m[x[0]] = x[1]
+        elif isinstance(x, dict):
+            k = x.get('identifier', x.get('key', x.get('name')))
+            if isinstance(k, str): m[k] = x.get('value')
+    return m
+
+
 def about(rule):
     """what a matched rule says it finds, for the person deciding (ReversingLabs' meta: tc_detection_name, malware,
     tc_detection_type, category, description; read from the rule files): the family, its kind, its description"""
-    m = {k: v for k, v in (rule.get('meta') or []) if isinstance(k, str)}
+    m = meta_of(rule)
     fam = str(m.get('tc_detection_name') or m.get('malware') or rule.get('identifier', '')).replace('_', ' ')
     kind = str(m.get('tc_detection_type') or m.get('category') or '').lower()
     return dict(rule=rule.get('identifier'), family=fam, kind=kind, category=str(m.get('category', '')).lower(),
@@ -89,6 +104,8 @@ def selftest():
         arm('the EICAR test string in a library is found, by file and rule, with what the rule says it finds',
             r['status'] == 'found' and len(r['matches']) == 1 and r['matches'][0]['file'] == 'bin/helper.dll' and r['matches'][0]['rules'] == ['DAISY_TEST_EICAR']
             and r['matches'][0]['about'][0]['family'] == 'EICAR test file', r)
+        shapes = [{'meta': [['malware', 'EICAR test file']]}, {'meta': {'malware': 'EICAR test file'}}, {'meta': [{'identifier': 'malware', 'value': 'EICAR test file'}]}]
+        arm('the metadata of a rule is read in each shape yr prints it (pairs, a dict, objects)', all(about(x)['family'] == 'EICAR test file' for x in shapes), [about(x) for x in shapes])
         os.environ['DAISY_RULES'] = os.path.join(T, 'none.yarc'); r = scan(g); del os.environ['DAISY_RULES']
         arm('no rules: the scan says unknown, never clean', r['status'] == 'unknown', r)
     finally: shutil.rmtree(T, ignore_errors=True)

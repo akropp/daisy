@@ -178,7 +178,7 @@ AUSET=""   # components this run copied into the account's real Components folde
 cleanup() {
     [ -n "$CUR" ] && killtree "$CUR" 2>/dev/null
     [ -n "$AUSET" ] && [ -f "$AUSET" ] && while IFS= read -r d; do [ -n "$d" ] && rm -rf "$d"; done < "$AUSET"
-    [ -d "$WORK" ] && find "$WORK" -name regress-eicar.pak -delete 2>/dev/null
+    [ -d "$WORK" ] && find "$WORK" \( -name regress-eicar.pak -o -name regress-eicar.dll \) -delete 2>/dev/null
     rm -f "$PLAN"; rm -rf "$PLAN.sc"
 }
 trap cleanup EXIT
@@ -237,8 +237,9 @@ suite_list() {   # name <tab> status (run|UNKNOWN: why|SKIP: why)
     else printf 'kit-selftests\tUNKNOWN: no kit/tools in the app\n'; fi
     if [ -n "$LLD" ] || [ -n "$DAISY_PREBUILT" ]; then printf 'linux\trun\n'
     else printf 'linux\tUNKNOWN: no ld.lld on this Mac (DAISY_PREBUILT=1 with programs built elsewhere)\n'; fi
-    if command -v javac >/dev/null 2>&1 || [ -x "$JAVA_HOME/bin/javac" ]; then printf 'java\trun\n'
-    else printf 'java\tUNKNOWN: no JDK (javac) on PATH or JAVA_HOME\n'; fi
+    # a javac that answers (macOS's /usr/bin/javac is a stub that fails without a JDK), or the kit's (tests/java/build.sh finds it)
+    if [ -x "$JAVA_HOME/bin/javac" ] || { command -v javac >/dev/null 2>&1 && javac -version >/dev/null 2>&1; } || find "$HOME/Library/Caches/DAISY/java" -maxdepth 6 -path '*/bin/javac' -type f 2>/dev/null | grep -q .; then printf 'java\trun\n'
+    else printf 'java\tUNKNOWN: no JDK (javac) on PATH or JAVA_HOME, and no kit javac\n'; fi
     printf 'unity-cert\trun\nunity-sockpair\trun\n'
     if [ "$HOSTARCH" = x86_64 ]; then printf 'unity-ftnptr\trun\nunity-tls_bridge\trun\n'
     else printf 'unity-ftnptr\tSKIP: builds x86_64 only (the Intel Mac runs it)\nunity-tls_bridge\tSKIP: builds x86_64 only (the Intel Mac runs it)\n'; fi
@@ -368,7 +369,9 @@ open(sys.argv[1], "wb").write(ar([("debian-binary", b"2.0\n"), ("control.tar.gz"
         # an APFS clone costs nothing; a real copy only for a small input (the control must not fill the disk)
         cp -cR "$src" "$dst" 2>/dev/null || { [ "$(sizek "$src")" -lt 2097152 ] && cp -R "$src" "$dst"; } || return
         # the EICAR test string, assembled here so this script is not itself a match
-        printf '%s%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$' 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > "$dst/regress-eicar.pak" && echo "$dst";;
+        # in a library (MZ, .dll): the malware scan reads programs and libraries, never data files, so EICAR in a .pak
+        # was never seen and the control converted (the M4 final run: unity/(EICAR control) converted)
+        { printf 'MZ\0\0'; printf '%s%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$' 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*'; } > "$dst/regress-eicar.dll" && echo "$dst";;
     esac
 }
 
@@ -483,7 +486,7 @@ print(len({b[i:i + 3] for i in range(0, len(b) - 3, 4 * 7)}))' "$shot" 2>/dev/nu
 
 clean_item() {   # the big parts go; logs, frames and checker output stay. The EICAR file goes in every case (--keep
                  # too): it must not stay on disk, wherever convert.sh copied the input inside the sandbox
-    find "$1" -name regress-eicar.pak -delete 2>/dev/null
+    find "$1" \( -name regress-eicar.pak -o -name regress-eicar.dll \) -delete 2>/dev/null
     [ -n "$KEEP" ] && return
     local p; for p in "$1/apps" "$1/tmp" "$1/home/Library/Application Support/DAISY/Games" "$1/home/Library/Audio" "$1/input"; do
         case "$p" in "$WORK"/items/*|"$WORK"/controls/*) rm -rf "$p";; esac
@@ -550,7 +553,7 @@ run_suite() {   # run_suite <name> <secs> <command...>, in its own folder
     bounded "$secs" "$S/out.log" /usr/bin/env TMPDIR="$S/tmp/" DAISY_PY="$APY" /bin/sh -c 'cd "$0" && exec "$@"' "$S" "$@"   # in this shell (the trap)
     echo "$BRC $BT $BS" > "$S/rc"
     if [ "$BT" = 1 ]; then say FAIL "suite/$n" "$BS" "did not finish in ${secs}s (killed)"
-    elif [ "$BRC" != 0 ]; then say FAIL "suite/$n" "$BS" "exit $BRC: $(grep -E 'FAIL|BAD|rror' "$S/out.log" | head -1 | cut -c1-100)"
+    elif [ "$BRC" != 0 ]; then say FAIL "suite/$n" "$BS" "exit $BRC: $({ grep -E 'FAIL|BAD|rror' "$S/out.log" || tail -1 "$S/out.log"; } | head -1 | cut -c1-100)$([ -s "$S/out.log" ] || echo '(no output at all)')"
     elif grep -qE '^ *FAIL' "$S/out.log"; then say FAIL "suite/$n" "$BS" "exit 0 with a FAIL line: $(grep -m1 -E '^ *FAIL' "$S/out.log" | cut -c1-100)"
     elif grep -q '^UNKNOWN' "$S/out.log"; then say UNKNOWN "suite/$n" "$BS" "$(grep -m1 '^UNKNOWN' "$S/out.log" | cut -c1-100)"
     elif ! grep -qE "$SUITE_PASS" "$S/out.log"; then say UNKNOWN "suite/$n" "$BS" "exit 0 but no pass line: $(tail -1 "$S/out.log" | cut -c1-80)"

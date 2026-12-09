@@ -5,7 +5,12 @@
 # red square drawn.
 set -e
 H=$(cd "$(dirname "$0")/../.." && pwd); O="${1:-$H/.scratch/java-swing}"
-J="${JAVA_HOME:+$JAVA_HOME/bin/}"
+# a javac that works: JAVA_HOME's, one on PATH that answers -version (macOS has a /usr/bin/javac stub that only says
+# no Java is installed), else the one in the kit java2mac fetched; said, so a run shows which
+if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/javac" ]; then J="$JAVA_HOME/bin/"
+elif command -v javac >/dev/null 2>&1 && javac -version >/dev/null 2>&1; then J=""
+else k=$(find "$HOME/Library/Caches/DAISY/java" -maxdepth 6 -path '*/bin/javac' -type f 2>/dev/null | head -1); [ -n "$k" ] || { echo "build.sh: FAIL no javac (JAVA_HOME, PATH, or the kit java2mac fetches)"; exit 1; }; J="${k%javac}"; fi
+echo "build.sh: javac ${J:-from PATH}"
 rm -rf "$O"; mkdir -p "$O/src" "$O/cls" "$O/prog"
 cp "$H/tests/java/Hello.java" "$O/src/"
 "${J}javac" -d "$O/cls" "$O/src/Hello.java"
