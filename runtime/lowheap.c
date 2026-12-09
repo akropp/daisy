@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -75,10 +76,18 @@ static void reserve_region(void) {
 
 /* sizes come from game code: anything that would wrap the 32-bit rounding below is refused */
 #define MAX_ALLOC 0x7fff0000u
+/* Ranges are whole pages of this Mac, not of Windows: Apple silicon has 16 KB pages, and a range is zeroed and
+   mapped (pages_free, a file view) by calls that work on whole host pages. With 4 KB ranges a freed block took up
+   to 12 KB of the next one with it: SFMB's Mario.exe (native arm64) found a table it had just filled all zero.
+   Windows hands out address space in 64 KB steps, so a program sees nothing new. On Intel this is 4 KB as before. */
+static uint32_t pg_round(uint32_t n) {
+    static uint32_t pg; if (!pg) { long h = getpagesize(); pg = h > 0x1000 && h <= 0x10000 ? (uint32_t)h : 0x1000; }
+    return (n + pg - 1) & ~(pg - 1);
+}
 static uint32_t pages_alloc_locked(uint32_t size) {
     if (!g_free) reserve_region();
     if (size == 0 || size > MAX_ALLOC) return 0;
-    size = (size + 0xfff) & ~0xfffu;
+    size = pg_round(size);
     for (uint32_t i = 0; i < g_nfree; i++)
         if (g_free[i].len >= size) {
             uint32_t a = g_free[i].start;
@@ -96,9 +105,21 @@ uint32_t pages_alloc(uint32_t size) {
     return a;   /* fresh from the reservation or zeroed on free, so always zero */
 }
 
+/* Zero part of a range the program still holds (MEM_DECOMMIT gives 4 KB pages back; on a 16 KB Mac a remap would
+   take the rest of the host page with it): whole host pages are remapped, the edges are cleared in place. */
+void pages_zero(uint32_t addr, uint32_t size) {
+    if (!size || addr < PE2_HEAP_LO || addr + size > PE2_HEAP_HI || addr + size < addr) return;
+    uintptr_t lo = (uintptr_t)P(addr), hi = lo + size, pg = (uintptr_t)getpagesize();
+    uintptr_t a = (lo + pg - 1) & ~(pg - 1), b = hi & ~(pg - 1);
+    if (a >= b) { mprotect((void *)(lo & ~(pg - 1)), ((hi + pg - 1) & ~(pg - 1)) - (lo & ~(pg - 1)), PROT_READ | PROT_WRITE); memset((void *)lo, 0, size); return; }
+    if (a > lo) { mprotect((void *)(a - pg), pg, PROT_READ | PROT_WRITE); memset((void *)lo, 0, a - lo); }
+    if (hi > b) { mprotect((void *)b, pg, PROT_READ | PROT_WRITE); memset((void *)b, 0, hi - b); }
+    mmap((void *)a, b - a, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0);
+}
+
 void pages_free(uint32_t addr, uint32_t size) {
     if (!size || size > MAX_ALLOC || addr < PE2_HEAP_LO || addr + size > PE2_HEAP_HI || addr + size < addr) return;
-    size = (size + 0xfff) & ~0xfffu;
+    size = pg_round(size);
     /* zero by remapping, so the next pages_alloc hands out zeroed memory */
     mmap(P(addr), size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0);
     pthread_mutex_lock(&g_lock);

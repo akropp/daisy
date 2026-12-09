@@ -101,6 +101,7 @@ void    *lo_realloc(void *p, uint32_t size, int zero);
 uint32_t lo_size(void *p);
 uint32_t pages_alloc(uint32_t size);             /* page-aligned, zeroed; 0 on failure */
 void     pages_free(uint32_t addr, uint32_t size);
+void     pages_zero(uint32_t addr, uint32_t size);   /* zero part of a held range (whole host pages are remapped) */
 void     pe2_claim(uint32_t lo, uint32_t hi);
 char    *lo_strdup(const char *s);
 

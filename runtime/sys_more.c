@@ -790,7 +790,7 @@ int pe2_view_find(uint32_t addr, uint32_t *base, uint32_t *size) {
 NATIVE(kernel32, UnmapViewOfFile, 1) {
     pthread_mutex_lock(&g_vm); uint32_t sz = 0; for (int i = 0; i < 256; i++) if (g_views[i].addr == a[0]) { sz = g_views[i].size; g_views[i].addr = 0; break; } pthread_mutex_unlock(&g_vm);
     if (!sz) { set_last_error(487); return 0; }
-    mmap(P(a[0]), sz, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0); pages_free(a[0], sz); return 1;
+    pages_free(a[0], sz); return 1;        /* pages_free remaps the view's pages as plain zero memory */
 }
 NATIVE(kernel32, FlushViewOfFile, 2) { return msync(P(a[0] & ~0xfffu), (a[1] ? a[1] : 4096) + (a[0] & 0xfff), MS_SYNC) == 0; }
 /* thread-pool work runs at once on the submitting thread */
