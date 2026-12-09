@@ -1,0 +1,98 @@
+/* m64: a 64-bit Intel Mac program (x86_64 Mach-O) rewritten for Apple silicon (docs/MAC64.md).
+
+   The program's code is lifted to C ahead of time (pe2mac/lift_a64.py through pe2mac/macho64.py) and linked into one
+   arm64 executable with this runtime. Its image (every segment, as the file has it, its pointers already final) is
+   mapped at the program's own addresses, readable and writable but never executable. Addresses stay the program's
+   everywhere: return addresses, function pointers, method implementations.
+
+   The program calls the Mac's own libraries, which are arm64 code with Apple's arm64 calling convention; the program
+   uses the SysV x86-64 one. Every call across is converted from the callee's type:
+     - a C function the program imports: its prototype, read from the SDK at build time (tools/m64sigs.py) as one
+       Objective-C type encoding per argument;
+     - a message (objc_msgSend and its kin): the method's own type encoding, asked of the runtime per class and
+       selector;
+     - a variadic one (printf, NSLog, stringWithFormat:): its format string says what each further argument is.
+   Calls the other way (the Mac calling the program: a method of the program's own classes, a callback, a block) go
+   through an entry that converts back: typed for methods (libffi closures, as the 32-bit Mac layer does), and for
+   anything else the fact that both conventions number integer and floating-point arguments separately, which makes
+   the scalar case exact without knowing the type. A call from the Mac straight to a program address (the program's
+   pages are not executable) faults, and the fault handler turns it into such an entry. */
+#pragma once
+#define GUEST64 1
+#include "x86cpu.h"
+#include <stdint.h>
+#include <stddef.h>
+
+/* one pointer the loader writes: a symbol of the Mac's libraries, at an address in the image */
+enum { M64_WEAK = 1, M64_CODE = 2 };
+typedef struct { uint64_t addr; const char *sym; int64_t addend; uint32_t flags; int32_t sig; } m64_bind;
+/* a C function's type as the SDK declares it: enc[0] the result, enc[1..n-1] the arguments (Objective-C type
+   encodings); variadic: arguments past n-1 are the "..."; fmt: the index of its format argument (-1: none), fmtkind
+   1 printf-like (a C string), 2 NSString-like (%@), 3 scanf-like (every further argument a pointer), 4 a va_list
+   follows the format (vprintf-like), 5 the same for an NSString format */
+typedef struct { const char *name; const char *const *enc; uint16_t n, variadic; int16_t fmt, fmtkind; } m64_sig;
+typedef struct {
+    const char *name;                    /* the program's file name */
+    uint64_t base, size;                 /* the image's span: every segment, contiguous */
+    uint64_t main_fn;                    /* LC_MAIN: main(argc, argv, envp, apple) */
+    const m64_bind *binds; uint32_t nbind;
+    const uint64_t *inits; uint32_t ninit;           /* static initializers, in order */
+    /* Objective-C metadata (address, count of pointers) */
+    uint64_t classlist, nclass, nlclslist, nnlcls, catlist, ncat, nlcatlist, nnlcat, selrefs, nselref, protolist, nproto,
+             protorefs, nprotoref;
+    /* thread-local variables: their descriptors (3 pointers each) and the template (initialized bytes then zeros) */
+    uint64_t tlv, ntlv, tlv_init, tlv_init_size, tlv_size;
+    const a64_mod64 *code;
+    const m64_sig *sigs; uint32_t nsig;
+} m64_image;
+extern const m64_image m64_img;
+
+/* ---------------------------------------------------------------- m64glue.c */
+cpu_t *m64_cpu(void);
+/* a call into the program: integer arguments (rdi..r9, then the stack), floating-point ones (xmm0..7), extra stack
+   words after the register arguments; rax back, xmm0/xmm1 and rdx in *x0, *x1, *rdx when given */
+uint64_t m64_call(uint64_t fn, int ni, const uint64_t *ia, int nf, const uint64_t *fa, int ns, const uint64_t *sa,
+                  uint64_t *x0, uint64_t *x1, uint64_t *rdx);
+int m64_in_image(uint64_t a);
+void m64_die(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+/* a host function the program may call by its address: run by the adapter for its signature (sig < 0: untyped) */
+void m64_native_add(uint64_t host_fn, int32_t sig);
+/* a function of ours the program calls with its own registers (setjmp, the message senders) */
+typedef void (*m64_raw)(cpu_t *c, uint64_t fn);
+void m64_raw_add(uint64_t host_fn, m64_raw f);
+uint64_t m64_raw_name(const char *name, m64_raw f);   /* by the imported name (see m64glue.c) */
+uint64_t m64_raw_key(const char *name);
+void m64_jmp_init(void);
+/* a host-callable entry for a program function, for an untyped callback (one of a fixed pool) */
+uint64_t m64_callback(uint64_t guest_fn);
+uint64_t m64_guest_of(uint64_t maybe_callback);   /* a pool entry's program function, or the value itself */
+void m64_fault_init(void);
+extern int m64_trace;
+
+/* ---------------------------------------------------------------- m64abi.c */
+typedef struct m64_t m64_t;
+/* a parsed type encoding (one value) */
+struct m64_t {
+    char k;                 /* i u (integers, signed/unsigned), f d (float, double), L (long double), p (pointer, id,
+                               SEL, Class, char *), c (function pointer: a callback), b (block), S (struct/union/array
+                               by value), v (void) */
+    int size, align;
+    int nleaf; struct { int off; char k; int size; } leaf[32];   /* S: its scalar members, flattened */
+    int unaligned;          /* S: a member off its natural alignment (SysV: in memory) */
+};
+const char *m64_parse(const char *p, m64_t *t);       /* one type from an encoding; returns the rest */
+const char *m64_skip(const char *p);
+/* a call from the program to a host function of the given encodings (one per value, result first), the registers
+   and stack in c; nvar: the encodings of the variadic arguments that follow (from the format), or 0 */
+void m64_call_host(cpu_t *c, void *fn, const char *const *enc, int n, int variadic, int fmt, int fmtkind);
+/* a message: encodings from a method's type encoding string (result, self, _cmd, ...); fmt: the argument (from self)
+   holding a format string (-1: none), fmtkind as for m64_sig; nilterm: objects follow up to and with a nil */
+void m64_send_types(cpu_t *c, void *fn, const char *types, int fmt, int fmtkind, int nilterm);
+/* an untyped call: six integer, eight floating-point, two stack words in registers and eight more on the stack */
+void m64_call_generic(cpu_t *c, void *fn);
+/* the entry for a host call into the program of the given method encoding (libffi closure); its host address */
+void *m64_typed_entry(uint64_t guest_fn, const char *types);
+
+/* ---------------------------------------------------------------- m64objc.m */
+void m64_objc_load(void);
+void m64_objc_init(void);   /* the message senders, before anything runs */

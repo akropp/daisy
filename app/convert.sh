@@ -330,6 +330,34 @@ case "$1" in *.[dD][mM][gG])
     [ -n "$DMG" ] && hdiutil detach "$DMG" -quiet
     [ -d "$MA/Contents/MacOS" ] || { echo "FAILED: no Mac app found in that disk image"; exit 1; };;
 esac
+# ---- a 64-bit Intel Mac app on Apple silicon: its program rewritten to arm64 (tools/build_m64.py, docs/MAC64.md) ----
+# The bundle is kept as it is (Info.plist, resources, nibs); its main program is replaced by the rewritten one and the
+# program's image goes into Resources. An app that already has arm64 code runs natively and needs nothing.
+if [ -d "$MA/Contents/MacOS" ] && [ "$HOSTARCH" = arm64 ]; then
+    m64main=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$MA/Contents/Info.plist" 2>/dev/null)
+    m64ar=$(lipo -archs "$MA/Contents/MacOS/$m64main" 2>/dev/null)
+    case " $m64ar " in *" arm64 "*) echo "FAILED: this app already has Apple silicon code; it runs natively and needs no converting"; exit 1;; esac
+    case " $m64ar " in *" x86_64 "*)
+        t=$(basename "${MA%/}"); t="${t%.app}"; t=$(printf '%s' "$t" | tr -d '/:'); n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9' | cut -c1-24); [ -n "$n" ] || n=game
+        case "$t" in ''|.|..|-*|*/*) t="$n";; esac
+        D="$OUT/$t"; B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1; : > "$B/build.log"
+        trap 'rm -rf "$B"' EXIT
+        echo "STAGE Rewriting $m64main for Apple silicon"; echo "PROGRESS 10"
+        if ! MACOSX_DEPLOYMENT_TARGET=11.0 "$PY" -I -B "$K/kit/tools/build_m64.py" "$MA/Contents/MacOS/$m64main" "$B/m64" >> "$B/build.log" 2>&1; then
+            cp "$B/build.log" "$K/last-build.log" 2>/dev/null
+            grep -m3 -E 'build_m64:|error' "$B/build.log"; echo "FAILED: this Intel Mac app could not be rewritten for Apple silicon yet"; exit 1
+        fi
+        echo "STAGE Building the Mac app"; echo "PROGRESS 90"
+        cp -R "$MA" "$B/$t.app" && cp "$B/m64/program" "$B/$t.app/Contents/MacOS/$m64main" && mkdir -p "$B/$t.app/Contents/Resources" \
+            && cp "$B/m64/program.img" "$B/$t.app/Contents/Resources/m64.img" || { echo "FAILED: could not assemble the app"; exit 1; }
+        # the Intel-only switches an app may carry: they would send macOS to Rosetta for an arm64 program
+        for k in LSArchitecturePriority LSRequiresNativeExecution; do /usr/libexec/PlistBuddy -c "Delete :$k" "$B/$t.app/Contents/Info.plist" >/dev/null 2>&1; done
+        cp "$B/build.log" "$K/last-build.log" 2>/dev/null
+        rm -rf "$B/m64" "$B/build.log" "$W"
+        rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; trap - EXIT; cd "$D" || exit 1
+        install_app "$t" "$D"; exit 0;;
+    esac
+fi
 if [ -d "$MA/Contents/MacOS" ]; then
     t=$(basename "${MA%/}"); t="${t%.app}"; t=$(printf '%s' "$t" | tr -d '/:'); n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9' | cut -c1-24); [ -n "$n" ] || n=game
     case "$t" in ''|.|..|-*|*/*) t="$n";; esac

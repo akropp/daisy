@@ -1,0 +1,62 @@
+# 64-bit Intel Mac programs on Apple silicon (m64)
+
+An x86_64-only Mac app is rewritten ahead of time into a native arm64 program: no Rosetta, nothing translated while it
+runs. `app/convert.sh` takes this route for an `.app` whose main program has x86_64 code and no arm64 code, on an Apple
+silicon Mac (an app with arm64 code already runs natively; on an Intel Mac an x86_64 app runs as it is).
+
+```
+tools/build_m64.py <x86_64 program> <out>     -> <out>/program (arm64) + <out>/program.img
+tests/mac64/run.sh [work dir]                 the end-to-end test (an Apple silicon Mac, Xcode, Python's capstone)
+python3 pe2mac/macho64.py <program>           what the front end reads from a program
+```
+
+## 1. How it works
+
+- **Front end** (`pe2mac/macho64.py`): a thin x86_64 file or that slice of a universal one. Segments laid out from the
+  image's base; classic dyld opcodes (rebases, binds, lazy binds) or chained fixups (macOS 12 and later: rebases
+  resolved, binds recorded); LC_MAIN; static initializers; thread-local variables; the Objective-C sections; the libraries
+  it links. The program is position-independent (MH_PIE), so it is moved to `0x500000000000`: the arm64 executable
+  is itself position-independent and dyld puts it just above the 4 GB page zero, which is where an x86-64 program
+  lives (0x100000000). Every pointer in its data is in its rebase information, and its code reaches its data
+  RIP-relative, so the move is exact.
+- **Code**: found from LC_MAIN, LC_FUNCTION_STARTS (a sweep from each start to the next), the symbol table, the
+  initializers, every Objective-C method implementation and every data pointer into code; lifted to C by
+  `pe2mac/lift_a64.py` (the same 64-bit lifter Windows programs use) and compiled for arm64.
+- **Runtime** (`runtime/m64`): the image is mapped at its address, readable and writable, never executable. Imports
+  are bound with `dlsym` (x86-64-only variants such as `stat$INODE64` fall back to the plain name).
+  - **The program calling the Mac**: by the callee's type. C functions use the SDK prototype, written at build time
+    as type encodings (`tools/m64sigs.py`, clang's AST of `__auto_type v = &name`). Messages use the method's own
+    encoding, asked of the runtime per class and selector. These go through libffi to Apple's arm64 rules.
+  - **Variadic calls**: printf's, NSString's `%@` and scanf's arguments come from their format. A program-built
+    `va_list` is rebuilt as Apple's. Nil-terminated object lists are read up to the nil.
+  - **The Mac calling the program**:
+    - methods of the program's classes go through typed entries (libffi closures for their encodings);
+    - callbacks go through a fixed pool of entries; this is exact for scalar arguments because both conventions
+      number integer and floating-point arguments separately;
+    - a jump straight to a program address faults (not executable), and the fault handler makes it the same entry.
+  - **Objective-C**: classes are read by the Mac's runtime from the program's own metadata (`objc_readClassPair`),
+    after their method lists' implementations become typed entries and selectors are registered. Categories go
+    through `class_replaceMethod`, protocols are registered by name, and +load runs last.
+  - **The rest**:
+    - `setjmp`/`longjmp` work on the program's registers;
+    - `__thread` variables get a per-thread copy of the image's template;
+    - `%gs` is the thread's TSD, which on arm64 is `tpidrro_el0`.
+
+## 2. Batches
+
+| batch | what | state |
+|---|---|---|
+| 1 | a command-line C/ObjC program and a simple Cocoa app (window, view subclass, delegate, timer); `tests/mac64` | written; the unit test passes (16 arms); the lifted runs wait for the M4 |
+| 2 | exceptions through the program's frames (Objective-C and C++: unwind information for lifted code, the program's personality routines); signals delivered asynchronously (a handler runs at the next dispatch, with an x86-64 ucontext); typed callbacks for function pointers with structure arguments | |
+| 3 | the app's own libraries and frameworks (x86_64 dylibs in the bundle: lifted with the program, one image each), plug-ins and bundles loaded at run time (`dlopen` of an x86_64 Mach-O) | |
+| 4 | C++ programs: the x86-64 libc++ ABI differs from arm64's (std::string's layout), so libc++ is lifted with the program as arm2x86 does the reverse | |
+| 5 | AVX (the lifter's VEX forms are there; `a64_cpuid` offers SSE4.2 until then), Metal and OpenGL apps, JIT-using apps (refused by name: they write code while running) | |
+
+## 3. Known limits (batch 1)
+
+- An exception thrown by the Mac (or the program) and caught by the program stops the program (`tests/mac64/o2`).
+- A signal handler runs inside the call that raised it (`raise`, `kill` of itself); one delivered at an arbitrary
+  moment may find the register file stale.
+- An app whose program links libraries of its own (`@rpath`, `@executable_path`) is refused by name.
+- Struct arguments to untyped callbacks (function pointers stored in structures and called by the Mac) are not
+  converted.
