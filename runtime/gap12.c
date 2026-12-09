@@ -222,6 +222,13 @@ NATIVE(shlwapi, PathFindFileNameW, 1) { if (!a[0]) return 0; const uint16_t *p =
     for (const uint16_t *q = p; *q; q++) if ((psep(*q) || *q == ':') && q[1] && !psep(q[1])) r = q + 1; return a[0] + 2 * (uint32_t)(r - p); }
 NATIVE(shlwapi, PathFindFileNameA, 1) { if (!a[0]) return 0; const char *p = P(a[0]), *r = p;
     for (const char *q = p; *q; q++) if ((psep((uint8_t)*q) || *q == ':') && q[1] && !psep((uint8_t)q[1])) r = q + 1; return a[0] + (uint32_t)(r - p); }
+/* cuts the extension off in place: the dot after the last path separator, when there is one */
+NATIVE(shlwapi, PathRemoveExtensionW, 1) { if (!a[0]) return 0; uint16_t *p = P(a[0]), *d = 0;
+    for (uint16_t *q = p; *q; q++) { if (*q == '.') d = q; else if (*q == '\\' || *q == '/' || *q == ' ') d = 0; }
+    if (d) *d = 0; return 0; }
+NATIVE(shlwapi, PathRemoveExtensionA, 1) { if (!a[0]) return 0; char *p = P(a[0]), *d = 0;
+    for (char *q = p; *q; q++) { if (*q == '.') d = q; else if (*q == '\\' || *q == '/' || *q == ' ') d = 0; }
+    if (d) *d = 0; return 0; }
 NATIVE(shlwapi, PathFindExtensionW, 1) { if (!a[0]) return 0; const uint16_t *p = P(a[0]), *q = p, *d = 0;
     for (; *q; q++) { if (psep(*q) || *q == ' ') d = 0; else if (*q == '.') d = q; } return a[0] + 2 * (uint32_t)((d ? d : q) - p); }
 NATIVE(shlwapi, PathFindExtensionA, 1) { if (!a[0]) return 0; const char *p = P(a[0]), *q = p, *d = 0;
