@@ -78,17 +78,24 @@ static int nat_get(uint64_t k, nat *out) {
     return r;
 }
 void m64_native_add(uint64_t f, int32_t sig) { nat_put(f, sig, 0); }
+/* a typed entry for a host function found at run time (dlsym), unless it is already known (an import's, a raw one) */
+void m64_native_typed(uint64_t f, int32_t sig) { nat n; if (!nat_get(f, &n)) nat_put(f, sig, 0); }
 void m64_raw_add(uint64_t f, m64_raw raw) { nat_put(f, -1, raw); }
 /* a raw handler by the name the program imports: the host function's address when the Mac has the name, else an
    address of ours that stands for it (objc_msgSend_stret and objc_msgSend_fpret exist on x86-64 only) */
-static struct { const char *n; uint64_t k; } g_rawn[64]; static int g_nrawn; static uint8_t g_rawkeys[64];
-uint64_t m64_raw_name(const char *name, m64_raw raw) {
-    void *f = dlsym(RTLD_DEFAULT, name);
+static struct { const char *n; uint64_t k; } g_rawn[128]; static int g_nrawn; static uint8_t g_rawkeys[128];
+static uint64_t raw_reg(const char *name, m64_raw raw, int own) {
+    void *f = own ? 0 : dlsym(RTLD_DEFAULT, name);
+    if (g_nrawn >= 128) m64_die("more raw handlers than the table holds (%s)", name);
     uint64_t k = f ? (uint64_t)(uintptr_t)f : (uint64_t)(uintptr_t)&g_rawkeys[g_nrawn];
-    if (g_nrawn < 64) { g_rawn[g_nrawn].n = name; g_rawn[g_nrawn].k = k; g_nrawn++; }
+    g_rawn[g_nrawn].n = name; g_rawn[g_nrawn].k = k; g_nrawn++;
     m64_raw_add(k, raw);
     return k;
 }
+uint64_t m64_raw_name(const char *name, m64_raw raw) { return raw_reg(name, raw, 0); }
+/* a handler for an imported NAME only, keyed apart from the Mac function of that name: the 32-bit-inode stat is the
+   program's plain "stat", while stat$INODE64 (and a pointer the program got to the Mac's stat) stays the Mac's */
+uint64_t m64_raw_name_only(const char *name, m64_raw raw) { return raw_reg(name, raw, 1); }
 uint64_t m64_raw_key(const char *name) { for (int i = 0; i < g_nrawn; i++) if (!strcmp(g_rawn[i].n, name)) return g_rawn[i].k; return 0; }
 
 /* ---------------------------------------------------------------- threads and levels */
@@ -98,6 +105,7 @@ static uint8_t m64_end[16] __attribute__((aligned(16)));   /* the return address
 uint64_t m64_end_marker(void) { return (uint64_t)(uintptr_t)m64_end; }
 /* a signal for this thread waits here until the program's registers are all in cpu_t (m64_sig_deliver) */
 static __thread volatile uint32_t t_sigflag;
+static volatile uint32_t *g_first_flag;           /* the first program thread's flag: a signal for no thread of the program's goes there */
 static void sig_deliver(cpu_t *c);
 static uint64_t tsd_base(void) { uint64_t v; __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(v)); return v & ~7ull; }
 cpu_t *m64_cpu(void) {
@@ -113,6 +121,7 @@ cpu_t *m64_cpu(void) {
     c->mxcsr = 0x1f80; c->fcw = 0x37f;
     for (int k = 0; k < 8; k++) c->ftag[k] = 1;
     c->poll = &t_sigflag;                        /* lifted loops poll it at their back-edges (a64_safepoint) */
+    if (!g_first_flag) g_first_flag = &t_sigflag;
     t_cpu = c;
     return c;
 }
@@ -131,6 +140,8 @@ static __attribute__((noreturn)) void resume(cpu_t *c) {
    -fexceptions) */
 typedef struct { cpu_t *c; cpu_t *save; level *up; int done; } callguard;
 static void callguard_end(callguard *g) { if (!g->done) { t_lv = g->up; *g->c = *g->save; } }
+/* st(0) as the call left it: a long double result is there, and the caller's x87 file is put back below */
+__thread double m64_call_st0;
 uint64_t m64_call(uint64_t fn, int ni, const uint64_t *ia, int nf, const uint64_t *fa, int ns, const uint64_t *sa,
                   uint64_t *x0, uint64_t *x1, uint64_t *rdx) {
     cpu_t *c = m64_cpu(); cpu_t save = *c;
@@ -157,6 +168,7 @@ uint64_t m64_call(uint64_t fn, int ni, const uint64_t *ia, int nf, const uint64_
     if (x1) *x1 = c->x[1].q[0];
     if (rdx) *rdx = c->r[2];
     uint32_t mx = c->mxcsr; uint16_t cw = c->fcw;
+    m64_call_st0 = c->ftag[c->top] ? 0.0 : c->st[c->top];
     *c = save; c->mxcsr = mx; c->fcw = cw;
     cg.done = 1;
     return r;
@@ -482,17 +494,22 @@ void m64_fault_init(void) {
 /* signal() and sigaction() with a handler of the program's: the Mac gets this file's handler, which notes the signal
    for the thread and returns; the program's handler runs at the thread's next dispatch or loop back-edge, when every
    register is in cpu_t, with an x86-64 siginfo and ucontext built on the program's stack (its mcontext holds the
-   registers; a handler that changes them, rip included, is obeyed). A thread that is not running the program's code
-   (a thread of the Mac's) runs it at once. SIG_DFL and SIG_IGN go to the Mac as they are. Our own SIGSEGV/SIGBUS
+   registers; a handler that changes them, rip included, is obeyed). A signal on a thread that is not running the
+   program's code (a thread of the Mac's) is passed to the program's first thread, the same way. SIG_DFL and SIG_IGN go to the Mac as they are. Our own SIGSEGV/SIGBUS
    handler stays: a handler of the program's for them is called for a fault in its code. */
 static uint32_t g_gmask[NSIGS]; static int g_gflags[NSIGS];
 static __thread uint8_t t_pend[NSIGS]; static __thread siginfo_t t_pinfo[NSIGS];
+/* a signal that came to a thread not running the program's code (a thread of the Mac's): it is the program's thread's
+   to run, at its next safe point, as every other; run where it landed it ran in signal context, with this thread's
+   own cpu_t made there (malloc in a signal handler) and the program's code under a Mac thread's interrupted frame */
+static volatile uint8_t g_pend[NSIGS]; static siginfo_t g_pinfo[NSIGS];
 static void run_handler(cpu_t *c, int s, const siginfo_t *si);
 static void sig_host(int s, siginfo_t *si, void *uc) {
     (void)uc;
     if (s <= 0 || s >= NSIGS || !g_gh[s]) return;
     if (t_cpu && t_cpu->depth) { t_pinfo[s] = *si; t_pend[s] = 1; t_sigflag = 1; return; }
-    cpu_t *c = m64_cpu(); run_handler(c, s, si);
+    g_pinfo[s] = *si; __atomic_store_n(&g_pend[s], 1, __ATOMIC_RELEASE);
+    volatile uint32_t *f = g_first_flag; if (f) *f = 1;
 }
 /* x86-64 Darwin: ucontext64 (56 bytes) -> mcontext64 {exception state 16, thread state 168, float state 524} */
 static void run_handler(cpu_t *c, int s, const siginfo_t *si) {
@@ -522,6 +539,8 @@ static void run_handler(cpu_t *c, int s, const siginfo_t *si) {
 static void sig_deliver(cpu_t *c) {
     t_sigflag = 0;
     for (int s = 1; s < NSIGS; s++) if (t_pend[s]) { t_pend[s] = 0; if (g_gh[s]) run_handler(c, s, &t_pinfo[s]); }
+    for (int s = 1; s < NSIGS; s++)
+        if (__atomic_exchange_n(&g_pend[s], 0, __ATOMIC_ACQ_REL)) { siginfo_t i = g_pinfo[s]; if (g_gh[s]) run_handler(c, s, &i); }
 }
 /* sigaction(sig, act, oact): the user structure is the same on both: handler, mask, flags */
 static void raw_sigaction(cpu_t *c, uint64_t fn) {

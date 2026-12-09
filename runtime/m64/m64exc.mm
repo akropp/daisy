@@ -34,19 +34,31 @@ struct cxa_globals { void *caught; unsigned int uncaught; };
 extern "C" cxa_globals *__cxa_get_globals(void);
 extern "C" void __cxa_increment_exception_refcount(void *);
 
-static __thread std::exception_ptr *t_exc;          /* the exception being carried through the program's frames */
+/* the exceptions being carried through the program's frames, a few per thread: a cleanup the unwind runs (a
+   destructor) may throw and catch one of its own, and with one slot that replaced the first, whose _Unwind_Resume
+   then named an exception this unwinder no longer held. The current one is t_exc / t_ti / t_hdr; _Unwind_Resume
+   makes the one it names current again. */
+#define M64_NEXC 16
+static __thread struct { std::exception_ptr *e; const std::type_info *ti; void *hdr; } t_ex[M64_NEXC];
+static __thread int t_exn;                           /* the next slot to take, round */
+static __thread std::exception_ptr *t_exc;
 static __thread const std::type_info *t_ti;
 static __thread void *t_hdr;
+static int exc_find(void *hdr) { for (int i = 0; i < M64_NEXC; i++) if (t_ex[i].e && t_ex[i].hdr == hdr) return i; return -1; }
+static void exc_use(int i) { t_exc = t_ex[i].e; t_ti = t_ex[i].ti; t_hdr = t_ex[i].hdr; }
 
 extern "C" int m64_guard(void (*f)(cpu_t *, uint64_t), cpu_t *c, uint64_t a) {
+    /* A forced unwind (pthread_cancel's) never enters this: libc++abi's personality runs only cleanups for one, and
+       a catch (...) is a handler, not a cleanup. */
     try { f(c, a); return 0; }
     catch (...) {
-        if (!t_exc) t_exc = new std::exception_ptr();
-        *t_exc = std::current_exception();
-        t_ti = __cxa_current_exception_type();
+        std::exception_ptr cur = std::current_exception();
         /* the thrown object follows its _Unwind_Exception (libc++abi's __cxa_exception ends with it) */
-        void *obj = *(void **)t_exc;
-        t_hdr = (uint8_t *)obj - sizeof(_Unwind_Exception);
+        void *hdr = (uint8_t *)*(void **)&cur - sizeof(_Unwind_Exception);
+        int i = exc_find(hdr);                           /* the same exception again (a rethrow): its own slot */
+        if (i < 0) { i = t_exn; t_exn = (t_exn + 1) % M64_NEXC; if (!t_ex[i].e) t_ex[i].e = new std::exception_ptr(); }
+        *t_ex[i].e = cur; t_ex[i].ti = __cxa_current_exception_type(); t_ex[i].hdr = hdr;
+        exc_use(i);
         return 1;
     }
 }
@@ -172,6 +184,16 @@ static __attribute__((noreturn)) void unwind_from(cpu_t *c, uint64_t ra, uint64_
                             const uint8_t *tp = ttbase - (int64_t)enc_size(tte) * f;
                             uint64_t ti = enc_read(&tp, tte);
                             if (matches(ti)) { sel = f; land = 1; break; }
+                        } else if (f < 0 && ttbase) {
+                            /* an exception specification (throw(A, B), throw()): the type indices from ttbase - f - 1,
+                               to a 0. An exception it does not list lands with the negative selector, where the
+                               program calls __cxa_call_unexpected; one it lists goes on through the actions */
+                            const uint8_t *fl = ttbase + (-f - 1); int listed = 0;
+                            for (uint64_t ix; (ix = uleb(&fl)) != 0; ) {
+                                const uint8_t *tp = ttbase - (int64_t)enc_size(tte) * (int64_t)ix;
+                                if (matches(enc_read(&tp, tte))) { listed = 1; break; }
+                            }
+                            if (!listed) { t_adj = *(void **)t_exc; sel = f; land = 1; break; }
                         } else if (f == 0) cleanup = 1;
                         if (!next) break;
                         a = nx + next;
@@ -211,7 +233,9 @@ extern "C" void m64_throw(cpu_t *c) {
 /* _Unwind_Resume(exception) from a cleanup of the program's: phase 2 goes on from the cleanup's caller */
 static void raw_resume(cpu_t *c, uint64_t fn) {
     (void)fn;
-    if (!t_exc || (uint64_t)(uintptr_t)t_hdr != c->r[7]) m64_die("_Unwind_Resume of an exception this unwinder did not carry");
+    int i = exc_find((void *)(uintptr_t)c->r[7]);
+    if (i < 0) m64_die("_Unwind_Resume of an exception this unwinder did not carry");
+    exc_use(i);                                      /* a cleanup's own exception may have been the current one */
     unwind_from(c, LD64(0, c->r[4]), c->r[4] + 8);
 }
 extern "C" void m64_exc_init(void) { m64_raw_name("_Unwind_Resume", raw_resume); }

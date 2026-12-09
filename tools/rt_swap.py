@@ -251,9 +251,17 @@ def _unzip(path, where):
 def _untar(path, where):
     with tarfile.open(path) as tf:
         root = os.path.realpath(where)
+        inside = lambda p: os.path.realpath(p) == root or os.path.realpath(p).startswith(root + os.sep)
         for m in tf.getmembers():
-            if not os.path.realpath(os.path.join(where, m.name)).startswith(root + os.sep): raise SystemExit(f'rt_swap: {path} names a path outside its folder')
-        tf.extractall(where)
+            if not inside(os.path.join(where, m.name)): raise SystemExit(f'rt_swap: {path} names a path outside its folder')
+            # a link's target too: a symbolic link to /etc (or ../..) let a later member, or the program, write outside
+            if m.issym() and (os.path.isabs(m.linkname) or not inside(os.path.join(where, os.path.dirname(m.name), m.linkname))):
+                raise SystemExit(f'rt_swap: {path} holds a link that leaves its folder ({m.name} -> {m.linkname})')
+            if m.islnk() and not inside(os.path.join(where, m.linkname)):
+                raise SystemExit(f'rt_swap: {path} holds a hard link that leaves its folder ({m.name} -> {m.linkname})')
+            if m.isdev(): raise SystemExit(f'rt_swap: {path} holds a device file ({m.name})')
+        try: tf.extractall(where, filter='data')   # Python's own guard as well, where it has one
+        except TypeError: tf.extractall(where)
 
 
 def swap_electron(app, rt, get=None):

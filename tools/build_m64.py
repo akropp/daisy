@@ -14,7 +14,7 @@ translated while the program runs.
   3. tools/m64sigs.py writes the SDK's prototype of every Mac function they import, as type encodings;
   4. clang compiles it all for arm64 with runtime/m64 and links the Mac libraries they link."""
 import sys; sys.dont_write_bytecode = True
-import json, os, shutil, struct, subprocess
+import json, os, re, shutil, struct, subprocess
 from concurrent.futures import ThreadPoolExecutor
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, H); sys.path.insert(0, H + '/tools'); sys.path.insert(0, H + '/pe2mac')
 from pe2mac.macho64 import MachO64, Disc, x86_64_slice  # noqa: E402
@@ -243,6 +243,20 @@ def build(src, out, jobs=None, log=print, extras=(), library=False, env=(), redi
     # the Mac functions the images import: their prototypes
     base_of = lambda s: (s[1:] if s.startswith('_') else s).split('$')[0]
     names = sorted({base_of(s) for *_, binds in units for _, s, _, _, _, cx in binds if base_of(s) not in SKIP and not cx})
+    # a function the program finds with dlsym("name") is called through the pointer it got: with no prototype it was
+    # called untyped (a structure argument dropped, stack arguments read as 8-byte words where Apple packs 4-byte
+    # ones). The C strings of an image that imports dlsym are the names it may ask for; those the SDK declares are
+    # typed too, and the runtime's dlsym gives their pointers these types (m64load.c raw_dlsym)
+    dlnames = set()
+    for _, m, *_r, binds in units:
+        if not any(base_of(s) == 'dlsym' for _, s, *_x in binds): continue
+        cs = m.sect('__cstring', ('__TEXT',))
+        if not cs: continue
+        for w in bytes(m.b[cs['off']:cs['off'] + cs['size']]).split(b'\0'):
+            if 3 <= len(w) <= 64 and re.fullmatch(rb'[A-Za-z_][A-Za-z0-9_]*', w): dlnames.add(w.decode())
+            if len(dlnames) >= 4000: break
+    if dlnames: log(f'build_m64: {len(dlnames)} names in C strings of images that call dlsym, typed when the SDK declares them')
+    names = sorted(set(names) | {n for n in dlnames if n not in SKIP})
     # C++: the program's libc++ imports go to libc++ built with x86-64's layouts (tools/cxx_kit.py), placed beside the
     # program; its list of functions returning in memory marks those binds
     sret, ldsigs, vslots, literal = set(), {}, {}, {}

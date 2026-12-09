@@ -152,10 +152,18 @@ void m64_objc_load(const m64_image *I) {
     /* +load: the classes in the non-lazy list, then the categories in theirs, each its own implementation, called
        through the runtime with the class as the receiver */
     for (uint64_t i = 0; i < I->nnlcls && nl < 4096; i++) loads[nl++] = R64(I->nlclslist + 8 * i);
+    /* a superclass's +load before its subclasses', as the Objective-C runtime orders them (the list is in the
+       compiler's order: a subclass written first ran first, before the superclass it may rely on) */
+    char done[4096]; memset(done, 0, (size_t)nl);
     for (int i = 0; i < nl; i++) {
-        Class k = (Class)(uintptr_t)loads[i];
-        uint64_t mro = RO(R64(loads[i])); uint64_t imp = find_load(R64(mro + 32));
-        if (imp) ((void (*)(id, SEL))(uintptr_t)imp)((id)k, sel_registerName("load"));
+        int chain[64], n = 0;                       /* this class and its superclasses in the list, not yet run */
+        for (Class k = (Class)(uintptr_t)loads[i]; k && n < 64; k = class_getSuperclass(k))
+            for (int j = 0; j < nl; j++) if (loads[j] == (uint64_t)(uintptr_t)k && !done[j]) { chain[n++] = j; break; }
+        while (n > 0) {
+            int j = chain[--n]; if (done[j]) continue; done[j] = 1;
+            uint64_t mro = RO(R64(loads[j])); uint64_t imp = find_load(R64(mro + 32));
+            if (imp) ((void (*)(id, SEL))(uintptr_t)imp)((id)(uintptr_t)loads[j], sel_registerName("load"));
+        }
     }
     for (uint64_t i = 0; i < I->nnlcat; i++) {
         uint64_t cat = R64(I->nlcatlist + 8 * i); Class k = (Class)(uintptr_t)R64(cat + 8);
@@ -228,6 +236,19 @@ static void raw_send(cpu_t *c, uint64_t fn) {
     send(c, self, s, object_getClass(self), (void *)objc_msgSend);
     pop_ret(c);
 }
+/* objc_msgSend_fpret (a long double result) and _fp2ret (a long double _Complex): to nil, the result is 0.0 on the
+   x87 stack, one value or two, as Apple's x86-64 runtime leaves it (fldz); the caller pops it with fstp, and with
+   nothing pushed it took an empty register and the stack was off by one from there on */
+static void raw_send_fpret(cpu_t *c, uint64_t fn) {
+    id self = (id)(uintptr_t)c->r[7];
+    if (!self) { nil_result(c, 0); fpush(c, 0.0); pop_ret(c); return; }
+    raw_send(c, fn);
+}
+static void raw_send_fp2ret(cpu_t *c, uint64_t fn) {
+    id self = (id)(uintptr_t)c->r[7];
+    if (!self) { nil_result(c, 0); fpush(c, 0.0); fpush(c, 0.0); pop_ret(c); return; }
+    raw_send(c, fn);
+}
 /* objc_msgSend_stret(buffer, self, _cmd, ...): the same message; the buffer is the result's (SysV MEMORY class) */
 static void raw_send_stret(cpu_t *c, uint64_t fn) {
     (void)fn;
@@ -273,7 +294,7 @@ static void raw_set_imp(cpu_t *c, uint64_t fn) {
 
 void m64_objc_init(void) {
     const struct { const char *n; m64_raw f; } t[] = {
-        {"objc_msgSend", raw_send}, {"objc_msgSend_fpret", raw_send}, {"objc_msgSend_fp2ret", raw_send},
+        {"objc_msgSend", raw_send}, {"objc_msgSend_fpret", raw_send_fpret}, {"objc_msgSend_fp2ret", raw_send_fp2ret},
         {"objc_msgSend_stret", raw_send_stret}, {"objc_msgSendSuper", raw_super}, {"objc_msgSendSuper2", raw_super2},
         {"objc_msgSendSuper_stret", raw_super_stret}, {"objc_msgSendSuper2_stret", raw_super2_stret},
         {"class_addMethod", raw_add_method}, {"class_replaceMethod", raw_add_method}, {"method_setImplementation", raw_set_imp},

@@ -36,6 +36,7 @@ static void scalar(m64_t *t, char k, int size) { t->k = k; t->size = size; t->al
 /* a member of a structure at offset off: its leaves added to the outer type */
 static const char *member(const char *p, m64_t *outer, int *off, int *maxal, int is_union) {
     m64_t m; p = m64_parse(p, &m);
+    if (m.bad) outer->bad = 1;
     if (m.k == 'v') return p;
     int o = (*off + m.align - 1) & ~(m.align - 1);
     if (is_union) o = 0;
@@ -50,6 +51,8 @@ static const char *member(const char *p, m64_t *outer, int *off, int *maxal, int
 const char *m64_parse(const char *p, m64_t *t) {
     memset(t, 0, sizeof *t);
     p = quals(p);
+    /* an empty encoding (a vector member: "[4]", "{?=}"), or one cut short: never read past its end */
+    if (!*p || *p == ']' || *p == '}' || *p == ')') { scalar(t, 'p', 8); t->bad = 1; return p; }
     switch (*p++) {
     case 'c': scalar(t, 'i', 1); break;  case 'C': scalar(t, 'u', 1); break;  case 'B': scalar(t, 'u', 1); break;
     case 's': scalar(t, 'i', 2); break;  case 'S': scalar(t, 'u', 2); break;
@@ -59,6 +62,7 @@ const char *m64_parse(const char *p, m64_t *t) {
     case 'f': scalar(t, 'f', 4); break;  case 'd': scalar(t, 'd', 8); break;
     case 'D': scalar(t, 'L', 16); break;
     case 'v': scalar(t, 'v', 0); break;
+    case 'x': scalar(t, 'p', 8); t->bad = 1; break;   /* m64sigs.py: a SIMD vector */
     case '*': case '#': case ':': scalar(t, 'p', 8); break;
     case '@':
         scalar(t, 'p', 8);
@@ -75,6 +79,7 @@ const char *m64_parse(const char *p, m64_t *t) {
     case '[': {
         int n = (int)strtol(p, (char **)&p, 10);
         m64_t e; p = m64_parse(p, &e); if (*p == ']') p++;
+        if (e.bad) t->bad = 1;
         t->k = 'S'; t->align = e.align ? e.align : 1; t->size = n * e.size;
         for (int k = 0; k < n; k++) {
             if (e.k == 'S') for (int i = 0; i < e.nleaf && i < 32; i++) leaf(t, k * e.size + e.leaf[i].off, e.leaf[i].k, e.leaf[i].size);
@@ -274,39 +279,47 @@ static void write_ret(cpu_t *c, const m64_t *t, const char *cls, const uint8_t *
 
 /* ---------------------------------------------------------------- formats */
 /* the kinds of a format's further arguments: 'i' integer or pointer, 'd' double, 'L' long double. kind: 1 printf,
-   2 NSString (%@ is an object), 3 scanf (every conversion a pointer) */
+   2 NSString (%@ is an object), 3 scanf (every conversion a pointer). A positional conversion (%2$f, a width *3$)
+   types the argument it names: read in order, "%2$s %1$f" typed the double as the string's pointer and the reverse.
+   An argument no conversion names stays an integer. Returns how many arguments are typed (the highest named). */
 static int fmt_kinds(const char *f, int kind, char *out, int max) {
-    int n = 0;
-    if (!f) return 0;
-    for (const char *p = f; *p && n < max; p++) {
+    int n = 0, top = 0;
+    if (!f || max <= 0) return 0;
+    memset(out, 'i', (size_t)max);
+#define FK_PUT(no, k) do { int no_ = (no); if (no_ >= 1 && no_ <= max) { out[no_ - 1] = (k); if (no_ > top) top = no_; } } while (0)
+#define FK_POS(var) do { const char *q_ = p; int v_ = 0; while (*q_ >= '0' && *q_ <= '9' && v_ < 100000) v_ = v_ * 10 + (*q_++ - '0'); if (*q_ == '$' && v_ > 0) { var = v_; p = q_ + 1; } } while (0)
+    for (const char *p = f; *p; p++) {
         if (*p != '%') continue;
         p++;
         if (*p == '%') continue;
+        int argno = 0; FK_POS(argno);
         if (kind == 3) {
             int sup = 0;
             if (*p == '*') { sup = 1; p++; }
             while (*p && strchr("0123456789hlLqjzt", *p)) p++;
             if (*p == '[') { p++; if (*p == '^') p++; if (*p == ']') p++; while (*p && *p != ']') p++; }
             if (!*p) break;
-            if (!sup) out[n++] = 'i';
+            if (!sup) FK_PUT(argno ? argno : ++n, 'i');
             continue;
         }
         while (*p && strchr("-+ #0'", *p)) p++;
-        if (*p == '*') { out[n++] = 'i'; p++; } else while (*p >= '0' && *p <= '9') p++;
-        if (*p == '$') { p++; }   /* a positional argument: read in order all the same */
-        if (*p == '.') { p++; if (*p == '*') { if (n < max) out[n++] = 'i'; p++; } else while (*p >= '0' && *p <= '9') p++; }
+        if (*p == '*') { p++; int w = 0; FK_POS(w); FK_PUT(w ? w : ++n, 'i'); } else while (*p >= '0' && *p <= '9') p++;
+        if (*p == '.') { p++; if (*p == '*') { p++; int w = 0; FK_POS(w); FK_PUT(w ? w : ++n, 'i'); } else while (*p >= '0' && *p <= '9') p++; }
         int L = 0;
         while (*p && strchr("hlLqjztI", *p)) { if (*p == 'L') L = 1; p++; }
         if (!*p) break;
-        if (n >= max) break;
+        char k = 0;
         switch (*p) {
-        case 'e': case 'E': case 'f': case 'F': case 'g': case 'G': case 'a': case 'A': out[n++] = L ? 'L' : 'd'; break;
+        case 'e': case 'E': case 'f': case 'F': case 'g': case 'G': case 'a': case 'A': k = L ? 'L' : 'd'; break;
         case '@': case 'd': case 'i': case 'o': case 'u': case 'x': case 'X': case 'c': case 'C': case 's': case 'S':
-        case 'p': case 'n': case 'D': case 'U': case 'O': out[n++] = 'i'; break;
+        case 'p': case 'n': case 'D': case 'U': case 'O': k = 'i'; break;
         default: break;
         }
+        if (k) FK_PUT(argno ? argno : ++n, k);
     }
-    return n;
+#undef FK_PUT
+#undef FK_POS
+    return top;
 }
 static const char *ns_utf8(uint64_t s) {
     if (!s) return 0;
@@ -320,19 +333,23 @@ static uint64_t va_dbl(xva *v) { if (v->fp < 176) { uint64_t w = LD64(0, v->save
 static double va_ld(xva *v) { v->ov = (v->ov + 15) & ~15ull; double d = f80_load((const uint8_t *)(uintptr_t)v->ov); v->ov += 16; return d; }
 
 /* ---------------------------------------------------------------- the call */
-static __thread uint8_t t_vals[MAXA + 64][32];
+/* Every buffer of a call is its own, on the host stack: a Mac function called here can call back into the program
+   (a comparator, an enumeration block, -description for a %@), and a typed call made there used the same per-thread
+   buffers, so the outer call's va_list slots (still being read by vprintf), its structures and its result were
+   overwritten under it. About 5 KB a level, and a structure over 32 bytes takes its own size. */
 static void call_typed(cpu_t *c, void *fn, psig *s, int variadic, int fmt, int fmtkind, const char *xk, int nxk) {
+    uint8_t t_vals[MAXA + 64][32] __attribute__((aligned(16)));
     if (s->n < 1) m64_die("a call with no result type");
+    for (int k = 0; k < s->n; k++) if (s->t[k].bad) m64_die("a call with a SIMD vector argument or result (type %d of %d): vectors are not carried between the two ABIs yet", k, s->n - 1);
     rd r = {c, 0, 0, c->r[4] + 8};
     const m64_t *rt = &s->t[0];
     uint64_t mem = 0;
     if (rt->k == 'S' && !s->cls[0][0]) mem = gnext(&r);   /* a result in memory: the program's buffer comes first */
     void *av[MAXA + 64]; ffi_type *at[MAXA + 64]; int na = 0;
-    static __thread uint8_t big[8][1024]; int nbig = 0;
     const char *fstr = 0;
     for (int k = 1; k < s->n; k++, na++) {
         const m64_t *t = &s->t[k]; uint8_t *buf = t_vals[na];
-        if (t->k == 'S' && t->size > (int)sizeof t_vals[0]) { if (nbig >= 8 || t->size > 1024) m64_die("a structure argument too large to carry"); buf = big[nbig++]; }
+        if (t->k == 'S' && t->size > (int)sizeof t_vals[0]) { if (t->size > 65536) m64_die("a structure argument too large to carry"); buf = __builtin_alloca((size_t)t->size + 16); }
         memset(buf, 0, 16);
         read_arg(&r, t, s->cls[k], buf, s->cb[k]);
         av[na] = buf; at[na] = s->ft[k];
@@ -342,12 +359,12 @@ static void call_typed(cpu_t *c, void *fn, psig *s, int variadic, int fmt, int f
         }
     }
     int nfixed = na;
-    if (fmtkind == 4 || fmtkind == 5) {
+    if (fmtkind == 4 || fmtkind == 5 || fmtkind == 6) {   /* 6: vsscanf's, its conversions all pointers */
         /* a va_list after the format: the program's x86-64 one becomes Apple's (a pointer to 8-byte slots) */
         if (fmt + 1 < na) {
             uint64_t vp; memcpy(&vp, av[fmt + 1], 8);
-            static __thread uint64_t slots[128]; char kinds[128];
-            int nk = fmt_kinds(fstr, fmtkind == 5 ? 2 : 1, kinds, 128);
+            uint64_t slots[128]; char kinds[128];
+            int nk = fmt_kinds(fstr, fmtkind == 5 ? 2 : fmtkind == 6 ? 3 : 1, kinds, 128);
             if (vp) {
                 xva v; memcpy(&v, (const void *)(uintptr_t)vp, sizeof v);
                 for (int i = 0; i < nk; i++) {
@@ -385,7 +402,7 @@ static void call_typed(cpu_t *c, void *fn, psig *s, int variadic, int fmt, int f
     ffi_status st = (variadic && na > nfixed) ? ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, (unsigned)nfixed, (unsigned)na, s->ft[0], at)
                                               : ffi_prep_cif(&cif, FFI_DEFAULT_ABI, (unsigned)na, s->ft[0], at);
     if (st != FFI_OK) m64_die("a call libffi cannot make (status %d)", (int)st);
-    static __thread uint8_t ret[1024] __attribute__((aligned(16)));
+    uint8_t ret[1024] __attribute__((aligned(16)));
     memset(ret, 0, 32);
     for (int k = 1; k < s->n && k - 1 < na; k++) if (s->t[k].pld) { uint64_t p; memcpy(&p, av[k - 1], 8); ld_to_host(p); }
     /* an indirect class result is built in the program's own buffer (its constructor may keep its address) */
@@ -411,7 +428,7 @@ void m64_send_types(cpu_t *c, void *fn, const char *types, int fmt, int fmtkind,
         rd r = {c, 0, 0, c->r[4] + 8}; uint8_t b[1024];
         if (s->t[0].k == 'S' && !s->cls[0][0]) gnext(&r);
         for (int k = 1; k < s->n; k++) read_arg(&r, &s->t[k], s->cls[k], b, 0);
-        static __thread char kinds[260]; int nk = 0;
+        char kinds[260]; int nk = 0;
         while (nk < 256) { uint64_t w = gnext(&r); kinds[nk++] = 'i'; if (!w) break; }
         call_typed(c, fn, s, 1, -1, 0, kinds, nk);
         return;
@@ -442,6 +459,7 @@ typedef struct { uint64_t fn; psig *s; } entry_ud;
 static void entry_fn(ffi_cif *cif, void *ret, void **args, void *ud_) {
     (void)cif;
     entry_ud *ud = ud_; psig *s = ud->s;
+    for (int k = 0; k < s->n; k++) if (s->t[k].bad) m64_die("a callback with a SIMD vector argument or result (type %d of %d): vectors are not carried between the two ABIs yet", k, s->n - 1);
     uint64_t ia[6]; int ni = 0; uint64_t fa[8]; int nf = 0; uint64_t sa[64]; int ns = 0;
     const m64_t *rt = &s->t[0];
     uint8_t rbuf[1024] __attribute__((aligned(16)));
@@ -491,7 +509,7 @@ static void entry_fn(ffi_cif *cif, void *ret, void **args, void *ud_) {
     case 'v': break;
     case 'f': memcpy(ret, &x0, 4); break;
     case 'd': memcpy(ret, &x0, 8); break;
-    case 'L': { cpu_t *c = m64_cpu(); double d = c->ftag[c->top] ? 0.0 : c->st[c->top]; memcpy(ret, &d, 8); break; }
+    case 'L': { extern __thread double m64_call_st0; double d = m64_call_st0; memcpy(ret, &d, 8); break; }   /* read before m64_call put the caller's x87 file back */
     case 'S':
         if (mem) { if (!rt->ind && rt->size <= (int)sizeof rbuf) memcpy(ret, rbuf, (size_t)rt->size); }
         else {

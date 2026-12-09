@@ -83,10 +83,12 @@ int m64_in_image(uint64_t a);
 void m64_die(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
 /* a host function the program may call by its address: run by the adapter for its signature (sig < 0: untyped) */
 void m64_native_add(uint64_t host_fn, int32_t sig);
+void m64_native_typed(uint64_t host_fn, int32_t sig);   /* the same, unless already known (dlsym's results) */
 /* a function of ours the program calls with its own registers (setjmp, the message senders) */
 typedef void (*m64_raw)(cpu_t *c, uint64_t fn);
 void m64_raw_add(uint64_t host_fn, m64_raw f);
 uint64_t m64_raw_name(const char *name, m64_raw f);   /* by the imported name (see m64glue.c) */
+uint64_t m64_raw_name_only(const char *name, m64_raw f);   /* the same, not for the Mac function of that name */
 uint64_t m64_raw_key(const char *name);
 void m64_jmp_init(void);
 /* a host-callable entry for a program function, for an untyped callback (one of a fixed pool) */
@@ -116,6 +118,8 @@ struct m64_t {
     int ind;                /* "!" before a structure: a C++ class returned through memory whatever its size (not
                                trivially copyable: SysV rdi, arm64 x8), built in the caller's buffer itself */
     int pld;                /* "^D": a pointer to a long double (x86-64: 80-bit in 16 bytes; arm64: a double) */
+    int bad;                /* a type the encoding does not carry: a SIMD vector (clang's @encode is empty for one;
+                               tools/m64sigs.py writes "x"), or an encoding cut short; a call with one stops by name */
 };
 const char *m64_parse(const char *p, m64_t *t);       /* one type from an encoding; returns the rest */
 const char *m64_skip(const char *p);
