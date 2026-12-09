@@ -5,19 +5,6 @@ program (tools/daisynet.py: netfix rewrites the IL, NativeAOT compiles it, w64 i
 the game framework it was built on, which is Windows-only, is swapped for its Mac-capable twin before compiling.
 Nothing is translated or interpreted while the game runs.
 
-## State
-
-| piece | file | state |
-|---|---|---|
-| tell XNA / FNA / MonoGame WindowsDX / DesktopGL apart | `tools/daisynet.py` `game_route` | written, selftest arms (synthetic metadata) |
-| XNA references onto FNA, Xbox Live onto FNA.NetStub, the rest placeholders | netfix's existing rule + `apply_route` (FNA listed as a home) | written; not yet run on a real game |
-| what FNA lacks, listed before compiling | `xna_gap` (printed by daisynet) | written |
-| FNA's generic content readers compiled in | `xnb_rdxml` -> `xnb.rd.xml` | written, selftest arms |
-| MonoGame WindowsDX -> DesktopGL of the same version | `pick_monogame`, `apply_route` | written, selftest arms |
-| MonoGame's SDL2/OpenAL loader looks beside the Mac program | `net/fix/Program.cs` (FuncLoader rule), `net/compat/NativeLibs.cs` | written; not compiled here |
-| native libraries beside the program, both chips checked | `native_plan`, `place_natives` | written, selftest arms |
-| the game kit, built from source | `tools/fnalibs.sh` | written; not run here |
-
 ## Which route
 
 Read from the assemblies' own metadata (names, versions, references), in this order:
@@ -77,14 +64,3 @@ universal (x86_64 + arm64), stripped, ad-hoc signed, and checked for build-machi
 Licences: FNA, FNA.NetStub, MonoGame MS-PL; SDL2, FNA3D, FAudio, Theorafile, MojoShader zlib; libogg, libvorbis,
 libtheora BSD-3-Clause; OpenAL Soft LGPL-2.0-or-later (a separate library loaded at run time).
 
-## Open
-
-- First real round: an XNA 4.0 game, an FNA game, a MonoGame WindowsDX 3.8 game, on x86_64 and arm64.
-- The pins in fnalibs.sh (FNA 24.12, SDL2 2.30.10, OpenAL Soft 1.23.1) are chosen, not yet fetched: the script
-  refuses a tag that does not exist and lists the latest. FNA.NetStub has no tags: pin `NETSTUB_REF` to a commit.
-- SDL3 line: FNA 25.x and FNA3D's SDL_GPU driver draw through Metal directly; this kit builds the SDL2 line (FNA3D
-  over OpenGL on the Mac). Moving to SDL3 = SDL3 in fnalibs.sh, `BUILD_SDL3=ON`, and "SDL3" in FNA_NATIVES.
-- Content readers over a game's own structs (ReflectiveReader<T> for value types) are not in xnb.rd.xml; the
-  compiler's warning list (aotwarn.<arch>.txt) and the first run name them.
-- Theorafile's tf_fopen with a Windows path (video), see Paths.
-- XNA games that reach Windows through the window handle (Form.FromHandle(Window.Handle)) get an SDL window there.

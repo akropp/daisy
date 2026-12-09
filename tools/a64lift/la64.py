@@ -49,7 +49,7 @@ HWCAP_BITS = {'FP': 0, 'ASIMD': 1, 'EVTSTRM': 2, 'AES': 3, 'PMULL': 4, 'SHA1': 5
 HWCAP2_BITS = {'DCPODP': 0, 'SVE2': 1, 'FLAGM2': 7, 'FRINT': 8, 'I8MM': 13, 'BF16': 14, 'RNG': 16, 'BTI': 17}
 HWCAP_ON = ('FP', 'ASIMD', 'AES', 'PMULL', 'SHA1', 'SHA2', 'CRC32', 'ATOMICS', 'FPHP', 'ASIMDHP', 'JSCVT', 'LRCPC',
             'DCPOP', 'SHA3', 'ASIMDDP', 'SHA512', 'ASIMDFHM', 'ILRCPC', 'FLAGM', 'SB')
-# off, and why (featdiff, 2026-12-08, Apple silicon): FCMA 6 of 1,200 results differ from the processor (fcmla NaN cases);
+# off, and why (tests/linux-a64/featdiff.py on Apple silicon): FCMA 6 of 1,200 results differ from the processor (fcmla NaN cases);
 # ASIMDRDM, FRINT, SM3, SM4, I8MM, BF16 are not in the semantics
 HWCAP2_ON = ('DCPODP', 'FLAGM2', 'RNG')
 HWCAP = sum(1 << HWCAP_BITS[n] for n in HWCAP_ON)

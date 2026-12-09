@@ -247,7 +247,7 @@ def analyze(dylib):
     # A pure virtual has no code, so its slot's type comes from a class of the library that overrides it (the same
     # function, the same slot: a base at offset 0 is a prefix of the class's vtable). libc++'s error_category::message
     # is pure: without this the abstract class had no row, a program's category (derived from error_category itself)
-    # got no typed entry for message(), and the library's call wrote the string over the category object (cx2, M4).
+    # got no typed entry for message(), and the library's call wrote the string over the category object (tests: cx2).
     # The bases come from the type_info objects: __si_class_type_info {vptr, name, base}, one public base at offset 0
     # (multiple inheritance is left out: its base offsets are data the fixups do not show).
     at_sym = {a: s for a, s in syms}

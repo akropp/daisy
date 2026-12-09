@@ -2,34 +2,32 @@
 
 A Linux program (ELF x86-64 or arm64, loose or inside an AppImage, .deb, .rpm, tarball, snap
 or Flatpak) becomes a native Mac program. As with Windows programs: the code is rewritten ahead of time, never
-emulated, never translated while it runs. This note is the design and the state of what is built.
+emulated, never translated while it runs. This note is the design of what is built.
 
-## State
+## Where each piece lives
 
-| piece | file | state |
-|---|---|---|
-| identify ELF and packages, JSON like intake | `tools/elf2mac.py identify` | works: ELF class/machine/OS ABI/type (static, static-pie, PIE, shared library), interpreter, DT_NEEDED, soname, run paths, newest GLIBC_/GLIBCXX_ version asked for, libc (glibc, musl, bionic), Go/Rust, what the libraries say it needs (sdl2, x11, gl, vulkan, alsa, ...); AppImage type 1/2 (squashfs offset and compression), .deb (control fields, data.tar.* listed), .rpm (header tags, cpio payload listed), tar (gz/xz/bz2/zst), snap, Flatpak (by name), makeself `.run`, folders. Programs ranked over libraries |
-| unpack every package kind to a folder, rank the program to run | `tools/elf2mac.py unpack` / `rank` | works (selftest): AppImage type 2 (squashfs from its offset, 7zz) and type 1 (ISO 9660, 7zz), snap (squashfs), .deb (data.tar.*), .rpm (cpio, gzip/xz/zstd), tar.gz/xz/bz2/zst, makeself `.run` (archive after the script's line count), a loose ELF, a folder. An installed Flatpak app's folder converts (`flatpak_app`, 2026-12-08): found from a copy of a Flatpak installation (~/.local/share/flatpak or /var/lib/flatpak), the app's folder or its deploy folder; `files/` (the app's /app) is the package root, `metadata`'s command (files/bin/<command>) the program, and the runtime it names (runtime/<id>/<arch>/<branch>/active/files, the app's /usr) the second library folder (`--kit`), so its glibc and every other runtime library come from the runtime the app was built against. Without the runtime glibc comes from the pinned Debian kit and any other runtime library is named as the runtime's to give. The build log says where each library came from (`lib_sources`). A `.flatpak` bundle and a `.flatpakref` convert too (`tools/ostree.py`, read from ostree's and flatpak's sources): the bundle is an OSTree static delta superblock whose parts ride inline in its metadata (`deltas/<to>/<i>`, a compression byte then the payload, xz or none); its operations (open-splice-and-close, open/write/close) make every commit, dirtree, dirmeta and file object, each checked against its SHA-256 (metadata over its bytes, a file over its length-prefixed (uuuusa(ayay)) header and content), and the commit's tree is the app's deploy folder (metadata, files/). A .flatpakref names an archive-mode repository: its summary, or summary.idx and each arch's gzip subsummary (SHA-256 checked), give the ref's commit; commit, dirtrees, dirmetas and .filez objects (a length-prefixed (tuuuusa(ayay)) header, then raw deflate) are fetched and checked one by one; from the runtime (RuntimeRepo's .flatpakrepo, else the same repository) only the libraries the app needs are fetched, by name, following DT_NEEDED and symbolic links (`flatpak_runtime_fetch`). Refused by name: a delta from another commit, bspatch, fallback objects, any object whose SHA-256 differs. Signatures (2026-12-08, `flathub-real`): when the .flatpakref or the runtime's .flatpakrepo carries a GPGKey, the summary (or summary.idx, whose subsummaries are then checked by SHA-256) must carry a signature (its .sig, `ostree.gpgsigs`) one of those keys made; a bundle carrying `gpg-keys` must have its commit signed in its `<delta>/commitmeta` (what `flatpak install --bundle` trusts). `tools/openpgp.py` checks v4 signatures in plain Python (RSA PKCS#1 v1.5, Ed25519; a signing subkey only with its binding signature), so no Mac needs GnuPG; the selftest checks it against GnuPG's own keys and signatures where GnuPG is installed. Unverified: refused by name unless DAISY_FLATPAK_UNSIGNED=1, which converts and says NOT VERIFIED. A revoked or expired key or signature is refused (revocation signatures and expiry subpackets read); a verified summary past its `ostree.summary.expires`, or older than the newest one seen from the same repository (kept in `DAISY_FLATPAK_STATE`), is refused as a replay; every download is size-capped by kind and every decompression capped at the size its own header announces; a commit tree is walked to at most 2,000,000 entries; a RuntimeRepo over plain http is not used for a signed app. Inline parts are found under ostree's exact names (`deltas/<base64 of the commit>/<n>`, ostree-core.c static_delta_path_base), a part under another name by its number with a warning. Runtime libraries the Mac answers are not fetched: GL (libGL, and glvnd's libOpenGL/libGLX) and X11, SDL, audio go to the bridges, whose C headers come from the app's Sdk (only those headers); Wayland, GBM and DRM are absent libraries (`ABSENT_LIBS`, `make_absent`: every function answers 0, data symbols zero, so GTK/SDL/Qt take X11; a Wayland-only program finds no display), each said in the build log. Proof: `tests/linux/flatpak/mk.py` writes a bundle, a repository and a .flatpakref with ostree.py's own GVariant writer; GLib (when present) reads every object as GVariant normal form, so the writer and reader are GLib's encoding, not only each other's. Members cannot leave the folder; absolute links are re-aimed inside it (the folder is the package's "/"); links out are removed and listed; case collisions named. Ranking: .desktop `Exec=` (through `env`, field codes, links and start scripts), AppRun (script), start scripts, then the ELF files (named like the package, in a bin folder, size last; helpers, crash reporters, sandboxes, updaters, uninstallers, the ELF AppRun launcher and library folders pushed down). JSON `candidates: [{path, score, why, machine, type}]` best first, `program` = the first |
-| system call table (x86-64 and arm64 numbers, one list) | `tools/elf2mac.py` `SYSCALLS` -> `linux/lx_sysnr.h` | 96 calls, 85 implemented |
-| the Linux layer: start-up, dispatcher, system calls | `linux/lx.h`, `linux/lx_rt.c`, `linux/lx_sys.c` | works |
-| threads, fork, signals | `linux/lx_sig.c` (+ `LinuxLifter` in `tools/elf2mac.py`) | works (`tests/linux/thread.c`, `tests/linux/sig.c`) |
-| lift: static x86-64 ELF -> native arm64 Mac program | `tools/elf2mac.py build` | works end to end, fixed-address and static-pie |
-| lift: static arm64 ELF -> native arm64 and x86_64 Mac program (route `lift-arm64`) | `tools/elf2mac.py build_a64`, `tools/a64lift/la64.py`, `linux/la_rt.c`, `linux/la_cpu.h` | works end to end on Apple silicon, fixed-address and static-pie, both slices (the x86_64 one run under Rosetta here, not yet on an Intel Mac) |
-| lift: dynamic arm64 ELF (route `lift-arm64-dynamic`): build-time linker for AArch64 relocations, TLS variant I, bridges with AAPCS64 on the Linux side | `tools/elf2mac.py` `MACH`, `Link`, `build_a64`; `linux/la_rt.c`; `linux/lx_bridge.c` `la_bridge` | works without glibc, both slices (`tests/linux-a64/dyn`); with glibc: every instruction shape of Debian's arm64 ld.so, libc and libm lifts and compiles (`tests/linux-a64/shapes.py`), and a glibc program with libm and a dlopen'd library runs (`tests/linux-a64/glibc`, PASS on Apple silicon 2026-12-08) |
-| arm64 userland kit (Debian 13 libc6, libgcc-s1, libstdc++6 arm64, pinned) | `tools/elf2mac.py` `USERLAND_A64`, `userland_kit(mach='arm64')` | pinned and checked (SHA-256 from Debian's arm64 index, SHA-1 for the snapshot archive) |
-| build-time dynamic linker: program + DT_NEEDED libraries as one lifted image | `tools/elf2mac.py` `Link`, `build --root` | works for libraries in the package (`tests/linux/dyn`); a glibc set is placed, not relocated (section 2a) |
-| glibc userland: ld.so lifted as one more module (section 2a) | `tools/elf2mac.py` `Link` (place-only), `linux/lx_sys.c` `vcall`, `linux/lx_rt.c` | works: Debian's `hello`, a C program (printf, malloc, pthreads, TLS) and a C++ program (iostream, std::thread, an exception) with Debian's ld.so, libc, libm, libstdc++, libgcc_s (`tests/linux/glibc`) |
-| Flatpak: an installed app's folder (with its runtime) | `tools/elf2mac.py` `flatpak_app`, `flatpak_runtime`, `unpack`; `tools/intake.py`; `app/convert.sh --kit` | works in the selftest on a synthetic installation; .flatpak bundles and .flatpakref read by `tools/ostree.py` (selftest, synthetic data checked by GLib; signatures, replay and size caps: `ostree.py --selftest`, `openpgp.py --selftest`); a real Flathub app not yet converted |
-| intake hook: Linux drops routed to elf2mac, `kind: linux` | `tools/intake.py` `linux()`, `app/convert.sh` | written with selftest arms (section 8), not yet run |
-| dead loads keep their fault (precise mode) | `pe2mac/lift_a64.py` `Lifter.kept` | written with a test (`tests/linux/sig.c`), not yet run |
-| libraries onto native Mac ones, display, sound | - | designed below, not built |
-| 32-bit ARM programs (armhf, armel): static and glibc sets, A32 and Thumb-2 with VFPv3 | `tools/a32lift/la32.py`, `tools/elf2mac.py` `build_arm`, `ArmImage`, `LinkArm`, `ARM_SYSCALLS` -> `linux/lr32_sysnr.h`; `linux/lr32_*.{h,c}` with the i386 layer built `LX32_ARM` | written 2026-12-08 (section 8d): the static probe runs, Thumb-2 and A32, both slices, output equal to the Mac's own; the glibc set lifts (ld.so, libc, libm) and is not yet compiled and run (`tests/linux-arm32/proof.sh`) |
-| lift: riscv64 and ppc64le ELF, static and glibc (routes `lift-riscv64`, `lift-ppc64le`, each `-dynamic`) | `tools/glift/{core,rv64,ppc64}.py`, `tools/elf2mac.py build_a64` (`LIFT_ISA`), `linux/la_rt.c` built with `LA_ISA_RV64` / `LA_ISA_PPC64`, `linux/{rv_cpu.h,rv_fp.c,pp_cpu.h,pp_vec.c}` | static: works end to end on the probes (section 1b), both slices; glibc static and dynamic: written, proof scripts ready, not yet run (no heavy lifts here) |
-| riscv64 and ppc64el userland kits (Debian 13 libc6, libgcc-s1, libstdc++6, pinned) | `tools/elf2mac.py` `USERLAND_RV64`, `USERLAND_PPC64`, `RV64_DEV`, `PPC64_DEV`, `glift_sysroot` | pinned and checked (SHA-256 from each machine's Packages index, checked against the files; SHA-1 for the snapshot) |
-| i386 (32-bit x86) programs: static and glibc sets, the i386 layer | `tools/elf2mac.py` `build32`, `ElfImage32`, `Link32`, `Disc32`/`Lifter32`; `linux/lx32*.{h,c}`; `I386_SYSCALLS` -> `linux/lx32_sysnr.h` | works (section 8b): a dynamic glibc program (libc, libm, pthreads, TLS) lifted and run, PASS on Apple silicon 2026-12-08 (`tests/linux/dyn32/proof.sh`); MMX is the shared 32-bit lifter's (`tests/arm64/mmxdiff.py`) |
+| piece | file |
+|---|---|
+| identify ELF and packages, JSON like intake | `tools/elf2mac.py identify` |
+| unpack every package kind to a folder, rank the program to run | `tools/elf2mac.py unpack` / `rank` |
+| system call table (x86-64 and arm64 numbers, one list) | `tools/elf2mac.py` `SYSCALLS` -> `linux/lx_sysnr.h` |
+| the Linux layer: start-up, dispatcher, system calls | `linux/lx.h`, `linux/lx_rt.c`, `linux/lx_sys.c` |
+| threads, fork, signals | `linux/lx_sig.c` (+ `LinuxLifter` in `tools/elf2mac.py`) |
+| lift: static x86-64 ELF -> native arm64 Mac program | `tools/elf2mac.py build` |
+| lift: static arm64 ELF -> native arm64 and x86_64 Mac program (route `lift-arm64`) | `tools/elf2mac.py build_a64`, `tools/a64lift/la64.py`, `linux/la_rt.c`, `linux/la_cpu.h` |
+| lift: dynamic arm64 ELF (route `lift-arm64-dynamic`): build-time linker for AArch64 relocations, TLS variant I, bridges with AAPCS64 on the Linux side | `tools/elf2mac.py` `MACH`, `Link`, `build_a64`; `linux/la_rt.c`; `linux/lx_bridge.c` `la_bridge` |
+| arm64 userland kit (Debian 13 libc6, libgcc-s1, libstdc++6 arm64, pinned) | `tools/elf2mac.py` `USERLAND_A64`, `userland_kit(mach='arm64')` |
+| build-time dynamic linker: program + DT_NEEDED libraries as one lifted image | `tools/elf2mac.py` `Link`, `build --root` |
+| glibc userland: ld.so lifted as one more module (section 2a) | `tools/elf2mac.py` `Link` (place-only), `linux/lx_sys.c` `vcall`, `linux/lx_rt.c` |
+| Flatpak: an installed app's folder (with its runtime) | `tools/elf2mac.py` `flatpak_app`, `flatpak_runtime`, `unpack`; `tools/intake.py`; `app/convert.sh --kit` |
+| intake hook: Linux drops routed to elf2mac, `kind: linux` | `tools/intake.py` `linux()`, `app/convert.sh` |
+| dead loads keep their fault (precise mode) | `pe2mac/lift_a64.py` `Lifter.kept` |
+| 32-bit ARM programs (armhf, armel): static and glibc sets, A32 and Thumb-2 with VFPv3 | `tools/a32lift/la32.py`, `tools/elf2mac.py` `build_arm`, `ArmImage`, `LinkArm`, `ARM_SYSCALLS` -> `linux/lr32_sysnr.h`; `linux/lr32_*.{h,c}` with the i386 layer built `LX32_ARM` |
+| lift: riscv64 and ppc64le ELF, static and glibc (routes `lift-riscv64`, `lift-ppc64le`, each `-dynamic`) | `tools/glift/{core,rv64,ppc64}.py`, `tools/elf2mac.py build_a64` (`LIFT_ISA`), `linux/la_rt.c` built with `LA_ISA_RV64` / `LA_ISA_PPC64`, `linux/{rv_cpu.h,rv_fp.c,pp_cpu.h,pp_vec.c}` |
+| riscv64 and ppc64el userland kits (Debian 13 libc6, libgcc-s1, libstdc++6, pinned) | `tools/elf2mac.py` `USERLAND_RV64`, `USERLAND_PPC64`, `RV64_DEV`, `PPC64_DEV`, `glift_sysroot` |
+| i386 (32-bit x86) programs: static and glibc sets, the i386 layer | `tools/elf2mac.py` `build32`, `ElfImage32`, `Link32`, `Disc32`/`Lifter32`; `linux/lx32*.{h,c}`; `I386_SYSCALLS` -> `linux/lx32_sysnr.h` |
 
-Proof (`tests/linux/build.sh <work>`, Apple silicon, all PASS 2026-12-07), Linux programs with no C library built by
-clang + ld.lld:
+Tests (`tests/linux/build.sh <work>`): Linux programs with no C library, built by clang and ld.lld:
 - `hello.c` as a fixed-address ELF and as a static-pie: prints its argv, reads a pointer table, grows brk, maps and
   unmaps memory, reads `fs:` after `arch_prctl`, calls uname and clock_gettime, does SSE double arithmetic, opens a
   file with Linux's AT_FDCWD, gets -ENOENT back as -2, sees its XDG folders under ~/Library, exits 42.
@@ -53,7 +51,7 @@ clang + ld.lld:
 
 ## 1. The route by machine
 
-| program | Apple silicon | Intel Mac | state (end of 2026-12-08) |
+| program | Apple silicon | Intel Mac | state |
 |---|---|---|---|
 | x86-64 ELF | lifted to arm64 by `pe2mac/lift_a64.py`, the same lifter as Windows 64-bit (B1) | the same lifted C compiled for x86_64 (one lift, `lipo` both); later the code kept as is with system call sites redirected (below) | runs: the `tests/linux` suite on Apple silicon (its Vulkan arm to run again after a fix), the static suite on Intel. OPEN: a dynamic glibc program from a package (.deb: Blob Wars) fails in the lifted ld.so (`_dl_map_object_from_fd`, a library's l_addr + l_ld unmapped); the dynamic/glibc suite on Intel not yet run |
 | arm64 ELF | lifted arm64 -> LLVM IR -> arm64 (`tools/a64lift/la64.py`); never re-linked, below | the same lift compiled for x86_64 (one lift per slice, `lipo` both) | runs: static, static-pie and dynamic; a glibc program PASS on Apple silicon |
@@ -87,7 +85,7 @@ Intel today. A `syscall` site is 2 bytes and cannot hold a jump; with Linux numb
 invalid call class. Whether that arrives as a catchable SIGSYS with the registers in the signal context (then the
 handler runs the Linux call and resumes at rip+2) must be measured on an Intel Mac before it is relied on.
 
-**arm64, lifted (route `lift-arm64`, 2026-12-08).** A re-link was the first design and is wrong: Linux's AAPCS64 is
+**arm64, lifted.** A re-link was the first design and is wrong: Linux's AAPCS64 is
 not Apple's. x18 is the program's on Linux and the platform's on macOS (the kernel may clear it); variadic arguments
 travel in registers on Linux and on the stack on Apple, and Linux's `va_list` is a five-field structure where Apple's
 is a pointer; `long double` is 128-bit on Linux and 64-bit on Apple; the thread pointer and the system call
@@ -112,7 +110,7 @@ instruction differ. So the code is rewritten like the x86-64 route's, never run 
   ctid; CLEARTID futex wake), `fork`/`wait4`, and signals (handlers run on the guest stack with an arm64
   `rt_sigframe`: siginfo, ucontext with the registers and an `fpsimd_context`; the return goes through a fixed address
   `la_go` turns into `rt_sigreturn`).
-- Signals, precisely (2026-12-08, `a64-gaps`): before every instruction that can fault (a load, store, atomic,
+- Signals, precisely: before every instruction that can fault (a load, store, atomic,
   exclusive, DC ZVA) the lift stores its pc and the registers some path wrote since the last such point (`la64.flush`,
   the set from a data-flow over the region, `dirty_flow`), and that instruction and the next are entry points. A host
   SIGSEGV/SIGBUS inside lifted code with a program handler leaves the lifted frames (`siglongjmp` to the thread's
@@ -132,7 +130,7 @@ instruction differ. So the code is rewritten like the x86-64 route's, never run 
   build log and at run time); a computed transfer to an address with no lifted code stops in `la_nocode` with the
   address and x30; a fault with no program handler stops with the address.
 
-**Dynamic arm64 programs (route `lift-arm64-dynamic`, 2026-12-08).** The same build-time linker as x86-64 (`Link`),
+**Dynamic arm64 programs.** The same build-time linker as x86-64 (`Link`),
 told the machine by the program's ELF header (`MACH`): relocation numbers by meaning (RELATIVE 1027, ABS64 257,
 GLOB_DAT 1025, JUMP_SLOT 1026, COPY 1024, TLS_DTPMOD64 1028, TLS_DTPREL64 1029, TLS_TPREL64 1030, TLSDESC 1031,
 IRELATIVE 1032), Debian's aarch64 library folders, and the kit's slots (`KIT_SLOTS_A64`, ld-linux-aarch64.so.1 first).
@@ -170,7 +168,7 @@ IRELATIVE 1032), Debian's aarch64 library folders, and the kit's slots (`KIT_SLO
   distinct instruction shape of Debian 13's arm64 ld.so (433), libm (497) and libc (933) lifts and compiles on both
   slices (`tests/linux-a64/shapes.py`), except the guarded-control-stack, MOPS and POE instructions, which only run when
   AT_HWCAP2 offers those (it does not) and stop by name if reached. Lifting all of libc (~300,000 instructions) and
-  running the program: PASS on Apple silicon 2026-12-08, `DAISY_PY=<python 3.9+> sh tests/linux-a64/glibc/proof.sh` on a build Mac (one command: fetches the
+  running the program: `DAISY_PY=<python 3.9+> sh tests/linux-a64/glibc/proof.sh` on a build Mac (one command: fetches the
   pinned arm64 kit, takes the prebuilt test program in `tests/linux-a64/glibc/prebuilt` (no cross compiler or ld.lld
   needed; `DAISY_A64_REBUILD=1` rebuilds it), lifts, runs, compares, prints PASS or the diff; stops first when swap is
   over 85% or free memory under 10%). A first
@@ -178,7 +176,7 @@ IRELATIVE 1032), Debian's aarch64 library folders, and the kit's slots (`KIT_SLO
   MOPS forms) and stopped compiling libc on a conditional branch whose not-taken path starts the next region; fixed
   (`GuestLifter.cond_br`, with a selftest arm).
 
-**Bridges for x86-64 programs: every SysV case (2026-12-08, `lx-gaps2`).** `c_api` reads the headers with the program's
+**Bridges for x86-64 programs: every SysV case.** `c_api` reads the headers with the program's
 own x86-64 Linux layouts and classifies each structure by value per eightbyte (`sysv_classes`): `E<size>:<classes>:<host
 aggregate>;` up to 16 bytes (each eightbyte INTEGER `i` or SSE `s`, and `f<n>`/`d<n>` when the Mac's arm64 ABI passes it
 as an aggregate of floats), `M<size>,<align>;` over 16 bytes or with a long double (on the stack by value as an
@@ -195,7 +193,7 @@ float and integer members is carried in x registers (both AAPCS64s agree), no lo
 
 **The processor features offered (AT_HWCAP, `la64.HWCAP_ON`).** FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS (LSE),
 FPHP, ASIMDHP, JSCVT, LRCPC, DCPOP, SHA3, ASIMDDP, SHA512, ASIMDFHM, ILRCPC, FLAGM, SB; AT_HWCAP2: DCPODP, FLAGM2, RNG.
-Each one but RNG is proved by `tests/linux-a64/featdiff.py` against the processor (an Apple-silicon Mac, 2026-12-08): its
+Each one but RNG is proved by `tests/linux-a64/featdiff.py` against the processor: its
 instructions run natively and lifted, 300 random register, flag and memory states each, every result compared, on the
 arm64 slice and the x86_64 slice. Found and fixed by it: the semantics' x86 lowering of `pmull .8h` and their
 `axflag`/`xaflag` (rewritten in la64), and FlagM's operands, which Apple's disassembly syntax does not print (read from
@@ -206,7 +204,7 @@ I8MM, BF16 (not in the semantics), CPUID, SVE/SME, PACA/PACG/BTI/MTE, USCAT, SSB
 (`__arm2x86_set_fpcr`). The larger NEON operations (SHA, FMLAL, BFDOT, FCVTXN) are C, vendored with the semantics
 (`linux/la_neon.c`).
 
-Proof (`tools/elf2mac.py --selftest`, Apple silicon, 2026-12-08): `tests/linux-a64/a64probe.c`, an arm64 Linux
+Proof (`tools/elf2mac.py --selftest`): `tests/linux-a64/a64probe.c`, an arm64 Linux
 program with no C library (clang `--target=aarch64-linux-gnu` + ld.lld, `tests/linux-a64/build.sh`), fixed-address and
 static-pie, lifted and run natively: argv, recursion, variadic integers and doubles past the eight registers, a
 function-pointer table in data, a switch, unsigned `char`, x18 written and read, `tpidr_el0` written and read, double
@@ -214,7 +212,7 @@ arithmetic, a jump table of label addresses (`br`), a SIGUSR1 handler through `r
 thread joined through the CLEARTID futex, exit_group(7). Every line equals `tests/linux-a64/a64probe.expect`, on the
 arm64 slice and on the x86_64 slice (under Rosetta here).
 
-## 1b. riscv64 and ppc64le (written 2026-12-08)
+## 1b. riscv64 and ppc64le
 
 The arm64 route's design with front ends of our own (no vendored semantics exist for these): `tools/glift/core.py`
 is the frame both share, `rv64.py` and `ppc64.py` decode machine words into instructions and write each one's IR over
@@ -270,7 +268,7 @@ compiles to the same code as before but for its "not in the layer yet" message.
 **glibc.** A dynamic program goes through `Link` with Debian's ld.so lifted and relocating at run time (section 2a),
 from the pinned riscv64 and ppc64el kits (`USERLAND_RV64`, `USERLAND_PPC64`).
 
-**Libraries without glibc, bridges, stand-ins (written 2026-12-08).** A program with its own libraries and no glibc is
+**Libraries without glibc, bridges, stand-ins.** A program with its own libraries and no glibc is
 relocated at build time by `Link`, as on arm64, with each psABI's TLS (`MACH` `tcb`, `tpbias`, `dtv`): riscv64's tp is
 the first block's start and DTPREL is biased by 0x800; ppc64's r13 is 0x7000 past the first block and DTPREL is biased
 by 0x8000 (`__tls_get_addr`, `linux/la_rt.c`, adds the bias back); IRELATIVE resolvers get AT_HWCAP (and HWCAP2).
@@ -292,7 +290,7 @@ Big-endian ppc64 (ELFv1: function descriptors, a TOC per call, big-endian memory
 refused by name (`big_endian_elf`): a route for it would be a front end of its own (every load and store byte-swapped,
 every indirect call through a descriptor), not done.
 
-Proof (`tools/elf2mac.py --selftest`, Apple silicon, 2026-12-08): `tests/linux-rv64/rvprobe.c` and
+Proof (`tools/elf2mac.py --selftest`): `tests/linux-rv64/rvprobe.c` and
 `tests/linux-ppc64/ppprobe.c`, programs with no C library (clang `--target=riscv64-linux-gnu` and
 `powerpc64le-linux-gnu` + ld.lld; `build.sh` beside each, `prebuilt/` for a Mac without those targets), fixed-address
 and static-pie, lifted and run here: recursion, varargs, a pointer table in data, a jump table, CRC-32, the
@@ -309,7 +307,7 @@ Not run here (no heavy lifts): `tests/linux-glift/glibc/proof.sh <riscv64|ppc64l
 glibc program as the arm64 proof (printf, malloc, libm, two pthreads with TLS and a mutex, dlopen) static and on the
 lifted ld.so, prebuilt for both machines.
 
-## 1c. mips64el, and what remains of the other machines (written 2026-12-08)
+## 1c. mips64el, and what remains of the other machines
 
 **mips64el (n64).** `tools/glift/mips64.py`: MIPS64 release 2 as Debian 12's mips64el is built (the port left Debian
 with 13, so its kit is bookworm's, `USERLAND_MIPS64`: libc6 2.36-9+deb12u14, gcc-12 runtime 12.2.0-14+deb12u1, pinned
@@ -336,7 +334,7 @@ stack_t (sp, size, flags), siginfo (code before errno), the n64 signal frame, re
 was). A dynamic program goes through `Link` with ld.so (`ld.so.1`) lifted; relocations are ld.so's alone (Module.rela
 reads none), so a program with libraries and no glibc, and the Mac-library bridges and stand-ins, are refused by name.
 
-Proof (`tools/elf2mac.py --selftest`, Apple silicon, 2026-12-08): `tests/linux-mips64/mpprobe.c`, position-independent
+Proof (`tools/elf2mac.py --selftest`): `tests/linux-mips64/mpprobe.c`, position-independent
 code linked at a fixed address (clang `--target=mips64el-linux-gnuabi64 -march=mips64r2`, no C library), lifted and run
 on the arm64 slice and on the x86_64 slice: every check equal to `mpprobe.expect` (delay slots taken and nullified,
 dmultu/mult into HI/LO, addu's sign extension, dext/dins/ext, wsbh/dsbh/dshd, rotations, clz/clo, unaligned words and
@@ -348,7 +346,7 @@ libc, libm and libstdc++ lifts and compiles. Not run here (no heavy lifts): `tes
 static|dynamic`, prebuilt against bookworm's glibc.
 
 **What remains, refused by name until done.**
-- *mipsel (o32, 32-bit)* - done (2026-12-08), see below.
+- *mipsel (o32, 32-bit)* - done, see below.
 - *Big-endian ppc64 (ELFv1).* Three pieces, each across the whole route: (1) big-endian memory: every load and store
   in the lifted IR byte-swapped (the decoder and semantics of ppc64.py stay; `core.Ctx.ld/st` take a swap), and the
   image laid out from big-endian bytes; (2) function descriptors: a function pointer is the address of a descriptor in
@@ -382,7 +380,7 @@ Refused by name: n32 (EF_MIPS_ABI2), MIPS16 and microMIPS code, FP32 objects (FR
 32-bit registers; Debian builds FPXX, which runs with 64-bit FPU registers). Memory faults stop naming the
 instruction (the lift is precise) but are not delivered to the program's handler, as on the other 32-bit routes.
 
-Proof (`tools/elf2mac.py --selftest`, Apple silicon, 2026-12-08): `tests/linux-mipsel/mlprobe.c` (clang
+Proof (`tools/elf2mac.py --selftest`): `tests/linux-mipsel/mlprobe.c` (clang
 `--target=mipsel-linux-gnu -march=mips32r2 -mfpxx`, no C library, fixed-address) on the arm64 slice and on the x86_64
 slice: equal to `mlprobe.expect` (the MIPS32 checks above plus pipe's v0/v1, mmap2's stack arguments, fstat64's o32
 layout, rt_sigaction's o32 structure, SIG_BLOCK = 1 and SIGUSR1's mask bit 15), exit 7; a planted wrong NaN caught;
@@ -390,7 +388,7 @@ one instance of each of the 657 instruction shapes in Debian 12's mipsel libc, l
 compiles in window mode. Not run here (no heavy lifts): `tests/linux-glift/glibc/proof.sh mipsel static|dynamic`,
 prebuilt against bookworm's glibc (`-mfpxx`, PIE).
 
-## 2a. glibc: ld.so is lifted, not replaced (decided 2026-12-07)
+## 2a. glibc: ld.so is lifted, not replaced
 
 Measured on Debian 13's packages (libc6 2.41-12+deb13u5, libstdc++6 and libgcc-s1 14.2.0-19, hello 2.10-5; unpacked
 with `elf2mac.py unpack`): libc.so.6 takes 20 symbols from ld-linux-x86-64.so.2, libm only `_rtld_global_ro`,
@@ -422,7 +420,7 @@ for the unwinder). So for a glibc program:
   them). A library outside the build set cannot be mapped (there is no code for it) and fails as a missing library.
 - Programs with no glibc (static, musl, Go, the `dyn` test) keep the build-time relocation of section 2.
 
-**Built and run (2026-12-07), steps (a)-(d):**
+**Built and run, steps (a)-(d):**
 - (a) `Link` sees `ld-linux*` in the closure and switches to placing only: the image holds the files' bytes, TLS,
   IRELATIVE and the init list are left to ld.so, and `_relocate` runs as a seed pass (RELATIVE and IRELATIVE targets,
   what every symbol reference binds to; `__tls_get_addr` binds to ld.so's own). A glibc set's libraries are not seeded
@@ -448,7 +446,7 @@ for the unwinder). So for a glibc program:
   destructor run by libgcc_s's unwinder) passes; its lift is program + libstdc++ + libm + libgcc_s + libc + ld.so,
   ~498,000 instructions, 6.7 minutes, 820 MB. `rdsspq`/`incsspq` (CET shadow-stack hints libgcc's unwinder runs) are
   NOPs, as on a CPU without CET.
-- Superseded 2026-12-07 (second round): LD_BIND_NOW is gone (the lifter has fxsave/fxrstor/xsave/xrstor, and each lazy
+- LD_BIND_NOW is not used (the lifter has fxsave/fxrstor/xsave/xrstor, and each lazy
   PLT slot's first target is a seed), dlopen works for libraries the build finds, and libc is lifted once (below).
 - **The lift cache.** A glibc set's kit libraries (`KIT_SLOTS`: ld.so, libc, libm, libgcc_s, libstdc++, libpthread, ...)
   sit at fixed slots from LX_BASE, the same address in every program, and each is lifted as its own unit with all its
@@ -470,7 +468,7 @@ for the unwinder). So for a glibc program:
 
 
 
-- **Static (works).** The image is mapped at its base (a hint, never MAP_FIXED; a refusal is reported), brk follows
+- **Static.** The image is mapped at its base (a hint, never MAP_FIXED; a refusal is reported), brk follows
   it (1 GB reserved), and the stack is the one a Linux kernel builds: argc, argv, envp, then the auxiliary vector
   (AT_PHDR/PHENT/PHNUM, AT_PAGESZ 4096, AT_ENTRY, AT_RANDOM, AT_PLATFORM "x86_64", AT_HWCAP, ids, AT_EXECFN), rsp
   16-byte aligned on argc, rdx 0. All image pages are read-write: code is never run from them, so there is no W^X.
@@ -503,7 +501,7 @@ for the unwinder). So for a glibc program:
 
 ## 3. The two boundaries: the kernel and libc
 
-**Kernel boundary: system calls (works).** Every Linux system call lands in `lx_sys(id, args, cpu)` by name; the
+**Kernel boundary: system calls.** Every Linux system call lands in `lx_sys(id, args, cpu)` by name; the
 x86-64 and arm64 numberings are two arrays onto the same names (`lx_sysnr.h`, generated). This alone runs static
 programs, Go programs (Go makes its own system calls, no libc) and a static glibc. What differs and is converted:
 
@@ -550,14 +548,14 @@ nested `a64_go` (as `a64_call64`).
 
 ## 4. Threads, futex, signals
 
-- **Threads (works).** `clone(CLONE_VM|CLONE_THREAD|...)` and `clone3` -> a Mac pthread (4 MB host stack, for
+- **Threads.** `clone(CLONE_VM|CLONE_THREAD|...)` and `clone3` -> a Mac pthread (4 MB host stack, for
   runtime calls only) with its own register file: the parent's registers, rax 0, rsp the new stack, fs base the new
   TLS (CLONE_SETTLS), rcx/r11 as the syscall leaves them, entering the lifted code at the instruction after the
   syscall, which the lifter makes a block start. PARENT_SETTID/CHILD_SETTID write the tid; at exit (the `exit`
   call ends one thread) the CHILD_CLEARTID word is zeroed and its futex woken (pthread_join and Go depend on it); the
   last thread out ends the process with its status. gettid is a per-thread id (the main thread's is the pid);
   set_tid_address records the CLEARTID word.
-- **fork (works):** `fork`, `vfork` and `clone` without CLONE_VM are the Mac fork (the image and the lifted code are
+- **fork:** `fork`, `vfork` and `clone` without CLONE_VM are the Mac fork (the image and the lifted code are
   copied with the process; only the calling thread exists in the child, as on Linux); `wait4` converts the status
   and rusage. A vfork-style clone (CLONE_VM | CLONE_VFORK: glibc's posix_spawn, so system and popen) is a fork child
   too (it went down the thread path, and the child's execve replaced the whole program). `execve`: section 8c.
@@ -595,35 +593,35 @@ nested `a64_go` (as `a64_call64`).
 
 ## 5. /proc, /sys, /dev, paths
 
-- Made on open (works): `/proc/self/exe` (the Mac program; the program's files sit beside it in Contents/MacOS, as for
+- Made on open: `/proc/self/exe` (the Mac program; the program's files sit beside it in Contents/MacOS, as for
   .NET programs), `/proc/cpuinfo` (the cpuid features the lifter offers), `/proc/meminfo`,
   `/sys/devices/system/cpu/online|possible`. Next: `/proc/self/maps` (mach_vm_region), `/proc/self/fd/N` (F_GETPATH),
   `/proc/self/stat`, `/proc/stat`, `/etc/os-release`. `/dev/null`, `/dev/urandom`, `/dev/tty` exist on the Mac;
   `/dev/shm` -> shm_open; `/dev/input`, `/dev/dri`, `/dev/snd` are reached only through libraries (below).
-- **XDG (works):** XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME -> `~/Library/Application Support/<program>/...`,
+- **XDG:** XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME -> `~/Library/Application Support/<program>/...`,
   XDG_CACHE_HOME -> `~/Library/Caches/<program>`, XDG_RUNTIME_DIR -> $TMPDIR; set only when the user has not.
   Programs that ignore XDG and write `~/.game` keep doing so (same home).
-- **Package prefixes (works, 2026-12-08):** a package's files go into the app (`Contents/Resources/root`, its "/"),
+- **Package prefixes:** a package's files go into the app (`Contents/Resources/root`, its "/"),
   and an absolute path the program reads by (open, openat, stat, lstat, newfstatat, access, faccessat, readlink,
   chdir; stat64/statx on the 32-bit layer) that the Mac does not have but the package does is the package's copy
   (`lxc_pkg_path`): `/usr/share/games/<pkg>`, `/usr/share/fonts/...`, `/usr/share/locale/.../<pkg>.mo`, `/opt/<pkg>`,
   `/etc/<pkg>.conf`. Every path the Mac has stays the Mac's (`/etc/hosts`, `/tmp`, the home folder); writes go where the
   program names them.
-- **A .deb's dependencies (works, 2026-12-08):** a .deb carries none of the packages its `Depends` names (its data
+- **A .deb's dependencies:** a .deb carries none of the packages its `Depends` names (its data
   package, the libraries it links). intake unpacks it with them (`deb_deps`): the closure of `Pre-Depends`/`Depends`
   (alternatives: the first Debian has; virtual names: their provider) from Debian 13's Packages index of one pinned
   snapshot (`DEBIAN_SNAPSHOT`, its SHA-256 in `DEBIAN_INDEX`, the file InRelease of 2026-11-21 lists), each package
   fetched from snapshot.debian.org and checked against the size and SHA-256 that index gives it, unpacked into the same
   folder. Not fetched: glibc's set (the userland kit) and what the bridges and absent stand-ins answer (SDL2, GL, X11,
   xcb, ALSA, PulseAudio, Vulkan, Wayland, GBM, DRM, `DEB_SKIP`). At most 400 packages and 2 GB.
-- **Bridge headers in the kit (works, 2026-12-08):** the x86-64 and arm64 userland kits carry the C headers every
+- **Bridge headers in the kit:** the x86-64 and arm64 userland kits carry the C headers every
   bridge reads its API from (libsdl2-dev, libgl-dev, libegl-dev, libglx-dev, mesa-common-dev, the X11/xcb/ALSA/
   PulseAudio/Vulkan -dev packages, libc6-dev, linux-libc-dev: `BRIDGE_DEV_AMD64`/`_ARM64`), so a .deb that needs SDL2
   builds on a Mac with none of them. SDL's va_list and scanf functions (SDL_vsnprintf, SDL_vsscanf, SDL_sscanf,
   SDL_vasprintf), which the bridge cannot hand to the Mac's SDL, are answered by the program's own glibc (`GUEST_LIBC`:
   the stub jumps to it through its PLT).
 
-## 5b. GTK 3 (begun 2026-12-09, mousepad)
+## 5b. GTK 3
 
 What a Debian GTK 3 program needs on the Mac, found by linking mousepad (Debian 13, amd64) offline with its 133
 packages (45 MB): 72 modules, nothing unresolved, once the following were in place.
@@ -647,7 +645,7 @@ packages (45 MB): 72 modules, nothing unresolved, once the following were in pla
 - **Next (not done):** the X11 layer's coverage of what GTK 3 calls at run time (XKB, visuals with depth 32,
   properties, selections, XIM answered absent), measured on the first run with DAISY_X11_TRACE=1; GDK's async requests
   (`_XGetRequest` answered 0) if a path reaches them.
-- **After the first run (2026-12-08, M4, rc 79 at XAddConnectionWatch).** One batch from that run's stops and an offline
+- **After the first run.** One batch from that run's stops and an offline
   census of the closure (tools/lx_census.py for X; every libc wrapper the closure imports checked against the 64-bit
   table). System calls added: statx (its device given as the major and minor that makedev turns back into stat's
   st_dev), statfs and fstatfs (ext4's magic on a local volume, NFS's on a remote one), eventfd and eventfd2 (an 8-byte
@@ -666,7 +664,7 @@ packages (45 MB): 72 modules, nothing unresolved, once the following were in pla
   XInput, RandR, RENDER, SHAPE and MIT-SHM calls, whose libraries are absent stand-ins answering 0 (each extension's
   query says "not present" first). Not in the table yet (no caller expected): waitid, recvmmsg/sendmmsg, mount and the
   namespace calls, setuid and friends. Proof: tests/linux/fscalls.c in the x86-64 suite (a no-libc probe of each call).
-- **A read-only review of linux/ and elf2mac (2026-12-08), fixed in one batch.** One errno table (lx_common.c) with
+- **A read-only review of linux/ and elf2mac, fixed in one batch.** One errno table (lx_common.c) with
   macOS's 11 as Linux's EDEADLK (35), and ETIME, EOWNERDEAD, ENOTRECOVERABLE, ENOATTR->ENODATA added; 64-bit record
   locks (F_GETLK/SETLK/SETLKW, the OFD ones as the process's); SA_RESTART for sockets, flock, getrandom; mmap off the
   16 KB page grid (a 4 KB file offset or fixed address) made of whole host pages filled from the file, and
@@ -701,7 +699,7 @@ packages (45 MB): 72 modules, nothing unresolved, once the following were in pla
   (tests/linux/sysnr_check.py; armhf's index checked against InRelease): 1,052 numbers, none differ. 32-bit record
   locks are the Mac's (the 32-bit and 64-bit struct flock of each ISA, MIPS's command numbers); 32-bit SysV shared
   memory (shmget/shmat/shmdt/shmctl and ipc()) is an unlinked file mapped MAP_SHARED into the window per attach.
-- **The Mac libraries behind the bridges, outside DAISY.app (2026-12-08).** SDL2 2.32.10 and MoltenVK 1.4.2 - the
+- **The Mac libraries behind the bridges, outside DAISY.app.** SDL2 2.32.10 and MoltenVK 1.4.2 - the
   universal (x86_64 + arm64) files the app ships in its Frameworks - are pinned in tools/elf2mac.py MAC_LIBS (each
   release archive's SHA-256 and the library's inside it; the disk image attached read-only, never shown) and fetched
   into DAISY's cache (~/Library/Caches/DAISY/mac-libs, DAISY_MAC_LIBS) by any build that bridges them; linux/
@@ -709,7 +707,7 @@ packages (45 MB): 72 modules, nothing unresolved, once the following were in pla
   are the system's (OpenGL.framework) or the layer's own (X11, ALSA, PulseAudio); EGL has no Mac library DAISY ships.
   GTK 3 printing: the Print to File back-end is linked (PDF, PostScript, SVG through cairo); CUPS's is not, and GTK
   skips a back-end that does not load, so the dialog lists no printers from it rather than failing.
-- **Fast rebuild (2026-12-08).** The x86-64 route's program unit (the program and the package's libraries, placed for
+- **Fast rebuild.** The x86-64 route's program unit (the program and the package's libraries, placed for
   it) is in the lift cache too, keyed on every module's bytes and place, discovery's starting points inside them and
   the relocated image they hold, beside the lifter fingerprint (lift_a64.py, lx_cpu.h, the runtime headers, the
   discovery code, the compiler and flags). A change to the Linux layer alone (linux/*.c and .m, the X11 layer) changes
@@ -718,7 +716,7 @@ packages (45 MB): 72 modules, nothing unresolved, once the following were in pla
   SHA-256 (~/Library/Caches/DAISY/debs, DAISY_DEB_CACHE; checked again on use), so the closure is not downloaded
   again either.
 
-## 5c. Qt 5 and Qt 6 (begun 2026-12-09, JuffEd and FeatherPad)
+## 5c. Qt 5 and Qt 6
 
 Two Linux-only Qt text editors from Debian 13 amd64: **JuffEd** 0.10 (Qt 5.15, 94 packages, 39 MB) and **FeatherPad**
 1.6.1 (Qt 6, 93 packages, 37 MB). Found offline with `tools/lx_census.py` (reads the files: nothing compiled, linked
@@ -743,7 +741,7 @@ the changes below, nothing unresolved and nothing the X11 layer does not answer.
   xcb_put_image with how many of its pixels differ from the first (the test's evidence that the program drew).
 - Fonts: fontconfig and FreeType lifted, /etc/fonts and the DejaVu fonts from the package through the path map. D-Bus:
   libdbus lifted, no session bus (QtDBus reports it and the editors go on).
-- **Second batch (2026-12-09).** Done in tools/elf2mac.py: a closure with QtGui also fetches Qt's SVG image and
+- **Second batch.** Done in tools/elf2mac.py: a closure with QtGui also fetches Qt's SVG image and
   icon plug-ins (qt6-svg-plugins, libqt5svg5: FeatherPad's icons are SVG), which the link then includes with the other
   plug-ins. For the Linux layer's owner (a second patch, on the first): the clipboard and the Mac's pasteboard both ways
   (a copy in the program: the layer asks the owner for UTF8_STRING at once and puts the answer on the pasteboard; while
@@ -775,12 +773,12 @@ over 256 KB, drag and drop, the primary selection.
 
 | Linux | onto | reuse in DAISY |
 |---|---|---|
-| **SDL2 / SDL3 / SDL 1.2** (most Linux games) | a native arm64+x86_64 Mac SDL2 (zlib licence) in the app, through the SysV bridge; SDL 1.2 via sdl12-compat; the program's own libSDL2.so is not lifted | SDL structs are the same on every platform for one version (SDL_SysWMinfo excepted); SDL_RWops and audio/thread callbacks bridge both ways. **SDL2 works (2026-12-07)**, below |
+| **SDL2 / SDL3 / SDL 1.2** (most Linux games) | a native arm64+x86_64 Mac SDL2 (zlib licence) in the app, through the SysV bridge; SDL 1.2 via sdl12-compat; the program's own libSDL2.so is not lifted | SDL structs are the same on every platform for one version (SDL_SysWMinfo excepted); SDL_RWops and audio/thread callbacks bridge both ways. **SDL2 works**, below |
 | GLFW, GLUT | native Mac builds, same way | |
 | OpenGL through GLX | contexts drawing into IOSurfaces shown on a layer | `w64/glcore.h` (shared by wgl.m and gl32.m); glXGetProcAddress -> the same generated table (`gl_gen64.h`) |
 | EGL / GLES | ANGLE on Metal (BSD) | |
 | Vulkan | MoltenVK or KosmicKrisp on Metal; SPIR-V -> MSL by SPIRV-Cross harvested at build time (B4 rule) | |
-| X11 (Xlib/xcb) | an in-process X client library on AppKit: windows = NSWindow, events from NSEvent, XImage/XPutImage -> CGImage, keysyms from key codes; no X server, no XQuartz. **Built 2026-12-07** (below) | `win.h` window creation off the main thread (mkns) |
+| X11 (Xlib/xcb) | an in-process X client library on AppKit: windows = NSWindow, events from NSEvent, XImage/XPutImage -> CGImage, keysyms from key codes; no X server, no XQuartz (details below) | `win.h` window creation off the main thread (mkns) |
 | Wayland | wl_surface -> NSWindow with a CAMetalLayer, xdg-shell -> window management, wl_seat -> input | |
 | ALSA, PulseAudio, PipeWire | AudioQueue output (and input) | the WASAPI device in `w64/game.m` |
 | OpenAL | OpenAL Soft (LGPL) built for the Mac | `runtime/openal32.c` |
@@ -788,7 +786,7 @@ over 256 KB, drag and drop, the primary selection.
 | fontconfig + FreeType | lifted with the program, with a generated fonts.conf listing /System/Library/Fonts, /Library/Fonts, ~/Library/Fonts | |
 | GTK 3/4, Qt 5/6 | lifted with the program onto the X11 layer first; native Mac Qt (same version) later | |
 
-**The bridge (built 2026-12-07, `BRIDGES` in tools/elf2mac.py, `linux/lx_bridge.c`).** A bridged soname is never the
+**The bridge (`BRIDGES` in tools/elf2mac.py, `linux/lx_bridge.c`).** A bridged soname is never the
 package's file: the build generates a stub library of that soname (clang + ld.lld) exporting every function the C
 headers in the kit declare (`c_api`: Debian's libsdl2-dev, 877 SDL functions), each `mov eax, LX_BRIDGE_NR + id;
 syscall; ret`. ld.so loads it as any library; `lx_syscall` sends the number to `lx_bridge`, which calls the Mac
@@ -804,7 +802,7 @@ against Debian's libsdl2-dev: the Mac's SDL 2.32 (Homebrew's sdl2-compat in this
 opens a window, the Metal renderer clears it to 0x2080c0 and fills a rectangle, SDL_RenderReadPixels reads
 ff2080c0 and ffff1000 back, float scale arguments and float results through pointers round-trip, and an event watch
 (a callback from the Mac's SDL into lifted code) runs once; SDL_SetError (variadic) stops with its name.
-**Second round (2026-12-07).**
+**Second round.**
 - *GL, EGL, Vulkan.* libGL.so.1 (Debian's libgl-dev headers: gl.h, glext.h, glx.h, khrplatform.h; 3,027 functions)
   goes to Apple's OpenGL.framework; the context is the Mac's (SDL_GL_CreateContext makes it; DAISY's own GL layer in
   `w64/` serves WGL programs and is not needed under SDL). libEGL.so.1 (157) and libvulkan.so.1 (vulkan_core.h, 670;
@@ -819,8 +817,8 @@ ff2080c0 and ffff1000 back, float scale arguments and float results through poin
   versions the program asks for (ALSA_0.9, PULSE_0). Proven: `sdlgl.c` (GL 2.1 Metal on an Apple-silicon Mac) clears a
   framebuffer object to (0.2, 0.4, 0.6) and draws a red triangle; glReadPixels reads 336699ff and ff0000ff; the
   framebuffer functions came only from SDL_GL_GetProcAddress, glClearColor from glXGetProcAddressARB, glGetString from
-  eglGetProcAddress. `vkprog.c` on this Mac (no MoltenVK installed): told "no driver", not stopped; the MoltenVK path is
-  wired, not yet run.
+  eglGetProcAddress. `vkprog.c` with no MoltenVK installed: told "no driver", not stopped; the MoltenVK path
+  itself is untested.
 - *Callbacks on the Mac library's threads.* The first callback on a thread the program did not create gets a guest
   thread there (`foreign_thread`, lx_rt.c): registers, a 1 MB stack, and glibc TLS made by ld.so's own
   `_dl_allocate_tls` run on a zeroed provisional block, given pthread_create's header (self pointers, the main
@@ -846,7 +844,7 @@ pa_stream, mainloops), PipeWire; glX/egl context functions (programs that make t
 SDL's), Vulkan run against MoltenVK, callbacks on a Mac library's thread delivering signals or faulting (the guest
 thread there has no signal frame), structures by value (SDL_GUID), va_list parameters.
 
-**X11 (built 2026-12-07, `linux/lx_x11.c`, `linux/lx_x11mac.m`, `linux/lx_x11.h`).** An in-process Xlib, XCB, MIT-SHM
+**X11 (`linux/lx_x11.c`, `linux/lx_x11mac.m`, `linux/lx_x11.h`).** An in-process Xlib, XCB, MIT-SHM
 and GLX on AppKit, bridged like the libraries above (libX11.so.6, libxcb.so.1, libXext.so.6, libGL.so.1's glX
 functions; libXrender.so.1, libXi.so.6 and libXrandr.so.2 answer "absent": every function 0/False/NULL, XIQueryVersion
 BadRequest). Two halves, because Xlib's headers and AppKit's cannot share a file (Cursor, Picture, Region): the Xlib
@@ -886,7 +884,7 @@ as "A" with Shift; WM_NAME; MIT-SHM into a pixmap 00ff80; RENDER absent), `glxpr
 cleared to 4080bf with a green quad, the same from glReadPixels and from XGetImage after glXSwapBuffers, framebuffer 0
 after the program's own), `xcbprog.c` (the same window model through XCB). Negative control: XkbGetKeyboard stops the
 program by name.
-**Selections, the clipboard, drag and drop (2026-12-08, `tests/linux/x11sel`, 20 arms, PASS on Apple silicon).**
+**Selections, the clipboard, drag and drop (`tests/linux/x11sel`, 20 arms).**
 Xlib (GTK's XSetSelectionOwner, XGetSelectionOwner, XConvertSelection) and XCB (Qt's) share one owner table. The Mac
 is two windows of the layer: the pasteboard (an X client and owner) and the source of a drop. When the program takes
 CLIPBOARD, PRIMARY or XdndSelection, the layer asks the owner at once, as a clipboard manager does: TARGETS, then text
@@ -949,7 +947,7 @@ so what matters is what they ask of the layer:
 - **Licences:** glibc and OpenAL Soft are LGPL (shipped as a kit with source); SDL, ANGLE, MoltenVK, SPIRV-Cross are
   permissive.
 
-## 8. Hook into intake (written 2026-12-07, selftest arms not yet run)
+## 8. Hook into intake
 
 `tools/intake.py` (`linux_sniff`, `linux`), Windows rules first wherever an input could be either:
 - A file that can only be Linux, told from its first bytes (an ELF or AppImage, .deb, .rpm, snap/squashfs, makeself
@@ -973,7 +971,7 @@ so what matters is what they ask of the layer:
 - `elf2mac.identify` now streams .deb, .rpm and tarball members and reads only an AppImage's head (it read whole
   files, gigabytes for a big package).
 
-## 8b. i386 programs (written 2026-12-08; a glibc program PASS on Apple silicon the same day)
+## 8b. i386 programs
 
 A 32-bit x86 Linux program (ELF class 32, EM_386) becomes a native Mac program the way an x86-64 one does: its code is
 lifted ahead of time to C and compiled for this Mac. Nothing interprets, translates or emulates it at run time.
@@ -1042,7 +1040,7 @@ lifted ahead of time to C and compiled for this Mac. Nothing interprets, transla
   `int 0x80`/`gs:`/`%gs` in the emitted C, MMX on `c->mm[]`, a computed goto). The glibc arm needs `DAISY_DEBROOT32`: an unpacked Debian i386 root with
   libc6-dev:i386 (or the kit plus crt files) to compile `tests/linux/glibc/cprog.c` with `-m32`.
 
-## 8c. What the three layers share (linux/lx_common.c, written 2026-12-08)
+## 8c. What the three layers share
 
 The x86-64 and arm64 layer (`lx_sys.c`) and the i386 one (`lx32_sys.c`) answer these through one file, which takes
 host pointers and the guest's own layouts (a 32-bit msghdr, a 32-bit timeval) from its caller. Its selftest
@@ -1074,7 +1072,7 @@ host pointers and the guest's own layouts (a 32-bit msghdr, a 32-bit timeval) fr
   12-bit signed fields (sign-extended as the kernel does: the i386 layer read them zero-extended). Linux's
   CLOCK_MONOTONIC is the Mac's CLOCK_UPTIME_RAW in every layer (the i386 one used CLOCK_MONOTONIC).
 
-## 8d. 32-bit ARM programs (written 2026-12-08)
+## 8d. 32-bit ARM programs
 
 armhf (ARMv7, VFPv3, hard-float) and armel Linux programs, EM_ARM. No Mac can run AArch32 code (Apple silicon has no
 AArch32 state), so the code is lifted, A32 and Thumb-2, by `tools/a32lift/la32.py` to C over a register file
@@ -1113,10 +1111,10 @@ AArch32 state), so the code is lifted, A32 and Thumb-2, by `tools/a32lift/la32.p
   0xe0000000). The armhf kit (`USERLAND_ARMHF`: libc6 2.41-12+deb13u5, libgcc-s1 and libstdc++6 14.2.0-19, SHA-256 as
   Debian's armhf index lists them, SHA-1 for snapshot.debian.org).
 
-Proof so far (2026-12-08, an Apple-silicon Mac under memory pressure, so the small parts only):
+Tests:
 - `tests/linux-arm32/a32probe.c`, built as Thumb-2 and as A32 (`build.sh`: clang + ld.lld, no C library), lifted and
   run: every line equal to the same source compiled for the Mac itself (`a32probe.expect`, -DHOST), exit 42, on the
-  arm64 slice and on the x86_64 slice (under Rosetta here, the Intel check only). Its lines cover 64-bit arithmetic,
+  arm64 slice and on the x86_64 slice (under Rosetta). Its lines cover 64-bit arithmetic,
   shifts and rotates by register, clz/rev/rbit, division, saturation, bit fields, a switch, recursion, a function
   table, signed loads, unaligned words, a structure copy, atomics (32- and 64-bit), double and float arithmetic and
   conversions, NaN compares, the thread pointer three ways, and a signal handler through rt_sigaction, kill and
@@ -1131,41 +1129,3 @@ Proof so far (2026-12-08, an Apple-silicon Mac under memory pressure, so the sma
   left unlifted (NEON in glibc's NEON-only variants, and data decoded as code, which no path reaches). Compiling and
   running it is `tests/linux-arm32/proof.sh <work> arm64 glibc` on a build Mac.
 
-## 9. What remains, in order
-
-Done this round (proven above): D1 unpack and ranking; D2 threads, fork/wait4, signals; the first step of the
-build-time dynamic linker; glibc with ld.so lifted (section 2a, steps (a)-(d)).
-
-D1 intake: (1) the hook (section 8): run its selftest arms, then ship elf2mac.py and linux/ in the app kit; (2) DAISY.app lists Linux candidates (C2); (3) a real AppImage,
-snap and .rpm through `unpack` (so far a real .deb: a 50 MB static Go program, ranked first by name; the AppImage,
-snap, ISO and makeself cases are proven on images made by the selftest).
-D2 the Linux layer: (1) the userland kit: done 2026-12-07 (section 2a: Debian's hello, C, C++; lazy binding through
-the lifted fxsave resolver; dlopen of libraries the build finds; libc lifted once into the lift cache; `--kit`). Left in
-it: (1a) where the kit comes from when a package does not carry glibc (Debian's packages fetched and pinned by version,
-or shipped with DAISY) and its licence notes; (1b) libraries named only at run time; (1c) the app kit: elf2mac,
-linux/ and a prebuilt lift cache shipped so a user's first glibc program does not wait five minutes for libc;
-(1d) the bridge beyond SDL2 (section 6): GL/EGL and Vulkan get-proc-address tables, ALSA/PulseAudio on AudioQueue,
-callbacks on the Mac library's own threads, callbacks with float arguments, printf-like variadic calls;
-(2) the rest of the linker: dlopen/dlsym from the built set, DT_FINI_ARRAY at exit, dl_iterate_phdr, a
-fixed-address (non-PIE) dynamic program; (3) execve (the lifted twin, `#!` scripts); (4) the SysV bridge and native
-SDL2; (5) GLX on glcore.h, ALSA/Pulse on AudioQueue, X11 subset, fontconfig; (6) the remaining system calls
-(sockets with sockaddr conversion, epoll/eventfd/timerfd/inotify on kqueue, statx, mremap, memfd, setitimer).
-Lifter: a load whose result is never read was dropped by the C compiler, fault and all (a guard-page probe never
-faulted). Written 2026-12-07, not yet run: in precise mode (the default for 64-bit) every load of an instruction that
-can fault goes through a kept form (`LD32k`, `LD32ok`, ...: the loaded value is an input of an empty asm, so the load
-stays while it can still be scheduled; emitted into the generated header only in precise mode, so
-`DAISY_A64_PRECISE=0` is unchanged). `tests/linux/sig.c` gains a dead `mov` and a dead `test` that must each deliver
-SIGSEGV at their rip, and its no-handler control now uses a dead load. Not covered: accesses through a raw `MEM()`
-pointer (string fast paths, x87 80-bit, 32-byte vectors). This also applies to every 64-bit Windows lift.
-D3 code: (1) a real gcc `-static` glibc program and a Go program through `build` (no Linux toolchain on a development Mac:
-build them on an Intel Mac or take distro binaries); (2) jump tables of absolute 8-byte entries in fixed-address code;
-(3) Intel: guard the arm-only builtins in `runtime/arm64/x86cpu.h` (`__builtin_arm_yield`, crc32c) and build
-universal from one lift; (4) run the arm64 glibc proof (section 1) and an arm64 Debian package end to end.
-D3b riscv64 and ppc64le (section 1b): (1) run `tests/linux-glift/glibc/proof.sh` for both machines, static then
-dynamic, on a build Mac (and the x86_64 slice on an Intel Mac); (2) threads in the probes (`clone` with a TLS register
-the program sets itself); (3) done 2026-12-08: bridges, absent stand-ins, libraries without glibc (tests/linux-glift/dyn),
-big-endian ppc64 named and refused; left: callbacks with floating-point arguments, the refused by-value forms above, a
-real SDL2/GL program end to end; (4) the vector extension (RVV) and
-POWER9 (ISA 3.0) if a real program needs them, each told to the program only once it is lifted.
-D4: corpus of Linux-only programs (static busybox, a Go tool, SDL2 games' Linux builds, AppImages, .debs), one round
-on an Intel Mac (x86_64) and an Apple-silicon Mac (arm64).

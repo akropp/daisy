@@ -42,17 +42,7 @@ python3 pe2mac/macho64.py <program>           what the front end reads from a pr
     - `__thread` variables get a per-thread copy of the image's template;
     - `%gs` is the thread's TSD, which on arm64 is `tpidrro_el0`.
 
-## 2. Batches
-
-| batch | what | state |
-|---|---|---|
-| 1 | a command-line C/ObjC program and a simple Cocoa app (window, view subclass, delegate, timer); `tests/mac64` | `tests/mac64/run.sh` on Apple silicon: the ABI check, the C programs and the Objective-C program PASS; the Cocoa app not yet run; the unit test passes (16 arms) |
-| 2 | exceptions through the program's frames; signals delivered at the next dispatch or loop back-edge with an x86-64 ucontext; typed callbacks (function pointers whose prototype the SDK spells, blocks with a signature) | written; the unit test passes 21 arms (an NSException landing in the program's @catch, one passing to the Mac's caller, a signal raised mid-call, a rect-taking callback typed vs untyped); its run is in progress |
-| 3 | the app's own libraries and frameworks (x86_64 dylibs in the bundle: lifted with the program, one image each), plug-ins and bundles loaded at run time (`dlopen` of an x86_64 Mach-O), helper programs in the app | written; `tests/mac64/l1` (a library by `@rpath`, a plug-in bundle by `dlopen` and `NSBundle`); its run is in progress; not yet a real app |
-| 4 | C++ programs: the x86-64 libc++ ABI differs from arm64's (std::string's layout, type_info comparison), so the program's libc++ imports go to LLVM's libc++ built for arm64 with x86-64's choices (`tools/cxx_kit.py`) | written; `tests/mac64/cx1`, abi_test arms 22-24 |
-| 5 | batch 4's C++ limits; AVX; Metal and OpenGL apps; programs with a JIT (section 7) | written; `tests/mac64/cx2`, `mt1`, `gl1`, `jt1`, abi_test arms 25-26 |
-
-## 3. Exceptions and signals (batch 2)
+## 3. Exceptions and signals
 
 - **Exceptions**: every call the program makes to the Mac is guarded (`runtime/m64/m64exc.mm`); an exception from it
   (the Mac's, or the program's own `@throw`/`throw`, which go through the Mac's `objc_exception_throw`/`__cxa_throw`) is
@@ -67,7 +57,7 @@ python3 pe2mac/macho64.py <program>           what the front end reads from a pr
   the mcontext are taken. A fault in the program's code goes to its SIGSEGV/SIGBUS handler, if it has one. A blocking
   call with SA_RESTART restarts before the handler runs (on an Intel Mac the handler runs during the call).
 
-## 4. The app's own libraries, plug-ins and helpers (batch 3)
+## 4. The app's own libraries, plug-ins and helpers
 
 - `tools/build_m64.py` follows the program's load commands (`@rpath` with every `LC_RPATH` on the chain,
   `@executable_path`, `@loader_path`, absolute paths outside the system): every x86-64 library it finds is lifted
@@ -85,7 +75,7 @@ python3 pe2mac/macho64.py <program>           what the front end reads from a pr
 - Other programs in the app (a helper in `Contents/MacOS`, an XPC service, a login item) are rewritten one by one,
   each with its image in the `Resources` beside it (`<name>.m64.img`).
 
-## 5. C++ programs (batch 4)
+## 5. C++ programs
 
 - The program's own code holds libc++'s templates expanded with x86-64's layouts. Apple's arm64 libc++ lays a
   std::string out differently (its "alternate" layout) and compares type_info differently, so the program's libc++

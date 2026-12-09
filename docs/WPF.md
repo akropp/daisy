@@ -1,4 +1,4 @@
-# WPF on the Mac (map item A7)
+# WPF on the Mac
 
 A WPF program is compiled like any other managed program (tools/daisynet.py: netfix, NativeAOT, DAISY's Windows layer).
 Its IL builds; what it lacks is the native half of WPF. On Windows that half is six DLLs and the graphics stack under
@@ -102,13 +102,13 @@ DirectWriteForwarder (MIT, C++/CLI) wraps DWrite: `DWriteCreateFactory`, the sys
 font faces (glyph indices, design metrics, font tables), font files and loaders, and the text analyzer (script
 analysis, glyph shaping, placements). The w64 side provides those COM interfaces over CoreText: `CTFontCopyTable` gives
 the raw OpenType tables, so metrics (`hhea`, `OS/2`, `hmtx`, `head`) come from the font itself exactly as DWrite reads
-them; shaping uses CoreText's own (`CTRun` glyphs and advances). Open question for the main session: netfix removes
-DirectWriteForwarder's CRT start-up, but its native method bodies still need a compiler. Either netfix keeps them out
-and they are recompiled from the dotnet/wpf C++ source with clang into a native object that daisynet links (the
-C++/CLI managed-to-native calls become direct calls), or the C++/CLI wrapper is rewritten as C# over a flat DWrite.
+them; shaping uses CoreText's own (`CTRun` glyphs and advances). netfix removes DirectWriteForwarder's CRT start-up
+and gives its native method bodies throwing IL bodies (section 9). If one of them turns out to be on a program's path,
+it can be recompiled from the dotnet/wpf C++ source with clang into a native object that daisynet links (the C++/CLI
+managed-to-native calls become direct calls), or the C++/CLI wrapper rewritten as C# over a flat DWrite.
 The first keeps WPF's own font logic and is the recommendation.
 
-### WIC: ImageIO (slice 1, done)
+### WIC: ImageIO
 
 `w64/wic.c`: factory, decoders (PNG, JPEG, GIF, BMP, TIFF, ICO/CUR, WebP, HEIF via ImageIO), frames, memory bitmaps
 with locks, format converter, scaler, clipper, flip/rotator, palettes, pixel-format and codec information, IWICStream,
@@ -151,7 +151,7 @@ pixels with a capture of the same program on Windows.
 
 ## 4. Changes outside the new files
 
-Both are in (main session): `winlayer()` binds `_w_<module>_<name>` by the import's own module key, so
+`winlayer()` binds `_w_<module>_<name>` by the import's own module key, so
 `wpfgfx_cor3`, `presentationnative_cor3` and `penimc_cor3` resolve; `FEATURES` carries
 `Switch.System.Windows.Input.Stylus.DisableStylusAndTouchSupport=true`.
 
@@ -211,7 +211,7 @@ it (256 MB by default, then it stops and says so). `python3 tools/milreplay.py <
 Not in yet: glyph-cache and glyph-run exports (step 5), geometry utilities (`MilUtility_*`), render targets for
 `RenderTargetBitmap`, D3DImage/InteropBitmap, media (`MILMedia*`, `MilResource_SendCommandMedia`), colour contexts.
 
-## 7. The renderer (step 4)
+## 7. The renderer
 
 `w64/wpfgfx_draw.c` keeps the server-side resources per channel and draws each window target with CoreGraphics:
 
@@ -246,7 +246,7 @@ friends); image, visual and drawing brushes; dash styles; brush RelativeTransfor
 Pad); opacity masks; effects; animations (base values are drawn); segment gap flags (gaps are stroked); 3D; DPI scale
 beyond 1:1 (one device pixel is one surface pixel); a Caps reply for the rendering tier.
 
-## 8. Text (step 5)
+## 8. Text
 
 **The path a TextBlock takes.** TextFormatterImp tries SimpleTextLine (managed) first; it falls back to FullTextLine,
 which needs PresentationNative's line services, only when a run is not "simple". Simple means: every character's
@@ -281,10 +281,9 @@ families, font lists, fonts (weight/stretch/style from OS/2, localized names fro
 DWrite's COM interfaces as IL `calli` with an unmanaged calling convention, which NativeAOT compiles; those calls land on
 `dwrite.c`'s vtables, and `DWriteCreateFactory` is reached through LoadLibrary/GetProcAddress, which the layer
 answers from its own table. What NativeAOT cannot compile are methods whose bodies are machine code (C++/CLI's native
-functions: the TrueType subsetter used for XPS font embedding, CRT helpers). `tools/wpf_census.py` now lists them
-("methods with machine-code bodies"). Each one netfix should either give a throwing IL body (main session: a netfix
-change) or, if one turns out to be on the window path, build from DirectWriteForwarder's MIT C++ source with clang into
-a native object daisynet links.
+functions: the TrueType subsetter used for XPS font embedding, CRT helpers). `tools/wpf_census.py` lists them
+("methods with machine-code bodies"). netfix gives each one a throwing IL body; one that turns out to be on the window
+path would instead be built from DirectWriteForwarder's MIT C++ source with clang into a native object daisynet links.
 
 **Glyph runs.** `MilCmdGlyphRunCreate` (76-byte packet, then glyph indices, advances and optional offsets) is kept like
 any resource; `DrawGlyphRun` draws it with CoreText from the IDWriteFont it carries (the engine releases the reference
@@ -339,8 +338,8 @@ above does the layout; the binding maps those callbacks onto it. It is written a
 LineServicesCallbacks.cs and checked against a FullTextLine trace from a real run (an Intel Mac), because the callbacks'
 order and units can only be confirmed there.
 
-**DirectWriteForwarder's machine-code bodies.** `docs/netfix-cppcli-native.patch` (for the main session to apply to
-`net/fix/Program.cs`): in a C++/CLI assembly, every method whose code type is Native or Unmanaged (and is not a
-P/Invoke) gets an IL body that throws PlatformNotSupportedException naming it. `git apply --check` passes; it has not
-been compiled here (no .NET SDK on this machine).
+**DirectWriteForwarder's machine-code bodies.** NativeAOT cannot compile a C++/CLI method whose body is machine code.
+`net/fix/Program.cs` gives every such method (code type Native or Unmanaged, other than a P/Invoke) an IL body that
+throws PlatformNotSupportedException naming it, so a program that reaches one fails by name instead of the build
+failing. `tools/wpf_census.py` lists them.
 

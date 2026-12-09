@@ -45,14 +45,6 @@ What a test cannot settle by code is reported UNKNOWN, never passed: on macOS 27
 another process and takes a folder and name only from a person's click, a key from the keyboard itself needs the
 Accessibility permission, and sound reaching the speakers needs a listener.
 
-## 3. State (end of 2026-12-08)
-
-| program | Apple silicon | Intel Mac |
-|---|---|---|
-| LWJGL game (Mindustry) | DONE: converted and run | OPEN: its run was cut short, to run again |
-| Swing app (SwingPad) | DONE: both runs (sandboxed, full access) pass, 20 checks, exit 0, quit handler and shutdown hooks, 3 system panels; the panel's own OK by code is UNKNOWN (a person's click) | not yet run |
-| libGDX game (GdxProbe) | WRITTEN, not yet run | WRITTEN, not yet run |
-
 ## 4. Not covered
 
 Programs that generate bytecode while running (class loaders defining classes from bytes, `java.lang.reflect.Proxy`

@@ -1955,7 +1955,7 @@ static int x_mb_text_list_to_text_property(Display *dp, char **list, int n, int 
 }
 
 /* ---------------------------------------------------------------- what GTK 3, GDK and cairo ask beyond the above */
-/* measured with tools/lx_census.py on mousepad's closure (Debian 13, 2026-12-08): the libX11 calls it imports that the
+/* measured with tools/lx_census.py on mousepad's closure (Debian 13): the libX11 calls it imports that the
    layer did not answer. The display has no internal connections (it is in-process), so a connection watch is accepted
    and never called; extensions a library registers itself (cairo's close-display hook) get codes of their own; the
    XKB extension is reported absent (XkbQueryExtension False), so GDK keeps the core keyboard map, and the rest of the

@@ -1,7 +1,7 @@
 # DAISY on arm64: native Apple silicon output
 
-Today DAISY emits x86-64 code, so a converted app runs on Apple silicon only through Rosetta. This note is the plan
-and the current state of native arm64 output. Status at the end.
+DAISY's output runs natively on Apple silicon: the rewritten code is compiled for arm64, and the same lift is compiled
+for x86_64 for Intel Macs. This note describes how the arm64 output is made and checked.
 
 ## 1. The route: lift each basic block to C, compile with clang
 
@@ -190,75 +190,3 @@ must come out wrong.
 loop) natively for arm64, natively for x86-64 under Rosetta, through the DAISY x86-64 path and through the arm64 path:
 medians of 5 runs, every variant must print the same.
 
-## 6. Next
-
-1. **Entries from native code** (`w64/a64entry.h`): a program function our code calls is swapped first for a
-   native entry slot (`a64_cbm`), which saves x0-x7 and d0-d7, puts each in its Windows position, runs the lifted
-   function and returns rax in x0 and xmm0 in d0. Which positions are floating point comes from the callback's C type
-   (typed parameters, `A64_FN`) or, where the runtime does not know the type, from the lifter
-   (`lift_a64.py arg_kinds`: an xmm argument register read before it is written while its integer twin is not, or a
-   stack argument loaded into an xmm register; a table per module, `a64_mod64.sig`). A pointer called without
-   conversion still faults; the fallback now passes floating point arguments by the lifter's table. Left: that table
-   is a guess from the callee's side (a floating point argument the function never reads shifts the ones after it),
-   and a native call with more than eight integer or eight floating point arguments loses the ones on the arm64
-   stack.
-2. **Speed**: a native-to-program callback costs about 190 ns (bench64 1.96 s against 0.46 s without callbacks).
-   Registers across blocks go through `cpu_t`; passing them as arguments with `preserve_none` would keep them in arm64
-   registers across tail calls, and block merging would remove most dispatches.
-3. **Self-modifying and run-time-made code** (Delphi window procedure thunks are handled by pattern, as on x86-64):
-   anything else is decided by its generator (docs/CODEGEN.md: swapped, refused code memory, or
-   stopped by name). DAISY never interprets or translates machine code at run time.
-4. Running the certifier against an Intel Mac.
-5. **x87 range**: `fsin`, `fcos`, `fsincos` and `fptan` of a finite value of 2^63 or more leave it unchanged and set C2
-   on x86; the lifter computes the function and clears C2.
-6. **Memory order cost**: measure `tso` against `nostack` and `none` (`speed.py` builds all three); a cheaper sound
-   policy would order only accesses the lifter cannot prove thread-local (a frame whose address never escapes).
-
-## Status
-
-Run on an Apple silicon Mac (macOS 26.5), `tests/arm64/diff.sh <32-bit exes> <work> <64-bit exes>`:
-
-```
-ok   con32_sse: 29 lines, the same on x86-64 and arm64
-ok   con32_x87: 29 lines, the same on x86-64 and arm64
-ok   con64: 29 lines, the same on x86-64 and arm64 (64-bit runtime)
-ok   fault64 (x86_64): prints what Windows does
-ok   fault64 (arm64): prints what Windows does
-ok   seh64: 11 lines, the same on x86-64 and arm64 (64-bit runtime)
-ok   control: a changed line is caught
-PASS 5 programs
-```
-
-`tests/arm64/certify.py`: `2063 forms x 16 states = 33008 runs: 2063 forms identical, 0 differ, 0 not lifted`. It found
-53 differing forms at first and more once x87 was in, all fixed: NaN results of SSE and x87 arithmetic and square roots
-(x86's negative "indefinite" NaN; x87 arithmetic, sin, cos, tan and atan now too, with the x87's own choice between two
-NaN operands: the quiet one, else the larger significand, where SSE takes the first operand's), rcr's OF, the upper half of a 32-bit register after a shift or rotate by 0 and after
-cmpxchg, cmpxchg8b writing edx:eax on success, fprem/fprem1's quotient bits and partial remainder, fxtract of 0, infinity
-and NaN, fxam's classes, and rcpss/rsqrtss on tiny inputs.
-
-`tests/arm64/speed.py` (an Apple-silicon Mac, seconds, medians of 5):
-
-| program | native arm64 | native x86-64 (Rosetta) | DAISY x86-64 | DAISY arm64 |
-|---|---|---|---|---|
-| con32 | 0.004 | 0.009 | 0.015 | 0.007 |
-| con64 | 0.004 | 0.008 | 0.014 | 0.007 |
-| bench32 | 0.578 | 0.641 | 0.762 | 0.697 |
-| bench64 | 0.586 | 0.650 | 0.716 | 1.963 |
-| bench64 without qsort | 0.551 | 0.577 | 0.654 | 0.461 |
-
-Precise fault state costs nothing measurable (bench64 without it: 1.942).
-
-- **32-bit programs**: lifted and linked with the full DAISY runtime by `tools/build.py --arch arm64` into a native
-  arm64 Mach-O. The window layer's functions are called through typed invokers made by `tools/a64thunks.py
-  --invokers` (arm64 packs stack arguments by size, so the x86-64 path's sixteen-integer call was wrong past the eighth
-  argument).
-- **64-bit programs**: `tools/daisy64.py --arch arm64` lifts the program and builds DAISY's 64-bit runtime for arm64;
-  `--arch universal` builds both and joins them with lipo. Every `WINAPI64` function gets a thunk made at build time
-  (`tools/a64thunks.py`) that reads the Windows x64 arguments from the lifted program's registers and stack and turns a
-  program function pointer passed as a typed parameter into a native entry point; calls into the program go through
-  `a64_call64`, or through the fault handler when a native calls a guest pointer directly. Exceptions, unwinding,
-  setjmp/longjmp, threads and fibers run on the lifted register file, and a memory fault in lifted code is an access
-  violation with the exact context (the lifter stores the changed registers before each access that can fault).
-- **Windowed programs** (`win32`, `wingui32`, `win64`) build for arm64 on a headless Mac; they have not been run on a
-  Mac with a display yet.
-- **Not yet run**: real games, and lift coverage on large real 64-bit programs.

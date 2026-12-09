@@ -229,7 +229,7 @@ The oracle is the corpus game, run once on the candidate, with arms that must fa
 
 ## 7. The other two runtimes: legacy Mono and 32-bit engines
 
-- **Legacy Mono on MonoBleedingEdge (the route since 2026-12-08).** A legacy game's engine is given the MBE runtime
+- **Legacy Mono on MonoBleedingEdge.** A legacy game's engine is given the MBE runtime
   (`unity-2021.3-mbe`, the fork the Jenga route already builds for both arches) instead of Mono 2.6, so it runs on
   Apple silicon natively and on Intel from one build. What that takes:
   - the engine's runtime functions: a 5.6 engine resolves 215, MBE exports 206 of them under the same name; the bridge
@@ -320,47 +320,3 @@ unity_aot.sh output: `<out>/runtime/` (the runtime and MonoPosixHelper, universa
 `<out>/managed/` (the assemblies and their `.dll.dylib` images), `<out>/manifest.txt` (branch, commit, flags,
 sha256 of every image), `<out>/skipped.txt` (the methods not compiled), `<out>/logs/`.
 
-## 9. State (end of 2026-12-08)
-
-**MonoBleedingEdge route (Unity 2020.2 and later; 2017.1-2020.1 on Intel): on.** `tools/unity.py detect` routes it,
-`app/convert.sh` compiles the scripts with `unity_aot.sh` and builds with `daisy64.py --unity-aot`; intake no longer
-refuses it. The runtime holds no interpreter (no `mono_interp_*` symbol is allowed in it, the images are
-`--aot=full`, the bridge sets `MONO_AOT_MODE_FULL`). Jenga (Unity 2021.3) converted through DAISY.app runs on both
-chips on that runtime: Apple silicon (140 of 140 images, Direct3D 11, no JIT, no exception, no curl error after the
-select fix, PlayerPrefs kept in the persistent registry) and Intel (the x86_64 runtime and all 140 images, Direct3D 11
-at 1920x1080, after every thread got its thread block on first use). Those were 40-second runs; a longer play session
-with input and saves through the regression run is the remaining proof.
-
-The fork patches (`tools/unity_patches`, applied in order on the pinned fork commit; a changed set comes off the
-clone before the new one goes on, and a patch that does not apply stops the build):
-
-| patch | what it does |
-|---|---|
-| 01 objc-super-class | the Mac thread helper's `objc_super` set through `super_class` (current SDKs) |
-| 02 icall-bool | the internal-call signature table's `_Bool` type with newer SDKs (`bool` expands to `_Bool`) |
-| 03 aot-skip-ref-shared-valuetype | no reference-shared instance of a method constrained to value types (no call reaches it; its body is valid only for the constraint) |
-| 04 conv-of-object-unverified | a conversion of an object or a struct is unverified IL, not IR with an unset source register |
-| 05 no-kernel32-to-monosupportw | kernel32/user32 P/Invokes go to DAISY's Windows functions, not MonoSupportW |
-| 06 windows-paths-to-mac | Mono's file layer maps `C:\daisy` and other drives to the game's Mac folders |
-| 07 runtime-without-il-generator | the runtime links with no IL generator (no JIT, no interpreter) |
-| 08 windows-paths-after-getfullpath | `<cwd>/C:/...` from `Path.GetFullPath` is a Windows path too |
-| 09 ftnptr-hooks-for-windows-code | `Marshal` function pointers cross to and from Windows code |
-| 10 aot-wrappers-for-static-delegate-targets | AOT wrappers for static delegate targets that reach native code |
-| 11 daisy-traces | `DAISY_AOT_TRACE` and `DAISY_PATH_TRACE` say which image and file a lookup missed |
-| 12 aot-lookup-reasons | an AOT lookup that fails says why |
-
-The legacy runtime has its own set (`tools/unity_patches_legacy`, 01: Windows paths in `mono/io-layer`).
-
-**Legacy games (Unity 5 to 2018) and 32-bit engines: written, not yet built or run** (section 7). Legacy games take
-the MonoBleedingEdge runtime on both chips; 32-bit engines take the fork built as a 32-bit Windows runtime with the
-pinned llvm-mingw kit, rewritten with the engine by the 32-bit route. What they need from DAISY's 32-bit layer is in
-code with its selftests: threads stopped for the collector by handshake with exact registers on both arches, and
-exception records reaching the program on arm64 (`tests/m32smoke/run.sh`'s thr32 runs both on each slice). Each
-still needs its first build and a real game.
-
-**Not yet proved in a game:** unitytls (offline: `tests/unity/tls_bridge_test.sh`, `tests/unity/cert_test.sh`; the
-oracle is an HTTPS request from a script), `Marshal` function pointers (offline: `tests/unity/ftnptr_test.sh`; the
-oracle is a plug-in callback set through an `IntPtr`), and a Burst function pointer.
-
-**No route:** MonoBleedingEdge 2017.1-2020.1 on Apple silicon (the fork has no arm64 macOS port before 2020.2; the
-Intel build covers those games on Intel Macs).
