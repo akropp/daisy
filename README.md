@@ -161,6 +161,7 @@ the runtime gets recompiled and the program relinked. `tools/daisy64.py` does th
   plug-in shims
 - `app/` is the DAISY app and `convert.sh`, the script it runs for each conversion
 - `tools/` holds the build tools and the generators for the API tables; `tests/` holds small test programs
+- `docs/` holds the design note for each route; [CONTRIBUTING.md](CONTRIBUTING.md) says where to start
 
 ## License
 
