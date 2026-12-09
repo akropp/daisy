@@ -486,7 +486,7 @@ if [ $rc = 0 ] && [ -n "$j" ] && [ "$(get kind)" = linux ]; then
     # an installed Flatpak app: its runtime (what the app sees as /usr) is the second library folder
     lkit=$(get kit); set -- ; [ -n "$lkit" ] && set -- --kit "$lkit"
     "$PY" -I -B "$K/kit/tools/elf2mac.py" build "$lf/$lexe" "$B/o" --name "$n" --root "$lf" --arch "$larch" "$@" > "$B/build.log" 2>&1
-    [ -x "$B/o/$n" ] || { grep -E "PROBLEM|elf2mac:|error|not lifted" "$B/build.log" | head -8; echo "FAILED: the Linux program did not build"; exit 1; }
+    [ -x "$B/o/$n" ] || { grep -E "PROBLEM|error|not lifted" "$B/build.log" | grep -v "fetched and checked" | head -8; tail -12 "$B/build.log" | grep -v "fetched and checked"; echo "FAILED: the Linux program did not build"; exit 1; }   # the build's own last words: a grep that matches only progress lines hid every real error
     echo "PROGRESS 90"; echo "STAGE Finishing"
     A="$B/$n.app/Contents"; mkdir -p "$A/MacOS" "$A/Resources"; mv "$B/o/$n" "$A/MacOS/$n"
     # the Mac libraries the bridged calls go to (SDL2, MoltenVK for Vulkan), from DAISY's own Frameworks: the Linux
