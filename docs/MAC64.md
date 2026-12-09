@@ -47,16 +47,30 @@ python3 pe2mac/macho64.py <program>           what the front end reads from a pr
 | batch | what | state |
 |---|---|---|
 | 1 | a command-line C/ObjC program and a simple Cocoa app (window, view subclass, delegate, timer); `tests/mac64` | written; the unit test passes (16 arms); the lifted runs wait for the M4 |
-| 2 | exceptions through the program's frames (Objective-C and C++: unwind information for lifted code, the program's personality routines); signals delivered asynchronously (a handler runs at the next dispatch, with an x86-64 ucontext); typed callbacks for function pointers with structure arguments | |
+| 2 | exceptions through the program's frames; signals delivered at the next dispatch or loop back-edge with an x86-64 ucontext; typed callbacks (function pointers whose prototype the SDK spells, blocks with a signature) | written; the unit test passes 21 arms (an NSException landing in the program's @catch, one passing to the Mac's caller, a signal raised mid-call, a rect-taking callback typed vs untyped) |
 | 3 | the app's own libraries and frameworks (x86_64 dylibs in the bundle: lifted with the program, one image each), plug-ins and bundles loaded at run time (`dlopen` of an x86_64 Mach-O) | |
 | 4 | C++ programs: the x86-64 libc++ ABI differs from arm64's (std::string's layout), so libc++ is lifted with the program as arm2x86 does the reverse | |
 | 5 | AVX (the lifter's VEX forms are there; `a64_cpuid` offers SSE4.2 until then), Metal and OpenGL apps, JIT-using apps (refused by name: they write code while running) | |
 
-## 3. Known limits (batch 1)
+## 3. Exceptions and signals (batch 2)
 
-- An exception thrown by the Mac (or the program) and caught by the program stops the program (`tests/mac64/o2`).
-- A signal handler runs inside the call that raised it (`raise`, `kill` of itself); one delivered at an arbitrary
-  moment may find the register file stale.
+- **Exceptions**: every call the program makes to the Mac is guarded (`runtime/m64/m64exc.mm`); an exception from it
+  (the Mac's, or the program's own `@throw`/`throw`, which go through the Mac's `objc_exception_throw`/`__cxa_throw`) is
+  kept and the program's frames are unwound by phase 2 from the call site, with one rule per call site made at build
+  time from the program's compact unwind and DWARF CFI (`pe2mac/macho64.py unwind_rules`: CFA, saved rbx rbp r12-r15)
+  and each function's LSDA. Objective-C clauses match by class (and superclass), `id` and `...` catch anything, C++
+  clauses match the thrown type by name (exactly: a base-class clause is not matched yet). A cleanup (`@finally`, a
+  destructor) runs and its `_Unwind_Resume` continues the unwind. No handler below a level's top: the exception goes on
+  to the Mac's caller (a block Foundation runs, a method the Mac called) and on into the next program frames above.
+- **Signals**: the program's handlers (`signal`, `sigaction`) run on the thread at its next dispatch or loop back-edge
+  (lifted loops poll), with an x86-64 siginfo and ucontext on the program's stack; registers the handler changes in
+  the mcontext are taken. A fault in the program's code goes to its SIGSEGV/SIGBUS handler, if it has one. A blocking
+  call with SA_RESTART restarts before the handler runs (on an Intel Mac the handler runs during the call).
+
+## 4. Known limits
+
+- A C++ catch of a base class of the thrown type is not matched (only the exact type, `...`, and Objective-C classes).
+- C++ programs in general: batch 4 (libc++'s layouts).
 - An app whose program links libraries of its own (`@rpath`, `@executable_path`) is refused by name.
 - Struct arguments to untyped callbacks (function pointers stored in structures and called by the Mac) are not
   converted.

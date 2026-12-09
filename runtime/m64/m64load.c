@@ -110,6 +110,8 @@ int main(int argc, char **argv, char **envp, char **apple) {
     map_image();
     m64_fault_init();
     m64_jmp_init();
+    m64_exc_init();
+    m64_sig_init();
     m64_objc_init();
     bind_all();
     tlv_init();

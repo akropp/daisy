@@ -30,7 +30,13 @@ typedef struct { uint64_t addr; const char *sym; int64_t addend; uint32_t flags;
    encodings); variadic: arguments past n-1 are the "..."; fmt: the index of its format argument (-1: none), fmtkind
    1 printf-like (a C string), 2 NSString-like (%@), 3 scanf-like (every further argument a pointer), 4 a va_list
    follows the format (vprintf-like), 5 the same for an NSString format */
-typedef struct { const char *name; const char *const *enc; uint16_t n, variadic; int16_t fmt, fmtkind; } m64_sig;
+typedef struct { const char *name; const char *const *enc; uint16_t n, variadic; int16_t fmt, fmtkind;
+                 const char *const *const *cb; } m64_sig;   /* cb[k]: argument k's function-pointer type (its encodings,
+                                                                result first, 0-ended), or 0 */
+/* how to step over one of the program's frames from a call site (pe2mac/macho64.py unwind_rules): the CFA is
+   rsp-after-the-call (or rbp, cfa_rbp) + cfa_off; rbx rbp r12 r13 r14 r15 were saved at CFA + saved[k] (0x7fff: not
+   saved); the function's start and its LSDA (0: none) */
+typedef struct { uint64_t ra, start, lsda; int32_t cfa_off; uint8_t cfa_rbp; int16_t saved[6]; } m64_urule;
 typedef struct {
     const char *name;                    /* the program's file name */
     uint64_t base, size;                 /* the image's span: every segment, contiguous */
@@ -44,6 +50,7 @@ typedef struct {
     uint64_t tlv, ntlv, tlv_init, tlv_init_size, tlv_size;
     const a64_mod64 *code;
     const m64_sig *sigs; uint32_t nsig;
+    const m64_urule *urules; uint32_t nurule;
 } m64_image;
 extern const m64_image m64_img;
 
@@ -68,6 +75,14 @@ uint64_t m64_callback(uint64_t guest_fn);
 uint64_t m64_guest_of(uint64_t maybe_callback);   /* a pool entry's program function, or the value itself */
 void m64_fault_init(void);
 extern int m64_trace;
+void m64_resume(cpu_t *c) __attribute__((noreturn));   /* run on at c's state, on the level holding its stack */
+uint64_t m64_end_marker(void);                          /* the return address of a call from here into the program */
+void m64_sig_init(void);                                /* signal() and sigaction() for the program's handlers */
+
+/* ---------------------------------------------------------------- m64exc.mm */
+int m64_guard(void (*f)(cpu_t *, uint64_t), cpu_t *c, uint64_t a);   /* 1: f threw (the exception is kept) */
+void m64_throw(cpu_t *c) __attribute__((noreturn));                    /* carry it through the program's frames */
+void m64_exc_init(void);
 
 /* ---------------------------------------------------------------- m64abi.c */
 typedef struct m64_t m64_t;
@@ -84,7 +99,7 @@ const char *m64_parse(const char *p, m64_t *t);       /* one type from an encodi
 const char *m64_skip(const char *p);
 /* a call from the program to a host function of the given encodings (one per value, result first), the registers
    and stack in c; nvar: the encodings of the variadic arguments that follow (from the format), or 0 */
-void m64_call_host(cpu_t *c, void *fn, const char *const *enc, int n, int variadic, int fmt, int fmtkind);
+void m64_call_host(cpu_t *c, void *fn, const char *const *enc, int n, int variadic, int fmt, int fmtkind, const char *const *const *cb);
 /* a message: encodings from a method's type encoding string (result, self, _cmd, ...); fmt: the argument (from self)
    holding a format string (-1: none), fmtkind as for m64_sig; nilterm: objects follow up to and with a nil */
 void m64_send_types(cpu_t *c, void *fn, const char *types, int fmt, int fmtkind, int nilterm);
@@ -92,6 +107,7 @@ void m64_send_types(cpu_t *c, void *fn, const char *types, int fmt, int fmtkind,
 void m64_call_generic(cpu_t *c, void *fn);
 /* the entry for a host call into the program of the given method encoding (libffi closure); its host address */
 void *m64_typed_entry(uint64_t guest_fn, const char *types);
+uint64_t m64_typed_guest(uint64_t host_entry);   /* the program function behind a typed entry, or 0 */
 
 /* ---------------------------------------------------------------- m64objc.m */
 void m64_objc_load(void);

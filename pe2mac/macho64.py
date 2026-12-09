@@ -279,6 +279,204 @@ class MachO64:
             struct.pack_into('<Q', img, r, (struct.unpack_from('<Q', img, r)[0] + slide) & 0xffffffffffffffff)
         return img
 
+    # ---------- unwinding (an exception through the program's frames, runtime/m64/m64exc.mm)
+    # Compact unwind (__unwind_info) and DWARF CFI (__eh_frame) are read here, at build time, into one rule per call
+    # site: where the frame's CFA is (rsp after the call returns, or rbp, plus an offset) and where each callee-saved
+    # register was saved (an offset from the CFA). With the function's start and its LSDA that is all a phase-2 unwind
+    # over the program's stack needs.
+    REGS = ('rbx', 'rbp', 'r12', 'r13', 'r14', 'r15')   # the order of the rules' saved-register offsets
+
+    def unwind_funcs(self):
+        """[(start, encoding, lsda, fde)] from __unwind_info, sorted; fde: an __eh_frame offset (DWARF mode)"""
+        s = self.sect('__unwind_info', ('__TEXT',))
+        if not s: return []
+        b, o = self.img, s['addr'] - self.base
+        ver, cea, cec, pa, pc, ia, ic = struct.unpack_from('<7I', b, o)
+        common = [struct.unpack_from('<I', b, o + cea + 4 * k)[0] for k in range(cec)]
+        lsdas = {}
+        out = []
+        for k in range(ic - 1):
+            fo, slo, lso = struct.unpack_from('<III', b, o + ia + 12 * k)
+            nlo = struct.unpack_from('<I', b, o + ia + 12 * (k + 1) + 8)[0]
+            for j in range((nlo - lso) // 8):
+                fn, ls = struct.unpack_from('<II', b, o + lso + 8 * j); lsdas[fn] = ls
+            if not slo: continue
+            p = o + slo; kind = struct.unpack_from('<I', b, p)[0]
+            if kind == 2:
+                eo, ec = struct.unpack_from('<HH', b, p + 4)
+                for j in range(ec):
+                    f, e = struct.unpack_from('<II', b, p + eo + 8 * j); out.append((f, e))
+            elif kind == 3:
+                eo, ec, xo, xc = struct.unpack_from('<HHHH', b, p + 4)
+                local = [struct.unpack_from('<I', b, p + xo + 4 * j)[0] for j in range(xc)]
+                for j in range(ec):
+                    w = struct.unpack_from('<I', b, p + eo + 4 * j)[0]
+                    ei = w >> 24; e = common[ei] if ei < len(common) else local[ei - len(common)]
+                    out.append((fo + (w & 0xffffff), e))
+        res = []
+        for f, e in sorted(out):
+            mode = e & 0x0f000000
+            res.append((self.base + f, e, self.base + lsdas[f] if f in lsdas else 0, e & 0xffffff if mode == 0x04000000 else None))   # offsets from the header
+        return res
+
+    def _cfi(self, fde_addr, pc):
+        """DWARF CFI: (cfa_reg 'rsp'|'rbp', cfa_off, {reg: off}) in force at pc, from the FDE at fde_addr; None if not read"""
+        b, base = self.img, self.base
+        def rd(fmt, a): return struct.unpack_from(fmt, b, a - base)[0]
+        def enc_ptr(enc, a):
+            if enc == 0xff: return None, a
+            fmt = enc & 0x0f
+            if fmt == 0x00: v, n = rd('<Q', a), 8
+            elif fmt == 0x03: v, n = rd('<I', a), 4
+            elif fmt == 0x0b: v, n = rd('<i', a), 4
+            elif fmt == 0x04: v, n = rd('<Q', a), 8
+            elif fmt == 0x0c: v, n = rd('<q', a), 8
+            elif fmt == 0x01: v, p = uleb(b, a - base); n = p - (a - base)
+            elif fmt == 0x09: v, p = sleb(b, a - base); n = p - (a - base)
+            else: raise ValueError(f'pointer encoding {enc:#x}')
+            if (enc & 0x70) == 0x10: v = (v + a) & 0xffffffffffffffff
+            if enc & 0x80: v = rd('<Q', v)
+            return v, a + n
+        ln = rd('<I', fde_addr); cieptr = fde_addr + 4 - rd('<I', fde_addr + 4)
+        cl = rd('<I', cieptr); p = cieptr + 8 + 1
+        aug = b'';
+        while b[p - base]: aug += bytes([b[p - base]]); p += 1
+        p += 1
+        caf, q = uleb(b, p - base); p = base + q
+        daf, q = sleb(b, p - base); p = base + q
+        _, q = uleb(b, p - base); p = base + q        # return address register
+        fenc = 0
+        if aug.startswith(b'z'):
+            al, q = uleb(b, p - base); p = base + q; ae = p + al; a = p
+            for ch in aug[1:]:
+                if ch == ord('P'): pe = b[a - base]; _, a = enc_ptr(pe, a + 1)
+                elif ch == ord('L'): a += 1
+                elif ch == ord('R'): fenc = b[a - base]; a += 1
+            p = ae
+        cie_ins = (p, cieptr + 4 + cl)
+        q = fde_addr + 8
+        start, q = enc_ptr(fenc, q); _, q = enc_ptr(fenc & 0x0f, q)
+        if aug.startswith(b'z'): al, qq = uleb(b, q - base); q = base + qq + al
+        fde_ins = (q, fde_addr + 4 + ln)
+        DW = {3: 'rbx', 6: 'rbp', 12: 'r12', 13: 'r13', 14: 'r14', 15: 'r15', 7: 'rsp'}
+        st = {'reg': 7, 'off': 8, 'saved': {}}; init = None; stack = []; loc = start
+        def run(lo, hi, until):
+            nonlocal loc, init
+            p = lo
+            while p < hi:
+                op = b[p - base]; p += 1; hi2, lo6 = op & 0xc0, op & 0x3f
+                if hi2 == 0x40:
+                    loc += lo6 * caf
+                    if loc > until: return True
+                elif hi2 == 0x80: o, q = uleb(b, p - base); p = base + q; st['saved'][lo6] = o * daf
+                elif hi2 == 0xc0:   # DW_CFA_restore: the CIE's rule again
+                    if init is not None and lo6 in init['saved']: st['saved'][lo6] = init['saved'][lo6]
+                    else: st['saved'].pop(lo6, None)
+                elif op == 0x00: pass
+                elif op in (0x02, 0x03, 0x04):
+                    n = {2: 1, 3: 2, 4: 4}[op]; d = int.from_bytes(b[p - base:p - base + n], 'little'); p += n; loc += d * caf
+                    if loc > until: return True
+                elif op == 0x01: loc, p = enc_ptr(fenc, p)
+                elif op in (0x05, 0x11):
+                    r, q = uleb(b, p - base); o, q = (uleb if op == 0x05 else sleb)(b, q); p = base + q; st['saved'][r] = o * daf
+                elif op in (0x06, 0x07, 0x08): r, q = uleb(b, p - base); p = base + q; st['saved'].pop(r, None)
+                elif op == 0x09: _, q = uleb(b, p - base); _, q = uleb(b, q); p = base + q
+                elif op == 0x0a: stack.append((st['reg'], st['off'], dict(st['saved'])))
+                elif op == 0x0b: st['reg'], st['off'], st['saved'] = stack.pop()
+                elif op == 0x0c: r, q = uleb(b, p - base); o, q = uleb(b, q); p = base + q; st['reg'], st['off'] = r, o
+                elif op == 0x0d: r, q = uleb(b, p - base); p = base + q; st['reg'] = r
+                elif op == 0x0e: o, q = uleb(b, p - base); p = base + q; st['off'] = o
+                elif op == 0x12: r, q = uleb(b, p - base); o, q = sleb(b, q); p = base + q; st['reg'], st['off'] = r, o * daf
+                elif op == 0x13: o, q = sleb(b, p - base); p = base + q; st['off'] = o * daf
+                elif op == 0x2e: _, q = uleb(b, p - base); p = base + q
+                else: raise ValueError(f'CFA op {op:#x}')
+            return False
+        run(*cie_ins, until=1 << 64); init = {'saved': dict(st['saved'])}
+        run(*fde_ins, until=pc)
+        if st['reg'] not in (7, 6): return None
+        return ('rsp' if st['reg'] == 7 else 'rbp', st['off'], {DW[r]: o for r, o in st['saved'].items() if r in DW and DW[r] != 'rsp'})
+
+    def unwind_rules(self, ras):
+        """{return address: (cfa_reg, cfa_off, {reg: off from CFA}, function start, lsda)} for the given call sites"""
+        fs = self.unwind_funcs()
+        starts = [f[0] for f in fs]
+        eh = self.sect('__eh_frame', ('__TEXT',))
+        import bisect
+        out, bad = {}, 0
+        for ra in sorted(ras):
+            k = bisect.bisect_right(starts, ra - 1) - 1
+            if k < 0: bad += 1; continue
+            start, e, lsda, fde = fs[k]
+            mode = e & 0x0f000000; rule = None
+            try:
+                if mode == 0x01000000:          # RBP_FRAME
+                    off = (e >> 16) & 0xff; regs = e & 0x7fff
+                    sv = {'rbp': -16}
+                    for i in range(5):
+                        r = (regs >> (3 * i)) & 7
+                        if r: sv[('', 'rbx', 'r12', 'r13', 'r14', 'r15', 'rbp')[r]] = -16 - 8 * off + 8 * i
+                    rule = ('rbp', 16, sv)
+                elif mode in (0x02000000, 0x03000000):   # frameless: an immediate or a sub in the prologue
+                    ss = (e >> 16) & 0xff
+                    if mode == 0x02000000: size = ss * 8
+                    else: size = self.u32(start + ss) + 8 * ((e >> 13) & 7)
+                    n = (e >> 10) & 7; perm = e & 0x3ff; pu = [0] * 6
+                    if n == 6: pu[0] = perm // 120; perm -= pu[0] * 120; pu[1] = perm // 24; perm -= pu[1] * 24; pu[2] = perm // 6; perm -= pu[2] * 6; pu[3] = perm // 2; perm -= pu[3] * 2; pu[4] = perm
+                    elif n == 5: pu[0] = perm // 120; perm -= pu[0] * 120; pu[1] = perm // 24; perm -= pu[1] * 24; pu[2] = perm // 6; perm -= pu[2] * 6; pu[3] = perm // 2; perm -= pu[3] * 2; pu[4] = perm
+                    elif n == 4: pu[0] = perm // 60; perm -= pu[0] * 60; pu[1] = perm // 12; perm -= pu[1] * 12; pu[2] = perm // 3; perm -= pu[2] * 3; pu[3] = perm
+                    elif n == 3: pu[0] = perm // 20; perm -= pu[0] * 20; pu[1] = perm // 4; perm -= pu[1] * 4; pu[2] = perm
+                    elif n == 2: pu[0] = perm // 5; perm -= pu[0] * 5; pu[1] = perm
+                    elif n == 1: pu[0] = perm
+                    used = [False] * 7; saved = []
+                    for i in range(n):
+                        rn = 0
+                        for u in range(1, 7):
+                            if not used[u]:
+                                if rn == pu[i]: saved.append(u); used[u] = True; break
+                                rn += 1
+                    sv = {}
+                    for i, u in enumerate(saved): sv[('', 'rbx', 'r12', 'r13', 'r14', 'r15', 'rbp')[u]] = -8 - 8 * n + 8 * i
+                    rule = ('rsp', size, sv)
+                elif mode == 0x04000000 and eh:
+                    rule = self._cfi(eh['addr'] + fde, ra - 1)
+                    if rule:   # DWARF's offsets are from the CFA already (negative)
+                        pass
+            except (ValueError, struct.error, IndexError):
+                rule = None
+            if rule is None: bad += 1; continue
+            if mode == 0x04000000 and eh:
+                # the LSDA of a DWARF-described function is in its FDE (read again for its augmentation data)
+                lsda = self._fde_lsda(eh['addr'] + fde) or lsda
+            out[ra] = (rule[0], rule[1], rule[2], start, lsda)
+        self.unwind_missing = bad
+        return out
+
+    def _fde_lsda(self, fde_addr):
+        try:
+            b, base = self.img, self.base
+            rd = lambda f, a: struct.unpack_from(f, b, a - base)[0]
+            cie = fde_addr + 4 - rd('<I', fde_addr + 4); p = cie + 9; aug = b''
+            while b[p - base]: aug += bytes([b[p - base]]); p += 1
+            p += 1
+            for f in (uleb, sleb, uleb): _, q = f(b, p - base); p = base + q
+            if not aug.startswith(b'z'): return 0
+            al, q = uleb(b, p - base); p = base + q; lenc = 0xff; fenc = 0
+            a = p
+            for ch in aug[1:]:
+                if ch == ord('P'): pe = b[a - base]; a += 1 + ({0: 8, 3: 4, 0x0b: 4, 4: 8, 0x0c: 8}.get(pe & 0x0f, 4))
+                elif ch == ord('L'): lenc = b[a - base]; a += 1
+                elif ch == ord('R'): fenc = b[a - base]; a += 1
+            sz = {0: 8, 3: 4, 0x0b: 4, 4: 8, 0x0c: 8}.get(fenc & 0x0f, 4)
+            q = fde_addr + 8 + 2 * sz
+            _, qq = uleb(b, q - base); q = base + qq
+            if lenc == 0xff: return 0
+            lsz = {0: 8, 3: 4, 0x0b: 4, 4: 8, 0x0c: 8}.get(lenc & 0x0f, 4)
+            v = int.from_bytes(b[q - base:q - base + lsz], 'little', signed=(lenc & 0x0f) in (0x0b, 0x0c))
+            if (lenc & 0x70) == 0x10: v += q
+            return v & 0xffffffffffffffff
+        except (ValueError, struct.error, IndexError):
+            return 0
+
     def link_flags(self):
         """the Mac libraries to link, from the libraries the program links; the program's own (@rpath, @executable_path,
         a path outside the system) are named as unsupported"""

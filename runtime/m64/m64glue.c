@@ -91,6 +91,10 @@ uint64_t m64_raw_key(const char *name) { for (int i = 0; i < g_nrawn; i++) if (!
 typedef struct level { struct level *up; jmp_buf jb; uint64_t entry_rsp; } level;
 static __thread cpu_t *t_cpu; static __thread level *t_lv;
 static uint8_t m64_end[16] __attribute__((aligned(16)));   /* the return address of a call from here: never code */
+uint64_t m64_end_marker(void) { return (uint64_t)(uintptr_t)m64_end; }
+/* a signal for this thread waits here until the program's registers are all in cpu_t (m64_sig_deliver) */
+static __thread volatile uint32_t t_sigflag;
+static void sig_deliver(cpu_t *c);
 static uint64_t tsd_base(void) { uint64_t v; __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(v)); return v & ~7ull; }
 cpu_t *m64_cpu(void) {
     if (t_cpu) return t_cpu;
@@ -104,20 +108,29 @@ cpu_t *m64_cpu(void) {
     c->fsbase = tsd_base();
     c->mxcsr = 0x1f80; c->fcw = 0x37f;
     for (int k = 0; k < 8; k++) c->ftag[k] = 1;
+    c->poll = &t_sigflag;                        /* lifted loops poll it at their back-edges (a64_safepoint) */
     t_cpu = c;
     return c;
 }
 
+static __attribute__((noreturn)) void resume(cpu_t *c);
+void m64_resume(cpu_t *c) { resume(c); }
 static __attribute__((noreturn)) void resume(cpu_t *c) {
     level *l = t_lv;
-    while (l && c->r[4] >= l->entry_rsp) l = l->up;
+    while (l && c->r[4] > l->entry_rsp) l = l->up;   /* a frame at the level's own entry (it returns to the end marker) is in it */
     if (!l) m64_die("resume at %#llx: no call level holds stack %#llx", (unsigned long long)c->eip, (unsigned long long)c->r[4]);
     t_lv = l; _longjmp(l->jb, 1);
 }
 
+/* a level left by an exception (the program had no handler for it below this call): the register file and the level
+   chain are put back, as a return would (the cleanup runs during the Mac's unwind; this file is built with
+   -fexceptions) */
+typedef struct { cpu_t *c; cpu_t *save; level *up; int done; } callguard;
+static void callguard_end(callguard *g) { if (!g->done) { t_lv = g->up; *g->c = *g->save; } }
 uint64_t m64_call(uint64_t fn, int ni, const uint64_t *ia, int nf, const uint64_t *fa, int ns, const uint64_t *sa,
                   uint64_t *x0, uint64_t *x1, uint64_t *rdx) {
     cpu_t *c = m64_cpu(); cpu_t save = *c;
+    callguard cg __attribute__((cleanup(callguard_end))) = {c, &save, t_lv, 0};
     /* below the caller's frame and its red zone (128 bytes the SysV ABI lets a leaf function use under rsp) */
     uint64_t sp = (c->depth ? c->r[4] - 256 : c->r[4]) & ~15ull;
     int nstk = (ni > 6 ? ni - 6 : 0) + (ns > 0 ? ns : 0);
@@ -141,14 +154,17 @@ uint64_t m64_call(uint64_t fn, int ni, const uint64_t *ia, int nf, const uint64_
     if (rdx) *rdx = c->r[2];
     uint32_t mx = c->mxcsr; uint16_t cw = c->fcw;
     *c = save; c->mxcsr = mx; c->fcw = cw;
+    cg.done = 1;
     return r;
 }
 
 /* ---------------------------------------------------------------- the untyped call (asm) */
 /* m64_gcall(fn, x[8], d[8], stk[8], out[4]): x0-x7 and d0-d7 loaded, eight stack words, the call; x0 x1 d0 d1 back */
 void m64_gcall(void *fn, const uint64_t *x, const uint64_t *d, const uint64_t *stk, uint64_t *out);
-__asm__(".text\n.p2align 2\n.globl _m64_gcall\n_m64_gcall:\n"
+/* with call frame information: an exception the callee throws unwinds through it to the guard (m64exc.mm) */
+__asm__(".text\n.p2align 2\n.globl _m64_gcall\n_m64_gcall:\n .cfi_startproc\n"
         " stp x29, x30, [sp, #-32]!\n mov x29, sp\n str x19, [sp, #16]\n"
+        " .cfi_def_cfa w29, 32\n .cfi_offset w19, -16\n .cfi_offset w30, -24\n .cfi_offset w29, -32\n"
         " mov x19, x4\n mov x16, x0\n mov x17, x1\n"
         " sub sp, sp, #64\n"
         " ldp x9, x10, [x3]\n stp x9, x10, [sp]\n ldp x9, x10, [x3, #16]\n stp x9, x10, [sp, #16]\n"
@@ -157,7 +173,7 @@ __asm__(".text\n.p2align 2\n.globl _m64_gcall\n_m64_gcall:\n"
         " ldp x0, x1, [x17]\n ldp x2, x3, [x17, #16]\n ldp x4, x5, [x17, #32]\n ldp x6, x7, [x17, #48]\n"
         " blr x16\n"
         " stp x0, x1, [x19]\n stp d0, d1, [x19, #16]\n"
-        " add sp, sp, #64\n ldr x19, [sp, #16]\n ldp x29, x30, [sp], #32\n ret\n");
+        " add sp, sp, #64\n ldr x19, [sp, #16]\n ldp x29, x30, [sp], #32\n ret\n .cfi_endproc\n");
 void m64_call_generic(cpu_t *c, void *fn) {
     uint64_t x[8], d[8], s[8], out[4];
     static const int gpr[6] = {7, 6, 2, 1, 8, 9};
@@ -175,8 +191,25 @@ static __attribute__((noreturn)) void no_code(cpu_t *c, uint64_t a) {
     m64_die("no lifted code at %#llx (in the program's image; stack %#llx, return address %#llx)", (unsigned long long)a,
             (unsigned long long)c->r[4], (unsigned long long)LD64(0, c->r[4]));
 }
+/* one call from the program to a host function (its return address on top of the program's stack) */
+static void native(cpu_t *c, uint64_t a) {
+    nat n;
+    int known = nat_get(a, &n);
+    if (known && n.raw) { n.raw(c, a); return; }   /* a raw handler sets eip itself */
+    if (known && n.sig >= 0 && (uint32_t)n.sig < m64_img.nsig) {
+        const m64_sig *s = &m64_img.sigs[n.sig];
+        if (m64_trace) fprintf(stderr, "m64: call %s from %#llx\n", s->name, (unsigned long long)LD64(0, c->r[4]));
+        m64_call_host(c, (void *)(uintptr_t)a, s->enc, s->n, s->variadic, s->fmt, s->fmtkind, s->cb);
+    } else {
+        if (m64_trace) { Dl_info di; fprintf(stderr, "m64: untyped call %s from %#llx\n", dladdr((void *)(uintptr_t)a, &di) && di.dli_sname ? di.dli_sname : "?",
+                                             (unsigned long long)LD64(0, c->r[4])); }
+        m64_call_generic(c, (void *)(uintptr_t)a);
+    }
+    c->eip = LD64(0, c->r[4]); c->r[4] += 8;
+}
 void a64_go(cpu_t *c) {
     for (;;) {
+        if (__builtin_expect(t_sigflag, 0)) sig_deliver(c);
         uint64_t a = c->eip;
         blk_t f = block_at(a);
         if (f) MUSTTAIL return f(c);
@@ -184,26 +217,16 @@ void a64_go(cpu_t *c) {
         if (m64_in_image(a)) no_code(c, a);
         if (!a) m64_die("a call to address 0 (return address %#llx: a null function pointer, or an import the Mac does not have)",
                         (unsigned long long)LD64(0, c->r[4]));
-        uint64_t g = m64_guest_of(a);                /* a pool entry handed back to the program: its own function */
+        uint64_t g = m64_guest_of(a);                /* an entry handed back to the program: its own function */
         if (g != a) { c->eip = g; continue; }
-        nat n;
-        int known = nat_get(a, &n);
-        if (known && n.raw) { n.raw(c, a); continue; }   /* a raw handler sets eip itself */
-        if (known && n.sig >= 0 && (uint32_t)n.sig < m64_img.nsig) {
-            const m64_sig *s = &m64_img.sigs[n.sig];
-            if (m64_trace) fprintf(stderr, "m64: call %s from %#llx\n", s->name, (unsigned long long)LD64(0, c->r[4]));
-            m64_call_host(c, (void *)(uintptr_t)a, s->enc, s->n, s->variadic, s->fmt, s->fmtkind);
-        } else {
-            if (m64_trace) { Dl_info di; fprintf(stderr, "m64: untyped call %s from %#llx\n", dladdr((void *)(uintptr_t)a, &di) && di.dli_sname ? di.dli_sname : "?",
-                                                 (unsigned long long)LD64(0, c->r[4])); }
-            m64_call_generic(c, (void *)(uintptr_t)a);
-        }
-        c->eip = LD64(0, c->r[4]); c->r[4] += 8;
+        /* an exception from the Mac's code (or the program's own @throw, which goes through it) is carried through
+           the program's frames from this call site (m64exc.mm) */
+        if (m64_guard(native, c, a)) m64_throw(c);
     }
 }
 
 /* ---------------------------------------------------------------- the machine queries lifted code makes */
-void a64_safepoint(cpu_t *c) { (void)c; }
+void a64_safepoint(cpu_t *c) { if (t_sigflag) sig_deliver(c); }
 void a64_unimpl(cpu_t *c, greg_t addr, const char *what) {
     (void)c; m64_die("an instruction DAISY does not lift yet at %#llx: %s", (unsigned long long)addr, what);
 }
@@ -260,13 +283,13 @@ void m64_entry_c(uint64_t target, uint64_t *save, const uint64_t *hstk) {
     save[0] = r; save[1] = rdx; save[8] = x0; save[9] = x1;
 }
 void m64_entry_tramp(void);
-__asm__(".text\n.p2align 2\n.globl _m64_entry_tramp\n_m64_entry_tramp:\n"
-        " stp x29, x30, [sp, #-16]!\n mov x29, sp\n sub sp, sp, #144\n"
+__asm__(".text\n.p2align 2\n.globl _m64_entry_tramp\n_m64_entry_tramp:\n .cfi_startproc\n"
+        " stp x29, x30, [sp, #-16]!\n mov x29, sp\n .cfi_def_cfa w29, 16\n .cfi_offset w30, -8\n .cfi_offset w29, -16\n sub sp, sp, #144\n"
         " stp x0, x1, [sp]\n stp x2, x3, [sp, #16]\n stp x4, x5, [sp, #32]\n stp x6, x7, [sp, #48]\n"
         " stp d0, d1, [sp, #64]\n stp d2, d3, [sp, #80]\n stp d4, d5, [sp, #96]\n stp d6, d7, [sp, #112]\n str x8, [sp, #128]\n"
         " mov x0, x16\n mov x1, sp\n add x2, x29, #16\n bl _m64_entry_c\n"
         " ldp x0, x1, [sp]\n ldp d0, d1, [sp, #64]\n"
-        " add sp, sp, #144\n ldp x29, x30, [sp], #16\n ret\n");
+        " add sp, sp, #144\n ldp x29, x30, [sp], #16\n ret\n .cfi_endproc\n");
 
 /* the pool: entry k loads its program function from g_cbt[k] and goes through the same entry */
 #define NCB 4096
@@ -287,17 +310,28 @@ uint64_t m64_callback(uint64_t g) {
 uint64_t m64_guest_of(uint64_t a) {
     uint64_t s = (uint64_t)(uintptr_t)m64_cbslots;
     if (a >= s && a < s + 8ull * NCB && !(a & 7)) { uint64_t g = g_cbt[(a - s) / 8]; if (g) return g; }
-    return a;
+    uint64_t t = m64_typed_guest(a);              /* a typed entry (a method, a typed callback, a block's invoke) */
+    return t ? t : a;
 }
 
 /* ---------------------------------------------------------------- faults */
 static struct sigaction g_prev[32];
+#define NSIGS 32
+static uint64_t g_gh[NSIGS]; static __thread int t_fsig; static __thread siginfo_t t_finfo;
+static void fault_to_program(cpu_t *c);
 static void on_fault(int s, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_; uint64_t pc = uc->uc_mcontext->__ss.__pc;
     /* a jump to the program's code from ours (its pages are not executable): the same entry as a pool callback,
        x30 still holds the caller's return address */
     if ((uint64_t)(uintptr_t)si->si_addr == pc && m64_in_image(pc)) {
         uc->uc_mcontext->__ss.__x[16] = pc; uc->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)m64_entry_tramp;
+        return;
+    }
+    /* a fault in lifted code (its registers are in cpu_t: the lifter stores them before each memory access) and a
+       handler of the program's for it: that handler runs once the signal frame is left */
+    if (t_cpu && t_lv && g_gh[s] && s > 0 && s < NSIGS) {
+        t_fsig = s; t_finfo = *si;
+        uc->uc_mcontext->__ss.__x[0] = (uint64_t)(uintptr_t)t_cpu; uc->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)fault_to_program;
         return;
     }
     static __thread int depth; if (depth++) { static const char t[] = "m64: a second fault while reporting a fault\n"; write(2, t, sizeof t - 1); _exit(139); }
@@ -310,4 +344,95 @@ void m64_fault_init(void) {
     stack_t ss = {malloc(65536), 65536, 0}; sigaltstack(&ss, 0);
     struct sigaction a = {0}; a.sa_sigaction = on_fault; a.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER; sigemptyset(&a.sa_mask);
     int s[] = {SIGSEGV, SIGBUS}; for (int i = 0; i < 2; i++) sigaction(s[i], &a, &g_prev[s[i]]);
+}
+
+/* ---------------------------------------------------------------- signals for the program's handlers */
+/* signal() and sigaction() with a handler of the program's: the Mac gets this file's handler, which notes the signal
+   for the thread and returns; the program's handler runs at the thread's next dispatch or loop back-edge, when every
+   register is in cpu_t, with an x86-64 siginfo and ucontext built on the program's stack (its mcontext holds the
+   registers; a handler that changes them, rip included, is obeyed). A thread that is not running the program's code
+   (a thread of the Mac's) runs it at once. SIG_DFL and SIG_IGN go to the Mac as they are. Our own SIGSEGV/SIGBUS
+   handler stays: a handler of the program's for them is called for a fault in its code. */
+static uint32_t g_gmask[NSIGS]; static int g_gflags[NSIGS];
+static __thread uint8_t t_pend[NSIGS]; static __thread siginfo_t t_pinfo[NSIGS];
+static void run_handler(cpu_t *c, int s, const siginfo_t *si);
+static void sig_host(int s, siginfo_t *si, void *uc) {
+    (void)uc;
+    if (s <= 0 || s >= NSIGS || !g_gh[s]) return;
+    if (t_cpu && t_cpu->depth) { t_pinfo[s] = *si; t_pend[s] = 1; t_sigflag = 1; return; }
+    cpu_t *c = m64_cpu(); run_handler(c, s, si);
+}
+/* x86-64 Darwin: ucontext64 (56 bytes) -> mcontext64 {exception state 16, thread state 168, float state 524} */
+static void run_handler(cpu_t *c, int s, const siginfo_t *si) {
+    uint64_t old = c->r[4];
+    uint64_t sp = (old - 128 - 1024) & ~15ull;
+    uint64_t uc = sp, mc = sp + 64, sip = sp + 64 + 712;
+    memset((void *)(uintptr_t)sp, 0, 64 + 712 + 128);
+    ST64(0, uc + 40, 712); ST64(0, uc + 48, mc);
+    ST64(0, mc + 8, (uint64_t)(uintptr_t)si->si_addr);
+    static const int order[21] = {0, 3, 1, 2, 7, 6, 5, 4, 8, 9, 10, 11, 12, 13, 14, 15, -1, -2, -3, -3, -3};
+    uint64_t ss = mc + 16;
+    for (int k = 0; k < 16; k++) ST64(0, ss + 8ull * (uint64_t)k, c->r[order[k]]);
+    ST64(0, ss + 128, c->eip); ST64(0, ss + 136, 0x202);
+    uint64_t fs = mc + 16 + 168;
+    ST16(0, fs + 8, c->fcw); ST32(0, fs + 32, c->mxcsr);
+    for (int k = 0; k < 16; k++) memcpy((void *)(uintptr_t)(fs + 168 + 16ull * (uint64_t)k), &c->x[k], 16);
+    memcpy((void *)(uintptr_t)sip, si, sizeof *si);
+    uint64_t a[3] = {(uint64_t)s, sip, uc};
+    c->r[4] = sp;
+    m64_call(g_gh[s], 3, a, 0, 0, 0, 0, 0, 0, 0);
+    /* what the handler left in the mcontext is where the program goes on */
+    for (int k = 0; k < 16; k++) c->r[order[k]] = LD64(0, ss + 8ull * (uint64_t)k);
+    c->eip = LD64(0, ss + 128);
+    for (int k = 0; k < 16; k++) memcpy(&c->x[k], (void *)(uintptr_t)(fs + 168 + 16ull * (uint64_t)k), 16);
+    c->mxcsr = LD32(0, fs + 32);
+}
+static void sig_deliver(cpu_t *c) {
+    t_sigflag = 0;
+    for (int s = 1; s < NSIGS; s++) if (t_pend[s]) { t_pend[s] = 0; if (g_gh[s]) run_handler(c, s, &t_pinfo[s]); }
+}
+/* sigaction(sig, act, oact): the user structure is the same on both: handler, mask, flags */
+static void raw_sigaction(cpu_t *c, uint64_t fn) {
+    (void)fn;
+    int s = (int)c->r[7]; uint64_t act = c->r[6], oact = c->r[2]; int r = 0;
+    if (s <= 0 || s >= NSIGS) { r = sigaction(s, (void *)(uintptr_t)act, (void *)(uintptr_t)oact); }
+    else {
+        if (oact) {
+            if (g_gh[s]) { ST64(0, oact, g_gh[s]); ST32(0, oact + 8, g_gmask[s]); ST32(0, oact + 12, (uint32_t)g_gflags[s]); }
+            else { struct sigaction o; sigaction(s, 0, &o); memcpy((void *)(uintptr_t)oact, &o, sizeof o); }
+        }
+        if (act) {
+            uint64_t h = LD64(0, act); uint32_t m = LD32(0, act + 8); int fl = (int)LD32(0, act + 12);
+            int ours = s == SIGSEGV || s == SIGBUS;   /* the fault handler stays: it calls the program's */
+            if (h <= 1) { g_gh[s] = 0; if (!ours) r = sigaction(s, (void *)(uintptr_t)act, 0); }
+            else {
+                g_gh[s] = h; g_gmask[s] = m; g_gflags[s] = fl;
+                if (!ours) { struct sigaction a = {0}; a.sa_sigaction = sig_host; a.sa_mask = m; a.sa_flags = (fl | SA_SIGINFO) & ~SA_RESETHAND;
+                             r = sigaction(s, &a, 0); }
+            }
+        }
+    }
+    c->r[0] = (uint64_t)(int64_t)r;
+    c->eip = LD64(0, c->r[4]); c->r[4] += 8;
+}
+/* signal(sig, handler): BSD semantics (restartable), the old handler back */
+static void raw_signal(cpu_t *c, uint64_t fn) {
+    (void)fn;
+    int s = (int)c->r[7]; uint64_t h = c->r[6], old = 0;
+    if (s > 0 && s < NSIGS) {
+        old = g_gh[s];
+        if (!old) { struct sigaction o; sigaction(s, 0, &o); old = (uint64_t)(uintptr_t)o.sa_handler; }
+        uint8_t act[16]; memcpy(act, &h, 8); uint32_t m = 0; int fl = SA_RESTART; memcpy(act + 8, &m, 4); memcpy(act + 12, &fl, 4);
+        c->r[7] = (uint64_t)s; c->r[6] = (uint64_t)(uintptr_t)act; c->r[2] = 0;
+        uint64_t ret = LD64(0, c->r[4]);
+        raw_sigaction(c, 0);
+        c->r[0] = (int64_t)c->r[0] < 0 ? (uint64_t)-1 : old;
+        (void)ret;
+    } else { c->r[0] = (uint64_t)-1; c->eip = LD64(0, c->r[4]); c->r[4] += 8; }
+}
+void m64_sig_init(void) { m64_raw_name("sigaction", raw_sigaction); m64_raw_name("signal", raw_signal); }
+/* a fault in the program's code with a SIGSEGV/SIGBUS handler of its own: run there, outside the signal frame */
+static void fault_to_program(cpu_t *c) {
+    run_handler(c, t_fsig, &t_finfo);
+    resume(c);   /* at the mcontext's rip: the handler's choice (the same instruction again unless it changed it) */
 }

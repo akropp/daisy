@@ -9,13 +9,15 @@
 # stdout is compared (o1 still calls NSLog: its format must not crash it).
 #   abi    the conversion unit test (no lifter): runtime/m64's SysV <-> Apple arm64 rules on hand-written blocks
 #   c1     C: printf family (integers, doubles past eight, strings), qsort's callback, libm, malloc, threads with
-#          __thread variables, setjmp/longjmp across frames, vsnprintf's va_list, signal/raise, atexit, files, stat
+#          __thread variables, setjmp/longjmp across frames, vsnprintf's va_list, signal/raise, a timer signal
+#          arriving in a busy loop (batch 2), atexit, files, stat
 #   c1-13  the same built for macOS 13 (chained fixups instead of dyld opcodes)
 #   o1     Objective-C: classes of the program's own (ivars, properties, class methods, super, a protocol), a
 #          struct-returning method, a category on NSString, blocks given to Foundation, formats, nil-terminated lists
 #   app1   Cocoa: a window, the program's own NSView subclass (drawRect: takes an NSRect), a delegate, a timer that
 #          quits (needs a logged-in session; skipped without a window server)
-#   o2     an exception thrown by Foundation and caught by the program: a KNOWN GAP of batch 1 (reported, not failed)
+#   o2     exceptions (batch 2): thrown by Foundation or by the program, caught by class and superclass, @finally,
+#          rethrow, and through a block Foundation runs
 # Prints PASS / FAIL / KNOWN-GAP / SKIP per test; the exit status is the number of failures.
 set -u
 H=$(cd "$(dirname "$0")/../.." && pwd); T="$H/tests/mac64"
@@ -29,8 +31,9 @@ pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
 
 # the unit test first: it needs no lifter and no capstone run
-if clang -arch arm64 -O1 -w -I "$H/runtime/m64" -I "$H/runtime/arm64" "$T/abi_test.c" "$H/runtime/m64/m64glue.c" "$H/runtime/m64/m64abi.c" \
-        -lffi -lobjc -o "$W/abi_test" > "$W/abi_test.build.log" 2>&1 && bounded 60 "$W/abi_test" > "$W/abi_test.out" 2>&1; then
+if clang++ -x objective-c++ -arch arm64 -O1 -w -I "$H/runtime/m64" -I "$H/runtime/arm64" -c "$H/runtime/m64/m64exc.mm" -o "$W/m64exc.o" > "$W/abi_test.build.log" 2>&1 \
+   && clang -arch arm64 -O1 -w -fexceptions -fobjc-exceptions -I "$H/runtime/m64" -I "$H/runtime/arm64" "$T/abi_test.m" "$H/runtime/m64/m64glue.c" "$H/runtime/m64/m64abi.c" \
+        "$W/m64exc.o" -framework Foundation -lffi -lobjc -lc++ -o "$W/abi_test" >> "$W/abi_test.build.log" 2>&1 && bounded 60 "$W/abi_test" > "$W/abi_test.out" 2>&1; then
     pass "abi: $(tail -1 "$W/abi_test.out")"
 else fail "abi: $(grep -m3 -E 'FAIL|error|fault' "$W/abi_test.out" "$W/abi_test.build.log" | tr '\n' ' ')"; fi
 
@@ -60,6 +63,6 @@ one c1 c1.c 11.0 ""
 one c1-13 c1.c 13.0 ""
 one o1 o1.m 11.0 "-framework Foundation"
 if [ "$gui" = 1 ]; then one app1 app1.m 11.0 "-framework Cocoa"; else echo "SKIP app1: no window server in this session (run it from a logged-in user's Terminal)"; fi
-one o2 o2.m 11.0 "-framework Foundation" "Objective-C exceptions through the program's frames (batch 2)"
+one o2 o2.m 11.0 "-framework Foundation"
 echo "mac64: $FAILS failed (work: $W)"
 exit "$FAILS"

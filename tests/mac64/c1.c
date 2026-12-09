@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 
 typedef struct { double x, y; } pt;              /* two SSE eightbytes; an arm64 HFA */
 typedef struct { double x, y, w, h; } rect;      /* SysV memory; arm64 HFA of four */
@@ -26,6 +27,8 @@ static void deep(int n) { if (!n) longjmp(jb, 42); deep(n - 1); }
 static void vlog(const char *f, ...) { char b[256]; va_list ap; va_start(ap, f); vsnprintf(b, sizeof b, f, ap); va_end(ap); printf("vlog: %s\n", b); }
 static volatile sig_atomic_t got;
 static void onsig(int s) { got = s; }
+static volatile sig_atomic_t alrm;
+static void onalrm(int s) { alrm = s == SIGALRM; }
 static void bye(void) { printf("atexit handler ran\n"); }
 
 int main(int argc, char **argv) {
@@ -44,6 +47,11 @@ int main(int argc, char **argv) {
     int j = setjmp(jb); if (!j) deep(10); printf("longjmp: %d\n", j);
     vlog("%s=%d %.2f", "k", 5, 0.25);
     signal(SIGUSR1, onsig); raise(SIGUSR1); printf("signal: %d\n", (int)got);
+    /* a signal that arrives while the program loops (batch 2: delivered at the loop's back-edge) */
+    { struct sigaction sa = {0}; sa.sa_handler = onalrm; sigaction(SIGALRM, &sa, 0);
+      struct itimerval it = {{0, 0}, {0, 20000}}; setitimer(ITIMER_REAL, &it, 0);
+      volatile unsigned long spins = 0; while (!alrm) spins++;
+      printf("alarm delivered in a loop: %d\n", (int)alrm); }
     atexit(bye);
     char path[1024]; const char *td = getenv("TMPDIR"); snprintf(path, sizeof path, "%s/m64c1.XXXXXX", td && *td ? td : ".");
     int fd = mkstemp(path); write(fd, "abc", 3); close(fd);

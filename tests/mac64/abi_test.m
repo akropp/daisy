@@ -1,12 +1,17 @@
-/* tests/mac64/abi_test.c: the m64 runtime's conversions between the program's convention (SysV x86-64) and the Mac's
+/* tests/mac64/abi_test.m: the m64 runtime's conversions between the program's convention (SysV x86-64) and the Mac's
    (Apple arm64), with no lifter: "program functions" are written by hand as lifted blocks (C over cpu_t, as
    pe2mac/lift_a64.py writes them), and "program calls" set up cpu_t as an x86-64 caller would.
 
-     clang -arch arm64 -I runtime/m64 -I runtime/arm64 tests/mac64/abi_test.c runtime/m64/m64glue.c runtime/m64/m64abi.c \
-         -lffi -lobjc -o abi_test && ./abi_test
+     clang++ -x objective-c++ -arch arm64 -c runtime/m64/m64exc.mm -I runtime/m64 -I runtime/arm64 -o m64exc.o
+     clang -arch arm64 -fexceptions -I runtime/m64 -I runtime/arm64 tests/mac64/abi_test.m runtime/m64/m64glue.c runtime/m64/m64abi.c \
+         m64exc.o -framework Foundation -lffi -lobjc -lc++ -o abi_test && ./abi_test
 
    Each arm names what it proves and prints the values it compared. */
 #include "m64.h"
+#import <Foundation/Foundation.h>
+#include <objc/runtime.h>
+#include <signal.h>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,9 +38,29 @@ static void G3(cpu_t *c) { double s = xd(c, 0); rect r = {s, 2 * s, 3 * s, 4 * s
 static void G4(cpu_t *c) { setxd(c, 0, (double)(int32_t)c->r[7]); setxd(c, 1, -(double)(int32_t)c->r[7]); ret(c); MUSTTAIL return a64_go(c); }
 /* G5: long f(long a1..a8) - the seventh and eighth on the stack */
 static void G5(cpu_t *c) { int64_t s = (int64_t)(c->r[7] + c->r[6] + c->r[2] + c->r[1] + c->r[8] + c->r[9]) + (int64_t)LD64(0, c->r[4] + 8) * 100 + (int64_t)LD64(0, c->r[4] + 16) * 1000; c->r[0] = (uint64_t)s; ret(c); MUSTTAIL return a64_go(c); }
-static const a64_entry64 map[] = {{0, G1}, {0, G2}, {0, G3}, {0, G4}, {0, G5}};
-static a64_entry64 mapw[5];
-static a64_mod64 mod = {0, 5, 0, mapw, 0, 0};
+/* batch 2: an exception through a program frame, a signal at the next dispatch, a typed callback */
+static uint64_t key_sigaction, landed_rax, landed_rdx, sig_rip; static int sig_seen; static char caught_class[64];
+static void push_call(cpu_t *c, uint64_t ra, uint64_t to) { c->r[4] -= 8; ST64(0, c->r[4], ra); c->eip = to; }
+static void throw_it(void) { [NSException raise:@"M64Test" format:@"thrown by the Mac"]; }
+void objc_end_catch(void); id objc_begin_catch(void *);
+/* G6: F calls throw_it (the Mac); its call site's return address is A(6) + 5 */
+static void G6(cpu_t *c) { push_call(c, A(6) + 5, (uint64_t)(uintptr_t)throw_it); MUSTTAIL return a64_go(c); }
+/* G7: F's landing pad: what the program's catch does (objc_begin_catch / end), then F returns */
+static void G7(cpu_t *c) { landed_rax = c->r[0]; landed_rdx = c->r[2]; id o = objc_begin_catch((void *)(uintptr_t)c->r[0]);
+    snprintf(caught_class, sizeof caught_class, "%s", object_getClassName(o)); objc_end_catch(); ret(c); MUSTTAIL return a64_go(c); }
+/* G8: a signal handler of the program's: (sig, siginfo, ucontext) */
+static void G8(cpu_t *c) { sig_seen = (int)c->r[7]; uint64_t mc = LD64(0, c->r[2] + 48); sig_rip = LD64(0, mc + 16 + 128); ret(c); MUSTTAIL return a64_go(c); }
+static uint8_t sigact[16];
+static void G9(cpu_t *c) { c->r[7] = SIGUSR2; c->r[6] = (uint64_t)(uintptr_t)sigact; c->r[2] = 0; push_call(c, A(10), key_sigaction); MUSTTAIL return a64_go(c); }
+static void G10(cpu_t *c) { c->r[7] = SIGUSR2; push_call(c, A(11), (uint64_t)(uintptr_t)raise); MUSTTAIL return a64_go(c); }
+static void G11(cpu_t *c) { ret(c); MUSTTAIL return a64_go(c); }
+/* G12: double f(rect r): SysV passes the 32-byte rect in memory, above the return address */
+static void G12(cpu_t *c) { rect r; memcpy(&r, (void *)(uintptr_t)(c->r[4] + 8), sizeof r); setxd(c, 0, r.x + 2 * r.y + 3 * r.w + 4 * r.h); ret(c); MUSTTAIL return a64_go(c); }
+static const a64_entry64 map[] = {{0, G1}, {0, G2}, {0, G3}, {0, G4}, {0, G5}, {0, G6}, {0, G7}, {0, G8}, {0, G9}, {0, G10}, {0, G11}, {0, G12}};
+#define NMAP (sizeof map / sizeof *map)
+static a64_entry64 mapw[NMAP];
+static a64_mod64 mod = {0, NMAP, 0, mapw, 0, 0};
+static m64_urule urule[1];
 static const m64_sig sigs[1];
 
 /* the runtime's m64_img, writable here (it is filled at start: the fake image's address is known only then); a const
@@ -48,6 +73,7 @@ static double usept(pt p, int k) { return p.x * 10 + p.y + k * 1000; }
 static int usemix(mix m) { return m.a * 100 + (int)(m.b * 10); }
 static long usebig(big b, int k) { return (long)strlen(b.s) * 100 + b.n + k; }
 static pt mkpt(double a) { pt p = {a, a / 2}; return p; }
+static double apply_rect(double (*f)(rect)) { rect r = {1, 2, 3, 4}; return f(r); }
 static double many(double a, double b, double c, double d, double e, double f, double g, double h, double i, double j) { return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + i * 9 + j * 10; }
 
 static int fails, oks;
@@ -71,13 +97,32 @@ static void setd(cpu_t *c, int k, double v) { setxd(c, k, v); }
 
 int main(void) {
     /* the fake image: its code addresses, sorted, and the image record */
-    for (int k = 0; k < 5; k++) { mapw[k].orig = A(k + 1); mapw[k].fn = map[k].fn; }
+    for (unsigned k = 0; k < NMAP; k++) { mapw[k].orig = A(k + 1); mapw[k].fn = map[k].fn; }
     mod.base = (uint64_t)(uintptr_t)fake;
     m64_image *I = &m64_img_w;
     I->name = "abi_test"; I->base = (uint64_t)(uintptr_t)fake; I->size = sizeof fake; I->code = &mod; I->sigs = sigs; I->nsig = 0;
     setvbuf(stdout, 0, _IONBF, 0);
     m64_fault_init();
     m64_jmp_init();
+    m64_exc_init();
+    m64_sig_init();
+    key_sigaction = m64_raw_key("sigaction");
+    /* F (A(6)): frameless at its call site (CFA = rsp after the return + 8), its LSDA at fake + 0x2000: one call site
+       covering the whole function, landing pad A(7), one action: type filter 1 = @catch (NSException *) */
+    {
+        uint8_t *l = fake + 0x2000; int k = 0;
+        l[k++] = 0xff; l[k++] = 0x00; int tto = k++; l[k++] = 0x01; int csl = k++;
+        int cs0 = k; l[k++] = 0x00; l[k++] = 0x40; l[k++] = 0x80; l[k++] = 0x02; l[k++] = 0x01;   /* start 0, len 64, lp 0x100 (uleb: A(7)), action 1 */
+        l[csl] = (uint8_t)(k - cs0);
+        l[k++] = 0x01; l[k++] = 0x00;                                     /* filter 1, no next */
+        void *eh = dlsym(RTLD_DEFAULT, "OBJC_EHTYPE_$_NSException");    /* type 1: @catch (NSException *) */
+        memcpy(l + k, &eh, 8); k += 8;
+        l[tto] = (uint8_t)(k - (tto + 1));
+        urule[0].ra = A(6) + 5; urule[0].start = A(6); urule[0].lsda = (uint64_t)(uintptr_t)l; urule[0].cfa_off = 8; urule[0].cfa_rbp = 0;
+        for (int j = 0; j < 6; j++) urule[0].saved[j] = 0x7fff;
+        I->urules = urule; I->nurule = 1;
+    }
+    { uint64_t h = A(8); memcpy(sigact, &h, 8); }
 
     /* 1. a printf-like call: integers, a double and a string after the format, al = 1 */
     {
@@ -85,7 +130,7 @@ int main(void) {
         cpu_t *c = prep(0, 0);
         c->r[7] = (uint64_t)(uintptr_t)buf; c->r[6] = sizeof buf; c->r[2] = (uint64_t)(uintptr_t)"%d %.2f %s|%ld"; c->r[1] = 5;
         setd(c, 0, 2.5); c->r[8] = (uint64_t)(uintptr_t)"x"; c->r[9] = 7; c->r[0] = 1;
-        m64_call_host(c, (void *)snprintf, enc, 4, 1, 2, 1);
+        m64_call_host(c, (void *)snprintf, enc, 4, 1, 2, 1, 0);
         arm("snprintf: integers, a double and a string from SysV registers become Apple's variadic stack", !strcmp(buf, "5 2.50 x|7") && c->r[0] == 10, "\"%s\" -> %lld", buf, (long long)c->r[0]);
     }
     /* 2. ten doubles to a printf-like function: eight in xmm, two on the stack */
@@ -96,7 +141,7 @@ int main(void) {
         c->r[7] = (uint64_t)(uintptr_t)buf; c->r[6] = sizeof buf; c->r[2] = (uint64_t)(uintptr_t)"%g %g %g %g %g %g %g %g %g %g";
         for (int k = 0; k < 8; k++) setd(c, k, k + 1.5);
         c->r[0] = 8;
-        m64_call_host(c, (void *)snprintf, enc, 4, 1, 2, 1);
+        m64_call_host(c, (void *)snprintf, enc, 4, 1, 2, 1, 0);
         arm("snprintf: the ninth and tenth doubles come from the program's stack", !strcmp(buf, "1.5 2.5 3.5 4.5 5.5 6.5 7.5 8.5 9.5 10.5"), "\"%s\"", buf);
     }
     /* 3. a structure result in memory (SysV) from an Apple HFA of four doubles */
@@ -104,7 +149,7 @@ int main(void) {
         static const char *const enc[] = {"{rect=dddd}", "d", "d", "d", "d"};
         rect out = {0}; cpu_t *c = prep(0, 0);
         c->r[7] = (uint64_t)(uintptr_t)&out; for (int k = 0; k < 4; k++) setd(c, k, k + 1);
-        m64_call_host(c, (void *)mkrect, enc, 5, 0, -1, 0);
+        m64_call_host(c, (void *)mkrect, enc, 5, 0, -1, 0, 0);
         arm("a 32-byte rect result: Apple returns it in d0-d3, the program gets it in its buffer (rdi) and rax names it",
             out.x == 1 && out.y == 2 && out.w == 3 && out.h == 4 && c->r[0] == (uint64_t)(uintptr_t)&out, "%g %g %g %g rax ok %d", out.x, out.y, out.w, out.h, c->r[0] == (uint64_t)(uintptr_t)&out);
     }
@@ -112,7 +157,7 @@ int main(void) {
     {
         static const char *const enc[] = {"d", "{pt=dd}", "i"};
         cpu_t *c = prep(0, 0); setd(c, 0, 3); setd(c, 1, 4); c->r[7] = 0xffffffff00000002ull;   /* upper half: garbage */
-        m64_call_host(c, (void *)usept, enc, 3, 0, -1, 0);
+        m64_call_host(c, (void *)usept, enc, 3, 0, -1, 0, 0);
         double r = xd(c, 0);
         arm("a pt argument from xmm0/xmm1 and an int whose upper half is garbage", r == 2034, "%g", r);
     }
@@ -121,7 +166,7 @@ int main(void) {
         static const char *const enc[] = {"i", "{mix=if}"};
         mix m = {7, 0.5f}; uint64_t w; memcpy(&w, &m, 8);
         cpu_t *c = prep(0, 0); c->r[7] = w;
-        m64_call_host(c, (void *)usemix, enc, 2, 0, -1, 0);
+        m64_call_host(c, (void *)usemix, enc, 2, 0, -1, 0, 0);
         arm("an {int, float} structure travels in one general register (SysV INTEGER)", (int)c->r[0] == 705, "%d", (int)c->r[0]);
     }
     /* 6. a 32-byte structure by value: on the program's stack, by reference on Apple arm64 */
@@ -130,14 +175,14 @@ int main(void) {
         big b; memset(&b, 0, sizeof b); strcpy(b.s, "abcd"); b.n = 50;
         uint64_t stk[4]; memcpy(stk, &b, 32);
         cpu_t *c = prep(stk, 4); c->r[7] = 3;
-        m64_call_host(c, (void *)usebig, enc, 3, 0, -1, 0);
+        m64_call_host(c, (void *)usebig, enc, 3, 0, -1, 0, 0);
         arm("a 32-byte structure argument read from the program's stack", (long)c->r[0] == 453, "%ld", (long)c->r[0]);
     }
     /* 7. a pt result: Apple HFA d0/d1 -> xmm0/xmm1 */
     {
         static const char *const enc[] = {"{pt=dd}", "d"};
         cpu_t *c = prep(0, 0); setd(c, 0, 8);
-        m64_call_host(c, (void *)mkpt, enc, 2, 0, -1, 0);
+        m64_call_host(c, (void *)mkpt, enc, 2, 0, -1, 0, 0);
         arm("a pt result lands in xmm0 and xmm1", xd(c, 0) == 8 && xd(c, 1) == 4, "%g %g", xd(c, 0), xd(c, 1));
     }
     /* 8. ten double arguments to a non-variadic function: eight registers, two stack words */
@@ -145,7 +190,7 @@ int main(void) {
         static const char *const enc[] = {"d", "d", "d", "d", "d", "d", "d", "d", "d", "d", "d"};
         double s1 = 9, s2 = 10; uint64_t stk[2]; memcpy(&stk[0], &s1, 8); memcpy(&stk[1], &s2, 8);
         cpu_t *c = prep(stk, 2); for (int k = 0; k < 8; k++) setd(c, k, k + 1);
-        m64_call_host(c, (void *)many, enc, 11, 0, -1, 0);
+        m64_call_host(c, (void *)many, enc, 11, 0, -1, 0, 0);
         arm("ten doubles: the last two from the program's stack", xd(c, 0) == 385, "%g", xd(c, 0));
     }
     /* 9. a typed entry: the Mac calls a method of the program (double, int, pt) */
@@ -196,8 +241,41 @@ int main(void) {
         struct { uint32_t gp, fp; uint64_t ov, save; } va = {0, 176, (uint64_t)(uintptr_t)ov, (uint64_t)(uintptr_t)save};
         cpu_t *c = prep(0, 0);
         c->r[7] = (uint64_t)(uintptr_t)buf; c->r[6] = sizeof buf; c->r[2] = (uint64_t)(uintptr_t)"%d-%d-%.2f"; c->r[1] = (uint64_t)(uintptr_t)&va;
-        m64_call_host(c, (void *)vsnprintf, enc, 5, 0, 2, 4);
+        m64_call_host(c, (void *)vsnprintf, enc, 5, 0, 2, 4, 0);
         arm("vsnprintf: the program's x86-64 va_list rebuilt as Apple's", !strcmp(buf, "11-22-0.75"), "\"%s\"", buf);
+    }
+    /* 17. an exception the Mac throws inside a program call lands in the program's catch (...) */
+    {
+        uint64_t r = m64_call(A(6), 0, 0, 0, 0, 0, 0, 0, 0, 0); (void)r;
+        arm("an NSException thrown by the Mac lands in the program's landing pad: rax = the exception, rdx = the selector, objc_begin_catch gives the object",
+            landed_rax != 0 && landed_rdx == 1 && !strcmp(caught_class, "NSException"), "rax %#llx rdx %llu class %s", (unsigned long long)landed_rax, (unsigned long long)landed_rdx, caught_class);
+    }
+    /* 18. no handler in the program's frames: the Mac's caller gets the exception */
+    {
+        /* F without an LSDA lets it pass to the level's top */
+        int got = 0;
+        uint64_t lsda0 = urule[0].lsda; urule[0].lsda = 0;
+        @try { m64_call(A(6), 0, 0, 0, 0, 0, 0, 0, 0, 0); } @catch (NSException *e) { got = !strcmp(e.name.UTF8String, "M64Test"); }
+        urule[0].lsda = lsda0;
+        cpu_t *c = m64_cpu();
+        arm("an exception no program frame handles goes on to the Mac's caller, and the call level is undone", got && c->depth == 0, "caught %d depth %u", got, c->depth);
+    }
+    /* 19. a signal raised inside a program call runs the program's handler at the next dispatch */
+    {
+        m64_call(A(9), 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        arm("sigaction with the program's handler; raise() inside a program call runs it at the next dispatch, with rip = where it goes on",
+            sig_seen == SIGUSR2 && sig_rip == A(11), "sig %d rip %#llx (want %#llx)", sig_seen, (unsigned long long)sig_rip, (unsigned long long)A(11));
+    }
+    /* 20/21. a callback taking a 32-byte structure: typed from its prototype it is right; untyped it is not */
+    {
+        static const char *const enc[] = {"d", "^?"}; static const char *const cb1[] = {"d", "{rect=dddd}", 0}; static const char *const *const cb[] = {0, cb1};
+        cpu_t *c = prep(0, 0); c->r[7] = A(12);
+        m64_call_host(c, (void *)apply_rect, enc, 2, 0, -1, 0, cb);
+        arm("a callback with a rect argument, typed from its prototype: Apple's d0-d3 become the program's stack", xd(c, 0) == 30, "%g", xd(c, 0));
+        c = prep(0, 0); c->r[7] = A(12);
+        static const char *const enc2[] = {"d", "^?"};   /* another key: a fresh parse with no prototype */
+        m64_call_host(c, (void *)apply_rect, enc2, 2, 0, -1, 0, 0);
+        arm("negative control: the same callback untyped does not see the rect", xd(c, 0) != 30, "%g", xd(c, 0));
     }
     printf("abi_test: %d ok, %d failed\n", oks, fails);
     return fails != 0;

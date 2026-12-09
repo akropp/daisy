@@ -151,7 +151,7 @@ static ffi_type *ft_of(const m64_t *t) { return t->k == 'S' ? ft_struct(t) : ft_
 
 /* ---------------------------------------------------------------- a parsed signature (cached) */
 #define MAXA 40
-typedef struct psig { const void *key; int n; m64_t t[MAXA]; ffi_type *ft[MAXA]; char cls[MAXA][3]; struct psig *next; } psig;
+typedef struct psig { const void *key; int n; m64_t t[MAXA]; ffi_type *ft[MAXA]; char cls[MAXA][3]; const char *cb[MAXA]; struct psig *next; } psig;
 static psig *g_ps[4096]; static pthread_mutex_t g_psm = PTHREAD_MUTEX_INITIALIZER;
 static psig *psig_new(const void *key) { psig *s = calloc(1, sizeof *s); s->key = key; return s; }
 static void psig_add(psig *s, const char *enc) {
@@ -166,10 +166,21 @@ static psig *psig_find(const void *key) {
     return 0;
 }
 static void psig_put(psig *s) { unsigned h = (unsigned)(((uintptr_t)s->key >> 4) * 2654435761u) % 4096; s->next = g_ps[h]; g_ps[h] = s; }
-static psig *psig_list(const char *const *enc, int n) {
+static psig *psig_list(const char *const *enc, int n, const char *const *const *cb) {
     pthread_mutex_lock(&g_psm);
     psig *s = psig_find(enc);
-    if (!s) { s = psig_new(enc); for (int k = 0; k < n; k++) psig_add(s, enc[k]); psig_put(s); }
+    if (!s) {
+        s = psig_new(enc);
+        for (int k = 0; k < n; k++) {
+            psig_add(s, enc[k]);
+            if (cb && cb[k] && k < MAXA) {   /* a callback's prototype: its encodings joined, as a method's are */
+                size_t l = 1; for (int j = 0; cb[k][j]; j++) l += strlen(cb[k][j]);
+                char *t = calloc(1, l); for (int j = 0; cb[k][j]; j++) strcat(t, cb[k][j]);
+                s->cb[k] = t;
+            }
+        }
+        psig_put(s);
+    }
     pthread_mutex_unlock(&g_psm);
     return s;
 }
@@ -196,7 +207,8 @@ static uint64_t fnext(rd *r) { if (r->si < 8) return r->c->x[r->si++].q[0]; uint
 static double lnext(rd *r) { r->sp = (r->sp + 15) & ~15ull; double v = f80_load((const uint8_t *)(uintptr_t)r->sp); r->sp += 16; return v; }
 static void block_fix(uint64_t b);
 /* one value of type t from the program's arguments into buf (the Mac's representation) */
-static void read_arg(rd *r, const m64_t *t, const char *cls, uint8_t *buf) {
+static uint64_t typed_cb(uint64_t g, const char *types);
+static void read_arg(rd *r, const m64_t *t, const char *cls, uint8_t *buf, const char *cbt) {
     switch (t->k) {
     case 'f': { uint64_t w = fnext(r); memcpy(buf, &w, 4); return; }
     case 'd': { uint64_t w = fnext(r); memcpy(buf, &w, 8); return; }
@@ -216,7 +228,7 @@ static void read_arg(rd *r, const m64_t *t, const char *cls, uint8_t *buf) {
         uint64_t v = gnext(r);
         if (t->k == 'i') v = t->size == 1 ? (uint64_t)(int64_t)(int8_t)v : t->size == 2 ? (uint64_t)(int64_t)(int16_t)v : t->size == 4 ? (uint64_t)(int64_t)(int32_t)v : v;
         else if (t->k == 'u') v = t->size == 1 ? (uint8_t)v : t->size == 2 ? (uint16_t)v : t->size == 4 ? (uint32_t)v : v;
-        else if (t->k == 'c') v = m64_callback(v);
+        else if (t->k == 'c') v = cbt && m64_in_image(v) ? typed_cb(v, cbt) : m64_callback(v);   /* typed when its prototype is known */
         else if (t->k == 'b') block_fix(v);
         memcpy(buf, &v, t->size > 0 && t->size <= 8 ? (size_t)t->size : 8);
     }
@@ -313,7 +325,7 @@ static void call_typed(cpu_t *c, void *fn, psig *s, int variadic, int fmt, int f
         const m64_t *t = &s->t[k]; uint8_t *buf = t_vals[na];
         if (t->k == 'S' && t->size > (int)sizeof t_vals[0]) { if (nbig >= 8 || t->size > 1024) m64_die("a structure argument too large to carry"); buf = big[nbig++]; }
         memset(buf, 0, 16);
-        read_arg(&r, t, s->cls[k], buf);
+        read_arg(&r, t, s->cls[k], buf, s->cb[k]);
         av[na] = buf; at[na] = s->ft[k];
         if (k - 1 == fmt) {
             uint64_t p; memcpy(&p, buf, 8);
@@ -374,8 +386,8 @@ static void call_typed(cpu_t *c, void *fn, psig *s, int variadic, int fmt, int f
     }
     write_ret(c, rt, s->cls[0], ret, mem);
 }
-void m64_call_host(cpu_t *c, void *fn, const char *const *enc, int n, int variadic, int fmt, int fmtkind) {
-    call_typed(c, fn, psig_list(enc, n), variadic, fmt, fmtkind, 0, 0);
+void m64_call_host(cpu_t *c, void *fn, const char *const *enc, int n, int variadic, int fmt, int fmtkind, const char *const *const *cb) {
+    call_typed(c, fn, psig_list(enc, n, cb), variadic, fmt, fmtkind, 0, 0);
 }
 /* a message to the Mac: the method's encodings (result, self, _cmd, ...); objc_msgSend on arm64 has no stret variants:
    a result in memory goes by x8, which libffi sets from the result type. fmt: the argument holding a format (counted
@@ -385,7 +397,7 @@ void m64_send_types(cpu_t *c, void *fn, const char *types, int fmt, int fmtkind,
     if (nilterm) {
         rd r = {c, 0, 0, c->r[4] + 8}; uint8_t b[1024];
         if (s->t[0].k == 'S' && !s->cls[0][0]) gnext(&r);
-        for (int k = 1; k < s->n; k++) read_arg(&r, &s->t[k], s->cls[k], s->t[k].size <= (int)sizeof b ? b : b);
+        for (int k = 1; k < s->n; k++) read_arg(&r, &s->t[k], s->cls[k], b, 0);
         static __thread char kinds[260]; int nk = 0;
         while (nk < 256) { uint64_t w = gnext(&r); kinds[nk++] = 'i'; if (!w) break; }
         call_typed(c, fn, s, 1, -1, 0, kinds, nk);
@@ -401,8 +413,12 @@ void m64_send_types(cpu_t *c, void *fn, const char *types, int fmt, int fmtkind,
 static void block_fix(uint64_t b) {
     if (!b) return;
     uint64_t inv = LD64(0, b + 16);
-    if (m64_in_image(inv)) ST64(0, b + 16, m64_callback(inv));
     uint32_t fl = LD32(0, b + 8); uint64_t d = LD64(0, b + 24);
+    /* BLOCK_HAS_SIGNATURE: the invoke function's types (the block itself first): a typed entry, which carries structure
+       arguments too; otherwise the untyped pool entry */
+    const char *sig = 0;
+    if (d && (fl & (1u << 30))) sig = (const char *)(uintptr_t)LD64(0, d + 16 + ((fl & (1u << 25)) ? 16 : 0));
+    if (m64_in_image(inv)) ST64(0, b + 16, sig ? typed_cb(inv, sig) : m64_callback(inv));
     if (d && (fl & (1u << 25))) {   /* BLOCK_HAS_COPY_DISPOSE */
         for (int k = 0; k < 2; k++) { uint64_t h = LD64(0, d + 16 + 8ull * (uint64_t)k); if (m64_in_image(h)) ST64(0, d + 16 + 8ull * (uint64_t)k, m64_callback(h)); }
     }
@@ -472,7 +488,28 @@ static void entry_fn(ffi_cif *cif, void *ret, void **args, void *ud_) {
     }
     }
 }
+/* typed entries made, both ways: (program function, types) -> entry, entry -> program function */
+typedef struct te { uint64_t fn; const char *types; uint64_t code; struct te *nf, *nc; } te;
+static te *g_tef[4096], *g_tec[4096]; static pthread_mutex_t g_tem = PTHREAD_MUTEX_INITIALIZER;
+static unsigned teh(uint64_t a) { return (unsigned)((a >> 3) * 2654435761u) % 4096; }
+uint64_t m64_typed_guest(uint64_t code) {
+    pthread_mutex_lock(&g_tem); uint64_t r = 0;
+    for (te *e = g_tec[teh(code)]; e; e = e->nc) if (e->code == code) { r = e->fn; break; }
+    pthread_mutex_unlock(&g_tem); return r;
+}
+static void *typed_entry_new(uint64_t fn, const char *types);
 void *m64_typed_entry(uint64_t fn, const char *types) {
+    pthread_mutex_lock(&g_tem);
+    for (te *e = g_tef[teh(fn)]; e; e = e->nf) if (e->fn == fn && (e->types == types || !strcmp(e->types, types))) { pthread_mutex_unlock(&g_tem); return (void *)(uintptr_t)e->code; }
+    pthread_mutex_unlock(&g_tem);
+    void *code = typed_entry_new(fn, types);
+    if (!code) return 0;
+    te *e = malloc(sizeof *e); e->fn = fn; e->types = types; e->code = (uint64_t)(uintptr_t)code;
+    pthread_mutex_lock(&g_tem); e->nf = g_tef[teh(fn)]; g_tef[teh(fn)] = e; e->nc = g_tec[teh(e->code)]; g_tec[teh(e->code)] = e; pthread_mutex_unlock(&g_tem);
+    return code;
+}
+static uint64_t typed_cb(uint64_t g, const char *types) { void *e = m64_typed_entry(g, types); return e ? (uint64_t)(uintptr_t)e : m64_callback(g); }
+static void *typed_entry_new(uint64_t fn, const char *types) {
     psig *s = psig_types(types);
     if (s->n < 1) return 0;
     ffi_cif *cif = calloc(1, sizeof *cif);
