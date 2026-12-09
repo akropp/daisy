@@ -902,6 +902,7 @@ def deb_closure(depends, idx, prov, skip=DEB_SKIP):
     groups(depends)
     while want:
         alts = want.pop(0)
+        if any(a in skip for a in alts): continue          # the kit or a bridge answers this group
         name = next((a for a in alts if a in idx), None) or next((prov[a] for a in alts if a in prov), None)
         if name is None: missing.append(alts[0]); continue
         if name in seen or name in skip: continue
@@ -939,7 +940,7 @@ def deb_deps(info, R, fetch=None, where=None):
     return done
 
 
-def unpack(path, out, deps=False):
+def unpack(path, out, deps=False, deb_fetch=None):
     """a package -> a folder (its Linux root) and the programs in it, best first (JSON like intake.py's). deps: a
     .deb's Depends are fetched from Debian and unpacked with it (deb_deps)"""
     info = identify(path); kind = info['kind']
@@ -977,8 +978,11 @@ def unpack(path, out, deps=False):
                 _7z(path, R.root, 'SquashFS')
             elif kind == 'deb':
                 _deb_data(fh, R)
+                # the package's own files, before its dependencies join them: only its own programs are candidates (a
+                # dependency's executables, glib-compile-schemas of libglib2.0, are its data, never the app)
+                own = {os.path.relpath(os.path.join(t_, f_), R.root) for t_, _, fs_ in os.walk(R.root) for f_ in fs_}
                 if deps and (info.get('depends') or info.get('pre-depends')):
-                    try: res['deps'] = deb_deps(info, R)
+                    try: res['deps'] = deb_deps(info, R, fetch=deb_fetch, where=os.environ.get('DAISY_DEB_INDEX_CACHE'))
                     except SystemExit as ex: res['deps_error'] = str(ex)
             elif kind == 'rpm':
                 tags, po = _rpm_payload(fh)
@@ -1054,6 +1058,9 @@ def unpack(path, out, deps=False):
             return app
     res['name'] = _pkg_name(path, info)
     res.update(rank(res['root'], res['name']))
+    if res.get('deps'):
+        res['candidates'] = [c for c in res['candidates'] if c['path'] in own]
+        res['program'] = res['candidates'][0]['path'] if res['candidates'] else None
     return res
 
 
@@ -6238,6 +6245,24 @@ def selftest():
             except SystemExit as ex: bi = str(ex)
             arm('negative control: an index that is not the pinned one is refused', 'not the pinned one' in bi, bi)
         finally:
+            DEBIAN_INDEX.clear(); DEBIAN_INDEX.update(saved)
+        # the program is the package's own, never a dependency's executable
+        try:
+            DEBIAN_INDEX['amd64'] = hashlib.sha256(ix).hexdigest()
+            dd['libz-new'] = mk('libz-new', [('./usr/lib/x86_64-linux-gnu/libz.so.1', so, 0o644), ('./usr/bin/zhelper', prog, 0o755)])
+            stz = stanza('libz-new', 'libc6', 'zlib-virtual')
+            ix = _lz.compress(('\n'.join([stanza('game-data', ''), stanza('libpng16-16t64', 'libc6 (>= 2.2), zlib-virtual'), stz])).encode())
+            DEBIAN_INDEX['amd64'] = hashlib.sha256(ix).hexdigest()
+            main_ = put('game_1.0_amd64.deb', _ar_pack([('debian-binary', b'2.0\n'), ('control.tar.gz', _tar_pack([('./control',
+                        b'Package: game\nVersion: 1.0\nArchitecture: amd64\nDepends: game-data, libpng16-16t64\n', 0o644)], 'gz')),
+                        ('data.tar.xz', _tar_pack([('./usr/games/game', prog, 0o755)], 'xz'))]))
+            os.environ['DAISY_DEB_INDEX_CACHE'] = os.path.join(d, 'debidx4')
+            u_ = unpack(main_, os.path.join(d, 'debown'), deps=True, deb_fetch=dfetch)
+            arm('a .deb with its dependencies: the program is the package\'s own (usr/games/game), never a dependency\'s executable '
+                '(usr/bin/zhelper of libz-new), which stays in the folder as data', [c['path'] for c in u_['candidates']] == ['usr/games/game']
+                and os.path.exists(os.path.join(u_['root'], 'usr/bin/zhelper')) and len(u_.get('deps') or []) == 3, (u_.get('candidates'), u_.get('deps'), u_.get('deps_error')))
+        finally:
+            os.environ.pop('DAISY_DEB_INDEX_CACHE', None)
             DEBIAN_INDEX.clear(); DEBIAN_INDEX.update(saved)
         arm('the x86-64 and arm64 userland kits carry the headers every bridge reads (each BRIDGES header under a pinned package)',
             all(any(f_.startswith(n_ + '_') for f_, *_ in USERLAND['x86_64']) and any(f_.startswith(n_ + '_') for f_, *_ in USERLAND['arm64'])
