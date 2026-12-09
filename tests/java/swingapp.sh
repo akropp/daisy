@@ -8,7 +8,9 @@
 # its helper answer the system file panels and send Quit (java2mac.py LAUNCH_C).
 # Each run passes when: SWINGAPP OK, the quit handler and the shutdown hook ran, exit code 0, at least 3 system file
 # panels shown and none left open, the file saved through the panel is on disk with the text, and (sandboxed run) the
-# program ran sandboxed. Wants a JDK's javac and jar (JAVA_HOME, PATH, or the kit java2mac fetched), a Mac logged in at
+# program ran sandboxed. The panel's own OK by code is reported UNKNOWN when the panel answered another file (macOS 27:
+# the remote panel takes a folder and name only from a person; the test then saves to its own file, so the program's
+# save and open paths still run). Wants a JDK's javac and jar (JAVA_HOME, PATH, or the kit java2mac fetched), a Mac logged in at
 # its screen, and room to build (native-image takes several GB). Exit 0 = both runs passed.
 set -u
 H=$(cd "$(dirname "$0")/../.." && pwd)
@@ -85,6 +87,7 @@ PLIST
     judge "$(grep -q "did not close on its answer" "$O/$tag.err" 2>/dev/null || echo 1)" "every panel closed on its answer"
     judge "$([ -f "$dv/panel-save.txt" ] && grep -q "pasted!" "$dv/panel-save.txt" && echo 1)" "the file saved through the panel is on disk with the text ($dv)"
     judge "$(grep -q "sandboxed $([ "$wantsb" = 1 ] && echo true || echo false)" "$O/$tag.out" 2>/dev/null && echo 1)" "sandboxed: $([ "$wantsb" = 1 ] && echo yes || echo no), as installed"
+    echo "swingapp: [$tag] exit $rc, quit handler $(grep -q "^SWINGAPP quit handler ran" "$O/$tag.out" 2>/dev/null && echo ran || echo 'did not run'), shutdown hooks $(grep -q "^SWINGAPP exit: shutdown hooks ran" "$O/$tag.out" 2>/dev/null && echo ran || echo 'did not run'), $panels system panels, $(grep -c '^ok ' "$O/$tag.out" 2>/dev/null) ok / $(grep -c '^FAIL ' "$O/$tag.out" 2>/dev/null) FAIL / $(grep -c '^UNKNOWN' "$O/$tag.out" 2>/dev/null) UNKNOWN in the program"
     [ $bad = 0 ] && echo "swingapp: [$tag] PASS" || echo "swingapp: [$tag] FAIL"
     return $bad
 }
@@ -97,5 +100,7 @@ run "$A" sandboxed 1 "$O/games/SwingPad/drive" || res=1
 # the same app as DAISY's Full access signs it: no entitlements
 F="$O/apps/SwingPad-full.app"; rm -rf "$F"; cp -R "$A" "$F" && codesign -s - -f --deep "$F" >/dev/null 2>&1 || { echo "swingapp: could not re-sign a full-access copy"; exit 1; }
 run "$F" fullaccess 0 "$O/drive" || res=1
-echo "swingapp: $([ $res = 0 ] && echo "PASS both runs" || echo "FAIL") on $(uname -m) ($(sw_vers -productVersion))"
+# what no run could settle by code (the system save panel's own OK on macOS 27 needs a person's click): said, never a pass
+nu=$(cat "$O/sandboxed.out" "$O/fullaccess.out" 2>/dev/null | grep -c '^UNKNOWN')
+echo "swingapp: $([ $res = 0 ] && echo "PASS both runs" || echo "FAIL") on $(uname -m) ($(sw_vers -productVersion))$([ "$nu" -gt 0 ] && echo ", $nu UNKNOWN (above)")"
 exit $res

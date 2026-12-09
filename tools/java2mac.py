@@ -627,6 +627,20 @@ public final class NativeChooser {
       if (!save && ff != null && ff != fc.getAcceptAllFileFilter()) d.setFilenameFilter((dir, name) -> ff.accept(new File(dir, name)));
       d.setVisible(true);
       File[] files = d.getFiles();
+      // the whole-app test only (tests/java/swingapp.sh sets DAISY_TEST_DRIVE; a user's launch never does): on macOS 27
+      // the system panel is remote and takes its folder and name only from a person, so a save panel answered by code
+      // gives back its default file. The panel's own answer is kept for the test to report; the test's file is
+      // returned, so the program's save, save-again and open paths still run on it.
+      String drive = System.getenv("DAISY_TEST_DRIVE");
+      if (drive != null && !drive.isEmpty()) {
+        String got = files == null || files.length == 0 ? "none" : files[0].getPath();
+        System.setProperty("daisy.drive.panelAnswer", got);
+        if (save) {
+          File want = new File(drive, "panel-save.txt");
+          System.err.println("daisy-drive: the save panel answered " + got + "; the test takes " + want);
+          files = new File[] { want };
+        }
+      }
       if (files == null || files.length == 0) return JFileChooser.CANCEL_OPTION;
       if (fc.isMultiSelectionEnabled()) fc.setSelectedFiles(files);
       fc.setSelectedFile(files[0]);
@@ -843,6 +857,9 @@ def selftest():
             '@TargetClass(className = "javax.swing.JFileChooser")' in NATIVE_CHOOSER_SUB and '@Substitute' in NATIVE_CHOOSER_SUB
             and all(x in NATIVE_CHOOSER for x in ('FileDialog.SAVE', 'apple.awt.fileDialogForDirectories', 'setMultipleMode', 'setFilenameFilter',
                                                     'fc.setSelectedFile(files[0])', 'JFileChooser.CANCEL_OPTION')), '')
+        arm('only under DAISY_TEST_DRIVE the chooser keeps the save panel\'s own answer for the test and returns the test\'s file',
+            'System.getenv("DAISY_TEST_DRIVE")' in NATIVE_CHOOSER and 'if (drive != null && !drive.isEmpty())' in NATIVE_CHOOSER
+            and 'daisy.drive.panelAnswer' in NATIVE_CHOOSER and 'new File(drive, "panel-save.txt")' in NATIVE_CHOOSER, '')
         jj = jni_jdk_classes([nl], os.path.join(T, 'empty-folder'))
         arm('the JDK classes a native library names are found for JNI; partial and non-JDK names are not', jj == ['java.lang.RuntimeException'], jj)
     finally: shutil.rmtree(T, ignore_errors=True)

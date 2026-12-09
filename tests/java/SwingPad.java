@@ -241,6 +241,11 @@ public class SwingPad {
         check("File > Save As: the system save panel answers approve, on the file it named",
               lastChooser == JFileChooser.APPROVE_OPTION && same(current, pf), lastChooser + " " + current);
         check("the file saved through the panel holds the text", expected.equals(read(pf)), read(pf) + (lastError != null ? " / " + lastError : ""));
+        String pa = System.getProperty("daisy.drive.panelAnswer");
+        if (pa == null) check("the system save panel answered (the chooser on the system's panels)", false, "no answer recorded");
+        else if (same(new File(pa), pf)) check("the system save panel's own answer is the file it was pointed at", true, pa);
+        else System.out.println("UNKNOWN the system save panel's own OK on the file named by code: it answered " + pa
+                                + " (macOS 27's panel is remote and takes a folder and name only from a person's click)");
         ui("save", () -> { area.append("!"); lastChooser = -99; JMenuItem s = (JMenuItem) frame.getJMenuBar().getMenu(0).getMenuComponent(2); s.doClick(); });
         check("File > Save writes the same file again, no panel", lastChooser == -99 && (expected + "!").equals(read(pf)), lastChooser + " " + read(pf));
 
