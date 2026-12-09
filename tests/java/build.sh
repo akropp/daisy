@@ -54,7 +54,13 @@ PLIST
     case "$rc" in ''|*[!0-9]*) echo "build.sh: launchd gave no exit code ($rc)"; rc=125;; esac
 else
     "$O/out/hello" & p=$!
-    ( sleep 60; kill "$p" 2>/dev/null && echo "build.sh: killed after 60 s (hung)" ) & w=$!
+    # the watchdog's sleep is its own child, ended with the watchdog by its TERM trap, and the watchdog holds none of this
+    # script's output: killing a "( sleep N; ... ) &" subshell left its sleep running with the script's stdout open, and
+    # a caller reading through a pipe (| tail) waited the whole N seconds (a Transmission run hung 4 h that way)
+    rm -f "$O/hung"
+    ( trap 'kill "$s" 2>/dev/null; exit 0' TERM; sleep 60 & s=$!; wait "$s"
+      kill "$p" 2>/dev/null && : > "$O/hung" ) </dev/null >/dev/null 2>&1 & w=$!
     rc=0; wait "$p" || rc=$?; kill "$w" 2>/dev/null || true
+    [ -f "$O/hung" ] && echo "build.sh: killed after 60 s (hung)"
 fi
 echo "build.sh: hello exited $rc"; exit "$rc"

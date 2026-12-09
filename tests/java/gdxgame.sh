@@ -44,7 +44,11 @@ echo "gdxgame: converting with $R/convert.sh (native-image: several minutes)"
 set -m
 DAISY_TITLE=GdxProbe DAISY_GAMES="$O/games" DAISY_APPS="$O/apps" DAISY_WORK="$O/work" "$R/convert.sh" "$O/build/GdxProbe" > "$O/convert.log" 2>&1 &
 cp_=$!
-( sleep 2700; kill -TERM -- "-$cp_" 2>/dev/null && echo "gdxgame: convert.sh stopped after 45 min" ) & wd=$!
+# the watchdog's sleep is its own child, ended with the watchdog by its TERM trap, and the watchdog holds none of this
+# script's output: killing a "( sleep N; ... ) &" subshell left its sleep running with the script's stdout open, and
+# a caller reading through a pipe (| tail) waited the whole N seconds (a Transmission run hung 4 h that way)
+( trap 'kill "$s" 2>/dev/null; exit 0' TERM; sleep 2700 & s=$!; wait "$s"
+  kill -TERM -- "-$cp_" 2>/dev/null && echo "gdxgame: convert.sh stopped after 45 min" >> "$O/convert.log" ) </dev/null >/dev/null 2>&1 & wd=$!
 wait "$cp_"; crc=$?; kill "$wd" 2>/dev/null; set +m
 grep -E "^(NOTE|FAILED|DONE)" "$O/convert.log"
 A=$(sed -n 's/^DONE //p' "$O/convert.log" | tail -1)

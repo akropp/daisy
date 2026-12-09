@@ -25,7 +25,10 @@ $cc -c "$L/lx_common.c" -o "$W/lx_common.o"
 $cc -Wall "$here/selftest.c" "$W/lx_x11.o" "$W/lx_x11mac.o" "$W/lx_common.o" -o "$W/x11sel" \
     -framework Cocoa -framework QuartzCore -framework CoreText -framework OpenGL
 "$W/x11sel" & pid=$!
-( sleep 60; kill $pid 2>/dev/null ) & guard=$!
+# the watchdog's sleep is its own child, ended with the watchdog by its TERM trap, and the watchdog holds none of this
+# script's output: killing a "( sleep N; ... ) &" subshell left its sleep running with the script's stdout open, and
+# a caller reading through a pipe (| tail) waited the whole N seconds (a Transmission run hung 4 h that way)
+( trap 'kill "$s" 2>/dev/null; exit 0' TERM; sleep 60 & s=$!; wait "$s"; kill $pid 2>/dev/null ) </dev/null >/dev/null 2>&1 & guard=$!
 wait $pid; rc=$?; kill $guard 2>/dev/null || true
 [ $rc = 0 ] && echo "x11sel: PASS" || echo "x11sel: FAIL (exit $rc)"
 exit $rc
