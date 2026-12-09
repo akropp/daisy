@@ -283,6 +283,13 @@ if [ -n "$DRY" ]; then
     exit 0
 fi
 
+# the release run checks the machine before anything starts (tools/preflight.sh): a fresh absolute work dir with
+# room, every test script parsing, javac, someone at the screen (Swing, the game, auval), capstone in the app's Python
+# (the glibc proofs lift with it), and the DAISY.app matching this checkout; a NO stops here, nothing run
+if [ -n "$FINAL" ]; then
+    jc=$(command -v javac 2>/dev/null); [ -n "$jc" ] || jc=$(find "$HOME/Library/Caches/DAISY/java" -path '*/bin/javac' 2>/dev/null | head -1)
+    PATH="${JAVA_HOME:+$JAVA_HOME/bin:}${jc:+$(dirname "$jc"):}$PATH" DAISY_PY="$APY" /bin/bash "$H/tools/preflight.sh" "$H" "$WORK" javac gui capstone "app=$APP" || { echo "run.sh: the machine is not ready (above): nothing was run"; exit 3; }
+fi
 mkdir -p "$WORK/items" "$WORK/controls" "$WORK/kit" "$WORK/bin" "$WORK/suites" || exit 3
 : > "$RES"
 { echo "corpus $CORPUS"; echo "app $APP ($( [ -f "$APP/Contents/Info.plist" ] && /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null))"

@@ -27,6 +27,12 @@ launchctl print "gui/$uid" >/dev/null 2>&1 || { echo "swingapp: nobody is logged
 
 rm -rf "$O"; mkdir -p "$O/src" "$O/cls" "$O/drop/SwingPad" "$O/drive" "$O/games" "$O/apps" "$O/work"
 O=$(cd "$O" && pwd -P)
+# the machine checked before anything is built (tools/preflight.sh): bash, a fresh work dir with room, every test
+# script parsing, javac, someone at the screen, the DAISY.app matching this checkout; a NO stops here. Its lines are
+# kept in $O/logs/preflight.log; the conversion's and each run's logs stay in $O.
+PATH="${JAVA_HOME:+$JAVA_HOME/bin:}$J:$PATH" /bin/bash "$H/tools/preflight.sh" "$H" "$O" javac gui "app=$APP" > "$O/preflight.log" 2>&1
+pf=$?; mkdir -p "$O/logs"; mv "$O/preflight.log" "$O/logs/preflight.log"; cat "$O/logs/preflight.log"
+[ "$pf" = 0 ] || { echo "swingapp: the machine is not ready (above): nothing was built"; exit 2; }
 cp "$H/tests/java/SwingPad.java" "$O/src/"
 "$J/javac" -d "$O/cls" "$O/src/SwingPad.java" || { echo "swingapp: SwingPad.java did not compile"; exit 1; }
 printf 'Main-Class: SwingPad\n' > "$O/manifest.txt"
