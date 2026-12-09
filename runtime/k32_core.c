@@ -818,6 +818,7 @@ NATIVE(kernel32, GetLocaleInfoA, 4) { const char *s = locale_str(a[1]); uint32_t
 NATIVE(kernel32, GetLocaleInfoW, 4) { const char *s = locale_str(a[1]); uint32_t n = strlen(s) + 1; if (!a[3]) return n; if (a[3] < n) { set_last_error(122); return 0; } u2w(s, P(a[2]), n); return n; }
 NATIVE(kernel32, MultiByteToWideChar, 6) {
     const uint8_t *s = P(a[2]); int32_t n = a[3]; uint16_t *d = P(a[4]); uint32_t cap = a[5];
+    if (!a[2] || !n || (cap && !a[4])) { set_last_error(87); return 0; }   /* no source, nothing to convert, or no room: Windows says "invalid parameter" */
     if (n == -1) n = strlen((const char *)s) + 1;
     if (a[0] == 65001) {                                     /* UTF-8 */
         char *tmp = malloc(n + 1); memcpy(tmp, s, n); tmp[n] = 0;
@@ -833,6 +834,9 @@ NATIVE(kernel32, MultiByteToWideChar, 6) {
 }
 NATIVE(kernel32, WideCharToMultiByte, 8) {
     const uint16_t *s = P(a[2]); int32_t n = a[3]; uint8_t *d = P(a[4]); uint32_t cap = a[5];
+    /* no source: Windows answers 0 with "invalid parameter" (SFMB's Mario.exe converts an empty name this way after
+       its disclaimer screen; the length count read address 0 here) */
+    if (!a[2] || !n || (cap && !a[4])) { set_last_error(87); return 0; }
     if (n == -1) n = wlen(s) + 1;
     if (a[0] == 65001) {
         uint16_t *tmp = malloc((n + 1) * 2); memcpy(tmp, s, n * 2); tmp[n] = 0;
