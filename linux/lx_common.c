@@ -1089,3 +1089,36 @@ int main(int argc, char **argv) {
     return fails != 0;
 }
 #endif
+
+/* DAISY_LX_ALIVE=<seconds> (the regression run sets it, tests/regress13/sidecars.list): after that long, one line on
+   stderr says the program is still running and how many windows it has on screen ("lx: ALIVE after 15 s, 1 window on
+   screen"), so a run can tell a game that opened its window from one that sat without one. Off unless set. The
+   window list is read through CoreGraphics and CoreFoundation opened at run time (nothing more is linked); owner and layer need no
+   permission. */
+#include <dlfcn.h>
+#include <stdint.h>
+#include <CoreFoundation/CoreFoundation.h>
+static void *lx_alive_th(void *a) {
+    int s = (int)(intptr_t)a; sleep((unsigned)s); int n = -1;
+    void *cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY), *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
+    CFArrayRef (*list)(uint32_t, uint32_t) = cg ? (CFArrayRef (*)(uint32_t, uint32_t))dlsym(cg, "CGWindowListCopyWindowInfo") : 0;
+    CFStringRef *kpid = cg ? (CFStringRef *)dlsym(cg, "kCGWindowOwnerPID") : 0, *klayer = cg ? (CFStringRef *)dlsym(cg, "kCGWindowLayer") : 0;
+    CFIndex (*count)(CFArrayRef) = cf ? (CFIndex (*)(CFArrayRef))dlsym(cf, "CFArrayGetCount") : 0;
+    const void *(*at)(CFArrayRef, CFIndex) = cf ? (const void *(*)(CFArrayRef, CFIndex))dlsym(cf, "CFArrayGetValueAtIndex") : 0;
+    const void *(*get)(CFDictionaryRef, const void *) = cf ? (const void *(*)(CFDictionaryRef, const void *))dlsym(cf, "CFDictionaryGetValue") : 0;
+    Boolean (*num)(CFNumberRef, CFNumberType, void *) = cf ? (Boolean (*)(CFNumberRef, CFNumberType, void *))dlsym(cf, "CFNumberGetValue") : 0;
+    void (*rel)(CFTypeRef) = cf ? (void (*)(CFTypeRef))dlsym(cf, "CFRelease") : 0;
+    if (list && kpid && klayer && count && at && get && num && rel) {
+        CFArrayRef l = list(1 | 16, 0);   /* kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID */
+        if (l) { n = 0; int me = (int)getpid();
+            for (CFIndex i = 0; i < count(l); i++) { CFDictionaryRef d = (CFDictionaryRef)at(l, i); int pid = 0, layer = 1;
+                CFNumberRef p = (CFNumberRef)get(d, *kpid), y = (CFNumberRef)get(d, *klayer);
+                if (p) num(p, kCFNumberIntType, &pid); if (y) num(y, kCFNumberIntType, &layer);
+                if (pid == me && layer == 0) n++; }   /* layer 0: a normal window (the menu bar and status items are other layers) */
+            rel(l); } }
+    if (n < 0) fprintf(stderr, "lx: ALIVE after %d s, windows on screen unknown (no window list)\n", s);
+    else fprintf(stderr, "lx: ALIVE after %d s, %d window%s on screen\n", s, n, n == 1 ? "" : "s");
+    fflush(stderr); return 0; }
+__attribute__((constructor)) static void lx_alive(void) {
+    const char *e = getenv("DAISY_LX_ALIVE"); int s = e ? atoi(e) : 0; if (s <= 0 || s > 3600) return;
+    pthread_t t; if (!pthread_create(&t, 0, lx_alive_th, (void *)(intptr_t)s)) pthread_detach(t); }

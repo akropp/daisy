@@ -179,10 +179,18 @@ cleanup() {
     [ -n "$CUR" ] && killtree "$CUR" 2>/dev/null
     [ -n "$AUSET" ] && [ -f "$AUSET" ] && while IFS= read -r d; do [ -n "$d" ] && rm -rf "$d"; done < "$AUSET"
     [ -d "$WORK" ] && find "$WORK" -name regress-eicar.pak -delete 2>/dev/null
-    rm -f "$PLAN"
+    rm -f "$PLAN"; rm -rf "$PLAN.sc"
 }
 trap cleanup EXIT
 trap 'echo "run.sh: interrupted" >&2; exit 130' INT TERM
+SIDELIST="$H/tests/regress13/sidecars.list"
+sidelist() {   # sidelist <category> <input name>: the setting lines sidecars.list gives it (category ERE ; name ERE ; line)
+    local c n line
+    while IFS=';' read -r c n line; do
+        case "$c" in ''|\#*) continue;; esac
+        c=$(echo "$c" | tr -d ' '); n=$(echo "$n" | sed 's/^ *//;s/ *$//'); line=$(echo "$line" | sed 's/^ *//')
+        printf '%s\n' "$1" | grep -Eqx -- "$c" && printf '%s\n' "$2" | grep -Eq -- "$n" && printf '%s\n' "$line"
+    done < "$SIDELIST"; return 0; }
 for cdir in "$CORPUS"/*/; do
     cat=$(basename "$cdir"); case "$cat" in .*|_*) continue;; esac
     best=""; bestk=""
@@ -191,6 +199,9 @@ for cdir in "$CORPUS"/*/; do
         b=$(basename "$p"); case "$b" in *.regress|.*) continue;; esac
         [ -n "$ONLY" ] && ! printf '%s\n' "$cat/$b" | grep -Eq -- "$ONLY" && continue
         sc="$p.regress"; exp=pass; re=""
+        # settings this checkout knows for an input (tests/regress13/sidecars.list), added to the corpus's own sidecar:
+        # an app's evidence line travels with the code that prints it, not with each Mac's copy of the corpus
+        if [ -f "$SIDELIST" ]; then dl=$(sidelist "$cat" "$b"); if [ -n "$dl" ]; then mkdir -p "$PLAN.sc"; nsc="$PLAN.sc/$cat.$(printf '%s' "$b" | tr -c 'A-Za-z0-9._-' _).regress"; { [ -f "$sc" ] && cat "$sc"; printf '%s\n' "$dl"; } > "$nsc"; sc="$nsc"; fi; fi
         s=$(side "$sc" stop); [ -n "$s" ] && { exp=stop; re="$s"; }
         s=$(side "$sc" stop-on); if [ -n "$s" ] && [ "${s%% *}" = "$ARCH" ]; then exp=stop; re="${s#* }"; fi
         ct=$(side "$sc" convert-timeout); rt=$(side "$sc" timeout)
@@ -208,6 +219,12 @@ for cdir in "$CORPUS"/*/; do
         printf '%s\t%s\t%s\t%s\t%s\t%s\t-\tcontrol\t-\n' "$cat" "GEN:app64" stop "already has a 64-bit version" "$CT" "$RT" >> "$PLAN"
     elif [ -n "$best" ]; then
         printf '%s\t%s\t%s\t%s\t%s\t%s\t-\tcontrol\t-\n' "$cat" "GEN:eicar:$best" stop "known malware" "$CT" "$RT" >> "$PLAN"
+    # categories whose inputs are all files (an installer, a package) get a control made here, so no file needs shipping:
+    # a Windows program carrying a protector's section (DAISY names it and stops), a Debian package with no program
+    elif incat "$cat" "$WINCATS"; then
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t-\tcontrol\t-\n' "$cat" "GEN:protected" stop "protected with VMProtect" "$CT" "$RT" >> "$PLAN"
+    elif printf '%s\n' "$cat" | grep -Eqx 'deb|rpm|linux|linux-a64|linux-[a-z0-9]+|flatpak|appimage'; then
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t-\tcontrol\t-\n' "$cat" "GEN:debnoprog" stop "no Linux program found" "$CT" "$RT" >> "$PLAN"
     fi
 done
 [ -s "$PLAN" ] || { echo "run.sh: no inputs in $CORPUS (layout: <corpus>/<category>/<input>)" >&2; exit 3; }
@@ -323,6 +340,29 @@ make_control() {   # make_control <GEN:...> <folder> -> prints the input path, o
         mkdir -p "$d/Ctl64.app/Contents/MacOS" && cp /usr/bin/true "$d/Ctl64.app/Contents/MacOS/Ctl64" \
           && printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>Ctl64</string></dict></plist>\n' > "$d/Ctl64.app/Contents/Info.plist" \
           && echo "$d/Ctl64.app";;
+    GEN:protected)   # a minimal 64-bit Windows program whose only section is named .vmp0 (VMProtect's)
+        "$APY" -I -c 'import struct, sys, os
+d = sys.argv[1]; os.makedirs(d, exist_ok=True)
+dos = b"MZ" + b"\0" * 0x3a + struct.pack("<I", 0x40)
+coff = struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, 240, 0x22)
+opt = struct.pack("<HBBIIIIIQIIHHHHHHIIIIHHQQQQII", 0x20b, 14, 0, 0x200, 0, 0, 0x1000, 0x1000, 0x140000000, 0x1000, 0x200, 6, 0, 0, 0, 6, 0, 0, 0x2000, 0x200, 0, 2, 0x8160, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16) + b"\0" * 128
+sec = struct.pack("<8sIIIIIIHHI", b".vmp0", 0x1000, 0x1000, 0x200, 0x200, 0, 0, 0, 0, 0xE0000020)
+h = dos + b"PE\0\0" + coff + opt + sec
+open(os.path.join(d, "Ctl.exe"), "wb").write(h + b"\0" * (0x200 - len(h)) + b"\xc3" + b"\0" * 0x1ff)' "$d/Ctl Protected" && echo "$d/Ctl Protected";;
+    GEN:debnoprog)   # a Debian package (ar: debian-binary, control, data) holding a README and no program
+        "$APY" -I -c 'import io, tarfile, sys
+def tgz(files):
+    b = io.BytesIO()
+    with tarfile.open(fileobj=b, mode="w:gz") as t:
+        for n, data in files:
+            i = tarfile.TarInfo(n); i.size = len(data); i.mode = 0o644; t.addfile(i, io.BytesIO(data))
+    return b.getvalue()
+def ar(ms):
+    o = b"!<arch>\n"
+    for n, d in ms: o += ("%-16s%-12d%-6d%-6d%-8s%-10d`\n" % (n, 0, 0, 0, "100644", len(d))).encode() + d + (b"\n" if len(d) % 2 else b"")
+    return o
+ctl = b"Package: daisy-control\nVersion: 1.0\nArchitecture: amd64\nMaintainer: none\nDescription: a package with no program\n"
+open(sys.argv[1], "wb").write(ar([("debian-binary", b"2.0\n"), ("control.tar.gz", tgz([("./control", ctl)])), ("data.tar.gz", tgz([("./usr/share/doc/daisy-control/README", b"no program\n")]))]))' "$d/daisy-control.deb" && echo "$d/daisy-control.deb";;
     GEN:eicar:*)
         local src="${g#GEN:eicar:}" dst="$d/$(basename "${g#GEN:eicar:}")"
         # an APFS clone costs nothing; a real copy only for a small input (the control must not fill the disk)
