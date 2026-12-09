@@ -100,13 +100,18 @@ say "Unity $VER, Mono ($FLAVOUR, for $TARGET), $(ls "$MANAGED"/*.dll | wc -l | t
 MINGW=i686-w64-mingw32   # the 32-bit Windows toolchain: only the win32 build uses it
 # llvm-mingw (clang, lld, the UCRT; its i686-w64-mingw32-gcc is clang under the gcc name) or mingw-w64's gcc. A
 # toolchain outside PATH is named by DAISY_MINGW_BIN (its bin folder): llvm-mingw is unpacked where the build Mac keeps
-# its large files, not installed into the system.
-[ -n "${DAISY_MINGW_BIN:-}" ] && export PATH="$DAISY_MINGW_BIN:$PATH"
-mingw_is_clang() { "$MINGW-gcc" --version 2>/dev/null | grep -qi clang; }
+# its large files, not installed into the system. Its tools are called by their full path ($MGP-gcc, $MGP-nm) and its
+# folder joins PATH only inside the 32-bit runtime's own configure and make: llvm-mingw's bin holds a plain clang and
+# cc, which on PATH took the place of Xcode's in every Mac build ("C compiler cannot create executables")
+MINGW_DIR="${DAISY_MINGW_BIN:-}"
+MGP="$MINGW"
+# Xcode's compilers, by path, for every Mac build
+CLANG=$(xcrun -f clang 2>/dev/null || echo /usr/bin/clang); CLANGXX=$(xcrun -f clang++ 2>/dev/null || echo /usr/bin/clang++)
+mingw_is_clang() { "$MGP-gcc" --version 2>/dev/null | grep -qi clang; }
 # the folders mingw's gcc searches for <...> headers: the one holding windows.h first (its parent is the sysroot the
 # offsets tool reads), then gcc's own (stddef.h, stdarg.h)
 mingw_includes() {
-    local l; l=$(echo | "$MINGW-gcc" -xc -E -v - 2>&1 | sed -n '/^#include <...> search starts here:/,/^End of search list/p' | sed '1d;$d' | sed 's/^ *//')
+    local l; l=$(echo | "$MGP-gcc" -xc -E -v - 2>&1 | sed -n '/^#include <...> search starts here:/,/^End of search list/p' | sed '1d;$d' | sed 's/^ *//')
     while IFS= read -r q; do [ -f "$q/windows.h" ] && (cd "$q" && pwd -P); done <<<"$l"
     # the compiler's own headers (stddef.h, intrinsics) stay out: the offsets tool parses with Xcode's libclang, which
     # brings its own, and llvm-mingw's newer clang's would not all parse there
@@ -115,14 +120,15 @@ mingw_includes() {
 }
 # no toolchain named and none on PATH: DAISY's pinned llvm-mingw, fetched (checked by SHA-256) and unpacked once into
 # its caches (tools/mingw_kit.py; DAISY_MINGW_CACHE moves it), only now that a 32-bit game needs it
-if [ "$TARGET" = win32 ] && [ -z "${DAISY_MINGW_BIN:-}" ] && ! command -v "$MINGW-gcc" >/dev/null; then
-    if [ "$DRY" = 1 ]; then python3 -I -B "$H/tools/mingw_kit.py" bin --dry-run >/dev/null
-    else MB=$(python3 -I -B "$H/tools/mingw_kit.py" bin) || die "the 32-bit Windows toolchain could not be fetched (tools/mingw_kit.py said why, above)"
-         export PATH="$MB:$PATH"; fi
+if [ "$TARGET" = win32 ] && [ -z "$MINGW_DIR" ]; then
+    if command -v "$MINGW-gcc" >/dev/null; then MINGW_DIR=$(dirname "$(command -v "$MINGW-gcc")")
+    elif [ "$DRY" = 1 ]; then python3 -I -B "$H/tools/mingw_kit.py" bin --dry-run >/dev/null
+    else MINGW_DIR=$(python3 -I -B "$H/tools/mingw_kit.py" bin) || die "the 32-bit Windows toolchain could not be fetched (tools/mingw_kit.py said why, above)"; fi
 fi
+[ -n "$MINGW_DIR" ] && MGP="$MINGW_DIR/$MINGW"
 if [ "$TARGET" = win32 ] && [ "$DRY" != 1 ]; then
-    command -v "$MINGW-gcc" >/dev/null || die "the win32 build needs $MINGW-gcc (llvm-mingw or mingw-w64): put its bin folder in DAISY_MINGW_BIN"
-    say "32-bit Windows toolchain: $(command -v "$MINGW-gcc") ($("$MINGW-gcc" --version 2>/dev/null | head -1))"
+    [ -x "$MGP-gcc" ] || die "the win32 build needs $MINGW-gcc (llvm-mingw or mingw-w64): put its bin folder in DAISY_MINGW_BIN"
+    say "32-bit Windows toolchain: $MGP-gcc ($("$MGP-gcc" --version 2>&1 | head -1))"
 fi
 
 # ---- 2. the fork, at the matching branch ---------------------------------------------------------------------------
@@ -251,7 +257,7 @@ fi
 
 build() {   # build <kind compiler|runtime> <arch> <prefix>
     local kind=$1 a=$2 pre=$3 b="$CACHE/build/$BRANCH/$1-$2" t; t=$(triple "$a")
-    local cc="clang -arch $a -isysroot $SDK -mmacosx-version-min=$MINOS" flags="$COMMON $(gcflags)"
+    local cc="$CLANG -arch $a -isysroot $SDK -mmacosx-version-min=$MINOS" flags="$COMMON $(gcflags)"
     run mkdir -p "$b"
     local extra=
     # Mono 2.6 has no cross compiler support worth the name (no offsets tool, its Win32 and arch choices are the
@@ -262,7 +268,7 @@ build() {   # build <kind compiler|runtime> <arch> <prefix>
         flags="$flags $(noexec_flags | tr '\n' ' ')"
         [ "$a" != "$HOSTARCH" ] && flags="$flags --host=$t"
         # a 32-bit Windows DLL: mingw's compiler, its own C runtime and libgcc linked in (no mingw DLL beside it)
-        [ "$a" = i686 ] && cc="$MINGW-gcc -static-libgcc"
+        [ "$a" = i686 ] && cc="$MGP-gcc -static-libgcc"
     elif [ "$a" != "$HOSTARCH" ]; then
         # a cross compiler runs here and writes $a code; Mono needs the target's structure offsets, read from the
         # target runtime's build tree by the fork's offsets tool (libclang)
@@ -280,7 +286,7 @@ build() {   # build <kind compiler|runtime> <arch> <prefix>
                 --monodir="$SRC" --outfile="$off" --libclang="$lc" --sysroot="$sys" ${opre[@]+"${opre[@]}"}
         fi
         flags="$flags --target=$t --with-cross-offsets=$off"
-        cc="clang -arch $HOSTARCH -isysroot $SDK"
+        cc="$CLANG -arch $HOSTARCH -isysroot $SDK"
     fi
     # the fork is older than clang 16, which made two of its warnings errors: a pointer stored into an integer register
     # field (exceptions-arm64.c) and a GC callback declared with its own argument type (boehm-gc.c); both are as meant
@@ -294,9 +300,12 @@ build() {   # build <kind compiler|runtime> <arch> <prefix>
     [ "$FLAVOUR" = legacy ] && OLDC="$OLDC -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=return-type -fgnu89-inline -D_XOPEN_SOURCE=1 -DMONO_DISABLE_SHM=1 -DDISABLE_SHARED_HANDLES=1"
     # gcc's two, and with llvm-mingw clang's: implicit declarations and function pointer types are errors since clang 16
     [ "$a" = i686 ] && [ "$kind" = runtime ] && OLDC="-Wno-error=int-conversion -Wno-error=incompatible-pointer-types$(mingw_is_clang && echo ' -Wno-error=incompatible-function-pointer-types -Wno-error=implicit-function-declaration -Wno-error=implicit-int')"
-    local cxx="${cc/clang/clang++}"; cxx="${cxx/-gcc/-g++}"   # clang -> clang++, mingw's gcc -> g++
+    local cxx="${cc/#$CLANG/$CLANGXX}"; cxx="${cxx/-gcc /-g++ }"   # Xcode's clang -> clang++, mingw's gcc -> g++
     say "$kind $a: configure $flags"
     ( cd "$b" 2>/dev/null || [ "$DRY" = 1 ]
+      # the 32-bit Windows runtime's configure finds the rest of mingw (ar, ranlib, windres, strip) by its prefix on PATH:
+      # there, and only there
+      [ "$a" = i686 ] && [ "$kind" = runtime ] && [ -n "$MINGW_DIR" ] && export PATH="$MINGW_DIR:$PATH"
       runlog "$OUT/logs/configure-$kind-$a.log" env CC="$cc" CXX="$cxx" CFLAGS="-O2 -g $OLDC" "$SRC/configure" --prefix="$pre" $flags &&
       # Mono's own unit tests link against SGen, which this build leaves out: skipped in every sub-make
       runlog "$OUT/logs/make-$kind-$a.log" make -j"$JOBS" native_unit_test_dirs= managed_unit_test_dirs= $extra &&
@@ -312,7 +321,7 @@ check_nojit() {
     [ "$DRY" = 1 ] && { say "dry run: would check $lib for the JIT's code generator (mono_arch_output_basic_block)"; return; }
     # nm's list is read whole first: under pipefail, grep -q stopping at the first match kills nm with SIGPIPE and the
     # pipe reads as failed whatever grep found (the JIT check then passed and the loader check failed, both wrongly)
-    local syms; syms=$( [ "$TARGET" = win32 ] && $MINGW-nm -a "$lib" 2>/dev/null || nm -a "$lib" 2>/dev/null )
+    local syms; syms=$( [ "$TARGET" = win32 ] && "$MGP-nm" -a "$lib" 2>/dev/null || nm -a "$lib" 2>/dev/null )
     if grep -q 'mono_arch_output_basic_block\|_mono_arch_emit_prolog' <<<"$syms"; then
         die "$lib still holds the JIT's code generator (mono_arch_output_basic_block): the runtime was not built with --enable-minimal=jit"
     fi
@@ -339,7 +348,7 @@ classlibs() {
     local cs="$CACHE/src/$BRANCH-classlibs" pro="$CACHE/build/$BRANCH/classlibs" key
     key="$PSUM $BCL r2"   # r2: the class library's runtime with Unity's Boehm settings
     if [ -f "$pro/.done" ] && [ "$(cat "$pro/.done")" = "$key" ] && [ -d "$pro/$BCL" ]; then say "class library $BCL: cached at $pro"; return; fi
-    local cc="clang -arch $HOSTARCH -isysroot $SDK -mmacosx-version-min=$MINOS"
+    local cc="$CLANG -arch $HOSTARCH -isysroot $SDK -mmacosx-version-min=$MINOS"
     run rm -rf "$cs" "$pro"; run mkdir -p "$pro"
     run cp -R "$SRC" "$cs"
     say "class library $BCL: configure, the runtime and mcs with monolite (this takes a while once)"
@@ -354,7 +363,7 @@ classlibs() {
     local clcommon; clcommon=$(printf '%s\n' $COMMON | grep -vx -- '--disable-mcs-build' | tr '\n' ' ')
     local gcf; gcf=$(gcflags "$cs") || exit 1   # read before the cd, outside the subshell: a die there would only end it
     ( cd "$cs" 2>/dev/null || [ "$DRY" = 1 ]
-      runlog "$OUT/logs/configure-classlibs.log" env CC="$cc" CXX="${cc/clang/clang++}" CFLAGS="-O1 -g $CLRELAX" \
+      runlog "$OUT/logs/configure-classlibs.log" env CC="$cc" CXX="${cc/#$CLANG/$CLANGXX}" CFLAGS="-O1 -g $CLRELAX" \
           ./configure --prefix="$pro/prefix" $clcommon --with-unityjit=yes $gcf &&
       runlog "$OUT/logs/monolite.log" make get-monolite-latest &&
       runlog "$OUT/logs/make-classlibs.log" make -j"$JOBS" native_unit_test_dirs= managed_unit_test_dirs= &&
@@ -413,12 +422,12 @@ for a in $ARCHES; do
         if [ "$TARGET" = win32 ]; then
             # a 32-bit Windows DLL named as the runtime looks for it on Windows (<image name>.dll); the runtime finds
             # its tables by GetProcAddress, so every symbol is exported
-            run $MINGW-gcc -c "$OUT/obj/$a/$x.s" -o "$OUT/obj/$a/$x.o"
-            run $MINGW-gcc -shared -static-libgcc -Wl,--export-all-symbols -o "$OUT/obj/$a/$x.dll" "$OUT/obj/$a/$x.o"
+            run "$MGP-gcc" -c "$OUT/obj/$a/$x.s" -o "$OUT/obj/$a/$x.o"
+            run "$MGP-gcc" -shared -static-libgcc -Wl,--export-all-symbols -o "$OUT/obj/$a/$x.dll" "$OUT/obj/$a/$x.o"
             continue
         fi
-        run clang -arch "$a" -isysroot "$SDK" -mmacosx-version-min="$MINOS" -c "$OUT/obj/$a/$x.s" -o "$OUT/obj/$a/$x.o"
-        run clang -arch "$a" -isysroot "$SDK" -mmacosx-version-min="$MINOS" -dynamiclib -undefined dynamic_lookup \
+        run "$CLANG" -arch "$a" -isysroot "$SDK" -mmacosx-version-min="$MINOS" -c "$OUT/obj/$a/$x.s" -o "$OUT/obj/$a/$x.o"
+        run "$CLANG" -arch "$a" -isysroot "$SDK" -mmacosx-version-min="$MINOS" -dynamiclib -undefined dynamic_lookup \
             -install_name "@rpath/$x.dylib" -o "$OUT/obj/$a/$x.dylib" "$OUT/obj/$a/$x.o"
     done
     # the 32-bit runtime goes under the name the engine loads; the images beside their assemblies; nothing to join
@@ -429,7 +438,7 @@ for a in $ARCHES; do
             # (tools/unity_legacy32.py: every function passed on, the legacy ones MBE changed or lacks answered)
             run mkdir -p "$OUT/obj/$a/shim"
             run python3 -I -B "$H/tools/unity_legacy32.py" "$(J folder)/$(J engine)" "$LIB" "$OUT/obj/$a/shim"
-            run "$MINGW-gcc" -shared -O2 -static-libgcc -o "$OUT/runtime/mono.dll" "$OUT/obj/$a/shim/shim.c" "$OUT/obj/$a/shim/stubs.s" "$OUT/obj/$a/shim/mono.def"
+            run "$MGP-gcc" -shared -O2 -static-libgcc -o "$OUT/runtime/mono.dll" "$OUT/obj/$a/shim/shim.c" "$OUT/obj/$a/shim/stubs.s" "$OUT/obj/$a/shim/mono.def"
         fi
         for x in $ASMS; do [ -f "$OUT/obj/$a/$x.dll" ] || [ "$DRY" = 1 ] && run cp -p "$OUT/obj/$a/$x.dll" "$OUT/managed/$x.dll"; done
         continue
