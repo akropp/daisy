@@ -228,6 +228,12 @@ static void xdg(const char *name) {
     /* GTK and GLib on the Mac, as linux/lx_rt.c sets them */
     static const char *const gtk[][2] = {{"GDK_BACKEND", "x11"}, {"NO_AT_BRIDGE", "1"}, {"GTK_A11Y", "none"},
                                          {"GTK_IM_MODULE", "gtk-im-context-simple"}, {"GSETTINGS_BACKEND", "keyfile"}};
+    /* Qt (5 and 6) the same way: the xcb platform plugin (Wayland is absent), no GL integration plugin (widgets draw
+       into images; the GLX integration would ask the absent xcb-glx), no accessibility bus, no MIT-SHM (xcb-shm is an
+       absent library) */
+    static const char *const qt[][2] = {{"QT_QPA_PLATFORM", "xcb"}, {"QT_XCB_GL_INTEGRATION", "none"}, {"QT_ACCESSIBILITY", "0"},
+                                        {"QT_X11_NO_MITSHM", "1"}};
+    for (unsigned k = 0; k < sizeof qt / sizeof *qt; k++) setenv(qt[k][0], qt[k][1], 0);
     for (unsigned k = 0; k < sizeof gtk / sizeof *gtk; k++) setenv(gtk[k][0], gtk[k][1], 0);
 }
 

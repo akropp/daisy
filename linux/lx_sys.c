@@ -517,6 +517,13 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
         }
         }
     case LX_poll: return lx_poll(P(0), (int)a[1], I(2));
+    case LX_ppoll: {
+        /* poll with a timespec (Qt's event loop waits through ppoll: qt_safe_poll). Its signal mask is not applied, as
+           pselect6's is not: a signal for the thread is delivered at its next safepoint either way */
+        int64_t ms = -1;
+        if (a[2]) { const int64_t *t = P(2); ms = t[0] * 1000 + (t[1] + 999999) / 1000000; }
+        return lx_poll(P(0), (int)a[1], ms > 0x7fffffff ? 0x7fffffff : (int)ms);
+    }
     case LX_select: case LX_pselect6: {
         /* through poll: Linux's fd_set is the same bits (1024 of them, word order aside: both little-endian arrays);
            pselect6's timeout is a timespec, select's a timeval; pselect6's signal mask is not applied */

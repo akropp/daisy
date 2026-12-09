@@ -1002,7 +1002,12 @@ static unsigned xc_create_window(xcb_connection_t *c, uint8_t depth, xcb_window_
     create_window_id(wid, parent, x, y, w, h, bw, bg, has_bg, ev);
     return cookie();
 }
-static unsigned xc_map(xcb_connection_t *c, xcb_window_t w) { (void)c; x_map(dpy0, w); return cookie(); }
+static int x11_trace(void);   /* DAISY_X11_TRACE, read once (below): 1 names what the layer lacks and the map/put_image evidence */
+static unsigned xc_map(xcb_connection_t *c, xcb_window_t w) {
+    (void)c; x_map(dpy0, w);
+    if (x11_trace()) { drawable *d = find(w); fprintf(stderr, "x11: xcb_map_window %#x %dx%d\n", (unsigned)w, d ? d->w : 0, d ? d->h : 0); }
+    return cookie();
+}
 static unsigned xc_unmap(xcb_connection_t *c, xcb_window_t w) { (void)c; x_unmap(dpy0, w); return cookie(); }
 static unsigned xc_destroy(xcb_connection_t *c, xcb_window_t w) { (void)c; x_destroy_window(dpy0, w); return cookie(); }
 static unsigned xc_change_property(xcb_connection_t *c, uint8_t mode, xcb_window_t w, xcb_atom_t p, xcb_atom_t t, uint8_t fmt, uint32_t n, const void *data) {
@@ -1076,6 +1081,7 @@ static uint8_t *xc_get_image_data(const xcb_get_image_reply_t *r) { return (uint
 static int xc_get_image_data_length(const xcb_get_image_reply_t *r) { return (int)r->length * 4; }
 static xcb_generic_error_t *xc_request_check(xcb_connection_t *c, unsigned ck) { (void)c; (void)ck; return 0; }
 /* X's event, as XCB's 32 bytes */
+static void to_xcb_more(const XEvent *e, xcb_generic_event_t *g);
 static xcb_generic_event_t *to_xcb(const XEvent *e) {
     xcb_generic_event_t *g = lx_guest_malloc(32); memset(g, 0, 32);
     g->response_type = (uint8_t)(e->type | (e->xany.send_event ? 0x80 : 0)); g->sequence = (uint16_t)e->xany.serial;
@@ -1093,6 +1099,7 @@ static xcb_generic_event_t *to_xcb(const XEvent *e) {
     case MapNotify: case UnmapNotify: case DestroyNotify: { xcb_map_notify_event_t *x = (void *)g; x->event = x->window = (uint32_t)e->xany.window; break; }
     case ClientMessage: { xcb_client_message_event_t *x = (void *)g; x->format = (uint8_t)e->xclient.format; x->window = (uint32_t)e->xclient.window;
         x->type = (uint32_t)e->xclient.message_type; for (int k = 0; k < 5; k++) x->data.data32[k] = (uint32_t)e->xclient.data.l[k]; break; }
+    default: to_xcb_more(e, g);
     }
     return g;
 }
@@ -1111,6 +1118,342 @@ static unsigned xc_send_event(xcb_connection_t *c, uint8_t prop_, xcb_window_t w
     }
     x_send_event(dpy0, w, False, (long)mask, &e);
     return cookie();
+}
+
+/* ---------------------------------------------------------------- XCB for Qt's xcb platform plugin */
+/* What Qt 5 and Qt 6's libqxcb.so (and the xcb-util helpers it links: icccm, image, keysyms, util, render-util, cursor)
+   ask of core XCB beyond the above, measured with tools/lx_census.py on JuffEd (Qt 5) and FeatherPad (Qt 6), Debian 13.
+   Requests answer at once as above; a request with a reply makes the reply then, kept by its cookie until the program
+   asks for it (a ring of 256: a reply never asked for is dropped when its slot comes round). No X extension is
+   present to XCB (xcb_get_extension_data answers "not present" for every one: their libraries are absent stand-ins,
+   tools/elf2mac.py ABSENT_LIBS), so Qt takes core requests for everything: core keyboard map, no XInput2, no SHM. */
+static void *xpend[256]; static unsigned xpend_ck[256];
+static unsigned xc_with(void *r) {
+    unsigned k = cookie();
+    ((xcb_generic_reply_t *)r)->response_type = 1; ((xcb_generic_reply_t *)r)->sequence = (uint16_t)k;
+    xpend[k & 255] = r; xpend_ck[k & 255] = k;
+    return k;
+}
+static void *xc_take(unsigned ck, xcb_generic_error_t **e) {
+    if (e) *e = 0;
+    if (xpend_ck[ck & 255] != ck || !xpend[ck & 255]) return 0;
+    void *r = xpend[ck & 255]; xpend[ck & 255] = 0; return r;
+}
+static void *xc_reply(size_t n) { void *r = lx_guest_malloc(n ? n : 32); memset(r, 0, n ? n : 32); return r; }
+static unsigned xc_void(void) { return cookie(); }
+static void xc_discard(xcb_connection_t *c, unsigned ck) { (void)c; (void)xc_take(ck, 0); }   /* the program's malloc: left, not freed here */
+static unsigned xc_no_op(xcb_connection_t *c) { (void)c; return cookie(); }
+static int xc_popcount(uint32_t m) { return __builtin_popcount(m); }
+static int xc_str_sizeof(const void *s) { return 1 + ((const uint8_t *)s)[0]; }   /* xcb_str_t: a length byte, then the bytes */
+static uint32_t xc_max_request(xcb_connection_t *c) { (void)c; return 4 << 20; }  /* words: big requests, as a server with BIG-REQUESTS offers */
+
+/* the extensions: none present (see above); the answer is the connection's, kept for the program to read */
+static xcb_query_extension_reply_t xc_absent_ext = {1, 0, 0, 0, 0, 0, 0, 0};
+static const xcb_query_extension_reply_t *xc_get_extension_data(xcb_connection_t *c, xcb_extension_t *ext) { (void)c; (void)ext; return &xc_absent_ext; }
+static void xc_prefetch_extension_data(xcb_connection_t *c, xcb_extension_t *ext) { (void)c; (void)ext; }
+static unsigned xc_query_extension(xcb_connection_t *c, uint16_t n, const char *name) {
+    (void)c; (void)n; (void)name; xcb_query_extension_reply_t *r = xc_reply(sizeof *r); return xc_with(r);
+}
+static xcb_query_extension_reply_t *xc_query_extension_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
+
+/* the setup's pixmap formats and the screen's depths and visual: one TrueColor visual of depth 24, as xscr says */
+static xcb_format_t xc_formats[3] = {{1, 1, 32, {0}}, {24, 32, 32, {0}}, {32, 32, 32, {0}}};
+static struct { xcb_depth_t d; xcb_visualtype_t v; } xc_depth24;
+static xcb_visualtype_t *xc_visual(void) {
+    if (!xc_depth24.d.depth) {
+        xc_depth24.d.depth = 24; xc_depth24.d.visuals_len = 1;
+        xc_depth24.v.visual_id = (xcb_visualid_t)vis.visualid; xc_depth24.v._class = XCB_VISUAL_CLASS_TRUE_COLOR;
+        xc_depth24.v.bits_per_rgb_value = 8; xc_depth24.v.colormap_entries = 256;
+        xc_depth24.v.red_mask = 0xff0000; xc_depth24.v.green_mask = 0xff00; xc_depth24.v.blue_mask = 0xff;
+        xscr.allowed_depths_len = 1;
+    }
+    return &xc_depth24.v;
+}
+static xcb_format_t *xc_setup_formats(const xcb_setup_t *s) { (void)s; return xc_formats; }
+static int xc_setup_formats_length(const xcb_setup_t *s) { (void)s; return 3; }
+static xcb_format_iterator_t xc_setup_formats_iterator(const xcb_setup_t *s) { (void)s; xcb_format_iterator_t i = {xc_formats, 3, 0}; return i; }
+static void xc_format_next(xcb_format_iterator_t *i) { i->data++; i->rem--; i->index += (int)sizeof(xcb_format_t); }
+static xcb_depth_iterator_t xc_allowed_depths(const xcb_screen_t *s) { (void)s; xc_visual(); xcb_depth_iterator_t i = {&xc_depth24.d, 1, 0}; return i; }
+static void xc_depth_next(xcb_depth_iterator_t *i) { i->data = 0; i->rem = 0; i->index += (int)sizeof xc_depth24; }
+static xcb_visualtype_iterator_t xc_depth_visuals(const xcb_depth_t *d) { (void)d; xcb_visualtype_iterator_t i = {xc_visual(), 1, 0}; return i; }
+static void xc_visualtype_next(xcb_visualtype_iterator_t *i) { i->data++; i->rem--; i->index += (int)sizeof(xcb_visualtype_t); }
+
+/* windows */
+static unsigned xc_change_window_attributes(xcb_connection_t *c, xcb_window_t w, uint32_t mask, const void *list) {
+    (void)c; const uint32_t *l = list; XSetWindowAttributes a; memset(&a, 0, sizeof a); unsigned long vm = 0;
+    for (unsigned b = 0, k = 0; b < 15; b++) if (mask & (1u << b)) {
+        uint32_t val = l ? l[k++] : 0;
+        if ((1u << b) == XCB_CW_BACK_PIXEL) { a.background_pixel = val; vm |= CWBackPixel; }
+        if ((1u << b) == XCB_CW_EVENT_MASK) { a.event_mask = (long)val; vm |= CWEventMask; }
+        if ((1u << b) == XCB_CW_OVERRIDE_REDIRECT) { a.override_redirect = (Bool)val; vm |= CWOverrideRedirect; }
+        if ((1u << b) == XCB_CW_CURSOR) { a.cursor = val; vm |= CWCursor; }
+    }
+    x_change_window_attributes(dpy0, w, vm, &a); return cookie();
+}
+static unsigned xc_configure_window(xcb_connection_t *c, xcb_window_t w, uint16_t mask, const void *list) {
+    (void)c; const uint32_t *l = list; XWindowChanges ch; memset(&ch, 0, sizeof ch); unsigned m = 0;
+    for (unsigned b = 0, k = 0; b < 7; b++) if (mask & (1u << b)) {
+        int32_t val = l ? (int32_t)l[k++] : 0;
+        switch (1u << b) {
+        case XCB_CONFIG_WINDOW_X: ch.x = val; m |= CWX; break;            case XCB_CONFIG_WINDOW_Y: ch.y = val; m |= CWY; break;
+        case XCB_CONFIG_WINDOW_WIDTH: ch.width = val; m |= CWWidth; break;  case XCB_CONFIG_WINDOW_HEIGHT: ch.height = val; m |= CWHeight; break;
+        case XCB_CONFIG_WINDOW_BORDER_WIDTH: ch.border_width = val; m |= CWBorderWidth; break;
+        case XCB_CONFIG_WINDOW_SIBLING: ch.sibling = (Window)(uint32_t)val; m |= CWSibling; break;
+        case XCB_CONFIG_WINDOW_STACK_MODE: ch.stack_mode = val; m |= CWStackMode; break;
+        }
+    }
+    x_configure_window(dpy0, w, m, &ch); return cookie();
+}
+static unsigned xc_reparent_window(xcb_connection_t *c, xcb_window_t w, xcb_window_t parent, int16_t x, int16_t y) {
+    (void)c; drawable *d = find(w); if (d) { d->parent = parent; d->x = x; d->y = y; } return cookie();
+}
+static unsigned xc_clear_area(xcb_connection_t *c, uint8_t exp, xcb_window_t w, int16_t x, int16_t y, uint16_t wd, uint16_t h) {
+    (void)c; x_clear_area(dpy0, w, x, y, wd, h, exp); return cookie();
+}
+static unsigned xc_get_geometry(xcb_connection_t *c, xcb_drawable_t d) {
+    (void)c; Window root; int x = 0, y = 0; unsigned w = 0, h = 0, bw = 0, depth = 0;
+    xcb_get_geometry_reply_t *r = xc_reply(sizeof *r);
+    if (x_get_geometry(dpy0, d, &root, &x, &y, &w, &h, &bw, &depth)) {
+        r->root = (xcb_window_t)root; r->x = (int16_t)x; r->y = (int16_t)y; r->width = (uint16_t)w; r->height = (uint16_t)h;
+        r->border_width = (uint16_t)bw; r->depth = (uint8_t)depth;
+    }
+    return xc_with(r);
+}
+static xcb_get_geometry_reply_t *xc_get_geometry_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
+static unsigned xc_get_window_attributes(xcb_connection_t *c, xcb_window_t w) {
+    (void)c; XWindowAttributes a; memset(&a, 0, sizeof a); xcb_get_window_attributes_reply_t *r = xc_reply(sizeof *r);
+    if (x_get_window_attributes(dpy0, w, &a)) {
+        r->visual = (xcb_visualid_t)vis.visualid; r->_class = XCB_WINDOW_CLASS_INPUT_OUTPUT; r->map_state = (uint8_t)a.map_state;
+        r->override_redirect = (uint8_t)a.override_redirect; r->colormap = (xcb_colormap_t)scr.cmap;
+        r->all_event_masks = r->your_event_mask = (uint32_t)a.your_event_mask; r->map_is_installed = 1;
+    }
+    return xc_with(r);
+}
+static xcb_get_window_attributes_reply_t *xc_get_window_attributes_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
+static unsigned xc_query_tree(xcb_connection_t *c, xcb_window_t w) {
+    (void)c; Window root = 0, parent = 0, *kids = 0; unsigned n = 0;
+    x_query_tree(dpy0, w, &root, &parent, &kids, &n);
+    xcb_query_tree_reply_t *r = xc_reply(sizeof *r + 4 * (size_t)n);
+    r->root = (xcb_window_t)root; r->parent = (xcb_window_t)parent; r->children_len = (uint16_t)n; r->length = n;
+    for (unsigned k = 0; k < n; k++) ((xcb_window_t *)(r + 1))[k] = (xcb_window_t)kids[k];
+    free(kids);
+    return xc_with(r);
+}
+static xcb_query_tree_reply_t *xc_query_tree_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
+static xcb_window_t *xc_query_tree_children(const xcb_query_tree_reply_t *r) { return (xcb_window_t *)(r + 1); }
+static int xc_query_tree_children_length(const xcb_query_tree_reply_t *r) { return r->children_len; }
+static unsigned xc_translate_coordinates(xcb_connection_t *c, xcb_window_t src, xcb_window_t dst, int16_t x, int16_t y) {
+    (void)c; int dx = 0, dy = 0; Window child = 0; xcb_translate_coordinates_reply_t *r = xc_reply(sizeof *r);
+    r->same_screen = (uint8_t)x_translate(dpy0, src, dst, x, y, &dx, &dy, &child);
+    r->dst_x = (int16_t)dx; r->dst_y = (int16_t)dy; r->child = (xcb_window_t)child;
+    return xc_with(r);
+}
+static xcb_translate_coordinates_reply_t *xc_translate_coordinates_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
+static unsigned xc_query_pointer(xcb_connection_t *c, xcb_window_t w) {
+    (void)c; Window root = 0, child = 0; int rx = 0, ry = 0, wx = 0, wy = 0; unsigned mask = 0;
+    xcb_query_pointer_reply_t *r = xc_reply(sizeof *r);
+    r->same_screen = (uint8_t)x_query_pointer(dpy0, w, &root, &child, &rx, &ry, &wx, &wy, &mask);
+    r->root = (xcb_window_t)root; r->child = (xcb_window_t)child; r->root_x = (int16_t)rx; r->root_y = (int16_t)ry;
+    r->win_x = (int16_t)wx; r->win_y = (int16_t)wy; r->mask = (uint16_t)mask;
+    return xc_with(r);
+}
+static xcb_query_pointer_reply_t *xc_query_pointer_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
+/* the pointer is the Mac's, which a program does not move (a person moves it): answered, not done */
+static unsigned xc_warp_pointer(xcb_connection_t *c, xcb_window_t s, xcb_window_t d, int16_t sx, int16_t sy, uint16_t sw, uint16_t sh, int16_t dx, int16_t dy) {
+    (void)c; (void)s; (void)d; (void)sx; (void)sy; (void)sw; (void)sh; (void)dx; (void)dy; return cookie();
+}
+static unsigned xc_set_input_focus(xcb_connection_t *c, uint8_t revert, xcb_window_t w, uint32_t t) { (void)c; x_set_input_focus(dpy0, w, revert, t); return cookie(); }
+static unsigned xc_get_input_focus(xcb_connection_t *c) {
+    (void)c; Window w = 0; int rt = 0; x_get_input_focus(dpy0, &w, &rt);
+    xcb_get_input_focus_reply_t *r = xc_reply(sizeof *r); r->focus = (xcb_window_t)w; r->revert_to = (uint8_t)rt; return xc_with(r);
+}
+static xcb_get_input_focus_reply_t *xc_get_input_focus_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
+
+/* grabs: one process holds the whole display, so a grab always succeeds and changes nothing */
+static unsigned xc_grab_pointer(xcb_connection_t *c, uint8_t oe, xcb_window_t w, uint16_t m, uint8_t pm, uint8_t km, xcb_window_t confine, xcb_cursor_t cur, uint32_t t) {
+    (void)c; (void)oe; (void)w; (void)m; (void)pm; (void)km; (void)confine; (void)cur; (void)t;
+    xcb_grab_pointer_reply_t *r = xc_reply(sizeof *r); r->status = XCB_GRAB_STATUS_SUCCESS; return xc_with(r);
+}
+static xcb_grab_pointer_reply_t *xc_grab_pointer_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
+static unsigned xc_grab_keyboard(xcb_connection_t *c, uint8_t oe, xcb_window_t w, uint32_t t, uint8_t pm, uint8_t km) {
+    (void)c; (void)oe; (void)w; (void)t; (void)pm; (void)km;
+    xcb_grab_keyboard_reply_t *r = xc_reply(sizeof *r); r->status = XCB_GRAB_STATUS_SUCCESS; return xc_with(r);
+}
+static xcb_grab_keyboard_reply_t *xc_grab_keyboard_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
+static unsigned xc_ungrab(xcb_connection_t *c, uint32_t t) { (void)c; (void)t; return cookie(); }
+static unsigned xc_grab_server(xcb_connection_t *c) { (void)c; return cookie(); }
+static unsigned xc_bell(xcb_connection_t *c, int8_t pct) { (void)c; (void)pct; return cookie(); }
+static unsigned xc_change_keyboard_control(xcb_connection_t *c, uint32_t m, const void *l) { (void)c; (void)m; (void)l; return cookie(); }
+
+/* properties */
+static unsigned xc_get_property(xcb_connection_t *c, uint8_t del, xcb_window_t w, xcb_atom_t p, xcb_atom_t t, uint32_t off, uint32_t len) {
+    (void)c; Atom type = 0; int fmt = 0; unsigned long n = 0, after = 0; unsigned char *data = 0;
+    x_get_window_property(dpy0, w, p, (long)off, (long)len, (Bool)del, t ? t : AnyPropertyType, &type, &fmt, &n, &after, &data);
+    size_t bytes = fmt == 32 ? 4 * n : fmt == 16 ? 2 * n : n;
+    xcb_get_property_reply_t *r = xc_reply(sizeof *r + bytes + 4);
+    r->type = (xcb_atom_t)type; r->format = (uint8_t)fmt; r->value_len = (uint32_t)n; r->bytes_after = (uint32_t)after;
+    r->length = (uint32_t)((bytes + 3) / 4);
+    if (data && fmt == 32) for (unsigned long k = 0; k < n; k++) ((uint32_t *)(r + 1))[k] = (uint32_t)((long *)data)[k];   /* Xlib's longs back to 32 bits */
+    else if (data) memcpy(r + 1, data, bytes);
+    free(data);
+    return xc_with(r);
+}
+static xcb_get_property_reply_t *xc_get_property_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
+static void *xc_get_property_value(const xcb_get_property_reply_t *r) { return (void *)(r + 1); }
+static int xc_get_property_value_length(const xcb_get_property_reply_t *r) { return (int)(r->format == 32 ? 4 * r->value_len : r->format == 16 ? 2 * r->value_len : r->value_len); }
+static unsigned xc_delete_property(xcb_connection_t *c, xcb_window_t w, xcb_atom_t p) { (void)c; x_delete_property(dpy0, w, p); return cookie(); }
+static unsigned xc_get_atom_name(xcb_connection_t *c, xcb_atom_t a) {
+    (void)c; const char *n = atom_name(a); size_t l = n ? strlen(n) : 0;
+    xcb_get_atom_name_reply_t *r = xc_reply(sizeof *r + l + 1); r->name_len = (uint16_t)l; r->length = (uint32_t)((l + 3) / 4);
+    if (n) memcpy(r + 1, n, l);
+    return xc_with(r);
+}
+static xcb_get_atom_name_reply_t *xc_get_atom_name_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
+static char *xc_get_atom_name_name(const xcb_get_atom_name_reply_t *r) { return (char *)(r + 1); }
+static int xc_get_atom_name_name_length(const xcb_get_atom_name_reply_t *r) { return r->name_len; }
+
+/* selections: the clipboard between windows of this program, held by the layer as an owner per selection atom */
+static struct { xcb_atom_t sel; xcb_window_t owner; } xc_owners[8];
+static unsigned xc_set_selection_owner(xcb_connection_t *c, xcb_window_t owner, xcb_atom_t sel, uint32_t t) {
+    (void)c; (void)t; int k = 0;
+    while (k < 8 && xc_owners[k].sel && xc_owners[k].sel != sel) k++;
+    if (k < 8) { xc_owners[k].sel = sel; xc_owners[k].owner = owner; }
+    return cookie();
+}
+static unsigned xc_get_selection_owner(xcb_connection_t *c, xcb_atom_t sel) {
+    (void)c; xcb_get_selection_owner_reply_t *r = xc_reply(sizeof *r);
+    for (int k = 0; k < 8; k++) if (xc_owners[k].sel == sel) r->owner = xc_owners[k].owner;
+    return xc_with(r);
+}
+static xcb_get_selection_owner_reply_t *xc_get_selection_owner_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
+/* a conversion asked of the owner (SelectionRequest to it); with no owner, the requestor is told at once (property None) */
+static unsigned xc_convert_selection(xcb_connection_t *c, xcb_window_t req, xcb_atom_t sel, xcb_atom_t target, xcb_atom_t prop_, uint32_t t) {
+    (void)c; xcb_window_t owner = 0;
+    for (int k = 0; k < 8; k++) if (xc_owners[k].sel == sel) owner = xc_owners[k].owner;
+    XEvent e;
+    if (owner) {
+        base_event(&e, SelectionRequest, owner); e.xselectionrequest.owner = owner; e.xselectionrequest.requestor = req;
+        e.xselectionrequest.selection = sel; e.xselectionrequest.target = target; e.xselectionrequest.property = prop_; e.xselectionrequest.time = t;
+    } else {
+        base_event(&e, SelectionNotify, req); e.xselection.requestor = req; e.xselection.selection = sel; e.xselection.target = target;
+        e.xselection.property = None; e.xselection.time = t;
+    }
+    push_event(&e);
+    return cookie();
+}
+
+/* pixmaps, colormaps, cursors, fonts: pixmaps are drawables; colormaps the one TrueColor map; cursors and fonts ids */
+static unsigned xc_create_pixmap(xcb_connection_t *c, uint8_t depth, xcb_pixmap_t pid, xcb_drawable_t d, uint16_t w, uint16_t h) {
+    (void)c; (void)d; drawable *p = new_drawable(pid, w ? w : 1, h ? h : 1, 0); p->depth = depth; return cookie();
+}
+static unsigned xc_free_pixmap(xcb_connection_t *c, xcb_pixmap_t p) { (void)c; x_free_pixmap(dpy0, p); return cookie(); }
+static unsigned xc_copy_area(xcb_connection_t *c, xcb_drawable_t s, xcb_drawable_t d, xcb_gcontext_t gc, int16_t sx, int16_t sy, int16_t dx, int16_t dy, uint16_t w, uint16_t h) {
+    (void)c; x_copy_area(dpy0, s, d, (GC)xc_gc(gc), sx, sy, w, h, dx, dy); return cookie();
+}
+/* a ZPixmap of 32 bits per pixel (the only format the setup offers at depth 24 and 32), rows padded to 32 bits */
+static unsigned xc_put_image(xcb_connection_t *c, uint8_t fmt, xcb_drawable_t d, xcb_gcontext_t gc, uint16_t w, uint16_t h, int16_t x, int16_t y,
+                             uint8_t pad, uint8_t depth, uint32_t len, const uint8_t *data) {
+    (void)c; (void)gc; (void)pad; (void)len;
+    drawable *dd = find(d);
+    if (!dd || !w || !h) return cookie();
+    if (fmt == XCB_IMAGE_FORMAT_Z_PIXMAP && depth >= 24) {
+        XImage *im = img_new(w, h, (char *)data, 0); put_image(dd, im, 0, 0, x, y, w, h); free(im);
+        if (x11_trace()) {   /* a test's evidence that the program drew: how many pixels differ from the first */
+            unsigned diff = 0; const uint32_t *px = (const uint32_t *)data;
+            for (size_t k = 0; k < (size_t)w * h; k++) diff += (px[k] & 0xffffff) != (px[0] & 0xffffff);
+            fprintf(stderr, "x11: xcb_put_image %#x %ux%u at %d,%d, %u pixels unlike the first\n", (unsigned)d, w, h, x, y, diff);
+        }
+    } else if (depth == 1) {   /* a bitmap (XY): set pixels white, clear black, each row padded to 32 bits */
+        size_t bpl = ((size_t)w + 31) / 32 * 4;
+        for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) {
+            int bit = (data[j * bpl + i / 8] >> (i % 8)) & 1, sx = x + i, sy = y + j;
+            if (sx >= 0 && sy >= 0 && sx < dd->w && sy < dd->h) dd->px[(size_t)sy * dd->w + sx] = bit ? 0xffffff : 0;
+        }
+    }
+    return cookie();
+}
+static unsigned xc_create_colormap(xcb_connection_t *c, uint8_t alloc, xcb_colormap_t m, xcb_window_t w, xcb_visualid_t v) { (void)c; (void)alloc; (void)m; (void)w; (void)v; return cookie(); }
+static unsigned xc_free_id(xcb_connection_t *c, uint32_t id) { (void)c; (void)id; return cookie(); }
+static unsigned xc_create_cursor(xcb_connection_t *c, xcb_cursor_t cid, xcb_pixmap_t src, xcb_pixmap_t mask, uint16_t fr, uint16_t fg, uint16_t fb,
+                                 uint16_t br, uint16_t bg_, uint16_t bb, uint16_t x, uint16_t y) {
+    (void)c; (void)cid; (void)src; (void)mask; (void)fr; (void)fg; (void)fb; (void)br; (void)bg_; (void)bb; (void)x; (void)y; return cookie();
+}
+static unsigned xc_create_glyph_cursor(xcb_connection_t *c, xcb_cursor_t cid, xcb_font_t sf, xcb_font_t mf, uint16_t sc, uint16_t mc,
+                                       uint16_t fr, uint16_t fg, uint16_t fb, uint16_t br, uint16_t bg_, uint16_t bb) {
+    (void)c; (void)cid; (void)sf; (void)mf; (void)sc; (void)mc; (void)fr; (void)fg; (void)fb; (void)br; (void)bg_; (void)bb; return cookie();
+}
+static unsigned xc_open_font(xcb_connection_t *c, xcb_font_t fid, uint16_t n, const char *name) { (void)c; (void)fid; (void)n; (void)name; return cookie(); }
+static unsigned xc_set_clip_rectangles(xcb_connection_t *c, uint8_t ord, xcb_gcontext_t gc, int16_t x, int16_t y, uint32_t n, const xcb_rectangle_t *r) {
+    (void)c; (void)ord; (void)gc; (void)x; (void)y; (void)n; (void)r; return cookie();   /* Qt draws into images it clips itself */
+}
+
+/* the keyboard: the core map Xlib keeps (two keysyms per keycode) and the modifier map from its modifier keys */
+static unsigned xc_get_keyboard_mapping(xcb_connection_t *c, uint8_t first, uint8_t count) {
+    (void)c; int per = 2; KeySym *m = x_get_keyboard_mapping(dpy0, first, count, &per);
+    xcb_get_keyboard_mapping_reply_t *r = xc_reply(sizeof *r + 4 * (size_t)count * per);
+    r->keysyms_per_keycode = (uint8_t)per; r->length = (uint32_t)count * per;
+    for (int k = 0; k < count * per; k++) ((xcb_keysym_t *)(r + 1))[k] = (xcb_keysym_t)m[k];
+    free(m);
+    return xc_with(r);
+}
+static xcb_get_keyboard_mapping_reply_t *xc_get_keyboard_mapping_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
+static xcb_keysym_t *xc_get_keyboard_mapping_keysyms(const xcb_get_keyboard_mapping_reply_t *r) { return (xcb_keysym_t *)(r + 1); }
+static unsigned xc_get_modifier_mapping(xcb_connection_t *c) {
+    (void)c;
+    /* Shift, Lock, Control, Mod1 (Alt), Mod2 (Num Lock), Mod3, Mod4 (Super), Mod5: two keycodes each */
+    static const KeySym want[8][2] = {{0xffe1, 0xffe2}, {0xffe5, 0}, {0xffe3, 0xffe4}, {0xffe9, 0xffea}, {0xff7f, 0}, {0, 0}, {0xffeb, 0xffec}, {0, 0}};
+    xcb_get_modifier_mapping_reply_t *r = xc_reply(sizeof *r + 16);
+    r->keycodes_per_modifier = 2; r->length = 4;
+    uint8_t *kc = (uint8_t *)(r + 1);
+    for (int m = 0; m < 8; m++) for (int j = 0; j < 2; j++) {
+        kc[m * 2 + j] = 0;
+        if (want[m][j]) for (unsigned k = 8; k < 256; k++) if (keysym_of(k, 0) == want[m][j]) { kc[m * 2 + j] = (uint8_t)k; break; }
+    }
+    return xc_with(r);
+}
+static xcb_get_modifier_mapping_reply_t *xc_get_modifier_mapping_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
+static xcb_keycode_t *xc_get_modifier_mapping_keycodes(const xcb_get_modifier_mapping_reply_t *r) { return (xcb_keycode_t *)(r + 1); }
+static int xc_get_modifier_mapping_keycodes_length(const xcb_get_modifier_mapping_reply_t *r) { return r->keycodes_per_modifier * 8; }
+
+/* an event already queued, without pumping the Mac's (xcb_poll_for_queued_event's promise: no reading from the
+   connection) */
+static xcb_generic_event_t *xc_poll_for_queued_event(xcb_connection_t *c) { (void)c; if (!qn) return 0; XEvent e; pop_event(0, &e); return to_xcb(&e); }
+
+/* the X events Qt reads beyond the above, in XCB's 32 bytes (focus, crossing, properties, selections, reparenting) */
+static void to_xcb_more(const XEvent *e, xcb_generic_event_t *g) {
+    switch (e->type) {
+    case FocusIn: case FocusOut: { xcb_focus_in_event_t *x = (void *)g; x->event = (uint32_t)e->xfocus.window; x->mode = (uint8_t)e->xfocus.mode; x->detail = (uint8_t)e->xfocus.detail; break; }
+    case EnterNotify: case LeaveNotify: { xcb_enter_notify_event_t *x = (void *)g; const XCrossingEvent *c = &e->xcrossing;
+        x->time = (uint32_t)c->time; x->root = (uint32_t)c->root; x->event = (uint32_t)c->window; x->child = (uint32_t)c->subwindow;
+        x->root_x = (int16_t)c->x_root; x->root_y = (int16_t)c->y_root; x->event_x = (int16_t)c->x; x->event_y = (int16_t)c->y;
+        x->state = (uint16_t)c->state; x->mode = (uint8_t)c->mode; x->detail = (uint8_t)c->detail; x->same_screen_focus = (uint8_t)(c->same_screen ? 2 : 0) | (c->focus ? 1 : 0); break; }
+    case PropertyNotify: { xcb_property_notify_event_t *x = (void *)g; x->window = (uint32_t)e->xproperty.window; x->atom = (uint32_t)e->xproperty.atom;
+        x->time = (uint32_t)e->xproperty.time; x->state = (uint8_t)e->xproperty.state; break; }
+    case SelectionRequest: { xcb_selection_request_event_t *x = (void *)g; const XSelectionRequestEvent *r = &e->xselectionrequest;
+        x->time = (uint32_t)r->time; x->owner = (uint32_t)r->owner; x->requestor = (uint32_t)r->requestor; x->selection = (uint32_t)r->selection;
+        x->target = (uint32_t)r->target; x->property = (uint32_t)r->property; break; }
+    case SelectionNotify: { xcb_selection_notify_event_t *x = (void *)g; const XSelectionEvent *r = &e->xselection;
+        x->time = (uint32_t)r->time; x->requestor = (uint32_t)r->requestor; x->selection = (uint32_t)r->selection; x->target = (uint32_t)r->target;
+        x->property = (uint32_t)r->property; break; }
+    case SelectionClear: { xcb_selection_clear_event_t *x = (void *)g; x->owner = (uint32_t)e->xselectionclear.window; x->selection = (uint32_t)e->xselectionclear.selection;
+        x->time = (uint32_t)e->xselectionclear.time; break; }
+    case ReparentNotify: { xcb_reparent_notify_event_t *x = (void *)g; x->event = x->window = (uint32_t)e->xreparent.window; x->parent = (uint32_t)e->xreparent.parent;
+        x->x = (int16_t)e->xreparent.x; x->y = (int16_t)e->xreparent.y; break; }
+    }
+}
+
+/* Xlib calls Qt 5's xcb plugin and libX11-using libraries in the closure make that the layer did not answer */
+static int x_draw_rectangles(Display *dp, Drawable d, GC gc, XRectangle *r, int n) { for (int k = 0; k < n; k++) x_draw_rectangle(dp, d, gc, r[k].x, r[k].y, r[k].width, r[k].height); return 1; }
+static Pixmap x_create_bitmap_from_data(Display *dp, Drawable d, const char *data, unsigned w, unsigned h) {
+    Pixmap p = x_create_pixmap(dp, d, w, h, 1); drawable *pd = find(p); size_t bpl = ((size_t)w + 7) / 8;
+    for (unsigned j = 0; pd && j < h; j++) for (unsigned i = 0; i < w; i++) pd->px[(size_t)j * pd->w + i] = ((data[j * bpl + i / 8] >> (i % 8)) & 1) ? 0xffffff : 0;
+    return p;
+}
+static int x_gc_ignored(void) { return 1; }   /* clip origin, dashes, fill rule, stipple, tile origin, tile: the layer draws solid */
+static Status x_get_rgb_colormaps(Display *dp, Window w, void *maps, int *n, Atom prop_) { (void)dp; (void)w; (void)maps; (void)prop_; if (n) *n = 0; return 0; }
+static int x_store_colors(Display *dp, Colormap m, XColor *c, int n) { (void)dp; (void)m; (void)c; (void)n; return 1; }   /* TrueColor: nothing to store */
+static int x_mb_text_list_to_text_property(Display *dp, char **list, int n, int style, XTextProperty *tp) {
+    (void)dp; (void)style; return x_string_list_to_text_property(list, n, tp) ? Success : XNoMemory;
 }
 
 /* ---------------------------------------------------------------- the names */
@@ -1216,6 +1559,56 @@ static const struct { const char *lib, *name; void *fn; } table[] = {
     {"xcb", "xcb_get_image_data", xc_get_image_data}, {"xcb", "xcb_get_image_data_length", xc_get_image_data_length},
     {"xcb", "xcb_request_check", xc_request_check}, {"xcb", "xcb_poll_for_event", xc_poll_for_event},
     {"xcb", "xcb_wait_for_event", xc_wait_for_event}, {"xcb", "xcb_send_event", xc_send_event},
+    /* Qt's xcb platform plugin (Qt 5 and 6) and the xcb-util helpers: tools/lx_census.py's list */
+    {"xcb", "xcb_get_extension_data", xc_get_extension_data}, {"xcb", "xcb_prefetch_extension_data", xc_prefetch_extension_data},
+    {"xcb", "xcb_query_extension", xc_query_extension}, {"xcb", "xcb_query_extension_unchecked", xc_query_extension},
+    {"xcb", "xcb_query_extension_reply", xc_query_extension_reply},
+    {"xcb", "xcb_discard_reply", xc_discard}, {"xcb", "xcb_no_operation", xc_no_op}, {"xcb", "xcb_no_operation_checked", xc_no_op},
+    {"xcb", "xcb_popcount", xc_popcount}, {"xcb", "xcb_str_sizeof", xc_str_sizeof}, {"xcb", "xcb_get_maximum_request_length", xc_max_request},
+    {"xcb", "xcb_setup_pixmap_formats", xc_setup_formats}, {"xcb", "xcb_setup_pixmap_formats_length", xc_setup_formats_length},
+    {"xcb", "xcb_setup_pixmap_formats_iterator", xc_setup_formats_iterator}, {"xcb", "xcb_format_next", xc_format_next},
+    {"xcb", "xcb_screen_allowed_depths_iterator", xc_allowed_depths}, {"xcb", "xcb_depth_next", xc_depth_next},
+    {"xcb", "xcb_depth_visuals_iterator", xc_depth_visuals}, {"xcb", "xcb_visualtype_next", xc_visualtype_next},
+    {"xcb", "xcb_change_window_attributes", xc_change_window_attributes}, {"xcb", "xcb_change_window_attributes_checked", xc_change_window_attributes},
+    {"xcb", "xcb_configure_window", xc_configure_window}, {"xcb", "xcb_configure_window_checked", xc_configure_window},
+    {"xcb", "xcb_reparent_window", xc_reparent_window}, {"xcb", "xcb_clear_area", xc_clear_area},
+    {"xcb", "xcb_get_geometry", xc_get_geometry}, {"xcb", "xcb_get_geometry_unchecked", xc_get_geometry}, {"xcb", "xcb_get_geometry_reply", xc_get_geometry_reply},
+    {"xcb", "xcb_get_window_attributes", xc_get_window_attributes}, {"xcb", "xcb_get_window_attributes_unchecked", xc_get_window_attributes},
+    {"xcb", "xcb_get_window_attributes_reply", xc_get_window_attributes_reply},
+    {"xcb", "xcb_query_tree", xc_query_tree}, {"xcb", "xcb_query_tree_unchecked", xc_query_tree}, {"xcb", "xcb_query_tree_reply", xc_query_tree_reply},
+    {"xcb", "xcb_query_tree_children", xc_query_tree_children}, {"xcb", "xcb_query_tree_children_length", xc_query_tree_children_length},
+    {"xcb", "xcb_translate_coordinates", xc_translate_coordinates}, {"xcb", "xcb_translate_coordinates_unchecked", xc_translate_coordinates},
+    {"xcb", "xcb_translate_coordinates_reply", xc_translate_coordinates_reply},
+    {"xcb", "xcb_query_pointer", xc_query_pointer}, {"xcb", "xcb_query_pointer_reply", xc_query_pointer_reply}, {"xcb", "xcb_warp_pointer", xc_warp_pointer},
+    {"xcb", "xcb_set_input_focus", xc_set_input_focus}, {"xcb", "xcb_get_input_focus", xc_get_input_focus}, {"xcb", "xcb_get_input_focus_reply", xc_get_input_focus_reply},
+    {"xcb", "xcb_grab_pointer", xc_grab_pointer}, {"xcb", "xcb_grab_pointer_reply", xc_grab_pointer_reply},
+    {"xcb", "xcb_grab_keyboard", xc_grab_keyboard}, {"xcb", "xcb_grab_keyboard_reply", xc_grab_keyboard_reply},
+    {"xcb", "xcb_ungrab_pointer", xc_ungrab}, {"xcb", "xcb_ungrab_keyboard", xc_ungrab}, {"xcb", "xcb_grab_server", xc_grab_server}, {"xcb", "xcb_ungrab_server", xc_grab_server},
+    {"xcb", "xcb_bell", xc_bell}, {"xcb", "xcb_change_keyboard_control", xc_change_keyboard_control},
+    {"xcb", "xcb_get_property", xc_get_property}, {"xcb", "xcb_get_property_unchecked", xc_get_property}, {"xcb", "xcb_get_property_reply", xc_get_property_reply},
+    {"xcb", "xcb_get_property_value", xc_get_property_value}, {"xcb", "xcb_get_property_value_length", xc_get_property_value_length},
+    {"xcb", "xcb_delete_property", xc_delete_property},
+    {"xcb", "xcb_get_atom_name", xc_get_atom_name}, {"xcb", "xcb_get_atom_name_reply", xc_get_atom_name_reply},
+    {"xcb", "xcb_get_atom_name_name", xc_get_atom_name_name}, {"xcb", "xcb_get_atom_name_name_length", xc_get_atom_name_name_length},
+    {"xcb", "xcb_set_selection_owner", xc_set_selection_owner}, {"xcb", "xcb_get_selection_owner", xc_get_selection_owner},
+    {"xcb", "xcb_get_selection_owner_reply", xc_get_selection_owner_reply}, {"xcb", "xcb_convert_selection", xc_convert_selection},
+    {"xcb", "xcb_create_pixmap", xc_create_pixmap}, {"xcb", "xcb_create_pixmap_checked", xc_create_pixmap},
+    {"xcb", "xcb_free_pixmap", xc_free_pixmap}, {"xcb", "xcb_free_pixmap_checked", xc_free_pixmap}, {"xcb", "xcb_copy_area", xc_copy_area},
+    {"xcb", "xcb_put_image", xc_put_image}, {"xcb", "xcb_create_gc_checked", xc_create_gc}, {"xcb", "xcb_change_gc_checked", xc_change_gc},
+    {"xcb", "xcb_set_clip_rectangles", xc_set_clip_rectangles},
+    {"xcb", "xcb_create_colormap", xc_create_colormap}, {"xcb", "xcb_free_colormap", xc_free_id},
+    {"xcb", "xcb_create_cursor", xc_create_cursor}, {"xcb", "xcb_create_glyph_cursor", xc_create_glyph_cursor}, {"xcb", "xcb_free_cursor", xc_free_id},
+    {"xcb", "xcb_open_font", xc_open_font}, {"xcb", "xcb_close_font", xc_free_id},
+    {"xcb", "xcb_get_keyboard_mapping", xc_get_keyboard_mapping}, {"xcb", "xcb_get_keyboard_mapping_reply", xc_get_keyboard_mapping_reply},
+    {"xcb", "xcb_get_keyboard_mapping_keysyms", xc_get_keyboard_mapping_keysyms},
+    {"xcb", "xcb_get_modifier_mapping", xc_get_modifier_mapping}, {"xcb", "xcb_get_modifier_mapping_reply", xc_get_modifier_mapping_reply},
+    {"xcb", "xcb_get_modifier_mapping_keycodes", xc_get_modifier_mapping_keycodes}, {"xcb", "xcb_get_modifier_mapping_keycodes_length", xc_get_modifier_mapping_keycodes_length},
+    {"xcb", "xcb_poll_for_queued_event", xc_poll_for_queued_event},
+    {"x11", "XDrawRectangles", x_draw_rectangles}, {"x11", "XCreateBitmapFromData", x_create_bitmap_from_data},
+    {"x11", "XSetClipOrigin", x_gc_ignored}, {"x11", "XSetDashes", x_gc_ignored}, {"x11", "XSetFillRule", x_gc_ignored},
+    {"x11", "XSetStipple", x_gc_ignored}, {"x11", "XSetTSOrigin", x_gc_ignored}, {"x11", "XSetTile", x_gc_ignored},
+    {"x11", "XGetRGBColormaps", x_get_rgb_colormaps}, {"x11", "XStoreColors", x_store_colors},
+    {"x11", "XmbTextListToTextProperty", x_mb_text_list_to_text_property},
 };
 /* RENDER, XInput2, RandR and the rest of the "absent" libraries: every function answers 0 (False, NULL, none found)
    unless named above, which is how a program learns an extension is not there */

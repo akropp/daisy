@@ -1329,7 +1329,7 @@ SYSCALLS = [
     ('clock_getres', 229, 114, T, 1), ('clock_nanosleep', 230, 115, T, 1), ('exit_group', 231, 94, D, 1),
     ('tgkill', 234, 131, T, 1), ('openat', 257, 56, T, 1), ('mkdirat', 258, 34, T, 1), ('newfstatat', 262, 79, T, 1),
     ('unlinkat', 263, 35, T, 1), ('renameat', 264, 38, T, 1), ('readlinkat', 267, 78, E, 1), ('faccessat', 269, 48, T, 1),
-    ('ppoll', 271, 73, T, 0), ('set_robust_list', 273, 99, E, 1), ('epoll_create1', 291, 20, E, 0),
+    ('ppoll', 271, 73, T, 1), ('set_robust_list', 273, 99, E, 1), ('epoll_create1', 291, 20, E, 0),
     ('dup3', 292, 24, T, 1), ('pipe2', 293, 59, T, 1), ('eventfd2', 290, 19, E, 0), ('prlimit64', 302, 261, T, 1),
     ('getrandom', 318, 278, D, 1), ('memfd_create', 319, 279, E, 0), ('statx', 332, 291, T, 0), ('rseq', 334, 293, R, 1),
     ('clone3', 435, 435, E, 1), ('faccessat2', 439, 439, T, 1),
