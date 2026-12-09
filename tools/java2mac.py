@@ -304,18 +304,23 @@ static void drive(CFRunLoopTimerRef t, void *i) {
         }
     }
 }
+/* the drive starts when this library loads, on the first thread's run loop whoever runs it: on the m6 the program's
+   main did not start on the first thread (the kit runs AppKit there itself), park() was never called, and a drive
+   that started in park() never ran (no helper line, the first panel left open until the program's watchdog) */
+__attribute__((constructor)) static void drive_start(void) {
+    drive_dir = getenv("DAISY_TEST_DRIVE");
+    if (!drive_dir || !*drive_dir) return;
+    CFRunLoopTimerRef d = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 0.25, 0.25, 0, 0, drive, NULL);
+    CFRunLoopAddTimer(CFRunLoopGetMain(), d, kCFRunLoopCommonModes); CFRelease(d);
+    fprintf(stderr, "daisy-drive: on (%s), loaded on the %s thread\n", drive_dir, pthread_main_np() == 1 ? "first" : "program's");
+}
 /* a run loop with nothing in it returns at once; a far-off timer keeps it running, as libjli's ParkEventLoop does.
    AWT's request to start [NSApp run] arrives here and NSApp's loop then owns this thread. */
 JNIEXPORT void JNICALL Java_daisy_Launch_park(JNIEnv *e, jclass c) {
     (void)e; (void)c;
     CFRunLoopTimerRef t = CFRunLoopTimerCreate(NULL, 1.0e20, 0.0, 0, 0, idle, NULL);
     CFRunLoopAddTimer(CFRunLoopGetCurrent(), t, kCFRunLoopDefaultMode); CFRelease(t);
-    drive_dir = getenv("DAISY_TEST_DRIVE");
-    if (drive_dir && *drive_dir) {
-        CFRunLoopTimerRef d = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 0.25, 0.25, 0, 0, drive, NULL);
-        CFRunLoopAddTimer(CFRunLoopGetCurrent(), d, kCFRunLoopCommonModes); CFRelease(d);
-        fprintf(stderr, "daisy-drive: on (%s)\n", drive_dir);
-    }
+    fprintf(stderr, "%s", (drive_dir && *drive_dir) ? "daisy-drive: the first thread is parked by the launcher\n" : "");
     for (;;) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0e20, false);
 }
 """
@@ -747,7 +752,7 @@ def selftest():
             rf == ['javax.swing.plaf.metal.MetalButtonUI', 'sun.lwawt.macosx.CPlatformWindow', 'java.awt.datatransfer.DataFlavor', 'sun.datatransfer.DataFlavorUtil']
             and jn == ['sun.lwawt.macosx.CPlatformWindow', 'java.awt.Window', 'java.awt.datatransfer.DataFlavor'], (rf, jn))
         arm('the test drive in the first-thread helper is off unless DAISY_TEST_DRIVE is set, answers save and open panels, and quits through [NSApp terminate:]',
-            'getenv("DAISY_TEST_DRIVE")' in LAUNCH_C and 'if (drive_dir && *drive_dir)' in LAUNCH_C and '[p ok:nil]' in LAUNCH_C and '[p cancel:nil]' in LAUNCH_C
+            'getenv("DAISY_TEST_DRIVE")' in LAUNCH_C and '__attribute__((constructor)) static void drive_start' in LAUNCH_C and 'CFRunLoopGetMain()' in LAUNCH_C and '[p ok:nil]' in LAUNCH_C and '[p cancel:nil]' in LAUNCH_C
             and '[NSApp terminate:nil]' in LAUNCH_C and 'kCFRunLoopCommonModes' in LAUNCH_C, '')
         la, lg = launch_java('app.Main', True), launch_java('app.Main', False)
         arm('an AWT program: main runs on a second thread named main while the first thread parks in the run loop',

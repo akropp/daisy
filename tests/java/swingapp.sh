@@ -44,6 +44,7 @@ grep -E "^(NOTE|FAILED|DONE)" "$O/convert.log"
 A=$(sed -n 's/^DONE //p' "$O/convert.log" | tail -1)
 [ "$crc" = 0 ] && [ -n "$A" ] && [ -x "$A/Contents/MacOS/SwingPad" ] || { echo "swingapp: FAIL the conversion (convert.sh exit $crc)"; tail -30 "$O/convert.log"; exit 1; }
 echo "swingapp: converted: $A"
+echo "---- the build's java2mac lines"; grep -h "^java2mac:" "$O/games/SwingPad/build.log" 2>/dev/null | cut -c1-300 || echo "(no build.log in $O/games/SwingPad)"
 codesign -d --entitlements - "$A" 2>/dev/null | grep -q app-sandbox && echo "swingapp: the app is sandboxed (DAISY's default)" || echo "swingapp: the app is NOT sandboxed"
 codesign -dv "$A" 2>&1 | grep -E "^Identifier"
 
@@ -72,7 +73,7 @@ PLIST
     done
     if [ -z "$rc" ]; then echo "swingapp: [$tag] no exit after 180 s (hung): stopped"; launchctl kill KILL "gui/$uid/$label" 2>/dev/null; rc=124; fi
     launchctl bootout "gui/$uid/$label" 2>/dev/null; rm -f "$plist"
-    echo "---- [$tag] program output"; cat "$O/$tag.out" 2>/dev/null; echo "---- [$tag] errors and the panel helper"; tail -40 "$O/$tag.err" 2>/dev/null
+    echo "---- [$tag] program output"; cat "$O/$tag.out" 2>/dev/null; echo "---- [$tag] errors and the panel helper ($(wc -c < "$O/$tag.err" 2>/dev/null | tr -d ' ') bytes)"; tail -60 "$O/$tag.err" 2>/dev/null
     judge() { if [ "$1" = 1 ]; then echo "  ok    $2"; else echo "  FAIL  $2"; bad=1; fi; }
     local panels; panels=$(grep -c "(a system file panel)" "$O/$tag.err" 2>/dev/null); panels=${panels:-0}
     echo "---- [$tag] verdict"
