@@ -81,9 +81,22 @@ static drawable *new_drawable(XID id, int w, int h, int win) {
 }
 
 /* ---------------------------------------------------------------- the event queue */
-static void wake(void) { if (qn == 1 && pipefd[1] >= 0) { char b = 1; (void)write(pipefd[1], &b, 1); } }
+/* Threads: AppKit is the main thread's (the lifted program's main thread is the process's), so only the main thread
+   pumps the Mac's events (pump), and the window calls into lx_x11mac.m from another thread are sent to it. Another
+   thread may wait for events (Qt's XCB reader thread sits in xcb_wait_for_event): the queue is under one recursive
+   lock, and such a thread sleeps on a condition the main thread's pushes signal. The windows, properties and
+   selections are changed by the main thread (the X calls Qt and GTK make from it, and the Mac's input, which arrives
+   in pump) */
+static pthread_mutex_t xq;
+static pthread_cond_t xq_cv = PTHREAD_COND_INITIALIZER;
+static pthread_once_t xq_once = PTHREAD_ONCE_INIT;
+static void xq_init(void) { pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE); pthread_mutex_init(&xq, &a); }
+static void QL(void) { pthread_once(&xq_once, xq_init); pthread_mutex_lock(&xq); }
+static void QU(void) { pthread_mutex_unlock(&xq); }
+static void wake(void) { if (qn == 1 && pipefd[1] >= 0) { char b = 1; (void)write(pipefd[1], &b, 1); } pthread_cond_broadcast(&xq_cv); }
 static void drain_pipe(void) { if (!qn && pipefd[0] >= 0) { char b[64]; while (read(pipefd[0], b, sizeof b) > 0) {} } }
 static void push_event(const XEvent *e) {
+    QL();
     if (qn == qcap) {
         int nc = qcap ? qcap * 2 : 64; XEvent *q = malloc(sizeof *q * (size_t)nc);
         for (int k = 0; k < qn; k++) q[k] = queue[(qhead + k) % qcap];
@@ -91,15 +104,18 @@ static void push_event(const XEvent *e) {
     }
     queue[(qhead + qn) % qcap] = *e; qn++;
     if (dpy0) ((_XPrivDisplay)dpy0)->qlen = qn;
-    wake();
+    wake(); QU();
 }
 static void pop_event(int k, XEvent *out) {
+    QL();
     int at = (qhead + k) % qcap; *out = queue[at];
     for (int j = k; j > 0; j--) queue[(qhead + j) % qcap] = queue[(qhead + j - 1) % qcap];
     qhead = (qhead + 1) % qcap; qn--;
     if (dpy0) ((_XPrivDisplay)dpy0)->qlen = qn;
-    drain_pipe();
+    drain_pipe(); QU();
 }
+/* the first event, if there is one (one step under the lock: another thread may take it between a look and a pop) */
+static int take_first(XEvent *out) { QL(); int got = qn > 0; if (got) pop_event(0, out); QU(); return got; }
 static void base_event(XEvent *e, int type, Window w) {
     memset(e, 0, sizeof *e); e->xany.type = type; e->xany.serial = serial; e->xany.display = dpy0; e->xany.window = w;
 }
@@ -113,28 +129,61 @@ static void present_all(void) {
         if (d->is_window && d->mapped && d->mac) mx_window_present(d->mac, d->px, d->w, d->h);
 }
 static void test_run(void);
-static void pump(double s) { test_run(); present_all(); mx_pump(s); }
+static void pump(double s) {
+    if (pthread_main_np()) { test_run(); present_all(); mx_pump(s); return; }
+    /* another thread: the main thread pumps; this one waits (up to s) for an event it pushes */
+    if (s > 0) {
+        QL();
+        if (!qn) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); long ns = t.tv_nsec + (long)(s * 1e9);
+                   t.tv_sec += ns / 1000000000; t.tv_nsec = ns % 1000000000; pthread_cond_timedwait(&xq_cv, &xq, &t); }
+        QU();
+    }
+}
 
 /* input from the Mac (lx_x11mac.m) */
 static unsigned button_state;
+/* grabs (XGrabPointer, XGrabKeyboard and XCB's): while one is on, the device's events that the program's own windows
+   would not take as their own go to the grab window, in its coordinates, by the grab's event mask - owner_events True:
+   a window of the program that selected the event gets it as usual; False: the grab window gets everything. A popup
+   menu grabs the pointer, so a click outside it reaches it and closes it */
+static Window grab_ptr, grab_kbd; static int grab_ptr_owner, grab_kbd_owner; static long grab_ptr_mask;
+static int grab_route(Window grab, int owner, long need, uint64_t *win, int *x, int *y) {
+    if (!grab || *win == grab) return 0;
+    drawable *src = find(*win), *g = find(grab);
+    if (!g) return 0;
+    if (owner && wants(src, need)) return 0;
+    *x = (src ? src->x : 0) + *x - g->x; *y = (src ? src->y : 0) + *y - g->y; *win = grab;
+    return 1;
+}
 void x11_key(uint64_t win, int press, unsigned keycode, unsigned state, int x, int y) {
-    drawable *d = find(win); if (!wants(d, press ? KeyPressMask : KeyReleaseMask)) return;
+    long need = press ? KeyPressMask : KeyReleaseMask;
+    int grabbed = grab_route(grab_kbd, grab_kbd_owner, need, &win, &x, &y);
+    drawable *d = find(win); if (!d || (!grabbed && !wants(d, need))) return;
     XEvent e; base_event(&e, press ? KeyPress : KeyRelease, win);
     e.xkey.root = scr.root; e.xkey.time = now_ms(); e.xkey.x = x; e.xkey.y = y; e.xkey.x_root = d->x + x; e.xkey.y_root = d->y + y;
     e.xkey.state = state; e.xkey.keycode = keycode; e.xkey.same_screen = True;
     push_event(&e);
 }
 void x11_button(uint64_t win, int press, unsigned button, unsigned state, int x, int y) {
-    drawable *d = find(win); if (!wants(d, press ? ButtonPressMask : ButtonReleaseMask)) return;
+    /* X's state is the one BEFORE the event: a press of button 1 does not have Button1Mask yet, its release has it. The
+       Mac reports the buttons held after it, so the button's own bit is turned around; button_state follows the
+       buttons actually down */
+    unsigned bit = button >= 1 && button <= 5 ? (Button1Mask << (button - 1)) : 0;
+    unsigned before = press ? (state & ~bit) : (state | bit);
+    button_state = press ? (state | bit) : (state & ~bit);
+    long need = press ? ButtonPressMask : ButtonReleaseMask;
+    int grabbed = grab_route(grab_ptr, grab_ptr_owner, need, &win, &x, &y);
+    drawable *d = find(win); if (!d || (grabbed ? !(grab_ptr_mask & need) : !wants(d, need))) return;
     XEvent e; base_event(&e, press ? ButtonPress : ButtonRelease, win);
     e.xbutton.root = scr.root; e.xbutton.time = now_ms(); e.xbutton.x = x; e.xbutton.y = y; e.xbutton.x_root = d->x + x;
-    e.xbutton.y_root = d->y + y; e.xbutton.state = state; e.xbutton.button = button; e.xbutton.same_screen = True;
-    button_state = state;
+    e.xbutton.y_root = d->y + y; e.xbutton.state = before; e.xbutton.button = button; e.xbutton.same_screen = True;
     push_event(&e);
 }
 void x11_motion(uint64_t win, unsigned state, int x, int y) {
+    long need = PointerMotionMask | ((state & 0x700) ? ButtonMotionMask : 0);
+    int grabbed = grab_route(grab_ptr, grab_ptr_owner, need, &win, &x, &y);
     drawable *d = find(win);
-    if (!wants(d, PointerMotionMask) && !((state & 0x700) && wants(d, ButtonMotionMask))) return;
+    if (!d || (grabbed ? !(grab_ptr_mask & need) : !wants(d, need))) return;
     XEvent e; base_event(&e, MotionNotify, win);
     e.xmotion.root = scr.root; e.xmotion.time = now_ms(); e.xmotion.x = x; e.xmotion.y = y; e.xmotion.x_root = d->x + x;
     e.xmotion.y_root = d->y + y; e.xmotion.state = state; e.xmotion.same_screen = True;
@@ -189,6 +238,7 @@ void x11_close(uint64_t win) {
    it waits, in slices, or nothing would ever arrive (they come through this thread's run loop, not a socket) */
 int lx_x11_fd(void) { return dpy0 ? pipefd[0] : -1; }
 int lx_x11_poll(struct pollfd *fds, int n, int timeout) {
+    if (!pthread_main_np()) return poll(fds, (nfds_t)n, timeout);   /* the display's pipe wakes it: the main thread pumps */
     struct timespec s; clock_gettime(CLOCK_MONOTONIC, &s);
     for (;;) {
         pump(0);
@@ -421,17 +471,21 @@ static int x_pending(Display *d) { (void)d; pump(0); return qn; }
 static int x_events_queued(Display *d, int mode) { (void)d; if (mode != QueuedAlready) pump(0); return qn; }
 static int x_next_event(Display *d, XEvent *e) {
     (void)d;
-    while (!qn) pump(0.05);
-    pop_event(0, e); serial++;
+    while (!take_first(e)) pump(0.05);
+    serial++;
     return 0;
 }
-static int x_peek_event(Display *d, XEvent *e) { (void)d; while (!qn) pump(0.05); *e = queue[qhead]; return 0; }
+static int x_peek_event(Display *d, XEvent *e) {
+    (void)d;
+    for (;;) { QL(); if (qn) { *e = queue[qhead]; QU(); return 0; } QU(); pump(0.05); }
+}
+/* XPutBackEvent: the event goes in front of the others */
 static int x_put_back(Display *d, XEvent *e) {
-    (void)d; push_event(e);
-    XEvent t; pop_event(qn - 1, &t);   /* to the front: rotate the new one before the rest */
-    if (qn == qcap) { /* (push_event grew it) */ }
-    for (int k = qn; k > 0; k--) queue[(qhead + k) % qcap] = queue[(qhead + k - 1) % qcap];
-    queue[qhead] = t; qn++; if (dpy0) ((_XPrivDisplay)dpy0)->qlen = qn; wake();
+    (void)d; QL();
+    push_event(e);                                   /* (grows the ring when full, and wakes) */
+    XEvent t = queue[(qhead + qn - 1) % qcap];       /* now move it from the back to the front */
+    for (int k = qn - 1; k > 0; k--) queue[(qhead + k) % qcap] = queue[(qhead + k - 1) % qcap];
+    queue[qhead] = t; QU();
     return 0;
 }
 typedef int (*pred_t)(Display *, XEvent *, XPointer);
@@ -449,8 +503,9 @@ static int match(int k, Window w, long mask, int type) {
 }
 static Bool check_take(Window w, long mask, int type, XEvent *out) {
     pump(0);
-    for (int k = 0; k < qn; k++) if (match(k, w, mask, type)) { pop_event(k, out); return True; }
-    return False;
+    QL();
+    for (int k = 0; k < qn; k++) if (match(k, w, mask, type)) { pop_event(k, out); QU(); return True; }
+    QU(); return False;
 }
 static Bool x_check_window_event(Display *d, Window w, long m, XEvent *e) { (void)d; return check_take(w, m, 0, e); }
 static Bool x_check_mask_event(Display *d, long m, XEvent *e) { (void)d; return check_take(0, m, 0, e); }
@@ -460,14 +515,59 @@ static int x_window_event(Display *d, Window w, long m, XEvent *e) { (void)d; wh
 static int x_mask_event(Display *d, long m, XEvent *e) { (void)d; while (!check_take(0, m, 0, e)) pump(0.05); return 0; }
 static Bool x_check_if_event(Display *d, XEvent *e, pred_t p, XPointer arg) {
     pump(0);
-    for (int k = 0; k < qn; k++) if (p(d, &queue[(qhead + k) % qcap], arg)) { pop_event(k, e); return True; }
-    return False;
+    QL();
+    for (int k = 0; k < qn; k++) if (p(d, &queue[(qhead + k) % qcap], arg)) { pop_event(k, e); QU(); return True; }
+    QU(); return False;
 }
 static int x_if_event(Display *d, XEvent *e, pred_t p, XPointer arg) { while (!x_check_if_event(d, e, p, arg)) pump(0.05); return 0; }
 static int x_select_input(Display *d, Window w, long m) { (void)d; drawable *dd = find(w); if (dd) dd->mask = m; return 1; }
+/* the window-manager messages (EWMH 1.5) a program sends to the root window, answered by the Mac's window: _NET_WM_STATE
+   (full screen, maximized, hidden: added, removed or toggled; the window's _NET_WM_STATE property kept to match),
+   _NET_WM_MOVERESIZE's move (the Mac drags the window with the mouse; its eight resize edges have no Mac call and are
+   left to the window's own edges), _NET_ACTIVE_WINDOW, and WM_CHANGE_STATE to iconic (ICCCM 4.1.4) */
+static prop *find_prop(drawable *d, Atom a);
+static int x_change_property(Display *dp, Window w, Atom name, Atom type, int format, int mode, const unsigned char *data, int n);
+static drawable *top_of(Window w) {
+    drawable *d = find(w);
+    while (d && !d->mac && d->parent && d->parent != scr.root) d = find(d->parent);
+    return d && d->mac ? d : 0;
+}
+static int wm_state_has(drawable *d, Atom a) {
+    prop *p = find_prop(d, atom_of("_NET_WM_STATE", 1));
+    for (unsigned long k = 0; p && p->format == 32 && k < p->n; k++) if ((Atom)((long *)p->data)[k] == a) return 1;
+    return 0;
+}
+static void wm_state_set(drawable *d, Atom a, int on) {
+    prop *p = find_prop(d, atom_of("_NET_WM_STATE", 1)); long l[16]; int n = 0;
+    for (unsigned long k = 0; p && p->format == 32 && k < p->n && n < 15; k++) if ((Atom)((long *)p->data)[k] != a) l[n++] = ((long *)p->data)[k];
+    if (on) l[n++] = (long)a;
+    x_change_property(dpy0, d->id, atom_of("_NET_WM_STATE", 1), XA_ATOM, 32, PropModeReplace, (unsigned char *)l, n);
+}
+static int wm_message(const XEvent *ev) {
+    Atom m = ev->xclient.message_type; drawable *d = top_of(ev->xclient.window);
+    if (m == atom_of("_NET_WM_STATE", 1)) {
+        if (!d) return 1;
+        long act = ev->xclient.data.l[0];
+        for (int k = 1; k <= 2; k++) {
+            Atom a = (Atom)ev->xclient.data.l[k]; if (!a) continue;
+            int on = act == 1 ? 1 : act == 0 ? 0 : !wm_state_has(d, a);
+            if (a == atom_of("_NET_WM_STATE_FULLSCREEN", 1)) mx_window_fullscreen(d->mac, on);
+            else if (a == atom_of("_NET_WM_STATE_MAXIMIZED_VERT", 1) || a == atom_of("_NET_WM_STATE_MAXIMIZED_HORZ", 1)) mx_window_zoom(d->mac, on);
+            else if (a == atom_of("_NET_WM_STATE_HIDDEN", 1)) { if (on) mx_window_minimize(d->mac); }
+            else continue;
+            wm_state_set(d, a, on);
+        }
+        return 1;
+    }
+    if (m == atom_of("_NET_WM_MOVERESIZE", 1)) { if (d && ev->xclient.data.l[2] == 8) mx_window_drag(d->mac); return 1; }   /* 8: _NET_WM_MOVERESIZE_MOVE */
+    if (m == atom_of("_NET_ACTIVE_WINDOW", 1)) { if (d) mx_window_show(d->mac, 1); return 1; }
+    if (m == atom_of("WM_CHANGE_STATE", 1)) { if (d && ev->xclient.data.l[0] == IconicState) mx_window_minimize(d->mac); return 1; }
+    return 0;
+}
 static Status x_send_event(Display *d, Window w, Bool prop_, long mask, XEvent *ev) {
     (void)d; (void)prop_;
     if (w == MAC_CLIP_WIN || w == MAC_DND_WIN) { mac_event(w, ev); return 1; }   /* to the Mac's side: answered there */
+    if (w == scr.root && ev->type == ClientMessage && wm_message(ev)) return 1;   /* to the window manager: the Mac's */
     drawable *dd = find(w == PointerWindow || w == InputFocus ? focus_win : w);
     if (mask && dd && !(dd->mask & mask) && w != scr.root) return 1;   /* nobody selected it: sent, not delivered */
     XEvent e = *ev; e.xany.send_event = True; e.xany.serial = serial; e.xany.display = dpy0;
@@ -527,10 +627,26 @@ static int x_unmap(Display *dp, Window w) {
 }
 static void free_props(drawable *d) { for (int k = 0; k < d->nprops; k++) free(d->props[k].data); free(d->props); d->props = 0; d->nprops = 0; }
 static int x_destroy_window(Display *dp, Window w) {
-    (void)dp;
+    /* the children first, each told (X destroys the subtree bottom-up), then this one: UnmapNotify if it was mapped,
+       DestroyNotify to itself and to a parent listening for its substructure; focus and grabs on it end */
+    for (;;) {
+        Window child = 0;
+        for (drawable *c = drawables; c; c = c->next) if (c->parent == w && c->id != w && c->is_window) { child = c->id; break; }
+        if (!child) break;
+        x_destroy_window(dp, child);
+    }
+    drawable *self = find(w), *par = self ? find(self->parent) : 0;
+    if (self && self->mapped) {
+        if (wants(self, StructureNotifyMask)) { XEvent e; base_event(&e, UnmapNotify, w); e.xunmap.event = w; e.xunmap.window = w; push_event(&e); }
+        if (wants(par, SubstructureNotifyMask)) { XEvent e; base_event(&e, UnmapNotify, par->id); e.xunmap.event = par->id; e.xunmap.window = w; push_event(&e); }
+    }
+    if (wants(par, SubstructureNotifyMask)) { XEvent e; base_event(&e, DestroyNotify, par->id); e.xdestroywindow.event = par->id; e.xdestroywindow.window = w; push_event(&e); }
+    if (focus_win == w) focus_win = 0;
+    if (grab_ptr == w) grab_ptr = 0;
+    if (grab_kbd == w) grab_kbd = 0;
     for (drawable **pp = &drawables; *pp; pp = &(*pp)->next) if ((*pp)->id == w) {
         drawable *d = *pp; *pp = d->next;
-        if (wants(d, StructureNotifyMask)) { XEvent e; base_event(&e, DestroyNotify, w); e.xdestroywindow.event = w; push_event(&e); }
+        if (wants(d, StructureNotifyMask)) { XEvent e; base_event(&e, DestroyNotify, w); e.xdestroywindow.event = w; e.xdestroywindow.window = w; push_event(&e); }
         if (d->mac) mx_window_destroy(d->mac);
         free_props(d); free(d->px); free(d);
         sel_window_gone(w);
@@ -1042,17 +1158,17 @@ static unsigned xc_change_property(xcb_connection_t *c, uint8_t mode, xcb_window
     } else x_change_property(dpy0, w, p, t, fmt, mode, data, (int)n);
     return cookie();
 }
-static xcb_atom_t pending_atom[64];
+/* interning answers through the reply ring (lx_common.c), kept by its own cookie: Qt interns 100 and more atoms before
+   it collects the first reply, which a 64-slot table by cookie & 63 once answered with the wrong atoms */
+static void *xc_reply(size_t n);
+static unsigned xc_with(void *r);
+static void *xc_take(unsigned ck, xcb_generic_error_t **e);
 static unsigned xc_intern_atom(xcb_connection_t *c, uint8_t only, uint16_t len, const char *name) {
     (void)c; char buf[256]; snprintf(buf, sizeof buf, "%.*s", (int)len, name);
-    unsigned k = cookie(); pending_atom[k & 63] = (xcb_atom_t)atom_of(buf, !only); return k;
+    xcb_intern_atom_reply_t *r = xc_reply(sizeof *r); r->atom = (xcb_atom_t)atom_of(buf, !only);
+    return xc_with(r);
 }
-static xcb_intern_atom_reply_t *xc_intern_atom_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) {
-    (void)c; if (e) *e = 0;
-    xcb_intern_atom_reply_t *r = lx_guest_malloc(sizeof *r); memset(r, 0, sizeof *r);
-    r->response_type = 1; r->sequence = (uint16_t)ck; r->atom = pending_atom[ck & 63];
-    return r;
-}
+static xcb_intern_atom_reply_t *xc_intern_atom_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
 static unsigned xc_create_gc(xcb_connection_t *c, xcb_gcontext_t gid, xcb_drawable_t d, uint32_t mask, const void *list) {
     (void)c; (void)d; xgc *g = calloc(1, sizeof *g); g->gid = gid; g->font_size = 13; g->v.background = 0xffffff;
     const uint32_t *l = list;
@@ -1082,25 +1198,20 @@ static unsigned xc_fill_rects(xcb_connection_t *c, xcb_drawable_t d, xcb_gcontex
     for (uint32_t k = 0; dd && k < n; k++) fill(dd, r[k].x, r[k].y, r[k].width, r[k].height, (uint32_t)g->v.foreground & 0xffffff);
     return cookie();
 }
-static struct { unsigned ck; XID d; int x, y, w, h; } pending_image[16];
-static unsigned xc_get_image(xcb_connection_t *c, uint8_t fmt, xcb_drawable_t d, int16_t x, int16_t y, uint16_t w, uint16_t h, uint32_t planes) {
-    (void)c; (void)fmt; (void)planes; unsigned k = cookie();
-    pending_image[k & 15].ck = k; pending_image[k & 15].d = d; pending_image[k & 15].x = x; pending_image[k & 15].y = y;
-    pending_image[k & 15].w = w; pending_image[k & 15].h = h;
-    return k;
-}
-static xcb_get_image_reply_t *xc_get_image_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) {
-    (void)c; if (e) *e = 0;
-    drawable *d = find(pending_image[ck & 15].d); int x = pending_image[ck & 15].x, y = pending_image[ck & 15].y, w = pending_image[ck & 15].w, h = pending_image[ck & 15].h;
-    if (!d) return 0;
-    xcb_get_image_reply_t *r = lx_guest_malloc(sizeof *r + (size_t)w * h * 4); memset(r, 0, sizeof *r);
-    r->response_type = 1; r->depth = 24; r->sequence = (uint16_t)ck; r->length = (uint32_t)(w * h); r->visual = (xcb_visualid_t)vis.visualid;
+/* GetImage: the pixels are read when the request is made (as a server would), the reply kept in the ring by cookie */
+static unsigned xc_get_image(xcb_connection_t *c, uint8_t fmt, xcb_drawable_t dr, int16_t x, int16_t y, uint16_t w, uint16_t h, uint32_t planes) {
+    (void)c; (void)fmt; (void)planes;
+    drawable *d = find(dr);
+    if (!d) return cookie();   /* no reply: the program's _reply gets none (an error, as a server's BadDrawable) */
+    xcb_get_image_reply_t *r = xc_reply(sizeof *r + (size_t)w * h * 4);
+    r->depth = 24; r->length = (uint32_t)(w * h); r->visual = (xcb_visualid_t)vis.visualid;
     uint32_t *o = (uint32_t *)(r + 1);
     for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) {
         int sx = x + i, sy = y + j; o[(size_t)j * w + i] = sx >= 0 && sy >= 0 && sx < d->w && sy < d->h ? d->px[(size_t)sy * d->w + sx] : 0;
     }
-    return r;
+    return xc_with(r);
 }
+static xcb_get_image_reply_t *xc_get_image_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
 static uint8_t *xc_get_image_data(const xcb_get_image_reply_t *r) { return (uint8_t *)(r + 1); }
 static int xc_get_image_data_length(const xcb_get_image_reply_t *r) { return (int)r->length * 4; }
 static xcb_generic_error_t *xc_request_check(xcb_connection_t *c, unsigned ck) { (void)c; (void)ck; return 0; }
@@ -1127,7 +1238,7 @@ static xcb_generic_event_t *to_xcb(const XEvent *e) {
     }
     return g;
 }
-static xcb_generic_event_t *xc_poll_for_event(xcb_connection_t *c) { (void)c; pump(0); if (!qn) return 0; XEvent e; pop_event(0, &e); return to_xcb(&e); }
+static xcb_generic_event_t *xc_poll_for_event(xcb_connection_t *c) { (void)c; pump(0); XEvent e; if (!take_first(&e)) return 0; return to_xcb(&e); }
 static xcb_generic_event_t *xc_wait_for_event(xcb_connection_t *c) { (void)c; XEvent e; x_next_event(dpy0, &e); return to_xcb(&e); }
 /* an event the program sends itself: XCB's 32 bytes back into X's */
 static unsigned xc_send_event(xcb_connection_t *c, uint8_t prop_, xcb_window_t w, uint32_t mask, const char *ev) {
@@ -1300,16 +1411,19 @@ static xcb_get_input_focus_reply_t *xc_get_input_focus_reply(xcb_connection_t *c
 
 /* grabs: one process holds the whole display, so a grab always succeeds and changes nothing */
 static unsigned xc_grab_pointer(xcb_connection_t *c, uint8_t oe, xcb_window_t w, uint16_t m, uint8_t pm, uint8_t km, xcb_window_t confine, xcb_cursor_t cur, uint32_t t) {
-    (void)c; (void)oe; (void)w; (void)m; (void)pm; (void)km; (void)confine; (void)cur; (void)t;
+    (void)c; (void)pm; (void)km; (void)confine; (void)cur; (void)t;
+    grab_ptr = w; grab_ptr_owner = oe; grab_ptr_mask = m;
     xcb_grab_pointer_reply_t *r = xc_reply(sizeof *r); r->status = XCB_GRAB_STATUS_SUCCESS; return xc_with(r);
 }
 static xcb_grab_pointer_reply_t *xc_grab_pointer_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
 static unsigned xc_grab_keyboard(xcb_connection_t *c, uint8_t oe, xcb_window_t w, uint32_t t, uint8_t pm, uint8_t km) {
-    (void)c; (void)oe; (void)w; (void)t; (void)pm; (void)km;
+    (void)c; (void)t; (void)pm; (void)km;
+    grab_kbd = w; grab_kbd_owner = oe;
     xcb_grab_keyboard_reply_t *r = xc_reply(sizeof *r); r->status = XCB_GRAB_STATUS_SUCCESS; return xc_with(r);
 }
 static xcb_grab_keyboard_reply_t *xc_grab_keyboard_reply(xcb_connection_t *c, unsigned ck, xcb_generic_error_t **e) { (void)c; return xc_take(ck, e); }
-static unsigned xc_ungrab(xcb_connection_t *c, uint32_t t) { (void)c; (void)t; return cookie(); }
+static unsigned xc_ungrab_pointer(xcb_connection_t *c, uint32_t t) { (void)c; (void)t; grab_ptr = 0; return cookie(); }
+static unsigned xc_ungrab_keyboard(xcb_connection_t *c, uint32_t t) { (void)c; (void)t; grab_kbd = 0; return cookie(); }
 static unsigned xc_grab_server(xcb_connection_t *c) { (void)c; return cookie(); }
 static unsigned xc_bell(xcb_connection_t *c, int8_t pct) { (void)c; (void)pct; return cookie(); }
 static unsigned xc_change_keyboard_control(xcb_connection_t *c, uint32_t m, const void *l) { (void)c; (void)m; (void)l; return cookie(); }
@@ -1423,8 +1537,26 @@ static void fetch_done(int i) {
     if (i == 2 && x11_trace()) fprintf(stderr, "x11: the program's drag: uri-list %zu, text %zu bytes\n", f->gotn[K_URIS], f->gotn[K_TEXT]);
 }
 static void fetch_next(int i) { fetch *f = &fx[i]; if (f->at < f->nwant) fetch_ask(f, f->want[f->at++]); else fetch_done(i); }
+/* ICCCM 2.6.2: STRING is ISO Latin-1, not UTF-8 - converted at the boundary both ways (a character Latin-1 lacks
+   becomes '?') */
+static unsigned char *latin1_to_utf8(const unsigned char *d, size_t n, size_t *out) {
+    unsigned char *o = malloc(2 * n + 1); size_t k = 0;
+    for (size_t j = 0; j < n; j++) { if (d[j] < 0x80) o[k++] = d[j]; else { o[k++] = (unsigned char)(0xc0 | d[j] >> 6); o[k++] = (unsigned char)(0x80 | (d[j] & 0x3f)); } }
+    o[k] = 0; *out = k; return o;
+}
+static size_t utf8_to_latin1(unsigned char *d, size_t n) {   /* in place: never longer */
+    size_t k = 0;
+    for (size_t j = 0; j < n; ) {
+        unsigned c = d[j], len = c < 0x80 ? 1 : (c & 0xe0) == 0xc0 ? 2 : (c & 0xf0) == 0xe0 ? 3 : (c & 0xf8) == 0xf0 ? 4 : 1;
+        if (j + len > n) len = 1;
+        unsigned cp = len == 1 ? c : len == 2 ? ((c & 0x1f) << 6 | (d[j + 1] & 0x3f)) : 0x100;
+        d[k++] = cp < 0x100 ? (unsigned char)cp : '?'; j += len;
+    }
+    d[k] = 0; return k;
+}
 static void fetch_keep(fetch *f, unsigned char *d, size_t n) {
     int k = f->at > 0 ? f->kind[f->at - 1] : K_TEXT;
+    if (f->at > 0 && f->want[f->at - 1] == XA_STRING && d) { size_t m; unsigned char *u = latin1_to_utf8(d, n, &m); free(d); d = u; n = m; }
     free(f->got[k]); f->got[k] = d; f->gotn[k] = n;
 }
 /* the owner's SelectionNotify to MAC_CLIP_WIN: its answer is in the property (None: it has none of that target) */
@@ -1564,6 +1696,7 @@ static int mac_convert(Window req, Atom sel, Atom target, Atom pa) {
     size_t n = 0; unsigned char *d = mac_data(sel, k, &n);
     if (!d) return 0;
     Atom type = target == A("TEXT") || target == A("COMPOUND_TEXT") ? A("UTF8_STRING") : target;
+    if (target == XA_STRING) n = utf8_to_latin1(d, n);
     if (n > INCR_CHUNK) incr_out_start(req, pa, type, d, n);
     else { x_change_property(dpy0, req, pa, type, 8, PropModeReplace, d, (int)n); free(d); }
     return 1;
@@ -1782,7 +1915,7 @@ static int xc_get_modifier_mapping_keycodes_length(const xcb_get_modifier_mappin
 
 /* an event already queued, without pumping the Mac's (xcb_poll_for_queued_event's promise: no reading from the
    connection) */
-static xcb_generic_event_t *xc_poll_for_queued_event(xcb_connection_t *c) { (void)c; if (!qn) return 0; XEvent e; pop_event(0, &e); return to_xcb(&e); }
+static xcb_generic_event_t *xc_poll_for_queued_event(xcb_connection_t *c) { (void)c; XEvent e; if (!take_first(&e)) return 0; return to_xcb(&e); }
 
 /* the X events Qt reads beyond the above, in XCB's 32 bytes (focus, crossing, properties, selections, reparenting) */
 static void to_xcb_more(const XEvent *e, xcb_generic_event_t *g) {
@@ -1870,7 +2003,27 @@ static Status x_get_wm_normal_hints(Display *dp, Window w, XSizeHints *h, long *
     if (supplied) *supplied = p->n >= 18 ? 0x3ff : 0x0ff;
     return 1;
 }
-static int x_grab_key(void) { return 1; }                       /* XGrabKey, XUngrabKey, XGrabServer, XUngrabServer */
+static int x_grab_key(void) { return 1; }
+static int x_grab_pointer(Display *dp, Window w, Bool owner, unsigned mask, int pm, int km, Window confine, Cursor cur, Time t) {
+    (void)dp; (void)pm; (void)km; (void)confine; (void)cur; (void)t;
+    grab_ptr = w; grab_ptr_owner = owner; grab_ptr_mask = (long)mask; return GrabSuccess;
+}
+static int x_ungrab_pointer(Display *dp, Time t) { (void)dp; (void)t; grab_ptr = 0; return 1; }
+static int x_grab_keyboard(Display *dp, Window w, Bool owner, int pm, int km, Time t) { (void)dp; (void)pm; (void)km; (void)t; grab_kbd = w; grab_kbd_owner = owner; return GrabSuccess; }
+static int x_ungrab_keyboard(Display *dp, Time t) { (void)dp; (void)t; grab_kbd = 0; return 1; }
+/* the person clicked another Mac app (this one stopped being active): a pointer grab (a popup menu, a combo box's list)
+   is told by a click outside it, as a click elsewhere on Linux would, so it closes */
+void x11_app_active(int active) {
+    if (active || !grab_ptr) return;
+    Window g = grab_ptr; drawable *d = find(g); if (!d) { grab_ptr = 0; return; }
+    for (int press = 1; press >= 0; press--) {
+        if (!(grab_ptr_mask & (press ? ButtonPressMask : ButtonReleaseMask))) continue;
+        XEvent e; base_event(&e, press ? ButtonPress : ButtonRelease, g);
+        e.xbutton.root = scr.root; e.xbutton.time = now_ms(); e.xbutton.x = -10000; e.xbutton.y = -10000; e.xbutton.x_root = d->x - 10000;
+        e.xbutton.y_root = d->y - 10000; e.xbutton.button = 1; e.xbutton.state = press ? 0 : Button1Mask; e.xbutton.same_screen = True;
+        push_event(&e);
+    }
+}                       /* XGrabKey, XUngrabKey, XGrabServer, XUngrabServer */
 static Status x_iconify_window(Display *dp, Window w, int screen) { (void)dp; (void)screen; drawable *d = find(w); if (d && d->mac) mx_window_minimize(d->mac); return 1; }
 static Status x_withdraw_window(Display *dp, Window w, int screen) { (void)screen; return x_unmap(dp, w); }
 static Status x_reconfigure_wm_window(Display *dp, Window w, int screen, unsigned m, XWindowChanges *c) { (void)screen; return x_configure_window(dp, w, m, c); }
@@ -2045,7 +2198,7 @@ static const struct { const char *lib, *name; void *fn; } table[] = {
     {"x11", "XLowerWindow", x_ok}, {"x11", "XGetGeometry", x_get_geometry}, {"x11", "XGetWindowAttributes", x_get_window_attributes},
     {"x11", "XClearWindow", x_clear_window}, {"x11", "XClearArea", x_clear_area}, {"x11", "XQueryTree", x_query_tree},
     {"x11", "XTranslateCoordinates", x_translate}, {"x11", "XQueryPointer", x_query_pointer}, {"x11", "XWarpPointer", x_ok},
-    {"x11", "XGrabPointer", x_zero}, {"x11", "XUngrabPointer", x_ok}, {"x11", "XGrabKeyboard", x_zero}, {"x11", "XUngrabKeyboard", x_ok},
+    {"x11", "XGrabPointer", x_grab_pointer}, {"x11", "XUngrabPointer", x_ungrab_pointer}, {"x11", "XGrabKeyboard", x_grab_keyboard}, {"x11", "XUngrabKeyboard", x_ungrab_keyboard},
     {"x11", "XSetInputFocus", x_set_input_focus}, {"x11", "XGetInputFocus", x_get_input_focus},
     {"x11", "XDefineCursor", x_ok}, {"x11", "XUndefineCursor", x_ok}, {"x11", "XCreateFontCursor", x_create_font_cursor}, {"x11", "XFreeCursor", x_ok},
     {"x11", "XChangeProperty", x_change_property}, {"x11", "XGetWindowProperty", x_get_window_property},
@@ -2166,7 +2319,7 @@ static const struct { const char *lib, *name; void *fn; } table[] = {
     {"xcb", "xcb_set_input_focus", xc_set_input_focus}, {"xcb", "xcb_get_input_focus", xc_get_input_focus}, {"xcb", "xcb_get_input_focus_reply", xc_get_input_focus_reply},
     {"xcb", "xcb_grab_pointer", xc_grab_pointer}, {"xcb", "xcb_grab_pointer_reply", xc_grab_pointer_reply},
     {"xcb", "xcb_grab_keyboard", xc_grab_keyboard}, {"xcb", "xcb_grab_keyboard_reply", xc_grab_keyboard_reply},
-    {"xcb", "xcb_ungrab_pointer", xc_ungrab}, {"xcb", "xcb_ungrab_keyboard", xc_ungrab}, {"xcb", "xcb_grab_server", xc_grab_server}, {"xcb", "xcb_ungrab_server", xc_grab_server},
+    {"xcb", "xcb_ungrab_pointer", xc_ungrab_pointer}, {"xcb", "xcb_ungrab_keyboard", xc_ungrab_keyboard}, {"xcb", "xcb_grab_server", xc_grab_server}, {"xcb", "xcb_ungrab_server", xc_grab_server},
     {"xcb", "xcb_bell", xc_bell}, {"xcb", "xcb_change_keyboard_control", xc_change_keyboard_control},
     {"xcb", "xcb_get_property", xc_get_property}, {"xcb", "xcb_get_property_unchecked", xc_get_property}, {"xcb", "xcb_get_property_reply", xc_get_property_reply},
     {"xcb", "xcb_get_property_value", xc_get_property_value}, {"xcb", "xcb_get_property_value_length", xc_get_property_value_length},
@@ -2228,6 +2381,7 @@ void x11_crossing(uint64_t w, int e, int x, int y) { (void)w; (void)e; (void)x; 
 void x11_focus(uint64_t w, int i) { (void)w; (void)i; }
 void x11_configure(uint64_t w, int x, int y, int ww, int h) { (void)w; (void)x; (void)y; (void)ww; (void)h; }
 void x11_close(uint64_t w) { (void)w; }
+void x11_app_active(int a) { (void)a; }
 int x11_drop_accepts(uint64_t w) { (void)w; return 0; }
 int x11_drag_enter(uint64_t w, int x, int y, const char *u, const char *t) { (void)w; (void)x; (void)y; (void)u; (void)t; return 0; }
 int x11_drag_motion(uint64_t w, int x, int y) { (void)w; (void)x; (void)y; return 0; }

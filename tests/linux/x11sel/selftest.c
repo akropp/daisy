@@ -7,6 +7,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <stdint.h>
+#include <X11/Xutil.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -250,6 +251,69 @@ int main(void) {
     char *u2 = 0, *t2 = 0;
     arm("the Mac's drag over: the program gets its button release, and no drag is offered after", released && !x11_drag_out(w, &u2, &t2), 0);
     free(u2); free(t2);
+
+    /* the reviewer's batch: XCB replies by cookie, grabs, button state, window teardown, STRING, the WM messages */
+    {
+        unsigned (*intern)(void *, uint8_t, uint16_t, const char *) = lx_x11_sym("xcb", "xcb_intern_atom");
+        struct { uint8_t rt, pad; uint16_t seq; uint32_t len; uint32_t atom; } *(*intern_reply)(void *, unsigned, void **) = lx_x11_sym("xcb", "xcb_intern_atom_reply");
+        char *(*atom_name)(Display *, Atom) = lx_x11_sym("x11", "XGetAtomName");
+        unsigned ck[200]; char nm[200][24]; int good = 0;
+        for (int k = 0; k < 200; k++) { snprintf(nm[k], sizeof nm[k], "DAISY_ATOM_%d", k); ck[k] = intern(0, 0, (uint16_t)strlen(nm[k]), nm[k]); }
+        for (int k = 0; k < 200; k++) {
+            void *r = intern_reply(0, ck[k], 0); if (!r) continue;
+            char *n = atom_name(dpy, (Atom)((uint32_t *)r)[2]); good += n && !strcmp(n, nm[k]); free(n); free(r);
+        }
+        snprintf(got, sizeof got, "%d of 200", good);
+        arm("200 xcb_intern_atom requests before the first reply: every reply names its own atom (no table by cookie & 63)", good == 200, got);
+    }
+    Window pop = XCreateSimpleWindow_(dpy, DefaultRootWindow(dpy), 100, 100, 50, 50, 0, 0, 0);
+    Window mainw = XCreateSimpleWindow_(dpy, DefaultRootWindow(dpy), 0, 0, 300, 300, 0, 0, 0);
+    SelectInput(dpy, pop, ButtonPressMask | ButtonReleaseMask); SelectInput(dpy, mainw, ButtonPressMask | ButtonReleaseMask);
+    while (Pending(dpy)) { XEvent e; NextEvent(dpy, &e); }
+    int (*grab)(Display *, Window, Bool, unsigned, int, int, Window, Cursor, Time) = lx_x11_sym("x11", "XGrabPointer");
+    int (*ungrab)(Display *, Time) = lx_x11_sym("x11", "XUngrabPointer");
+    grab(dpy, pop, False, ButtonPressMask | ButtonReleaseMask, 1, 1, None, None, CurrentTime);
+    x11_button(mainw, 1, 1, Button1Mask, 10, 20);
+    XEvent ge; memset(&ge, 0, sizeof ge); int gn = 0; while (Pending(dpy)) { NextEvent(dpy, &ge); gn++; }
+    snprintf(got, sizeof got, "%d events, window %#lx, at %d,%d", gn, (unsigned long)ge.xbutton.window, ge.xbutton.x, ge.xbutton.y);
+    arm("a pointer grab (owner_events False): a click on another window goes to the grab window, in its coordinates (10,20 -> -90,-80)",
+        gn == 1 && ge.type == ButtonPress && ge.xbutton.window == pop && ge.xbutton.x == -90 && ge.xbutton.y == -80, got);
+    arm("X's button state is the one before the event: a press of button 1 has no Button1Mask", !(ge.xbutton.state & Button1Mask), 0);
+    x11_button(mainw, 0, 1, 0, 10, 20); while (Pending(dpy)) NextEvent(dpy, &ge);
+    arm("... and its release has it", ge.type == ButtonRelease && (ge.xbutton.state & Button1Mask), 0);
+    x11_app_active(0); gn = 0; while (Pending(dpy)) { NextEvent(dpy, &ge); if (ge.xbutton.window == pop && ge.xbutton.x < -1000) gn++; }
+    arm("another Mac app activated during a grab: the grab window gets a click outside itself (a popup menu closes)", gn == 2, 0);
+    ungrab(dpy, CurrentTime); x11_button(mainw, 1, 1, 0, 10, 20); while (Pending(dpy)) NextEvent(dpy, &ge);
+    arm("negative control: after XUngrabPointer the click goes to the window it was on", ge.xbutton.window == mainw, 0);
+    x11_button(mainw, 0, 1, Button1Mask, 10, 20); while (Pending(dpy)) NextEvent(dpy, &ge);
+
+    Window (*create)(Display *, Window, int, int, unsigned, unsigned, unsigned, unsigned long, unsigned long) = lx_x11_sym("x11", "XCreateSimpleWindow");
+    Window par = create(dpy, DefaultRootWindow(dpy), 0, 0, 100, 100, 0, 0, 0), kid = create(dpy, par, 0, 0, 10, 10, 0, 0, 0);
+    SelectInput(dpy, par, SubstructureNotifyMask | StructureNotifyMask); SelectInput(dpy, kid, StructureNotifyMask);
+    while (Pending(dpy)) NextEvent(dpy, &ge);
+    XDestroyWindow_(dpy, par);
+    int kid_self = 0, kid_par = 0, par_self = 0; while (Pending(dpy)) { NextEvent(dpy, &ge);
+        if (ge.type == DestroyNotify && ge.xdestroywindow.window == kid && ge.xdestroywindow.event == kid) kid_self++;
+        if (ge.type == DestroyNotify && ge.xdestroywindow.window == kid && ge.xdestroywindow.event == par) kid_par++;
+        if (ge.type == DestroyNotify && ge.xdestroywindow.window == par) par_self++; }
+    snprintf(got, sizeof got, "child to itself %d, child to parent %d, parent %d", kid_self, kid_par, par_self);
+    arm("destroying a window destroys its child first: the child's DestroyNotify to itself and to the parent's substructure, then the parent's",
+        kid_self == 1 && kid_par == 1 && par_self == 1, got);
+
+    mx_paste_put("caf\xc3\xa9", 5, 0, 0, 0, 0);
+    unsigned char *lat = convert(w, A("CLIPBOARD"), XA_STRING, &n, &ty);
+    snprintf(got, sizeof got, "%zu bytes, last %02x", n, lat && n ? lat[n - 1] : 0);
+    arm("STRING is ISO Latin-1 (ICCCM): the pasteboard's UTF-8 \"caf\u00e9\" comes as 4 bytes ending e9", lat && n == 4 && lat[3] == 0xe9 && ty == XA_STRING, got);
+    free(lat);
+
+    XEvent ws; memset(&ws, 0, sizeof ws); ws.type = ClientMessage; ws.xclient.window = mainw; ws.xclient.message_type = A("_NET_WM_STATE");
+    ws.xclient.format = 32; ws.xclient.data.l[0] = 1; ws.xclient.data.l[1] = (long)A("_NET_WM_STATE_FULLSCREEN");
+    SendEvent(dpy, DefaultRootWindow(dpy), False, SubstructureRedirectMask | SubstructureNotifyMask, &ws);
+    Atom st_t; int st_f; unsigned long st_n, st_a; unsigned char *st_d = 0;
+    GetWindowProperty(dpy, mainw, A("_NET_WM_STATE"), 0, 16, False, XA_ATOM, &st_t, &st_f, &st_n, &st_a, &st_d);
+    arm("_NET_WM_STATE add FULLSCREEN to the root: the Mac window is told, and the window's _NET_WM_STATE lists it",
+        st_d && st_n == 1 && ((long *)st_d)[0] == (long)A("_NET_WM_STATE_FULLSCREEN"), 0);
+    free(st_d);
 
     printf("%s: %d failed\n", fails ? "FAIL" : "PASS", fails);
     return fails != 0;

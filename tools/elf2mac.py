@@ -1476,14 +1476,14 @@ I386_SYSCALLS = [
     ('chown32', 212, 1), ('madvise', 219, 1), ('getdents64', 220, 1), ('fcntl64', 221, 1), ('gettid', 224, 1),
     ('tkill', 238, 1), ('futex', 240, 1), ('sched_setaffinity', 241, 1), ('sched_getaffinity', 242, 1),
     ('set_thread_area', 243, 1), ('get_thread_area', 244, 1), ('fadvise64', 250, 1), ('exit_group', 252, 1),
-    ('epoll_create', 254, 0), ('set_tid_address', 258, 1), ('clock_gettime', 265, 1), ('clock_getres', 266, 1),
+    ('epoll_create', 254, 1), ('epoll_ctl', 255, 1), ('epoll_wait', 256, 1), ('epoll_pwait', 319, 1), ('set_tid_address', 258, 1), ('clock_gettime', 265, 1), ('clock_getres', 266, 1),
     ('clock_nanosleep', 267, 1), ('statfs64', 268, 1), ('fstatfs64', 269, 1), ('tgkill', 270, 1), ('utimes', 271, 1),
     ('fadvise64_64', 272, 1), ('waitid', 284, 0), ('inotify_init', 291, 0), ('openat', 295, 1), ('mkdirat', 296, 1),
     ('fchownat', 298, 1), ('fstatat64', 300, 1), ('unlinkat', 301, 1), ('renameat', 302, 1), ('linkat', 303, 1),
     ('symlinkat', 304, 1), ('readlinkat', 305, 1), ('fchmodat', 306, 1), ('faccessat', 307, 1), ('pselect6', 308, 1),
     ('ppoll', 309, 1), ('set_robust_list', 311, 1), ('get_robust_list', 312, 1), ('getcpu', 318, 1), ('utimensat', 320, 1),
-    ('eventfd', 323, 0), ('fallocate', 324, 1), ('eventfd2', 328, 0), ('epoll_create1', 329, 0), ('dup3', 330, 1),
-    ('pipe2', 331, 1), ('prlimit64', 340, 1), ('renameat2', 353, 1), ('getrandom', 355, 1), ('memfd_create', 356, 0),
+    ('eventfd', 323, 1), ('fallocate', 324, 1), ('eventfd2', 328, 1), ('epoll_create1', 329, 1), ('dup3', 330, 1),
+    ('pipe2', 331, 1), ('prlimit64', 340, 1), ('renameat2', 353, 1), ('getrandom', 355, 1), ('memfd_create', 356, 1),
     ('socket', 359, 1), ('socketpair', 360, 1), ('connect', 362, 1), ('membarrier', 375, 1), ('statx', 383, 1),
     ('arch_prctl', 384, 1), ('rseq', 386, 1), ('clock_gettime64', 403, 1), ('clock_getres_time64', 406, 1),
     ('clock_nanosleep_time64', 407, 1), ('utimensat_time64', 412, 1), ('pselect6_time64', 413, 1), ('ppoll_time64', 414, 1),
@@ -1538,7 +1538,7 @@ ARM_SYSCALLS = [
     ('getuid32', 199), ('getgid32', 200), ('geteuid32', 201), ('getegid32', 202), ('getgroups32', 205),
     ('fchown32', 207), ('getresuid32', 209), ('getresgid32', 211), ('chown32', 212), ('getdents64', 217),
     ('madvise', 220), ('fcntl64', 221), ('gettid', 224), ('tkill', 238), ('futex', 240), ('sched_setaffinity', 241),
-    ('sched_getaffinity', 242), ('exit_group', 248), ('epoll_create', 250), ('set_tid_address', 256),
+    ('sched_getaffinity', 242), ('exit_group', 248), ('epoll_create', 250), ('epoll_ctl', 251), ('epoll_wait', 252), ('set_tid_address', 256), ('epoll_pwait', 346),
     ('timer_create', 257), ('timer_settime', 258), ('timer_gettime', 259), ('timer_getoverrun', 260),
     ('timer_delete', 261), ('clock_gettime', 263), ('clock_getres', 264), ('clock_nanosleep', 265), ('statfs64', 266),
     ('fstatfs64', 267), ('tgkill', 268), ('utimes', 269), ('arm_fadvise64_64', 270, 'fadvise64_64'), ('waitid', 280),
@@ -1588,7 +1588,7 @@ MIPS_O32_SYSCALLS = [
     ('getcwd', 203), ('sigaltstack', 206), ('sendfile', 207), ('mmap2', 210), ('truncate64', 211), ('ftruncate64',
     212), ('stat64', 213), ('lstat64', 214), ('fstat64', 215), ('madvise', 218), ('getdents64', 219), ('fcntl64',
     220), ('gettid', 222), ('tkill', 236), ('futex', 238), ('sched_setaffinity', 239), ('sched_getaffinity', 240),
-    ('exit_group', 246), ('epoll_create', 248), ('set_tid_address', 252), ('fadvise64', 254, 'fadvise64_64'),
+    ('exit_group', 246), ('epoll_create', 248), ('epoll_ctl', 249), ('epoll_wait', 250), ('epoll_pwait', 313), ('set_tid_address', 252), ('fadvise64', 254, 'fadvise64_64'),
     ('statfs64', 255), ('fstatfs64', 256), ('timer_create', 257), ('timer_settime', 258), ('timer_gettime', 259),
     ('timer_getoverrun', 260), ('timer_delete', 261), ('clock_gettime', 263), ('clock_getres', 264),
     ('clock_nanosleep', 265), ('tgkill', 266), ('utimes', 267), ('waitid', 278), ('set_thread_area', 283),
@@ -2924,6 +2924,23 @@ def lift_classes():
                         struct.pack_into('<Q', pe.img, r, v & (2 ** 64 - 1))
                     elif t:
                         self.problems[f'relocation type {t}'].append(r)
+                # DT_RELR (packed RELATIVE, glibc 2.36+ with -z pack-relative-relocs): each address holds its link-time
+                # value in place. Read for the code it points at (seeds); the words are NOT moved here: the program's
+                # own start-up adds its load bias to them (glibc's _dl_relocate_static_pie, musl's _dlstart), and RELR,
+                # unlike RELA (written, so applying it twice is harmless), is added - done here too it would be twice.
+                # An even entry is an address, an odd one a bitmap of the 63 words after the last address (bit k + 1)
+                if DT_RELR in e.dyn and DT_RELRSZ in e.dyn:
+                    o, where = e.off(e.dyn[DT_RELR][0]), 0
+                    def relr(at):
+                        v_ = struct.unpack_from('<Q', pe.img, at - old)[0]
+                        if self.in_code(v_ - old): self.seeds.add(v_ - old)
+                    for k in range(e.dyn[DT_RELRSZ][0] // 8 if o is not None else 0):
+                        w = struct.unpack_from('<Q', e.b, o + 8 * k)[0]
+                        if not w & 1: relr(w); where = w + 8
+                        else:
+                            for bit in range(63):
+                                if w >> (bit + 1) & 1: relr(where + 8 * bit)
+                            where += 63 * 8
             else:
                 # fixed-address (ET_EXEC): no relocations survive linking, so pointers are found the way
                 # Disc64.rebase finds them in a MinGW program without relocations: every aligned quadword in the data
@@ -3388,7 +3405,12 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
         cdir = None
         if cacheable and fp:
             m = mods[0]
-            cdir = os.path.join(LIFT_CACHE, hashlib.sha256(f'{fp} {arch} {hashlib.sha256(m.e.b).hexdigest()} {m.slot:#x}'.encode()).hexdigest()[:32])
+            # the key covers what discovery starts from (the link's seeds inside this module: its own symbols and the
+            # relocation targets every module gives it), as build_a64's and the mipsel route's cover what it found: a
+            # unit lifted without an entry another program's link gives it is never served for that program
+            lo_, hi_ = m.lo + m.bias - LX_BASE, m.hi + m.bias - LX_BASE
+            disc = hashlib.sha256(' '.join(map(str, sorted(x for x in link.seeds if lo_ <= x < hi_))).encode()).hexdigest()
+            cdir = os.path.join(LIFT_CACHE, hashlib.sha256(f'{fp} {arch} {disc} {hashlib.sha256(m.e.b).hexdigest()} {m.slot:#x}'.encode()).hexdigest()[:32])
             meta = os.path.join(cdir, 'unit.json')
             if os.path.isfile(meta):
                 info = json.load(open(meta))
@@ -4058,7 +4080,9 @@ def build32(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), c
         cdir = None
         if cacheable and fp:
             m = mods[0]
-            cdir = os.path.join(LIFT_CACHE, hashlib.sha256(f'{fp} i386 {arch} {hashlib.sha256(m.e.b).hexdigest()} {m.slot:#x}'.encode()).hexdigest()[:32])
+            # the key covers discovery's starting points inside this module (see the x86-64 route)
+            disc = hashlib.sha256(' '.join(map(str, sorted(x for x in img.seeds if m.lo + m.bias <= x < m.hi + m.bias))).encode()).hexdigest()
+            cdir = os.path.join(LIFT_CACHE, hashlib.sha256(f'{fp} i386 {arch} {disc} {hashlib.sha256(m.e.b).hexdigest()} {m.slot:#x}'.encode()).hexdigest()[:32])
             meta = os.path.join(cdir, 'unit.json')
             if os.path.isfile(meta):
                 info = json.load(open(meta))
@@ -4338,7 +4362,13 @@ def build_arm(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
         cdir = None
         if cacheable and fp:
             m = mods[0]
-            cdir = os.path.join(LIFT_CACHE, hashlib.sha256(f'{fp} arm {arch} {hashlib.sha256(m.e.b).hexdigest()} {m.slot:#x}'.encode()).hexdigest()[:32])
+            # the key covers discovery's starting points inside this module: seeds, loose and pointer words, mapping
+            # symbols and sized functions (see the x86-64 route)
+            in_ = lambda x: m.lo + m.bias <= (x & ~1) < m.hi + m.bias
+            disc = hashlib.sha256(repr((sorted(x for x in img.seeds if in_(x)), sorted(x for x in img.loose if in_(x)),
+                                        sorted(x for x in img.ptrs if in_(x)), sorted(x for x in img.maps if in_(x[0])),
+                                        sorted(x for x in img.funcs if in_(x[0])))).encode()).hexdigest()
+            cdir = os.path.join(LIFT_CACHE, hashlib.sha256(f'{fp} arm {arch} {disc} {hashlib.sha256(m.e.b).hexdigest()} {m.slot:#x}'.encode()).hexdigest()[:32])
             meta = os.path.join(cdir, 'unit.json')
             if os.path.isfile(meta):
                 info = json.load(open(meta))
@@ -6750,7 +6780,7 @@ def selftest():
                            text=True, timeout=600)
         arm('the X11 layer, built from its real code: clipboard kinds and INCR both ways with the Mac pasteboard, MULTIPLE, TIMESTAMP, '
             'PRIMARY kept apart, XDND in (motion, Status, Drop) and out; without headers its compile stops',
-            r.returncode == 0 and 'x11sel: PASS' in r.stdout and sum(ln.startswith('ok') for ln in r.stdout.splitlines()) >= 20, [ln for ln in r.stdout.splitlines() if 'FAIL' in ln] or r.stdout[-300:] + r.stderr[-300:])
+            r.returncode == 0 and 'x11sel: PASS' in r.stdout and sum(ln.startswith('ok') for ln in r.stdout.splitlines()) >= 29, [ln for ln in r.stdout.splitlines() if 'FAIL' in ln] or r.stdout[-300:] + r.stderr[-300:])
         # the shared layer (linux/lx_common.c): its own C selftest, built and run here (a small host compile)
         cbin = os.path.join(d, 'lxc_selftest')
         r = subprocess.run(['clang', '-O1', '-DLXC_SELFTEST', os.path.join(H, 'linux', 'lx_common.c'), '-o', cbin], capture_output=True, text=True)

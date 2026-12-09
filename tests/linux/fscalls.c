@@ -106,6 +106,34 @@ void _start_c(long *sp) {
     check(sc(118, (long)&ru[0], (long)&ru[1], (long)&ru[2], 0, 0, 0) == 0 && ru[0] == (u32)sc(102, 0, 0, 0, 0, 0, 0), "getresuid: the real uid getuid gives", ru[0]);
     u32 cpu = 99; check(sc(309, (long)&cpu, 0, 0, 0, 0, 0) == 0 && cpu == 0, "getcpu", cpu);
 
+    /* the reviewer's batch */
+    struct { short type, whence; int pad; long start, len; int pid, pad2; } fl = {1, 0, 0, 0, 0, 0, 0};   /* F_WRLCK, whole file */
+    r = sc(72, fd, 6, (long)&fl, 0, 0, 0);                                  /* F_SETLK */
+    struct { short type, whence; int pad; long start, len; int pid, pad2; } q = {1, 0, 0, 0, 0, 0, 0};
+    long r3 = sc(72, fd, 5, (long)&q, 0, 0, 0);                             /* F_GETLK: our own lock does not conflict */
+    check(r == 0 && r3 == 0 && q.type == 2, "fcntl F_SETLK takes a write lock, F_GETLK (this process) reports F_UNLCK", r ? r : r3);
+    fl.type = 2; check(sc(72, fd, 6, (long)&fl, 0, 0, 0) == 0, "fcntl F_SETLK F_UNLCK", 0);
+    check(sc(292, fd, fd, 0, 0, 0, 0) == -22, "dup3 onto the same descriptor: EINVAL", 0);
+    long pg = sc(9, 0, 65536, 3, 0x22, -1, 0);                              /* anonymous, private, read-write */
+    char *pm = (char *)pg; for (int k = 0; k < 65536; k++) pm[k] = 7;
+    sc(28, pg + 4096, 32768, 4, 0, 0, 0);                                   /* MADV_DONTNEED on 32 KB from 4 KB in */
+    int z = 1; for (int k = 4096; k < 4096 + 32768; k++) if (pm[k]) z = 0;
+    check(z && pm[0] == 7 && pm[4096 + 32768] == 7, "madvise MADV_DONTNEED: the range reads back zero, the bytes around it kept", z);
+    /* a file mapping at a 4 KB offset (not a 16 KB host page): its bytes, as Linux maps them */
+    long f3 = sc(257, AT_FDCWD, (long)path2, O_RDWR | O_TRUNC, 0644, 0, 0);
+    static char blk[8192]; for (int k = 0; k < 8192; k++) blk[k] = (char)(k / 4096 + 'A');
+    sc(1, f3, (long)blk, 8192, 0, 0, 0);
+    long mp = sc(9, 0, 4096, 1, 2, f3, 4096);                               /* PROT_READ, MAP_PRIVATE, offset 4096 */
+    check(mp > 0 && ((char *)mp)[0] == 'B' && ((char *)mp)[4095] == 'B', "mmap of a file at a 4 KB offset: the second 4 KB, 'B'", mp);
+    sc(3, f3, 0, 0, 0, 0, 0);
+    char pr[256] = {0}; long pf2 = sc(2, (long)"/proc/self/status", 0, 0, 0, 0, 0); long pn = pf2 >= 0 ? sc(0, pf2, (long)pr, 255, 0, 0, 0) : pf2;
+    int hasp = 0; for (int k = 0; k + 4 < pn; k++) if (pr[k] == '\n' && pr[k + 1] == 'P' && pr[k + 2] == 'i' && pr[k + 3] == 'd' && pr[k + 4] == ':') hasp = 1;
+    check(pn > 0 && hasp, "/proc/self/status has a Pid: line", pn);
+    char lk[512] = {0}; char fdp[32]; cpy(fdp, "/proc/self/fd/"); char dn[4] = {(char)('0' + fd % 10), 0}; cat(fdp, dn);
+    long ln = fd < 10 ? sc(89, (long)fdp, (long)lk, sizeof lk, 0, 0, 0) : 0;
+    int same = ln > 0; for (long k = 0; same && path[k]; k++) if (k >= ln || lk[ln - 1 - k] != path[len(path) - 1 - k]) same = 0;
+    check(fd >= 10 || same, "readlink /proc/self/fd/N names the open file", ln);
+
     sc(3, fd, 0, 0, 0, 0, 0); sc(87, (long)path, 0, 0, 0, 0, 0); sc(87, (long)path2, 0, 0, 0, 0, 0);
     out("done\n");
     sc(231, 42, 0, 0, 0, 0, 0);

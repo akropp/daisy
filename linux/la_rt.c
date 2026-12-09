@@ -825,7 +825,9 @@ __attribute__((weak)) int64_t lg_bridge(la_cpu *c, uint32_t id) {
     (void)c; fprintf(stderr, "linux: bridged call %u in a program without bridged libraries\n", id); fflush(0); _exit(79);
 }
 #endif
+static uint32_t la_tid(void) { return (uint32_t)gettid_(); }
 int la_svc(la_cpu *c, uint64_t next) {
+    lxc_gettid = la_tid;
     uint64_t nr = LA_SYSNR(c);
 #if defined(LA_ISA_RV64) || defined(LA_ISA_PPC64)
     if (nr - LX_BRIDGE_NR < 0x10000) {

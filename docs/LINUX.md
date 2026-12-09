@@ -666,6 +666,27 @@ packages (45 MB): 72 modules, nothing unresolved, once the following were in pla
   XInput, RandR, RENDER, SHAPE and MIT-SHM calls, whose libraries are absent stand-ins answering 0 (each extension's
   query says "not present" first). Not in the table yet (no caller expected): waitid, recvmmsg/sendmmsg, mount and the
   namespace calls, setuid and friends. Proof: tests/linux/fscalls.c in the x86-64 suite (a no-libc probe of each call).
+- **A read-only review of linux/ and elf2mac (2026-12-08), fixed in one batch.** One errno table (lx_common.c) with
+  macOS's 11 as Linux's EDEADLK (35), and ETIME, EOWNERDEAD, ENOTRECOVERABLE, ENOATTR->ENODATA added; 64-bit record
+  locks (F_GETLK/SETLK/SETLKW, the OFD ones as the process's); SA_RESTART for sockets, flock, getrandom; mmap off the
+  16 KB page grid (a 4 KB file offset or fixed address) made of whole host pages filled from the file, and
+  MAP_SHARED_VALIDATE; MADV_DONTNEED zeroes; epoll waits pump the Mac's events, and take no more kernel events than
+  they report (edge-triggered ones are never dropped); futex REQUEUE wakes val + val2 (not all), process-shared futexes
+  wait as shared addresses, a zero timeout times out, LOCK_PI/TRYLOCK_PI/UNLOCK_PI (no priority inheritance); SysV
+  segments freed at IPC_RMID + last detach (256 of them); /proc/self/maps, status, stat, cmdline, fd (a folder of links)
+  and readlink of fd/N, a fuller meminfo, cpuinfo per machine; O_DSYNC kept apart from O_SYNC, O_TMPFILE an unlinked
+  file in the folder; select/pselect/ppoll round a sub-millisecond wait up; kill(0) reaches the process group, wait4's
+  stopped status and ru_maxrss (KB) converted; dup3 onto itself EINVAL; the lift cache keys of the x86-64, i386 and ARM
+  routes cover discovery's starting points; a static-pie's DT_RELR read for code (its words left to the program's own
+  start-up, which adds the bias). X: replies to intern-atom and get-image through the reply ring (1,024 outstanding);
+  only the main thread pumps AppKit, the event queue is locked and another thread waits on a condition, window calls
+  from another thread go to the main one; grabs route events (and another app's activation closes a popup); EWMH
+  _NET_WM_STATE (full screen, maximized, hidden), _NET_WM_MOVERESIZE move, _NET_ACTIVE_WINDOW, WM_CHANGE_STATE;
+  destroying a window destroys its children with Unmap/DestroyNotify and ends focus and grabs on it; a button's state
+  is X's (before the event); the wheel by its size on both axes; STRING as Latin-1. 32-bit: renameat2 flags, the 16-bit
+  ids' overflow value, eventfd, epoll and memfd_create (i386, ARM, MIPS), page-aligned shared mappings mapped for real.
+  Kept as they are, said so: dup3's O_CLOEXEC is set just after the dup (macOS has no dup3); the eight resize edges of
+  _NET_WM_MOVERESIZE (no Mac call); the 32-bit record locks are still granted without a lock.
 
 ## 5c. Qt 5 and Qt 6 (begun 2026-12-09, JuffEd and FeatherPad)
 

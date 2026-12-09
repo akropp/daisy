@@ -17,6 +17,7 @@
    Numbers are Linux's inside the program; only signals with a macOS twin ever reach the Mac kernel. */
 #include "lx.h"
 #include "lx_common.h"
+#include <libproc.h>
 #include <os/os_sync_wait_on_address.h>
 #include "lx_sysnr.h"
 #include <errno.h>
@@ -89,8 +90,9 @@ static void timer_post(int s, int tid, int code, int timerid, int overrun, uint6
     __atomic_store_n(&lx_sig_flag, 1, __ATOMIC_SEQ_CST);
     if (t != lx_self && t->pt) pthread_kill(t->pt, CARRIER);
 }
+static uint32_t self_tid(void) { return lx_self ? (uint32_t)lx_self->tid : 0; }
 lx_thread *lx_thread_main(cpu_t *c) {
-    lxc_set_post(timer_post);
+    lxc_set_post(timer_post); lxc_gettid = self_tid;
     lx_thread *t = calloc(1, sizeof *t);
     t->c = c; t->tid = getpid(); t->pt = pthread_self();
     tid_next = t->tid; threads = main_thread = lx_self = t;
@@ -427,6 +429,13 @@ static int64_t sig_kill(int pid, int s, int tid) {
         }
         if (!t) return -L_ESRCH;
         if (s) queue(t, s, tid ? L_SI_TKILL : L_SI_USER, getpid(), 0);
+        if (pid == 0 && !tid && s) {
+            /* kill(0, sig): the whole process group - this process through its own queue (above), every other member
+               by the Mac's kill (a child converted by DAISY takes it through its own layer) */
+            int m = lx_mac_sig(s), ps[1024];
+            int nb = m ? proc_listpids(PROC_PGRP_ONLY, (uint32_t)getpgrp(), ps, sizeof ps) : 0;
+            for (int k = 0; k < nb / (int)sizeof(int); k++) if (ps[k] > 0 && ps[k] != getpid()) kill(ps[k], m);
+        }
         return 0;
     }
     if (tid && tid != pid) return -L_ESRCH;          /* a thread of another process: not reachable from here */
@@ -534,16 +543,13 @@ int64_t lx_sig_call(int id, const uint64_t *a, cpu_t *c) {
         pid_t r = wait4((pid_t)a[0], a[1] ? &st : 0, (int)(a[2] & 3), a[3] ? &ru : 0);   /* WNOHANG, WUNTRACED: same bits */
         if (r < 0) return -lx_errno(errno);
         if (a[1]) {
-            /* the classic encoding is the same; only a killing signal's number differs */
+            /* the classic encoding is the same; only the signal numbers differ: a killing one's (low 7 bits), and a
+               stopping one's (bits 8-15, under 0x7f) */
             if (WIFSIGNALED(st)) st = (st & ~0x7f) | (linux_sig(WTERMSIG(st)) & 0x7f);
+            else if (WIFSTOPPED(st)) st = (linux_sig(WSTOPSIG(st)) << 8) | 0x7f;
             *(int32_t *)(uintptr_t)a[1] = st;
         }
-        if (a[3]) {   /* struct rusage: two timevals (Linux: 8-byte microseconds), then the same 14 longs */
-            uint8_t *o = (uint8_t *)(uintptr_t)a[3];
-            w64(o, (uint64_t)ru.ru_utime.tv_sec); w64(o + 8, (uint64_t)ru.ru_utime.tv_usec);
-            w64(o + 16, (uint64_t)ru.ru_stime.tv_sec); w64(o + 24, (uint64_t)ru.ru_stime.tv_usec);
-            memcpy(o + 32, &ru.ru_maxrss, 14 * 8);
-        }
+        if (a[3]) lxc_put_rusage64((void *)(uintptr_t)a[3], &ru);   /* (ru_maxrss in KB, as Linux gives it) */
         return r;
     }
     case LX_exit: exit_thread((int)a[0]);

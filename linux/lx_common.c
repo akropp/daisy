@@ -15,6 +15,8 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/event.h>
+#include <sys/resource.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -26,6 +28,9 @@ enum { L_EPERM = 1, L_ENOENT = 2, L_EBADF = 9, L_EAGAIN = 11, L_ENOMEM = 12, L_E
 
 /* ---------------------------------------------------------------- errno (the table linux/lx_sys.c keeps) */
 int lxc_errno(int e) {
+    /* 1-34 are the old Unix numbers, equal on both systems - except 11: macOS's EDEADLK (Linux 35), where Linux has
+       EAGAIN (macOS 35, below) */
+    if (e == EDEADLK) return 35;
     if (e > 0 && e <= 34) return e;
     switch (e) {
     case EAGAIN: return 11; case EINPROGRESS: return 115; case EALREADY: return 114; case ENOTSOCK: return 88;
@@ -40,6 +45,8 @@ int lxc_errno(int e) {
     case EOVERFLOW: return 75; case ECANCELED: return 125; case EIDRM: return 43; case ENOMSG: return 42;
     case EILSEQ: return 84; case EBADMSG: return 74; case ENODATA: return 61; case EPROTO: return 71;
     case EOPNOTSUPP: return 95; case EPROCLIM: return 11; case EFTYPE: return 22;
+    case ETIME: return 62; case EOWNERDEAD: return 130; case ENOTRECOVERABLE: return 131; case ENOATTR: return 61;
+    case ENOLINK: return 67; case EMULTIHOP: return 72; case ENOSR: return 63; case ENOSTR: return 60;
     default: return 22;
     }
 }
@@ -65,35 +72,55 @@ int lxc_wake_op(uint32_t enc, uint32_t old, uint32_t *nw) {
     case 3: return o <= carg; case 4: return o > carg; case 5: return o >= carg; default: return -1;
     }
 }
-static int64_t wake(uint32_t *ua, int64_t n) {
+/* a futex without FUTEX_PRIVATE_FLAG may be in memory shared with another process (a MAP_SHARED mapping across fork):
+   those wait and wake as shared addresses, so a waiter in the other process is reached; if the kernel refuses the
+   shared form for this memory, the private one is used */
+static int wait_on(uint32_t *ua, uint32_t val, int shared, int64_t ns) {
+    for (int sh = shared; ; sh = 0) {
+        uint32_t fl = sh ? OS_SYNC_WAIT_ON_ADDRESS_SHARED : OS_SYNC_WAIT_ON_ADDRESS_NONE;
+        int r = ns >= 0 ? os_sync_wait_on_address_with_timeout(ua, val, 4, fl, OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)ns)
+                        : os_sync_wait_on_address(ua, val, 4, fl);
+        if (r < 0 && errno == EINVAL && sh) continue;
+        return r;
+    }
+}
+static int64_t wake(uint32_t *ua, int64_t n, int shared) {
     int64_t k = 0;
-    while (k < n && os_sync_wake_by_address_any(ua, 4, OS_SYNC_WAKE_BY_ADDRESS_NONE) == 0) k++;
+    while (k < n) {
+        int r = os_sync_wake_by_address_any(ua, 4, shared ? OS_SYNC_WAKE_BY_ADDRESS_SHARED : OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        if (r < 0 && errno == EINVAL && shared) { shared = 0; continue; }
+        if (r != 0) break;
+        k++;
+    }
     return k;
 }
+uint32_t (*lxc_gettid)(void);   /* the caller's Linux thread id, for the PI futexes (set by each layer) */
+/* absolute deadline (ns on clock clk) -> nanoseconds from now, 0 when passed */
+static int64_t until(int64_t abs_ns, clockid_t clk) {
+    struct timespec now; clock_gettime(clk, &now);
+    int64_t t = (int64_t)now.tv_sec * 1000000000ll + now.tv_nsec;
+    return abs_ns > t ? abs_ns - t : 0;
+}
 int64_t lxc_futex(uint32_t *ua, int op, uint32_t val, int64_t ns, uint32_t *ua2, uint32_t val2, uint32_t val3) {
-    int cmd = op & 127;   /* FUTEX_PRIVATE_FLAG (128), FUTEX_CLOCK_REALTIME (256): every waiter here is in-process */
+    int cmd = op & 127, shared = !(op & 128);   /* FUTEX_PRIVATE_FLAG (128); FUTEX_CLOCK_REALTIME (256) */
     switch (cmd) {
     case 0: case 9: {     /* WAIT (relative), WAIT_BITSET (absolute) */
         if (__atomic_load_n(ua, __ATOMIC_SEQ_CST) != val) return -L_EAGAIN;
-        int r;
         if (ns >= 0) {
-            if (cmd == 9) {
-                /* Linux's CLOCK_MONOTONIC is the Mac's CLOCK_UPTIME_RAW in every layer (both stop in sleep) */
-                struct timespec now; clock_gettime((op & 256) ? CLOCK_REALTIME : CLOCK_UPTIME_RAW, &now);
-                int64_t t = (int64_t)now.tv_sec * 1000000000ll + now.tv_nsec;
-                ns = ns > t ? ns - t : 0;
-                if (!ns) return -L_ETIMEDOUT;
-            }
-            r = os_sync_wait_on_address_with_timeout(ua, val, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)ns);
-        } else r = os_sync_wait_on_address(ua, val, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE);
+            /* Linux's CLOCK_MONOTONIC is the Mac's CLOCK_UPTIME_RAW in every layer (both stop in sleep) */
+            if (cmd == 9) ns = until(ns, (op & 256) ? CLOCK_REALTIME : CLOCK_UPTIME_RAW);
+            if (!ns) return -L_ETIMEDOUT;   /* a zero timeout: the value matched, so it times out at once (not "forever") */
+        }
+        int r = wait_on(ua, val, shared, ns);
         if (r < 0) return errno == ETIMEDOUT ? -L_ETIMEDOUT : errno == EINTR ? -4 : 0;
         return 0;
     }
-    case 1: case 10: return wake(ua, val);                                  /* WAKE, WAKE_BITSET */
-    case 3: case 4: {     /* REQUEUE, CMP_REQUEUE: waking the ones it would move is allowed (a waiter rechecks) */
+    case 1: case 10: return wake(ua, val, shared);                          /* WAKE, WAKE_BITSET */
+    case 3: case 4: {     /* REQUEUE, CMP_REQUEUE: val woken; up to val2 more are "moved" - woken here instead (a waiter
+                             rechecks its condition, so waking is always allowed), never all of them */
         if (cmd == 4 && __atomic_load_n(ua, __ATOMIC_SEQ_CST) != val3) return -L_EAGAIN;
-        int64_t k = wake(ua, val);
-        if (ua2 && val2) os_sync_wake_by_address_all(ua, 4, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        int64_t k = wake(ua, val, shared);
+        if (ua2 && val2) k += wake(ua, val2, shared);
         return k;
     }
     case 5: {             /* WAKE_OP */
@@ -101,9 +128,43 @@ int64_t lxc_futex(uint32_t *ua, int op, uint32_t val, int64_t ns, uint32_t *ua2,
         uint32_t old = __atomic_load_n(ua2, __ATOMIC_SEQ_CST), nw; int yes;
         do { yes = lxc_wake_op(val3, old, &nw); if (yes < 0) return -L_ENOSYS; }
         while (!__atomic_compare_exchange_n(ua2, &old, nw, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
-        int64_t k = wake(ua, val);
-        if (yes) k += wake(ua2, val2);
+        int64_t k = wake(ua, val, shared);
+        if (yes) k += wake(ua2, val2, shared);
         return k;
+    }
+    case 6: case 8: case 13: {   /* LOCK_PI, TRYLOCK_PI, LOCK_PI2: the word is the owner's tid, FUTEX_WAITERS (bit 31) set
+                                    while others wait. No priority inheritance (macOS has none to give); the lock itself is
+                                    exact. The timeout (LOCK_PI: CLOCK_REALTIME, LOCK_PI2: MONOTONIC unless the flag) is
+                                    absolute */
+        uint32_t me = lxc_gettid ? lxc_gettid() : 0;
+        if (!me) return -L_ENOSYS;
+        for (;;) {
+            uint32_t v = __atomic_load_n(ua, __ATOMIC_SEQ_CST);
+            if ((v & 0x3fffffff) == 0) {
+                /* free: taken with FUTEX_WAITERS set (unless TRYLOCK), since this layer cannot tell whether others still
+                   sleep here - the owner's unlock then comes to UNLOCK_PI, which wakes the next, instead of glibc's fast
+                   path clearing the word over sleepers. A dead owner's OWNER_DIED bit is kept, as the kernel keeps it */
+                uint32_t nv = (v & 0x40000000) | me | (cmd == 8 ? (v & 0x80000000) : 0x80000000);
+                if (__atomic_compare_exchange_n(ua, &v, nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return 0;
+                continue;
+            }
+            if ((v & 0x3fffffff) == me) return -35;                            /* EDEADLK: the caller holds it */
+            if (cmd == 8) return -L_EAGAIN;                                     /* TRYLOCK */
+            if (!(v & 0x80000000) && !__atomic_compare_exchange_n(ua, &v, v | 0x80000000, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
+            int64_t left = -1;
+            if (ns >= 0) { left = until(ns, cmd == 13 && !(op & 256) ? CLOCK_UPTIME_RAW : CLOCK_REALTIME); if (!left) return -L_ETIMEDOUT; }
+            int r = wait_on(ua, v | 0x80000000, shared, left);
+            if (r < 0 && errno == ETIMEDOUT) return -L_ETIMEDOUT;
+        }
+    }
+    case 7: {             /* UNLOCK_PI: the owner gives it up; one waiter is woken to take it (and sets WAITERS again, so
+                             the next unlock comes here too while anyone may still wait) */
+        uint32_t me = lxc_gettid ? lxc_gettid() : 0, v = __atomic_load_n(ua, __ATOMIC_SEQ_CST);
+        if (!me) return -L_ENOSYS;
+        if ((v & 0x3fffffff) != me) return -L_EPERM;
+        __atomic_store_n(ua, 0, __ATOMIC_SEQ_CST);
+        if (v & 0x80000000) wake(ua, 1, shared);
+        return 0;
     }
     default: return -L_ENOSYS;
     }
@@ -711,6 +772,82 @@ void lxc_eventfd_close(int fd) {
     pthread_mutex_lock(&ef_mu); lxefd *e = &ef[efmap[fd] - 1]; efmap[fd] = 0; close(e->wfd); memset(e, 0, sizeof *e); pthread_mutex_unlock(&ef_mu);
 }
 
+/* ---------------------------------------------------------------- struct rusage, 64-bit Linux */
+/* two timevals of 8-byte seconds and 8-byte microseconds (macOS's tv_usec is 4 bytes with padding after it), then 14
+   longs in the same order; ru_maxrss is kilobytes on Linux, bytes on macOS */
+void lxc_put_rusage64(void *out, const struct rusage *ru) {
+    uint8_t *o = out; int64_t v[4] = {ru->ru_utime.tv_sec, ru->ru_utime.tv_usec, ru->ru_stime.tv_sec, ru->ru_stime.tv_usec};
+    memcpy(o, v, 32);
+    long l[14]; memcpy(l, &ru->ru_maxrss, sizeof l); l[0] /= 1024;
+    memcpy(o + 32, l, sizeof l);
+}
+
+/* ---------------------------------------------------------------- epoll on kqueue (lx_common.h) */
+/* An epoll descriptor is a kqueue. epoll_ctl's interests are kept here (descriptor, events, the program's 64-bit data)
+   and become EVFILT_READ / EVFILT_WRITE filters: EPOLLET is EV_CLEAR, EPOLLONESHOT is EV_DISPATCH (off after one
+   report until EPOLL_CTL_MOD). A wait takes at most max kernel events, so every event taken is reported (an
+   edge-triggered one not reported would be lost); each descriptor's filters merge into one event. A descriptor closed
+   is dropped from every set. The layers write struct epoll_event in their own layout. */
+typedef struct { int ep, fd; uint32_t ev; uint64_t data; } epent;
+static epent *eps; static int neps, caps;
+static pthread_mutex_t ep_mu = PTHREAD_MUTEX_INITIALIZER;
+static epent *ep_find(int ep, int fd) { for (int k = 0; k < neps; k++) if (eps[k].ep == ep && eps[k].fd == fd) return &eps[k]; return 0; }
+void lxc_epoll_forget(int fd) {
+    pthread_mutex_lock(&ep_mu);
+    for (int k = 0; k < neps; ) if (eps[k].fd == fd || eps[k].ep == fd) eps[k] = eps[--neps]; else k++;
+    pthread_mutex_unlock(&ep_mu);
+}
+static int ep_apply(int ep, int fd, uint32_t ev, int del) {
+    unsigned short fl = (ev & (1u << 31) ? EV_CLEAR : 0) | (ev & (1u << 30) ? EV_DISPATCH : 0);
+    int want[2] = {!del && (ev & 0x2003) != 0, !del && (ev & 4) != 0}, bad = 0;   /* IN|PRI|RDHUP -> read, OUT -> write */
+    for (int k = 0; k < 2; k++) {
+        struct kevent ch; EV_SET(&ch, fd, k ? EVFILT_WRITE : EVFILT_READ, want[k] ? EV_ADD | EV_ENABLE | fl : EV_DELETE, 0, 0, (void *)(intptr_t)fd);
+        if (kevent(ep, &ch, 1, 0, 0, 0) < 0 && want[k]) bad = errno;            /* a delete of a filter never added: fine */
+    }
+    return bad;
+}
+int64_t lxc_epoll_ctl(int ep, int op, int fd, uint32_t ev, uint64_t data) {
+    pthread_mutex_lock(&ep_mu);
+    epent *x = ep_find(ep, fd); int64_t r = 0;
+    if (op == 1) {                                              /* EPOLL_CTL_ADD */
+        if (x) r = -17;                                         /* EEXIST */
+        else {
+            if (neps == caps) { caps = caps ? caps * 2 : 64; eps = realloc(eps, sizeof *eps * (size_t)caps); }
+            int b = ep_apply(ep, fd, ev, 0);
+            if (b) { ep_apply(ep, fd, 0, 1); r = -lxc_errno(b); } else eps[neps++] = (epent){ep, fd, ev, data};
+        }
+    } else if (op == 3) {                                       /* EPOLL_CTL_MOD */
+        if (!x) r = -L_ENOENT;
+        else { ep_apply(ep, fd, 0, 1); int b = ep_apply(ep, fd, ev, 0); if (b) r = -lxc_errno(b); else { x->ev = ev; x->data = data; } }
+    } else if (op == 2) {                                       /* EPOLL_CTL_DEL */
+        if (!x) r = -L_ENOENT; else { ep_apply(ep, fd, 0, 1); *x = eps[--neps]; }
+    } else r = -L_EINVAL;
+    pthread_mutex_unlock(&ep_mu);
+    return r;
+}
+int64_t lxc_epoll_collect(int ep, int max, const struct timespec *ts, uint32_t *evs, uint64_t *data) {
+    struct kevent kv[128]; if (max > 128) max = 128;
+    int got = kevent(ep, 0, 0, kv, max, ts);
+    if (got < 0) return -lxc_errno(errno);
+    int m = 0, fds[128];
+    for (int k = 0; k < got; k++) {
+        int fd = (int)kv[k].ident; uint32_t e = 0;
+        if (kv[k].flags & EV_ERROR) e |= 8;                                                   /* EPOLLERR */
+        else if (kv[k].filter == EVFILT_READ) e |= 1 | ((kv[k].flags & EV_EOF) ? 0x10 | 0x2000 : 0);   /* IN, HUP, RDHUP */
+        else if (kv[k].filter == EVFILT_WRITE) e |= 4 | ((kv[k].flags & EV_EOF) ? 0x10 : 0);
+        int j = 0; while (j < m && fds[j] != fd) j++;
+        if (j == m) { fds[m] = fd; evs[m++] = 0; }
+        evs[j] |= e;
+    }
+    pthread_mutex_lock(&ep_mu);
+    for (int k = 0; k < m; k++) {
+        epent *x = ep_find(ep, fds[k]);
+        data[k] = x ? x->data : 0; if (x) evs[k] &= x->ev | 0x18;   /* what it asked for, and ERR/HUP always */
+    }
+    pthread_mutex_unlock(&ep_mu);
+    return m;
+}
+
 /* ---------------------------------------------------------------- run-time code */
 static const struct { const char *name; const char *pat[3]; int fallback; } GEN[] = {
     {"LuaJIT", {"LuaJIT 2."}, 1},
@@ -942,7 +1079,7 @@ int main(int argc, char **argv) {
              g && g[0] == 0xabc && lxc_reply_live() == 0 && !lxc_reply_take(5, (void *(*)(uint64_t))malloc));
         free(g);
         for (unsigned k = 0; k < 10 * LXC_REPLY_RING; k++) lxc_reply_keep(1000 + k, lxc_reply_new(64));
-        arm_("10 x 256 replies never asked for hold at most one ring of buffers: a reused slot frees what it held", lxc_reply_live() == LXC_REPLY_RING);
+        arm_("ten rings' worth of replies never asked for hold at most one ring of buffers: a reused slot frees what it held", lxc_reply_live() == LXC_REPLY_RING);
         arm_("an overwritten cookie answers nothing (its reply was freed, not handed out)", !lxc_reply_take(1000, (void *(*)(uint64_t))malloc));
         lxc_reply_drop(1000 + 10 * LXC_REPLY_RING - 1);
         arm_("xcb_discard_reply frees the reply at once", lxc_reply_live() == LXC_REPLY_RING - 1);

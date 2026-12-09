@@ -30,6 +30,10 @@
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <crt_externs.h>
+#include <libproc.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <sys/event.h>
 #include <sys/times.h>
 #include <sys/mount.h>
@@ -40,25 +44,7 @@ enum { LX_EPERM = 1, LX_ENOENT = 2, LX_EBADF = 9, LX_EAGAIN = 11, LX_EFAULT = 14
 #define LX_AT_FDCWD (-100)
 
 /* ---------------------------------------------------------------- errno */
-int lx_errno(int e) {
-    /* 1-34 are the same on both systems (the old Unix numbers); past that macOS and Linux numbered separately */
-    if (e > 0 && e <= 34) return e;
-    switch (e) {
-    case EAGAIN: return 11; case EINPROGRESS: return 115; case EALREADY: return 114; case ENOTSOCK: return 88;
-    case EDESTADDRREQ: return 89; case EMSGSIZE: return 90; case EPROTOTYPE: return 91; case ENOPROTOOPT: return 92;
-    case EPROTONOSUPPORT: return 93; case ESOCKTNOSUPPORT: return 94; case ENOTSUP: return 95; case EPFNOSUPPORT: return 96;
-    case EAFNOSUPPORT: return 97; case EADDRINUSE: return 98; case EADDRNOTAVAIL: return 99; case ENETDOWN: return 100;
-    case ENETUNREACH: return 101; case ENETRESET: return 102; case ECONNABORTED: return 103; case ECONNRESET: return 104;
-    case ENOBUFS: return 105; case EISCONN: return 106; case ENOTCONN: return 107; case ESHUTDOWN: return 108;
-    case ETOOMANYREFS: return 109; case ETIMEDOUT: return 110; case ECONNREFUSED: return 111; case ELOOP: return 40;
-    case ENAMETOOLONG: return 36; case EHOSTDOWN: return 112; case EHOSTUNREACH: return 113; case ENOTEMPTY: return 39;
-    case EUSERS: return 87; case EDQUOT: return 122; case ESTALE: return 116; case ENOLCK: return 37; case ENOSYS: return 38;
-    case EOVERFLOW: return 75; case ECANCELED: return 125; case EIDRM: return 43; case ENOMSG: return 42;
-    case EILSEQ: return 84; case EBADMSG: return 74; case ENODATA: return 61; case EPROTO: return 71;
-    case EOPNOTSUPP: return 95; case EPROCLIM: return 11; case EFTYPE: return 22;
-    default: return 22;   /* EINVAL: a macOS-only error has no Linux twin */
-    }
-}
+int lx_errno(int e) { return lxc_errno(e); }   /* one table: linux/lx_common.c */
 #define RET(x) do { int64_t r_ = (int64_t)(x); return r_ < 0 ? -(int64_t)lx_errno(errno) : r_; } while (0)
 #define P(k) ((void *)(uintptr_t)a[k])
 #define S(k) ((const char *)(uintptr_t)a[k])
@@ -94,8 +80,21 @@ static int open_flags(uint64_t l) {
     if (l & 0x40) f |= O_CREAT;      if (l & 0x80) f |= O_EXCL;      if (l & 0x100) f |= O_NOCTTY;
     if (l & 0x200) f |= O_TRUNC;     if (l & 0x400) f |= O_APPEND;   if (l & 0x800) f |= O_NONBLOCK;
     if (l & 0x1000) f |= O_DSYNC;    if (l & 0x10000) f |= O_DIRECTORY; if (l & 0x20000) f |= O_NOFOLLOW;
-    if (l & 0x80000) f |= O_CLOEXEC; if (l & 0x101000) f |= O_SYNC;
+    if (l & 0x80000) f |= O_CLOEXEC;
+    if ((l & 0x101000) == 0x101000) f = (f & ~O_DSYNC) | O_SYNC;   /* O_SYNC is __O_SYNC | O_DSYNC; O_DSYNC alone stays O_DSYNC */
+    if (l & 0x400000) f &= ~O_DIRECTORY;                             /* O_TMPFILE carries O_DIRECTORY: the caller makes the file */
     return f;   /* O_PATH (0x200000) opens for reading, which is what most O_PATH users then do with it; O_DIRECT has no twin */
+}
+/* O_TMPFILE: an unnamed file in the directory given - made with a name and unlinked at once (linkat of it later, to
+   give it a name, is not possible here: macOS has no AT_EMPTY_PATH link) */
+static int64_t tmpfile_in(int dir, const char *path, uint64_t lflags, int mode) {
+    char t[PATH_MAX];
+    if (snprintf(t, sizeof t, "%s/.lx-tmpfile.XXXXXX", path && *path ? path : ".") >= (int)sizeof t) return -36;
+    int fd = mkstempsat_np(dir, t, 0);   /* relative to dir, as openat would be */
+    if (fd < 0) return -lx_errno(errno);
+    unlinkat(dir, t, 0); fchmod(fd, (mode_t)(mode & 07777));
+    if (lflags & 0x80000) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
 }
 static int64_t lx_open_flags(int f) {
     int64_t l = f & 3;
@@ -247,25 +246,144 @@ static uint64_t lx_rlim(rlim_t v) { return v == RLIM_INFINITY ? ~0ull : (uint64_
 static rlim_t mac_rlim(uint64_t v) { return v == ~0ull ? RLIM_INFINITY : (rlim_t)v; }
 
 /* /proc and /sys files a program reads for facts about the machine. Made fresh on each open, as Linux does. */
-static int special(const char *p) {
+/* /proc/<this pid>/... and /proc/thread-self/... are /proc/self/...: into buf */
+static const char *proc_self(const char *p, char *buf, size_t n) {
+    if (strncmp(p, "/proc/", 6)) return p;
+    const char *q = p + 6; char *e; long pid = strtol(q, &e, 10);
+    if (e != q && pid == getpid() && (*e == '/' || !*e)) { snprintf(buf, n, "/proc/self%s", e); return buf; }
+    if (!strncmp(q, "thread-self", 11) && (q[11] == '/' || !q[11])) { snprintf(buf, n, "/proc/self%s", q + 11); return buf; }
+    return p;
+}
+/* the Linux names of the arm64 HWCAP bits (arch/arm64/kernel/cpuinfo.c), for /proc/cpuinfo's Features line */
+static const char *const A64_FEAT[32] = {"fp", "asimd", "evtstrm", "aes", "pmull", "sha1", "sha2", "crc32", "atomics", "fphp",
+    "asimdhp", "cpuid", "asimdrdm", "jscvt", "fcma", "lrcpc", "dcpop", "sha3", "sm3", "sm4", "asimddp", "sha512", "sve",
+    "asimdfhm", "dit", "uscat", "ilrcpc", "flagm", "ssbs", "sb", "paca", "pacg"};
+extern const uint64_t la_hwcap __attribute__((weak));
+/* /proc/self/maps: the host's regions, as Linux writes them (lo-hi perms offset dev inode path) */
+static void put_maps(FILE *f) {
+    mach_vm_address_t a = 0; mach_vm_size_t sz = 0; natural_t depth = 0;
+    for (int guard = 0; guard < 100000; guard++) {
+        vm_region_submap_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (mach_vm_region_recurse(mach_task_self(), &a, &sz, &depth, (vm_region_recurse_info_t)&info, &cnt) != KERN_SUCCESS) break;
+        if (info.is_submap) { depth++; continue; }
+        char path[PATH_MAX] = "";
+        proc_regionfilename(getpid(), a, path, sizeof path);
+        fprintf(f, "%012llx-%012llx %c%c%c%c %08llx 00:00 0", (unsigned long long)a, (unsigned long long)(a + sz),
+                info.protection & VM_PROT_READ ? 'r' : '-', info.protection & VM_PROT_WRITE ? 'w' : '-',
+                info.protection & VM_PROT_EXECUTE ? 'x' : '-', info.share_mode == SM_SHARED ? 's' : 'p', (unsigned long long)info.offset);
+        fprintf(f, path[0] ? "                          %s\n" : "\n", path);
+        a += sz;
+    }
+}
+/* the process's resident size (bytes) and thread count, from the Mac */
+static void task_numbers(uint64_t *rss, uint64_t *vsz, int *threads) {
+    mach_task_basic_info_data_t bi; mach_msg_type_number_t c = MACH_TASK_BASIC_INFO_COUNT;
+    *rss = *vsz = 0; *threads = 1;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&bi, &c) == KERN_SUCCESS) { *rss = bi.resident_size; *vsz = bi.virtual_size; }
+    thread_act_array_t th; mach_msg_type_number_t nt;
+    if (task_threads(mach_task_self(), &th, &nt) == KERN_SUCCESS) {
+        *threads = (int)nt;
+        for (mach_msg_type_number_t k = 0; k < nt; k++) mach_port_deallocate(mach_task_self(), th[k]);
+        vm_deallocate(mach_task_self(), (vm_address_t)th, nt * sizeof *th);
+    }
+}
+static const char *prog_name(void) { const char *b = strrchr(lx_exe, '/'); return b ? b + 1 : lx_exe; }
+/* /proc/self/fd as a directory: a folder of symbolic links named by descriptor, made fresh at each open (the last one
+   made is removed first) */
+static int proc_fd_dir(void) {
+    static char last[PATH_MAX];
+    if (last[0]) { DIR *d = opendir(last); struct dirent *e; char q[PATH_MAX + 300];
+        if (d) { while ((e = readdir(d))) if (e->d_name[0] != '.') { snprintf(q, sizeof q, "%s/%s", last, e->d_name); unlink(q); } closedir(d); }
+        rmdir(last); }
+    const char *td = getenv("TMPDIR"); snprintf(last, sizeof last, "%s/lxproc-fd.XXXXXX", td && *td ? td : "/tmp");
+    if (!mkdtemp(last)) { last[0] = 0; return -1; }
+    int maxfd = getdtablesize() < 4096 ? getdtablesize() : 4096;
+    for (int fd = 0; fd < maxfd; fd++) {
+        if (fcntl(fd, F_GETFD) < 0) continue;
+        char tgt[PATH_MAX], q[PATH_MAX + 32];
+        if (fcntl(fd, F_GETPATH, tgt) < 0) snprintf(tgt, sizeof tgt, "anon_inode:[%d]", fd);
+        snprintf(q, sizeof q, "%s/%d", last, fd); symlink(tgt, q);
+    }
+    return open(last, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+}
+/* readlink of /proc/self/fd/N: the path the descriptor names (pipe:[N] / socket:[N] for the nameless ones) */
+static int64_t proc_fd_link(const char *p, char *buf, size_t n) {
+    if (strncmp(p, "/proc/self/fd/", 14)) return -2;
+    int fd = atoi(p + 14); char tgt[PATH_MAX]; struct stat st;
+    if (fstat(fd, &st) < 0) return -lx_errno(errno);
+    if (fcntl(fd, F_GETPATH, tgt) < 0) snprintf(tgt, sizeof tgt, "%s:[%llu]", S_ISFIFO(st.st_mode) ? "pipe" : S_ISSOCK(st.st_mode) ? "socket" : "anon_inode", (unsigned long long)st.st_ino);
+    size_t l = strlen(tgt); if (l > n) l = n; memcpy(buf, tgt, l); return (int64_t)l;
+}
+
+/* /proc and /sys files a program reads for facts about the machine and itself. Made fresh on each open, as Linux does */
+static int special(const char *p0) {
+    char pb[PATH_MAX]; const char *p = proc_self(p0, pb, sizeof pb);
     char *s = NULL; size_t n = 0; FILE *f;
     int ncpu = 1; size_t l = sizeof ncpu; sysctlbyname("hw.logicalcpu", &ncpu, &l, 0, 0);
     uint64_t mem = 0; l = sizeof mem; sysctlbyname("hw.memsize", &mem, &l, 0, 0);
     if (!strcmp(p, "/proc/self/exe")) return open(lx_exe, O_RDONLY | O_CLOEXEC);
+    if (!strcmp(p, "/proc/self/fd") || !strcmp(p, "/proc/self/fd/")) return proc_fd_dir();
     if (!strcmp(p, "/proc/cpuinfo")) {
         f = open_memstream(&s, &n);
-        for (int k = 0; k < ncpu; k++)   /* the features a64_cpuid offers, and nothing more */
-            fprintf(f, "processor\t: %d\nvendor_id\t: GenuineIntel\nmodel name\t: x86-64 (lifted)\ncpu MHz\t\t: 3000.000\n"
-                       "cpu cores\t: %d\nflags\t\t: fpu tsc cx8 cmov fxsr sse sse2 pni ssse3 cx16 sse4_1 popcnt lm\n\n", k, ncpu);
+        for (int k = 0; k < ncpu; k++) {
+            if (lx_abi_a64) {   /* arm64: the HWCAP bits the lifted program is told of (la_hwcap), by Linux's names */
+                fprintf(f, "processor\t: %d\nBogoMIPS\t: 48.00\nFeatures\t:", k);
+                uint64_t hw = &la_hwcap ? la_hwcap : 3;
+                for (int b = 0; b < 32; b++) if (hw >> b & 1) fprintf(f, " %s", A64_FEAT[b]);
+                fprintf(f, "\nCPU implementer\t: 0x61\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0x000\nCPU revision\t: 0\n\n");
+            } else if (lx_abi_rv) fprintf(f, "processor\t: %d\nhart\t\t: %d\nisa\t\t: rv64imafdc_zba_zbb_zbs_zicond\nmmu\t\t: sv39\n\n", k, k);
+            else if (lx_abi_ppc) fprintf(f, "processor\t: %d\ncpu\t\t: POWER8 (architected), altivec supported\nclock\t\t: 3000.000000MHz\nrevision\t: 2.0 (pvr 004d 0200)\n\n", k);
+            else if (lx_abi_mips) fprintf(f, "system type\t\t: DAISY\nprocessor\t\t: %d\ncpu model\t\t: MIPS64R2\nisa\t\t\t: mips1 mips2 mips3 mips4 mips5 mips32r1 mips32r2 mips64r1 mips64r2\nASEs implemented\t:\n\n", k);
+            else   /* x86-64: the features a64_cpuid offers, and nothing more */
+                fprintf(f, "processor\t: %d\nvendor_id\t: GenuineIntel\nmodel name\t: x86-64 (lifted)\ncpu MHz\t\t: 3000.000\n"
+                           "cpu cores\t: %d\nflags\t\t: fpu tsc cx8 cmov fxsr sse sse2 pni ssse3 cx16 sse4_1 popcnt lm\n\n", k, ncpu);
+        }
+        if (lx_abi_ppc) fprintf(f, "timebase\t: 512000000\nplatform\t: PowerNV\nmodel\t\t: DAISY\nmachine\t\t: PowerNV DAISY\n");
     } else if (!strcmp(p, "/proc/meminfo")) {
+        /* the Mac's own counts (host_statistics64): free and inactive pages are what Linux calls available */
+        vm_statistics64_data_t vs; mach_msg_type_number_t c = HOST_VM_INFO64_COUNT; uint64_t pg = (uint64_t)getpagesize();
+        uint64_t fr = mem >> 1, av = mem >> 1, act = 0, inact = 0, wired = 0;
+        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vs, &c) == KERN_SUCCESS) {
+            fr = (uint64_t)vs.free_count * pg; inact = (uint64_t)vs.inactive_count * pg; act = (uint64_t)vs.active_count * pg;
+            wired = (uint64_t)vs.wire_count * pg; av = fr + inact + (uint64_t)vs.purgeable_count * pg;
+        }
+        struct xsw_usage sw = {0}; size_t sl = sizeof sw; sysctlbyname("vm.swapusage", &sw, &sl, 0, 0);
         f = open_memstream(&s, &n);
-        fprintf(f, "MemTotal:       %llu kB\nMemFree:        %llu kB\nMemAvailable:   %llu kB\n",
-                (unsigned long long)(mem >> 10), (unsigned long long)(mem >> 11), (unsigned long long)(mem >> 11));
+        fprintf(f, "MemTotal:       %llu kB\nMemFree:        %llu kB\nMemAvailable:   %llu kB\nBuffers:               0 kB\n"
+                   "Cached:         %llu kB\nSwapCached:            0 kB\nActive:         %llu kB\nInactive:       %llu kB\n"
+                   "SwapTotal:      %llu kB\nSwapFree:       %llu kB\nShmem:                 0 kB\nMlocked:        %llu kB\n",
+                (unsigned long long)(mem >> 10), (unsigned long long)(fr >> 10), (unsigned long long)(av >> 10),
+                (unsigned long long)(inact >> 10), (unsigned long long)(act >> 10), (unsigned long long)(inact >> 10),
+                (unsigned long long)(sw.xsu_total >> 10), (unsigned long long)(sw.xsu_avail >> 10), (unsigned long long)(wired >> 10));
+    } else if (!strcmp(p, "/proc/self/maps")) {
+        f = open_memstream(&s, &n); put_maps(f);
+    } else if (!strcmp(p, "/proc/self/cmdline")) {
+        f = open_memstream(&s, &n);
+        int ac = *_NSGetArgc(); char **av = *_NSGetArgv();
+        for (int k = 0; k < ac; k++) fwrite(av[k], 1, strlen(av[k]) + 1, f);   /* NUL after each, as Linux has it */
+    } else if (!strcmp(p, "/proc/self/status")) {
+        uint64_t rss, vsz; int th; task_numbers(&rss, &vsz, &th);
+        f = open_memstream(&s, &n);
+        fprintf(f, "Name:\t%.15s\nUmask:\t0022\nState:\tR (running)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\n"
+                   "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nFDSize:\t256\nVmSize:\t%llu kB\nVmRSS:\t%llu kB\nThreads:\t%d\n"
+                   "SigQ:\t0/0\nCpus_allowed_list:\t0-%d\n",
+                prog_name(), getpid(), getpid(), getppid(), getuid(), geteuid(), geteuid(), geteuid(), getgid(), getegid(), getegid(), getegid(),
+                (unsigned long long)(vsz >> 10), (unsigned long long)(rss >> 10), th, ncpu - 1);
+    } else if (!strcmp(p, "/proc/self/stat")) {
+        /* the 52 fields of proc(5); times in clock ticks (100 a second), sizes in bytes and pages */
+        uint64_t rss, vsz; int th; task_numbers(&rss, &vsz, &th);
+        struct rusage ru; getrusage(RUSAGE_SELF, &ru);
+        long ut = ru.ru_utime.tv_sec * 100 + ru.ru_utime.tv_usec / 10000, stt = ru.ru_stime.tv_sec * 100 + ru.ru_stime.tv_usec / 10000;
+        f = open_memstream(&s, &n);
+        fprintf(f, "%d (%.15s) R %d %d %d 0 -1 0 %ld 0 %ld 0 %ld %ld 0 0 20 0 %d 0 0 %llu %llu 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                getpid(), prog_name(), getppid(), getpgrp(), getsid(0), (long)ru.ru_minflt, (long)ru.ru_majflt, ut, stt, th,
+                (unsigned long long)vsz, (unsigned long long)(rss / 4096));
     } else if (!strcmp(p, "/sys/devices/system/cpu/online") || !strcmp(p, "/sys/devices/system/cpu/possible")) {
         f = open_memstream(&s, &n); fprintf(f, "0-%d\n", ncpu - 1);
     } else return -2;
     fclose(f);
-    char tmp[] = "/tmp/lxprocXXXXXX"; int fd = mkstemp(tmp);
+    char tmp[1100]; const char *td = getenv("TMPDIR"); snprintf(tmp, sizeof tmp, "%s/lxprocXXXXXX", td && *td ? td : "/tmp");
+    int fd = mkstemp(tmp);
     if (fd >= 0) { unlink(tmp); if (write(fd, s, n) != (ssize_t)n) { close(fd); fd = -1; } else lseek(fd, 0, SEEK_SET); }
     free(s); return fd;
 }
@@ -278,7 +396,7 @@ static DIR *dirs[1024];
 /* the fourth argument is a timeout (a timespec) for the waits and a count (val2) for REQUEUE, CMP_REQUEUE, WAKE_OP */
 static int64_t futex(const uint64_t *a) {
     int cmd = (int)a[1] & 127; int64_t ns = -1;
-    if ((cmd == 0 || cmd == 9) && a[3]) { const int64_t *t = (const int64_t *)(uintptr_t)a[3]; ns = t[0] * 1000000000ll + t[1]; }
+    if ((cmd == 0 || cmd == 9 || cmd == 6 || cmd == 13) && a[3]) { const int64_t *t = (const int64_t *)(uintptr_t)a[3]; ns = t[0] * 1000000000ll + t[1]; }
     return lxc_futex((uint32_t *)(uintptr_t)a[0], (int)a[1], (uint32_t)a[2], ns, (uint32_t *)(uintptr_t)a[4],
                      (cmd == 3 || cmd == 4 || cmd == 5) ? (uint32_t)a[3] : 0, (uint32_t)a[5]);
 }
@@ -440,13 +558,23 @@ static int vcall(int id, const uint64_t *a, int64_t *r) {
 }
 
 /* ---------------------------------------------------------------- waiting */
-static struct { void *addr; uint64_t size; } shm_seg[64];
+/* SysV segments: attached count and IPC_RMID kept, so a segment goes when it is removed and the last detach is done, as
+   Linux frees it (the X11 layer's MIT-SHM reads it until the program's XShmDetach, before its shmdt) */
+#define NSHM 256
+static struct { void *addr; uint64_t size; int nattach, removed; } shm_seg[NSHM];
+static void shm_maybe_free(int k) {
+    if (shm_seg[k].removed && shm_seg[k].nattach <= 0) { munmap(shm_seg[k].addr, shm_seg[k].size); memset(&shm_seg[k], 0, sizeof shm_seg[k]); }
+}
 int lx_x11_fd(void);
 int lx_x11_poll(struct pollfd *fds, int n, int timeout);
 /* poll: struct pollfd and POLLIN..POLLNVAL are Linux's. A wait that includes the X display's descriptor goes to the
    X11 layer, which pumps the Mac's events while it waits (they are the display's input) */
 static int64_t lx_poll(struct pollfd *fds, int n, int timeout) {
+    /* the main thread is the only one the Mac's events reach (AppKit): while a display is open, every wait it makes
+       pumps them - also one not on the display's descriptor (Qt's main thread waits on its own wakeup descriptor while
+       its XCB reader thread waits for events) */
     int xfd = lx_x11_fd();
+    if (xfd >= 0 && pthread_main_np()) { int r = lx_x11_poll(fds, n, timeout); return r < 0 ? -lx_errno(errno) : r; }
     if (xfd >= 0) for (int k = 0; k < n; k++) if (fds[k].fd == xfd) { int r = lx_x11_poll(fds, n, timeout); return r < 0 ? -lx_errno(errno) : r; }
     int r = poll(fds, (nfds_t)n, timeout);
     return r < 0 ? -lx_errno(errno) : r;
@@ -499,76 +627,73 @@ static int64_t do_utimensat(int fd, const char *path, const uint8_t *tv, uint64_
 static int xattr_flags(uint64_t l) { return (l & 1 ? XATTR_CREATE : 0) | (l & 2 ? XATTR_REPLACE : 0); }
 static int64_t xr(ssize_t r) { return r < 0 ? -(errno == ENOATTR ? 61 : lx_errno(errno)) : r; }   /* ENOATTR is Linux's ENODATA */
 
-/* ---------------------------------------------------------------- epoll on kqueue */
-/* An epoll descriptor is a kqueue. epoll_ctl's interests are kept here (descriptor, events, the program's 64-bit
-   data) and become EVFILT_READ / EVFILT_WRITE filters: EPOLLET is EV_CLEAR, EPOLLONESHOT is EV_DISPATCH (off after one
-   report until EPOLL_CTL_MOD). epoll_wait merges each descriptor's filters into one struct epoll_event: 12 bytes,
-   packed, on x86-64; 16 (events, padding, data) in the generic layout. A descriptor closed is dropped from every set. */
-typedef struct { int ep, fd; uint32_t ev; uint64_t data; } epent;
-static epent *eps; static int neps, caps;
-static pthread_mutex_t ep_mu = PTHREAD_MUTEX_INITIALIZER;
-static int ep_size(void) { return lx_abi_a64 || lx_abi_rv || lx_abi_mips || lx_abi_ppc ? 16 : 12; }
-static epent *ep_find(int ep, int fd) { for (int k = 0; k < neps; k++) if (eps[k].ep == ep && eps[k].fd == fd) return &eps[k]; return 0; }
-static void ep_forget(int fd) {   /* close: the descriptor leaves every set, and a kqueue closing takes its interests */
-    pthread_mutex_lock(&ep_mu);
-    for (int k = 0; k < neps; ) if (eps[k].fd == fd || eps[k].ep == fd) eps[k] = eps[--neps]; else k++;
-    pthread_mutex_unlock(&ep_mu);
-}
-static int ep_apply(int ep, int fd, uint32_t ev, int del) {
-    struct kevent ch[2]; unsigned short fl = (ev & (1u << 31) ? EV_CLEAR : 0) | (ev & (1u << 30) ? EV_DISPATCH : 0);
-    EV_SET(&ch[0], fd, EVFILT_READ, !del && (ev & 0x2003) ? EV_ADD | EV_ENABLE | fl : EV_DELETE, 0, 0, (void *)(intptr_t)fd);
-    EV_SET(&ch[1], fd, EVFILT_WRITE, !del && (ev & 4) ? EV_ADD | EV_ENABLE | fl : EV_DELETE, 0, 0, (void *)(intptr_t)fd);
-    int bad = 0;
-    for (int k = 0; k < 2; k++) {
-        struct kevent out;
-        if (kevent(ep, &ch[k], 1, &out, 1, &(struct timespec){0, 0}) > 0 && (out.flags & EV_ERROR) && out.data && out.data != ENOENT) bad = (int)out.data;
-        else if ((ch[k].flags & EV_ADD) && kevent(ep, &ch[k], 1, 0, 0, 0) < 0) bad = errno;
+/* ---------------------------------------------------------------- mmap off the host's page grid */
+/* a mapping Linux makes on 4 KB pages that 16 KB host pages cannot hold as asked (a file offset or a fixed address not
+   on a host page): whole host pages around it, made writable (or fresh), the file's bytes copied in, then the program's
+   protection applied the way mprotect does here (write widens to whole host pages, anything else narrows) */
+static int64_t mmap_unaligned(uint64_t addr, uint64_t len, uint64_t lprot, uint64_t lf, int fd, uint64_t off) {
+    uint64_t pg = (uint64_t)getpagesize(); uint8_t *p;
+    if (!len) return -LX_EINVAL;
+    if (lf & 0x10) {
+        uint64_t lo = addr & ~(pg - 1), hi = (addr + len + pg - 1) & ~(pg - 1);
+        /* pages already there (ld.so's reservation, a neighbouring segment) keep their other bytes; none: fresh ones */
+        if (mprotect((void *)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE) < 0 &&
+            mmap((void *)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED)
+            return -lx_errno(errno);
+        p = (uint8_t *)(uintptr_t)addr;
+        if (fd < 0 || (lf & 0x20)) memset(p, 0, len);
+    } else {
+        p = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) return -lx_errno(errno);
     }
-    return bad;
+    if (fd >= 0 && !(lf & 0x20)) {
+        if ((lf & 1) && (lprot & 2)) {
+            static int told; if (!told) { told = 1; fprintf(stderr, "linux: a shared writable file mapping off the 16 KB page grid is a private copy here (its writes do not reach the file)\n"); }
+        }
+        uint64_t got = 0;
+        while (got < len) {
+            ssize_t k = pread(fd, p + got, len - got, (off_t)(off + got));
+            if (k < 0) { if (errno == EINTR) continue; return -lx_errno(errno); }
+            if (!k) break;
+            got += (uint64_t)k;
+        }
+        if (got < len) memset(p + got, 0, len - got);
+    }
+    if (!(lprot & 2)) {
+        uint64_t lo = ((uint64_t)(uintptr_t)p + pg - 1) & ~(pg - 1), hi = ((uint64_t)(uintptr_t)p + len) & ~(pg - 1);
+        if (hi > lo) mprotect((void *)(uintptr_t)lo, hi - lo, prot(lprot));
+    }
+    if ((lprot & 4) && !lx_mod_at((uint64_t)(uintptr_t)p, 1)) lxc_code_note((uint64_t)(uintptr_t)p, len, "mmap PROT_EXEC");
+    return (int64_t)(uintptr_t)p;
 }
+
+/* ---------------------------------------------------------------- epoll (on kqueue: linux/lx_common.c) */
+/* struct epoll_event: 12 bytes, packed, on x86-64; 16 (events, padding, data) in the generic layout */
+static int ep_size(void) { return lx_abi_a64 || lx_abi_rv || lx_abi_mips || lx_abi_ppc ? 16 : 12; }
 static int64_t ep_ctl(int ep, int op, int fd, const uint8_t *e) {
     uint32_t ev = 0; uint64_t data = 0;
     if (e) { memcpy(&ev, e, 4); memcpy(&data, e + (ep_size() == 16 ? 8 : 4), 8); }
-    pthread_mutex_lock(&ep_mu);
-    epent *x = ep_find(ep, fd); int64_t r = 0;
-    if (op == 1) {                                              /* EPOLL_CTL_ADD */
-        if (x) r = -17;                                         /* EEXIST */
-        else {
-            if (neps == caps) { caps = caps ? caps * 2 : 64; eps = realloc(eps, sizeof *eps * (size_t)caps); }
-            int b = ep_apply(ep, fd, ev, 0);
-            if (b) r = -lx_errno(b); else eps[neps++] = (epent){ep, fd, ev, data};
-        }
-    } else if (op == 3) {                                       /* EPOLL_CTL_MOD */
-        if (!x) r = -2;                                         /* ENOENT */
-        else { ep_apply(ep, fd, 0, 1); int b = ep_apply(ep, fd, ev, 0); if (b) r = -lx_errno(b); else { x->ev = ev; x->data = data; } }
-    } else if (op == 2) {                                       /* EPOLL_CTL_DEL */
-        if (!x) r = -2; else { ep_apply(ep, fd, 0, 1); *x = eps[--neps]; }
-    } else r = -22;
-    pthread_mutex_unlock(&ep_mu);
-    return r;
+    return lxc_epoll_ctl(ep, op, fd, ev, data);
 }
+/* the wait: while the X display is open, the main thread waits through the X11 layer's poll on the kqueue's
+   descriptor, which pumps the Mac's events meanwhile (an epoll loop would otherwise never get a window event) */
 static int64_t ep_wait(int ep, uint8_t *out, int max, const struct timespec *ts) {
-    if (max <= 0) return -22;
-    struct kevent kv[128]; int n = max * 2 > 128 ? 128 : max * 2;
-    int got = kevent(ep, 0, 0, kv, n, ts);
-    if (got < 0) return -lx_errno(errno);
-    int sz = ep_size(), m = 0; int fds[128]; uint32_t evs[128];
-    for (int k = 0; k < got; k++) {
-        int fd = (int)kv[k].ident; uint32_t e = 0;
-        if (kv[k].flags & EV_ERROR) e |= 8;                                      /* EPOLLERR */
-        else if (kv[k].filter == EVFILT_READ) e |= 1 | ((kv[k].flags & EV_EOF) ? 0x10 | 0x2000 : 0);   /* IN, HUP, RDHUP */
-        else if (kv[k].filter == EVFILT_WRITE) e |= 4 | ((kv[k].flags & EV_EOF) ? 0x10 : 0);
-        int j = 0; while (j < m && fds[j] != fd) j++;
-        if (j == m) { if (m == max) continue; fds[m] = fd; evs[m++] = 0; }
-        evs[j] |= e;
+    if (max <= 0) return -LX_EINVAL;
+    if (max > 128) max = 128;
+    if (lx_x11_fd() >= 0 && pthread_main_np()) {
+        int ms = ts ? (int)(ts->tv_sec * 1000 + (ts->tv_nsec + 999999) / 1000000) : -1;
+        struct pollfd p = {ep, POLLIN, 0};
+        int r = lx_x11_poll(&p, 1, ms);
+        if (r < 0) return -lx_errno(errno);
+        static const struct timespec zero = {0, 0}; ts = &zero;
     }
-    pthread_mutex_lock(&ep_mu);
-    for (int k = 0; k < m; k++) {
-        epent *x = ep_find(ep, fds[k]); uint64_t data = x ? x->data : 0; uint32_t e = evs[k] & (x ? (x->ev | 0x18) : 0xffffffffu);
-        uint8_t *o = out + (size_t)k * sz; memset(o, 0, (size_t)sz); memcpy(o, &e, 4); memcpy(o + (sz == 16 ? 8 : 4), &data, 8);
+    uint32_t evs[128]; uint64_t data[128];
+    int64_t n = lxc_epoll_collect(ep, max, ts, evs, data);
+    int sz = ep_size();
+    for (int64_t k = 0; k < n; k++) {
+        uint8_t *o = out + (size_t)k * sz; memset(o, 0, (size_t)sz); memcpy(o, &evs[k], 4); memcpy(o + (sz == 16 ? 8 : 4), &data[k], 8);
     }
-    pthread_mutex_unlock(&ep_mu);
-    return m;
+    return n;
 }
 static int64_t ep_wait_ms(int ep, uint8_t *out, int max, int ms) {
     struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000};
@@ -590,9 +715,9 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
     case LX_pwrite64: RET(pwrite(I(0), P(1), a[2], (off_t)a[3]));
     case LX_readv: RET(readv(I(0), P(1), I(2)));      /* struct iovec is the same: pointer, length */
     case LX_writev: RET(writev(I(0), P(1), I(2)));
-    case LX_open: { int s = special(S(0)); if (s != -2) RET(s); RET(open(PK(0), open_flags(a[1]), (int)a[2])); }
-    case LX_openat: { int s = special(S(1)); if (s != -2) RET(s); RET(openat(dfd(a[0]), PK(1), open_flags(a[2]), (int)a[3])); }
-    case LX_close: if (I(0) >= 0 && I(0) < 1024 && dirs[I(0)]) { closedir(dirs[I(0)]); dirs[I(0)] = 0; } lxc_timerfd_close(I(0)); lxc_eventfd_close(I(0)); ep_forget(I(0)); RET(close(I(0)));
+    case LX_open: { int s = special(S(0)); if (s != -2) RET(s); if (a[1] & 0x400000) return tmpfile_in(AT_FDCWD, S(0), a[1], (int)a[2]); RET(open(PK(0), open_flags(a[1]), (int)a[2])); }
+    case LX_openat: { int s = special(S(1)); if (s != -2) RET(s); if (a[2] & 0x400000) return tmpfile_in(dfd(a[0]), S(1), a[2], (int)a[3]); RET(openat(dfd(a[0]), PK(1), open_flags(a[2]), (int)a[3])); }
+    case LX_close: if (I(0) >= 0 && I(0) < 1024 && dirs[I(0)]) { closedir(dirs[I(0)]); dirs[I(0)] = 0; } lxc_timerfd_close(I(0)); lxc_eventfd_close(I(0)); lxc_epoll_forget(I(0)); RET(close(I(0)));
     case LX_lseek:   /* a directory rewound to its start reads again from the first entry */
         if (I(0) >= 0 && I(0) < 1024 && dirs[I(0)] && a[1] == 0 && a[2] == 0) { rewinddir(dirs[I(0)]); return 0; }
         RET(lseek(I(0), (off_t)a[1], I(2)));
@@ -605,7 +730,9 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
     case LX_readlink: case LX_readlinkat: {
         const char *p = id == LX_readlink ? PK(0) : PK(1); char *buf = id == LX_readlink ? P(1) : P(2);
         size_t n = id == LX_readlink ? a[2] : a[3];
+        char pb[PATH_MAX]; p = proc_self(p, pb, sizeof pb);
         if (!strcmp(p, "/proc/self/exe")) { size_t l = strlen(lx_exe); if (l > n) l = n; memcpy(buf, lx_exe, l); return (int64_t)l; }
+        int64_t fl = proc_fd_link(p, buf, n); if (fl != -2) return fl;
         RET(id == LX_readlink ? readlink(p, buf, n) : readlinkat(dfd(a[0]), p, buf, n));
     }
     case LX_getcwd: { if (!getcwd(P(0), a[1])) return -lx_errno(errno); return (int64_t)strlen(S(0)) + 1; }
@@ -621,7 +748,12 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
     case LX_fsync: RET(fsync(I(0)));
     case LX_dup: RET(dup(I(0)));
     case LX_dup2: RET(dup2(I(0), I(1)));
-    case LX_dup3: { int r = dup2(I(0), I(1)); if (r >= 0 && (a[2] & 0x80000)) fcntl(r, F_SETFD, FD_CLOEXEC); RET(r); }
+    case LX_dup3: {
+        if (I(0) == I(1)) return -LX_EINVAL;                   /* Linux: dup3 onto itself is an error (dup2 is not) */
+        if (a[2] & ~0x80000ull) return -LX_EINVAL;
+        /* O_CLOEXEC is set just after the dup: macOS has no dup3, so a fork + exec on another thread in between could
+           carry the descriptor; the layer's own fork and exec take no lock against it */
+        int r = dup2(I(0), I(1)); if (r >= 0 && (a[2] & 0x80000)) fcntl(r, F_SETFD, FD_CLOEXEC); RET(r); }
     case LX_pipe: case LX_pipe2: {
         int fd[2]; if (pipe(fd) < 0) return -lx_errno(errno);
         uint64_t fl = id == LX_pipe2 ? a[1] : 0;
@@ -636,7 +768,25 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
         case 2: RET(fcntl(I(0), F_SETFD, I(2) & FD_CLOEXEC));
         case 3: { int f = fcntl(I(0), F_GETFL); if (f < 0) return -lx_errno(errno); return lx_open_flags(f); }
         case 4: RET(fcntl(I(0), F_SETFL, open_flags(a[2] & (0x400 | 0x800))));
-        default: return -LX_EINVAL;   /* record locks (5-7, 36-38): the flock layout differs, not converted yet */
+        case 5: case 6: case 7: case 36: case 37: case 38: {
+            /* record locks. struct flock (64-bit Linux): short l_type, short l_whence, then l_start, l_len (8 each),
+               l_pid; macOS orders the fields differently and numbers the types RDLCK 1, UNLCK 2, WRLCK 3 (Linux 0, 2,
+               1). The open-file-description locks (F_OFD_*, 36-38) are taken as the process's own: the same lock
+               unless one process locks one file through two descriptors */
+            uint8_t *o = P(2); struct flock fl; memset(&fl, 0, sizeof fl);
+            int16_t lt; memcpy(&lt, o, 2); memcpy(&fl.l_whence, o + 2, 2);
+            int64_t st, ln; memcpy(&st, o + 8, 8); memcpy(&ln, o + 16, 8); fl.l_start = st; fl.l_len = ln;
+            fl.l_type = lt == 0 ? F_RDLCK : lt == 1 ? F_WRLCK : F_UNLCK;
+            int cmd = a[1] == 5 || a[1] == 36 ? F_GETLK : a[1] == 6 || a[1] == 37 ? F_SETLK : F_SETLKW;
+            if (fcntl(I(0), cmd, &fl) < 0) return -lx_errno(errno);
+            if (cmd == F_GETLK) {
+                int16_t t = fl.l_type == F_RDLCK ? 0 : fl.l_type == F_WRLCK ? 1 : 2; int16_t wh = (int16_t)fl.l_whence;
+                st = fl.l_start; ln = fl.l_len; int32_t pid = a[1] == 36 ? -1 : fl.l_pid;   /* OFD: l_pid -1 */
+                memcpy(o, &t, 2); memcpy(o + 2, &wh, 2); memcpy(o + 8, &st, 8); memcpy(o + 16, &ln, 8); memcpy(o + 24, &pid, 4);
+            }
+            return 0;
+        }
+        default: return -LX_EINVAL;
         }
     case LX_ioctl:
         if (lx_abi_ppc) return ppc_tty_ioctl(I(0), (uint32_t)a[1], P(2));
@@ -658,7 +808,8 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
         /* through poll: Linux's fd_set is the same bits (1024 of them, word order aside: both little-endian arrays);
            pselect6's timeout is a timespec, select's a timeval; pselect6's signal mask is not applied */
         int n = I(0); uint8_t *sets[3] = {P(1), P(2), P(3)}; int64_t ms = -1;
-        if (a[4]) { const int64_t *t = P(4); ms = id == LX_select ? t[0] * 1000 + t[1] / 1000 : t[0] * 1000 + t[1] / 1000000; }
+        /* rounded up: a wait under a millisecond is not a zero (which would spin) */
+        if (a[4]) { const int64_t *t = P(4); ms = id == LX_select ? t[0] * 1000 + (t[1] + 999) / 1000 : t[0] * 1000 + (t[1] + 999999) / 1000000; }
         if (n > 1024) n = 1024;
         struct pollfd pf[1024]; int m = 0;
         for (int fd = 0; fd < n; fd++) {
@@ -685,12 +836,18 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
         uint64_t sz = (a[1] + 4095) & ~4095ull;
         void *m = mmap(0, sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
         if (m == MAP_FAILED) return -lx_errno(errno);
-        for (int k = 0; k < 64; k++) if (!shm_seg[k].addr) { shm_seg[k].addr = m; shm_seg[k].size = sz; return k + 1; }
+        for (int k = 0; k < NSHM; k++) if (!shm_seg[k].addr) { shm_seg[k].addr = m; shm_seg[k].size = sz; return k + 1; }
         munmap(m, sz); return -28;   /* ENOSPC */
     }
-    case LX_shmat: { int k = I(0) - 1; if (k < 0 || k >= 64 || !shm_seg[k].addr) return -LX_EINVAL; return (int64_t)(uintptr_t)shm_seg[k].addr; }
-    case LX_shmdt: return 0;
-    case LX_shmctl: { int k = I(0) - 1; if (k < 0 || k >= 64 || !shm_seg[k].addr) return -LX_EINVAL; return 0; }   /* IPC_RMID: kept until exit */
+    case LX_shmat: { int k = I(0) - 1; if (k < 0 || k >= NSHM || !shm_seg[k].addr) return -LX_EINVAL; shm_seg[k].nattach++; return (int64_t)(uintptr_t)shm_seg[k].addr; }
+    case LX_shmdt:
+        for (int k = 0; k < NSHM; k++) if (shm_seg[k].addr && shm_seg[k].addr == P(0)) { shm_seg[k].nattach--; shm_maybe_free(k); return 0; }
+        return -LX_EINVAL;
+    case LX_shmctl: {   /* IPC_RMID (0): freed at the last detach; IPC_STAT/IPC_SET: answered without a change */
+        int k = I(0) - 1; if (k < 0 || k >= NSHM || !shm_seg[k].addr) return -LX_EINVAL;
+        if ((a[1] & 0xff) == 0) { shm_seg[k].removed = 1; shm_maybe_free(k); }
+        return 0;
+    }
     case LX_getdents64: {
         int fd = I(0); if (fd < 0 || fd >= 1024) return -LX_EBADF;
         if (!dirs[fd]) { int d = dup(fd); if (d < 0 || !(dirs[fd] = fdopendir(d))) { if (d >= 0) close(d); return -lx_errno(errno); } }
@@ -711,7 +868,9 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
     /* memory */
     case LX_mmap: {
         uint64_t lf = a[3]; int f = 0;
-        if (lf & 1) f |= MAP_SHARED; if (lf & 2) f |= MAP_PRIVATE; if (lf & 0x10) f |= MAP_FIXED;
+        if ((lf & 3) == 3) f |= MAP_SHARED;                   /* MAP_SHARED_VALIDATE: shared, flags checked (none unknown here) */
+        else { if (lf & 1) f |= MAP_SHARED; if (lf & 2) f |= MAP_PRIVATE; }
+        if (lf & 0x10) f |= MAP_FIXED;
         if (lx_abi_ppc) lf = (lf & ~(uint64_t)0xc0) | ((lf & 0x40) ? 0x4000 : 0);   /* POWER's MAP_NORESERVE is 0x40 */
         if (lf & 0x20) f |= MAP_ANON; if (lf & 0x4000) f |= MAP_NORESERVE;
         int fd = (lf & 0x20) ? -1 : I(4);
@@ -720,6 +879,12 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
            its interpreter when it gets none there: the hint is not honoured, so its JIT never starts (DAISY-1.3.md,
            run-time code generators). Other mappings keep their hint. */
         if (hint && !(lf & 0x10) && (lf & 0x20) && luajit_near(a[0])) hint = 0;
+        /* Linux pages are 4 KB, Apple silicon's 16 KB: a file offset or a fixed address that is not on a host page
+           cannot be mapped as asked. Such a mapping is made of whole host pages and filled with the file's bytes (a
+           private copy: a shared writable one's writes would not reach the file, said once) */
+        uint64_t hp = (uint64_t)getpagesize();
+        if (hp > 4096 && (((lf & 0x10) && (a[0] & (hp - 1))) || (!(lf & 0x20) && (a[5] & (hp - 1)))))
+            return mmap_unaligned(a[0], a[1], a[2], lf, fd, a[5]);
         void *p = mmap(hint, a[1], prot(a[2]), f, fd, (off_t)a[5]);
         if (p == MAP_FAILED) return -lx_errno(errno);
         if ((lf & 0x100000) && p != P(0)) { munmap(p, a[1]); return -LX_EEXIST; }   /* MAP_FIXED_NOREPLACE */
@@ -746,7 +911,18 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
         if (hi > lo && mprotect((void *)(uintptr_t)lo, hi - lo, p) < 0) return -lx_errno(errno);
         return 0;
     }
-    case LX_madvise: return 0;   /* advice only; MADV_DONTNEED's zero-fill guarantee is not given yet */
+    case LX_madvise:
+        /* MADV_DONTNEED (4) on private memory reads back zero afterwards on Linux, and allocators rely on it (jemalloc,
+           Go, Rust): whole host pages are replaced by fresh zero pages, the 4 KB edges cleared. Other advice: nothing */
+        if (a[2] == 4 && a[1]) {
+            uint64_t pg = (uint64_t)getpagesize(), lo = a[0], hi = a[0] + a[1], ilo = (lo + pg - 1) & ~(pg - 1), ihi = hi & ~(pg - 1);
+            if (ihi > ilo) {
+                if (mmap((void *)(uintptr_t)ilo, ihi - ilo, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED)
+                    memset((void *)(uintptr_t)ilo, 0, ihi - ilo);
+                memset((void *)(uintptr_t)lo, 0, ilo - lo); memset((void *)(uintptr_t)ihi, 0, hi - ihi);
+            } else memset((void *)(uintptr_t)lo, 0, a[1]);
+        }
+        return 0;
     case LX_brk: {
         uint64_t want = a[0];
         if (want >= lx_brk_lo && want <= lx_brk_hi) {
@@ -963,7 +1139,7 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
     case LX_setpgid: RET(setpgid(I(0), I(1)));
     case LX_getsid: RET(getsid(I(0)));
     case LX_getcpu: { uint32_t *cpu = P(0), *node = P(1); if (cpu) *cpu = 0; if (node) *node = 0; return 0; }
-    case LX_getrusage: RET(getrusage(I(0) == 1 ? RUSAGE_SELF : I(0), P(1)));   /* struct rusage: the same layout; THREAD: the process */
+    case LX_getrusage: { struct rusage ru; if (getrusage(I(0) == 1 ? RUSAGE_SELF : I(0), &ru) < 0) return -lx_errno(errno); lxc_put_rusage64(P(1), &ru); return 0; }   /* THREAD: the process */
     case LX_times: { struct tms *t = P(0); clock_t c = times(t); RET(c); }
     case LX_getpriority: { errno = 0; int v = getpriority(I(0), (id_t)a[1]); if (v == -1 && errno) return -lx_errno(errno); return 20 - v; }   /* the kernel's 20 - nice */
     case LX_setpriority: RET(setpriority(I(0), (id_t)a[1], I(2)));
@@ -998,6 +1174,9 @@ static int restartable(int id) {
     switch (id) {
     case LX_read: case LX_write: case LX_readv: case LX_writev: case LX_pread64: case LX_pwrite64: case LX_open:
     case LX_openat: case LX_wait4: case LX_futex: case LX_ioctl: case LX_fcntl: return 1;
+    /* sockets and locks (signal(7): restarted under SA_RESTART unless a timeout was set on the socket) */
+    case LX_accept: case LX_accept4: case LX_connect: case LX_recvfrom: case LX_recvmsg: case LX_sendto: case LX_sendmsg:
+    case LX_flock: case LX_getrandom: return 1;
     default: return 0;
     }
 }

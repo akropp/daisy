@@ -33,6 +33,8 @@
 #include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/event.h>
+#include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/times.h>
@@ -43,29 +45,21 @@ enum { LX_EPERM = 1, LX_ENOENT = 2, LX_EBADF = 9, LX_EAGAIN = 11, LX_ENOMEM = 12
 #define LX_AT_FDCWD (-100)
 
 /* ---------------------------------------------------------------- errno (the same table as linux/lx_sys.c) */
-int lx32_errno(int e) {
-    if (e > 0 && e <= 34) return e;   /* 1-34 are the same on both systems; past that they were numbered separately */
-    switch (e) {
-    case EAGAIN: return 11; case EINPROGRESS: return 115; case EALREADY: return 114; case ENOTSOCK: return 88;
-    case EDESTADDRREQ: return 89; case EMSGSIZE: return 90; case EPROTOTYPE: return 91; case ENOPROTOOPT: return 92;
-    case EPROTONOSUPPORT: return 93; case ESOCKTNOSUPPORT: return 94; case ENOTSUP: return 95; case EPFNOSUPPORT: return 96;
-    case EAFNOSUPPORT: return 97; case EADDRINUSE: return 98; case EADDRNOTAVAIL: return 99; case ENETDOWN: return 100;
-    case ENETUNREACH: return 101; case ENETRESET: return 102; case ECONNABORTED: return 103; case ECONNRESET: return 104;
-    case ENOBUFS: return 105; case EISCONN: return 106; case ENOTCONN: return 107; case ESHUTDOWN: return 108;
-    case ETOOMANYREFS: return 109; case ETIMEDOUT: return 110; case ECONNREFUSED: return 111; case ELOOP: return 40;
-    case ENAMETOOLONG: return 36; case EHOSTDOWN: return 112; case EHOSTUNREACH: return 113; case ENOTEMPTY: return 39;
-    case EUSERS: return 87; case EDQUOT: return 122; case ESTALE: return 116; case ENOLCK: return 37; case ENOSYS: return 38;
-    case EOVERFLOW: return 75; case ECANCELED: return 125; case EIDRM: return 43; case ENOMSG: return 42;
-    case EILSEQ: return 84; case EBADMSG: return 74; case ENODATA: return 61; case EPROTO: return 71;
-    case EOPNOTSUPP: return 95; case EPROCLIM: return 11; case EFTYPE: return 22;
-    default: return 22;
-    }
-}
+int lx32_errno(int e) { return lxc_errno(e); }   /* one table: linux/lx_common.c */
 #define RET(x) do { int64_t r_ = (int64_t)(x); return r_ < 0 ? -(int64_t)lx32_errno(errno) : r_; } while (0)
 #define P(k) ((void *)G2H(a[k]))
 #define PN(k) (a[k] ? (void *)G2H(a[k]) : (void *)0)   /* an optional pointer: guest 0 stays NULL */
 #define S(k) ((const char *)G2H(a[k]))
 #define I(k) ((int)a[k])
+#if defined(LX32_ARM) || defined(LX32_MIPS)
+#define EPEV_SIZE 16
+#define EPEV_DATA 8
+#else
+#define EPEV_SIZE 12
+#define EPEV_DATA 4
+#endif
+/* the 16-bit id calls: an id past 65535 reads as the overflow id, 65534, as Linux gives it */
+static int64_t lx16id(uint32_t v) { return v > 0xffff ? 65534 : v; }
 /* a path the program reads by: the package's copy when the Mac lacks it (lxc_pkg_path), two at once per thread */
 static __thread char pkbuf[2][PATH_MAX + 64];
 #define PK(k) lxc_pkg_path(S(k), lx32_exe, pkbuf[(k) & 1], sizeof pkbuf[0])
@@ -410,11 +404,19 @@ static int64_t do_mmap(uint32_t addr, uint32_t len, uint32_t prot, uint32_t fl, 
     uint32_t r = lx32_map(addr, len, fixed || noreplace, noreplace);
     if (!r) return noreplace && addr ? -LX_EEXIST : -LX_ENOMEM;
     if (prot & 4) lxc_code_note(r, len, "mmap PROT_EXEC");   /* run-time code: named if the program jumps into it */
+    /* a shared mapping on the host's page grid is the real thing: the file (or shared anonymous memory, which a fork's
+       child then shares) mapped MAP_SHARED over the window's pages, so writes reach the file and the other process */
+    uint64_t hp = (uint64_t)getpagesize();
+    if ((fl & 1) && !(r & (hp - 1)) && !(off & (hp - 1))) {
+        int anon = (fl & 0x20) != 0;
+        void *m = mmap(G2H(r), len, PROT_READ | ((prot & 2) ? PROT_WRITE : 0), MAP_SHARED | MAP_FIXED | (anon ? MAP_ANON : 0), anon ? -1 : fd, anon ? 0 : (off_t)off);
+        if (m != MAP_FAILED) return r;
+    }
     if (!(fl & 0x20)) {
         /* a file mapping is the file's bytes copied in: what a private mapping sees. A shared writable one would need
            its writes to reach the file, which a copy does not do: named once */
         if ((fl & 1) && (prot & 2)) {
-            static int told; if (!told) { told = 1; fprintf(stderr, "linux: a shared writable file mapping is a private copy here (its writes do not reach the file)\n"); }
+            static int told; if (!told) { told = 1; fprintf(stderr, "linux: a shared writable file mapping off the 16 KB page grid is a private copy here (its writes do not reach the file)\n"); }
         }
         uint8_t *p = G2H(r); uint64_t got = 0;
         while (got < len) {
@@ -460,8 +462,11 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
     if (lx32_img.nmod && vcall(nr, a, &vr)) return vr;
     switch (nr) {
     /* files */
-    case LX32_read: if (lxc_is_timerfd(I(0))) return lxc_timerfd_read(I(0), P(1), a[2]); RET(read(I(0), P(1), a[2]));
-    case LX32_write: RET(write(I(0), P(1), a[2]));
+    case LX32_read:
+        if (lxc_is_timerfd(I(0))) return lxc_timerfd_read(I(0), P(1), a[2]);
+        if (lxc_is_eventfd(I(0))) return lxc_eventfd_read(I(0), P(1), a[2]);
+        RET(read(I(0), P(1), a[2]));
+    case LX32_write: if (lxc_is_eventfd(I(0))) return lxc_eventfd_write(I(0), P(1), a[2]); RET(write(I(0), P(1), a[2]));
     case LX32_pread64: RET(pread(I(0), P(1), a[2], (off_t)OFF64(a[3], a[4])));
     case LX32_pwrite64: RET(pwrite(I(0), P(1), a[2], (off_t)OFF64(a[3], a[4])));
     case LX32_readv: case LX32_writev: {
@@ -471,7 +476,7 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
     case LX32_open: { int s = special(S(0)); if (s != -2) RET(s); RET(open(PK(0), open_flags(a[1]), (int)a[2])); }
     case LX32_openat: { int s = special(S(1)); if (s != -2) RET(s); RET(openat(dfd(a[0]), PK(1), open_flags(a[2]), (int)a[3])); }
     case LX32_creat: RET(open(S(0), O_CREAT | O_WRONLY | O_TRUNC, (int)a[1]));
-    case LX32_close: if (I(0) >= 0 && I(0) < 1024 && dirs[I(0)]) { closedir(dirs[I(0)]); dirs[I(0)] = 0; } lxc_timerfd_close(I(0)); RET(close(I(0)));
+    case LX32_close: if (I(0) >= 0 && I(0) < 1024 && dirs[I(0)]) { closedir(dirs[I(0)]); dirs[I(0)] = 0; } lxc_timerfd_close(I(0)); lxc_eventfd_close(I(0)); lxc_epoll_forget(I(0)); RET(close(I(0)));
     case LX32_close_range: {
         for (uint64_t fd = a[0]; fd <= a[1] && fd < 65536; fd++) close((int)fd);
         return 0;
@@ -518,7 +523,10 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
     case LX32_unlinkat: RET(unlinkat(dfd(a[0]), S(1), at_flags(a[2])));
     case LX32_rename: RET(rename(S(0), S(1)));
     case LX32_renameat: RET(renameat(dfd(a[0]), S(1), dfd(a[2]), S(3)));
-    case LX32_renameat2: if (a[4]) return -LX_EINVAL; RET(renameat(dfd(a[0]), S(1), dfd(a[2]), S(3)));
+    case LX32_renameat2: {   /* RENAME_NOREPLACE (1): renameatx_np's RENAME_EXCL; RENAME_EXCHANGE (2): RENAME_SWAP */
+        if (a[4] & ~3u) return -LX_EINVAL;
+        RET(renameatx_np(dfd(a[0]), S(1), dfd(a[2]), S(3), (a[4] & 1 ? RENAME_EXCL : 0) | (a[4] & 2 ? RENAME_SWAP : 0)));
+    }
     case LX32_link: RET(link(S(0), S(1)));
     case LX32_linkat: RET(linkat(dfd(a[0]), S(1), dfd(a[2]), S(3), at_flags(a[4])));
     case LX32_symlink: RET(symlink(S(0), S(1)));
@@ -642,10 +650,10 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
     case LX32_setpgid: RET(setpgid(I(0), I(1)));
     case LX32_getsid: RET(getsid(I(0)));
     case LX32_setsid: RET(setsid());
-    case LX32_getuid: return getuid() & 0xffff;
-    case LX32_getgid: return getgid() & 0xffff;
-    case LX32_geteuid: return geteuid() & 0xffff;
-    case LX32_getegid: return getegid() & 0xffff;
+    case LX32_getuid: return lx16id(getuid());
+    case LX32_getgid: return lx16id(getgid());
+    case LX32_geteuid: return lx16id(geteuid());
+    case LX32_getegid: return lx16id(getegid());
     case LX32_getuid32: return getuid();
     case LX32_getgid32: return getgid();
     case LX32_geteuid32: return geteuid();
@@ -692,7 +700,7 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
     case LX32_futex: case LX32_futex_time64: {
         /* the fourth argument is a timeout for the waits, a count (val2) for REQUEUE, CMP_REQUEUE and WAKE_OP */
         int cmd = I(1) & 127; struct timespec ts; int64_t ns = -1;
-        if ((cmd == 0 || cmd == 9) && get_ts(a[3], nr == LX32_futex_time64, &ts)) ns = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+        if ((cmd == 0 || cmd == 9 || cmd == 6 || cmd == 13) && get_ts(a[3], nr == LX32_futex_time64, &ts)) ns = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
         return lx32_futex(a[0], I(1), a[2], ns, a[4], (cmd == 3 || cmd == 4 || cmd == 5) ? a[3] : 0, a[5]);
     }
     case LX32_getrlimit: case LX32_ugetrlimit: case LX32_prlimit64: {
@@ -766,22 +774,51 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
     /* waiting */
     case LX32_poll: return do_poll(P(0), I(1), I(2));
     case LX32_ppoll: case LX32_ppoll_time64: {
-        struct timespec t; int64_t ms = get_ts(a[2], nr == LX32_ppoll_time64, &t) ? (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000 : -1;
+        struct timespec t; int64_t ms = get_ts(a[2], nr == LX32_ppoll_time64, &t) ? (int64_t)t.tv_sec * 1000 + (t.tv_nsec + 999999) / 1000000 : -1;
         return do_poll(P(0), I(1), ms);
     }
     case LX32__newselect: {
         int64_t ms = -1; const uint8_t *tv = PN(4);
-        if (tv) ms = (int64_t)(int32_t)r32(tv) * 1000 + (int32_t)r32(tv + 4) / 1000;
+        if (tv) ms = (int64_t)(int32_t)r32(tv) * 1000 + ((int32_t)r32(tv + 4) + 999) / 1000;   /* rounded up: never a spin */
         int64_t r = do_select(I(0), a[1], a[2], a[3], ms);
         if (r >= 0 && tv && ms >= 0) memset(PN(4), 0, 8);
         return r;
     }
     case LX32_pselect6: case LX32_pselect6_time64: {
-        struct timespec t; int64_t ms = get_ts(a[4], nr == LX32_pselect6_time64, &t) ? (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000 : -1;
+        struct timespec t; int64_t ms = get_ts(a[4], nr == LX32_pselect6_time64, &t) ? (int64_t)t.tv_sec * 1000 + (t.tv_nsec + 999999) / 1000000 : -1;
         return do_select(I(0), a[1], a[2], a[3], ms);
     }
 
     /* the system */
+    /* eventfd and epoll (linux/lx_common.c); struct epoll_event is 12 bytes, packed, on i386, and 16 (the 64-bit data
+       aligned) on ARM EABI and MIPS o32 */
+    case LX32_eventfd: return lxc_eventfd_create(a[0], 0);
+    case LX32_eventfd2: return lxc_eventfd_create(a[0], I(1));
+    case LX32_epoll_create: case LX32_epoll_create1: {
+        int k = kqueue(); if (k < 0) return -lx32_errno(errno);
+        if (nr == LX32_epoll_create1 && (a[0] & 0x80000)) fcntl(k, F_SETFD, FD_CLOEXEC);
+        return k;
+    }
+    case LX32_epoll_ctl: {
+        uint32_t ev = 0; uint64_t data = 0; const uint8_t *e = a[3] ? (const uint8_t *)P(3) : 0;
+        if (e) { memcpy(&ev, e, 4); memcpy(&data, e + EPEV_DATA, 8); }
+        return lxc_epoll_ctl(I(0), I(1), I(2), ev, data);
+    }
+    case LX32_epoll_wait: case LX32_epoll_pwait: {
+        int max = I(2) > 128 ? 128 : I(2); if (max <= 0) return -LX_EINVAL;
+        int ms = I(3); struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000};
+        uint32_t evs[128]; uint64_t data[128];
+        int64_t n = lxc_epoll_collect(I(0), max, ms < 0 ? 0 : &t, evs, data);
+        uint8_t *o = P(1);
+        for (int64_t k = 0; k < n; k++) { uint8_t *x = o + k * EPEV_SIZE; memset(x, 0, EPEV_SIZE); memcpy(x, &evs[k], 4); memcpy(x + EPEV_DATA, &data[k], 8); }
+        return n;
+    }
+    case LX32_memfd_create: {   /* an unlinked file in the temporary folder */
+        char t[PATH_MAX]; const char *d = getenv("TMPDIR"); snprintf(t, sizeof t, "%s/lx-memfd.XXXXXX", d && *d ? d : "/tmp");
+        int fd = mkstemp(t); if (fd < 0) return -lx32_errno(errno);
+        unlink(t); if (a[1] & 1) fcntl(fd, F_SETFD, FD_CLOEXEC);
+        return fd;
+    }
     case LX32_uname: {
         char *o = P(0); memset(o, 0, 6 * 65);
         strcpy(o, "Linux"); gethostname(o + 65, 64); strcpy(o + 130, "6.8.0"); strcpy(o + 195, "#1 SMP"); strcpy(o + 260, LX32_MACHINE);

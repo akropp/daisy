@@ -17,6 +17,7 @@ int lxc_errno(int mac_errno);
 /* ns: the timeout in nanoseconds, -1 for none; relative for FUTEX_WAIT, absolute for FUTEX_WAIT_BITSET (CLOCK_REALTIME
    with FUTEX_CLOCK_REALTIME, else Linux's CLOCK_MONOTONIC: the Mac's CLOCK_UPTIME_RAW, as every layer maps it). ua2/val2/val3: REQUEUE, CMP_REQUEUE and WAKE_OP */
 int64_t lxc_futex(uint32_t *ua, int op, uint32_t val, int64_t ns, uint32_t *ua2, uint32_t val2, uint32_t val3);
+extern uint32_t (*lxc_gettid)(void);   /* the calling thread's Linux tid (PI futexes): each layer sets it */
 /* FUTEX_WAKE_OP's encoded operation applied to old: *nw is the new word, the result says whether to wake uaddr2.
    oparg and cmparg are 12-bit signed fields (the kernel sign-extends them) */
 int lxc_wake_op(uint32_t encoded, uint32_t old, uint32_t *nw);
@@ -71,7 +72,7 @@ const char *lxc_pkg_path(const char *p, const char *self, char *buf, size_t n);
 /* X replies made when the request is (linux/lx_x11.c's XCB), kept by cookie in a ring of LXC_REPLY_RING host buffers
    until the program asks: take copies one into memory from alloc (the program's malloc: it frees the reply itself) and
    frees the host buffer; a reply never asked for is freed when its slot is reused, or by drop (xcb_discard_reply) */
-#define LXC_REPLY_RING 256
+#define LXC_REPLY_RING 1024   /* replies outstanding at once (Qt interns ~120 atoms before it collects) */
 void *lxc_reply_new(size_t n);                                /* zeroed, n bytes (32 at least) */
 void lxc_reply_keep(unsigned cookie, void *r);
 void *lxc_reply_take(unsigned cookie, void *(*alloc)(uint64_t));   /* 0: no reply under that cookie */
@@ -104,6 +105,13 @@ int lxc_is_eventfd(int fd);
 int64_t lxc_eventfd_read(int fd, void *buf, size_t n);
 int64_t lxc_eventfd_write(int fd, const void *buf, size_t n);
 void lxc_eventfd_close(int fd);
+/* epoll on kqueue: interests by descriptor; collect takes at most max events (each merged per descriptor) and gives
+   each one's events and the program's data; the layer writes its own struct epoll_event. forget: on close */
+int64_t lxc_epoll_ctl(int ep, int op, int fd, uint32_t ev, uint64_t data);
+int64_t lxc_epoll_collect(int ep, int max, const struct timespec *ts, uint32_t *evs, uint64_t *data);
+void lxc_epoll_forget(int fd);
+struct rusage;
+void lxc_put_rusage64(void *out, const struct rusage *ru);   /* 64-bit Linux struct rusage (ru_maxrss in KB) */
 
 /* ---------------------------------------------------------------- run-time code (DAISY-1.3.md, tools/codegen.py) */
 /* memory the program asked to be executable outside its libraries (mmap/mprotect with PROT_EXEC): noted here (the

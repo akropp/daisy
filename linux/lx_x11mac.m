@@ -12,6 +12,7 @@
 #include "lx_x11.h"
 
 static int hidden;
+static void main_async(void (^b)(void));
 static CGFloat screen_h;
 
 /* X's modifier state bits (X.h): Shift 1, Lock 2, Control 4, Mod1 (Alt/Option) 8, Mod4 (Super) 64, Button1-3
@@ -61,12 +62,21 @@ static unsigned xstate(NSEventModifierFlags f, NSUInteger buttons) {
 - (void)otherMouseDown:(NSEvent *)e { [self button:e press:1 number:2]; }
 - (void)otherMouseUp:(NSEvent *)e { [self button:e press:0 number:2]; }
 - (void)scrollWheel:(NSEvent *)e {
-    /* X's wheel is buttons 4 (up) and 5 (down), 6 and 7 sideways, each a press and a release */
-    CGFloat dy = [e scrollingDeltaY], dx = [e scrollingDeltaX]; NSPoint p = [self at:e];
-    unsigned b = dy > 0 ? 4 : dy < 0 ? 5 : dx > 0 ? 6 : dx < 0 ? 7 : 0;
-    if (!b) return;
+    /* X's wheel is buttons 4 (up) and 5 (down), 6 (left) and 7 (right), each a press and a release per notch. A mouse
+       wheel's event is in lines (one click each); a trackpad's is in points, gathered until a line's worth (10 points)
+       is there, so a flick scrolls by its size and a small move does not jump a whole click. Both axes are reported */
+    static CGFloat acc[2]; CGFloat d[2] = {[e scrollingDeltaY], [e scrollingDeltaX]}; NSPoint p = [self at:e];
     unsigned s = xstate([e modifierFlags], 0);
-    x11_button(xid, 1, b, s, (int)p.x, (int)p.y); x11_button(xid, 0, b, s, (int)p.x, (int)p.y);
+    for (int ax = 0; ax < 2; ax++) {
+        int clicks;
+        if ([e hasPreciseScrollingDeltas]) { acc[ax] += d[ax]; clicks = (int)(acc[ax] / 10); acc[ax] -= clicks * 10; }
+        else clicks = d[ax] > 0 ? (int)ceil(d[ax]) : d[ax] < 0 ? (int)floor(d[ax]) : 0;
+        if ([e phase] == NSEventPhaseEnded || [e momentumPhase] == NSEventPhaseEnded) acc[ax] = 0;
+        unsigned b = ax == 0 ? (clicks > 0 ? 4 : 5) : (clicks > 0 ? 6 : 7);
+        for (int k = 0, n = clicks < 0 ? -clicks : clicks; k < n && k < 20; k++) {
+            x11_button(xid, 1, b, s, (int)p.x, (int)p.y); x11_button(xid, 0, b, s, (int)p.x, (int)p.y);
+        }
+    }
 }
 - (void)motion:(NSEvent *)e { NSPoint p = [self at:e]; x11_motion(xid, xstate([e modifierFlags], [NSEvent pressedMouseButtons]), (int)p.x, (int)p.y); }
 - (void)mouseMoved:(NSEvent *)e { [self motion:e]; }
@@ -157,6 +167,10 @@ void mx_init(int hid, int *sw, int *sh, int *mmw, int *mmh) {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:hidden ? NSApplicationActivationPolicyProhibited : NSApplicationActivationPolicyRegular];
     [NSApp finishLaunching];
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil
+        usingBlock:^(NSNotification *n) { (void)n; x11_app_active(0); }];
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil
+        usingBlock:^(NSNotification *n) { (void)n; x11_app_active(1); }];
     NSScreen *s = [NSScreen mainScreen];
     NSRect f = s ? [s frame] : NSMakeRect(0, 0, 1920, 1080);
     screen_h = f.size.height;
@@ -165,7 +179,7 @@ void mx_init(int hid, int *sw, int *sh, int *mmw, int *mmh) {
     *mmw = mm.width > 0 ? (int)mm.width : (int)(f.size.width * 25.4 / 96); *mmh = mm.height > 0 ? (int)mm.height : (int)(f.size.height * 25.4 / 96);
 }
 
-mx_win *mx_window_new(uint64_t xid, int x, int y, int w, int h) {
+static mx_win *mx_window_new_main(uint64_t xid, int x, int y, int w, int h) {
     mx_win *m = calloc(1, sizeof *m);
     NSRect r = NSMakeRect(x, screen_h - y - h, w < 1 ? 1 : w, h < 1 ? 1 : h);
     m->w = [[NSWindow alloc] initWithContentRect:r styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -181,24 +195,36 @@ mx_win *mx_window_new(uint64_t xid, int x, int y, int w, int h) {
     [m->w setAcceptsMouseMovedEvents:YES];
     return m;
 }
-void mx_window_show(mx_win *m, int show) {
+static void mx_window_show_main(mx_win *m, int show) {
     if (hidden) return;
     if (show) { [m->w makeKeyAndOrderFront:nil]; [m->w makeFirstResponder:m->v]; [NSApp activateIgnoringOtherApps:YES]; }
     else [m->w orderOut:nil];
 }
-void mx_window_title(mx_win *m, const char *s) { [m->w setTitle:[NSString stringWithUTF8String:s ? s : ""] ?: @""]; }
-void mx_window_frame(mx_win *m, int x, int y, int w, int h) {
+static void mx_window_title_main(mx_win *m, const char *s) { [m->w setTitle:[NSString stringWithUTF8String:s ? s : ""] ?: @""]; }
+static void mx_window_frame_main(mx_win *m, int x, int y, int w, int h) {
     [m->w setFrame:[m->w frameRectForContentRect:NSMakeRect(x, screen_h - y - h, w < 1 ? 1 : w, h < 1 ? 1 : h)] display:NO];
 }
-void mx_window_minimize(mx_win *m) { if (!hidden) [m->w miniaturize:nil]; }
-void mx_window_destroy(mx_win *m) {
+static void mx_window_minimize_main(mx_win *m) { if (!hidden) [m->w miniaturize:nil]; }
+static void mx_window_fullscreen_main(mx_win *m, int on) {
+    if (hidden) return;
+    [m->w setCollectionBehavior:[m->w collectionBehavior] | NSWindowCollectionBehaviorFullScreenPrimary];
+    if ((([m->w styleMask] & NSWindowStyleMaskFullScreen) != 0) != (on != 0)) [m->w toggleFullScreen:nil];
+}
+static void mx_window_zoom_main(mx_win *m, int on) { if (!hidden && ([m->w isZoomed] != (on != 0))) [m->w zoom:nil]; }
+static void mx_window_drag_main(mx_win *m) {
+    NSEvent *e = [NSApp currentEvent];   /* a drag the person is making now: only a mouse-down or drag event can start one */
+    if (!hidden && e && ([e type] == NSEventTypeLeftMouseDown || [e type] == NSEventTypeLeftMouseDragged)) [m->w performWindowDragWithEvent:e];
+}
+void mx_window_fullscreen(mx_win *m, int on) { main_async(^{ mx_window_fullscreen_main(m, on); }); }
+void mx_window_zoom(mx_win *m, int on) { main_async(^{ mx_window_zoom_main(m, on); }); }
+void mx_window_drag(mx_win *m) { main_async(^{ mx_window_drag_main(m); }); }
+static void mx_window_destroy_main(mx_win *m) {
     [m->w setDelegate:nil]; [m->w orderOut:nil]; [m->w close];
     [m->w release]; [m->v release]; [m->d release]; free(m);
 }
 static void release_px(void *info, const void *data, size_t size) { (void)info; (void)size; free((void *)data); }
-void mx_window_present(mx_win *m, const uint32_t *px, int w, int h) {
-    /* a copy: the program goes on drawing into its own pixels while the window shows this frame */
-    size_t n = (size_t)w * h * 4; void *copy = malloc(n); memcpy(copy, px, n);
+static void mx_window_present_main(mx_win *m, void *copy, int w, int h) {
+    size_t n = (size_t)w * h * 4;
     CGDataProviderRef dp = CGDataProviderCreateWithData(0, copy, n, release_px);
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGImageRef img = CGImageCreate((size_t)w, (size_t)h, 8, 32, (size_t)w * 4, cs,
@@ -366,3 +392,25 @@ void mx_paste_put(const char *text, size_t tn, const char *html, size_t hn, cons
     }
 }
 long mx_paste_count(void) { return (long)[pboard() changeCount]; }
+
+/* ---------------------------------------------------------------- AppKit on the main thread */
+/* the window calls are AppKit's, which only the main thread may make: one from another thread (Qt's XCB thread, a
+   GTK worker) is sent to the main thread - waited for when it returns a window, queued otherwise (the main thread runs
+   it at its next pump: every wait it makes pumps while a display is open) */
+static void main_async(void (^b)(void)) { if ([NSThread isMainThread]) b(); else dispatch_async(dispatch_get_main_queue(), b); }
+mx_win *mx_window_new(uint64_t xid, int x, int y, int w, int h) {
+    if ([NSThread isMainThread]) return mx_window_new_main(xid, x, y, w, h);
+    __block mx_win *m = 0;
+    dispatch_sync(dispatch_get_main_queue(), ^{ m = mx_window_new_main(xid, x, y, w, h); });
+    return m;
+}
+void mx_window_show(mx_win *m, int show) { main_async(^{ mx_window_show_main(m, show); }); }
+void mx_window_title(mx_win *m, const char *s) { char *c = strdup(s ? s : ""); main_async(^{ mx_window_title_main(m, c); free(c); }); }
+void mx_window_frame(mx_win *m, int x, int y, int w, int h) { main_async(^{ mx_window_frame_main(m, x, y, w, h); }); }
+void mx_window_minimize(mx_win *m) { main_async(^{ mx_window_minimize_main(m); }); }
+void mx_window_destroy(mx_win *m) { main_async(^{ mx_window_destroy_main(m); }); }
+void mx_window_present(mx_win *m, const uint32_t *px, int w, int h) {
+    /* a copy, made here: the program goes on drawing into its own pixels while the window shows this frame */
+    size_t n = (size_t)w * h * 4; void *copy = malloc(n); memcpy(copy, px, n);
+    main_async(^{ mx_window_present_main(m, copy, w, h); });
+}

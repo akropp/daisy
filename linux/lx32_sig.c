@@ -115,7 +115,9 @@ static void timer_post(int s, int tid, int code, int timerid, int overrun, uint6
     post(t, s, code, getpid());
     t->info[s].timerid = timerid; t->info[s].overrun = overrun; t->info[s].value = (uint32_t)value;
 }
+static uint32_t self_tid32(void) { return lx32_self ? (uint32_t)lx32_self->tid : 0; }
 lx32_thread *lx32_thread_main(cpu_t *c) {
+    lxc_gettid = self_tid32;
     lxc_set_post(timer_post);
     lx32_thread *t = calloc(1, sizeof *t);
     if (!t) { fprintf(stderr, "linux: no memory\n"); _exit(70); }
