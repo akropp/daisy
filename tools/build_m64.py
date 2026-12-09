@@ -14,7 +14,7 @@ translated while the program runs.
   3. tools/m64sigs.py writes the SDK's prototype of every Mac function they import, as type encodings;
   4. clang compiles it all for arm64 with runtime/m64 and links the Mac libraries they link."""
 import sys; sys.dont_write_bytecode = True
-import json, os, re, shutil, struct, subprocess
+import json, os, re, shutil, struct, subprocess, tarfile
 from concurrent.futures import ThreadPoolExecutor
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, H); sys.path.insert(0, H + '/tools'); sys.path.insert(0, H + '/pe2mac')
 from pe2mac.macho64 import MachO64, Disc, x86_64_slice  # noqa: E402
@@ -164,7 +164,7 @@ def redirect(m, prefix, log):
 
 
 def build(src, out, jobs=None, log=print, extras=(), library=False, env=(), redirects=(), preloads=(), export_stubs=False):
-    import lift_a64, m64sigs
+    import lift_a64, m64sigs, buildcache
     os.makedirs(out, exist_ok=True)
     imgs = gather(src, extras, log)
     deps = [x[3] for x in imgs]; imgs = [x[:3] for x in imgs]
@@ -206,16 +206,32 @@ def build(src, out, jobs=None, log=print, extras=(), library=False, env=(), redi
     # each image: lifted, its unwind rules, its binds (to the program's own images here, to the Mac at start)
     files, units, urows = [], [], []
     for k, ((p, m, dynamic), base, slide) in enumerate(zip(imgs, bases, slides)):
-        d = Disc(m, base); d.discover()
-        lf = lift_a64.Lifter(d, 64)
-        lf.safepoints = True     # loops poll for a signal waiting for the thread (runtime/m64/m64glue.c sig_deliver)
         ld = os.path.join(out, f'lift{k}'); os.makedirs(ld, exist_ok=True)
-        files += [(f, ['-I', ld]) for f in lf.emit(f'm64p{k}', ld)]
-        unl = {x: len(v) for x, v in lf.unimpl.items()}
-        log(f'build_m64: {os.path.basename(p)}{" (loaded by dlopen)" if dynamic else ""}: {d.stats["instructions"]} instructions from '
-            f'{d.stats["seeds"]} entries, {lf.stats["blocks"]} blocks at {base:#x}, {sum(unl.values())} not lifted'
+        # the lift of an image is kept by the hash of the image, where it is placed and the lifter's own source
+        # (tools/buildcache.py): a conversion made again after a change to DAISY's runtime lifts nothing again
+        lk = buildcache.key('lift 1', ('file', p), base, k, ('dir', os.path.join(H, 'pe2mac'), '.py'))
+        tarp, metap = os.path.join(out, f'lift{k}.tar'), os.path.join(out, f'lift{k}.json')
+        if buildcache.get('lift', lk, {'lift.tar': tarp, 'meta.json': metap}):
+            with tarfile.open(tarp) as tf: tf.extractall(ld, filter='data') if sys.version_info >= (3, 12) else tf.extractall(ld)
+            meta = json.load(open(metap)); log(f'build_m64: {os.path.basename(p)}: the lift reused (cache key {lk[:12]})')
+        else:
+            d = Disc(m, base); d.discover()
+            lf = lift_a64.Lifter(d, 64)
+            lf.safepoints = True     # loops poll for a signal waiting for the thread (runtime/m64/m64glue.c sig_deliver)
+            emitted = lf.emit(f'm64p{k}', ld)
+            meta = dict(files=[os.path.relpath(f, ld) for f in emitted], instructions=d.stats['instructions'], seeds=d.stats['seeds'],
+                        blocks=lf.stats['blocks'], unl={x: len(v) for x, v in lf.unimpl.items()},
+                        ras=sorted({i.address + i.size - base + m.base for i in d.insns.values() if i.mnemonic.startswith('call')}))
+            with tarfile.open(tarp, 'w') as tf:
+                for n in sorted(os.listdir(ld)): tf.add(os.path.join(ld, n), arcname=n)
+            json.dump(meta, open(metap, 'w')); buildcache.put('lift', lk, {'lift.tar': tarp, 'meta.json': metap})
+        os.remove(tarp); os.remove(metap)
+        files += [(os.path.join(ld, f), ['-I', ld]) for f in meta['files']]
+        unl = meta['unl']
+        log(f'build_m64: {os.path.basename(p)}{" (loaded by dlopen)" if dynamic else ""}: {meta["instructions"]} instructions from '
+            f'{meta["seeds"]} entries, {meta["blocks"]} blocks at {base:#x}, {sum(unl.values())} not lifted'
             f'{" " + str(dict(sorted(unl.items(), key=lambda kv: -kv[1])[:6])) if unl else ""}')
-        ras = sorted({i.address + i.size - base + m.base for i in d.insns.values() if i.mnemonic.startswith('call')})
+        ras = meta['ras']
         rules = m.unwind_rules(ras)
         for ra in sorted(rules):
             reg, off, sv, st, ls = rules[ra]
@@ -354,11 +370,22 @@ def build(src, out, jobs=None, log=print, extras=(), library=False, env=(), redi
         open(os.path.join(out, 'm64_exports.txt'), 'w').write(''.join(x + '\n' for x in syms))
         srcs.append((os.path.join(out, 'm64_exports.s'), []))
         log(f'build_m64: {len(syms)} exports carried ({sum(1 for l in asm if l.startswith(" ldr"))} functions)')
+    # each object kept by the hash of its source, the headers in its include folders, the options and the compiler:
+    # after a change to one runtime file only that file compiles again (the lifted program's shards are reused)
+    ccid = subprocess.run(['clang', '--version'], capture_output=True, text=True).stdout + subprocess.run(['xcrun', '--sdk', 'macosx', '--show-sdk-version'], capture_output=True, text=True).stdout
+    hdig = {}
+    def hdirs(args): return [args[i + 1] for i, a in enumerate(args) if a == '-I' and i + 1 < len(args)]
     def comp(job):
         f, extra = job
         o = os.path.join(out, 'obj', (os.path.relpath(f, out) if f.startswith(out + os.sep) else os.path.basename(f)).replace(os.sep, '_').rsplit('.', 1)[0] + '.o')
         cx = ['clang++'] + cc[1:] if f.endswith(('.mm', '.cpp')) else cc
+        for dd in hdirs(inc + extra):
+            if dd not in hdig: hdig[dd] = buildcache.key(('dir', dd, ('.h', '.inc', '.def')))
+        ok_ = buildcache.key('cc 1', ccid, *[x.replace(out, '<out>').replace(H, '<H>') for x in cx + inc + extra], ('file', f),
+                             *[hdig[dd] for dd in hdirs(inc + extra)])
+        if buildcache.get('obj', ok_, {'o': o}): return o, 0, ''
         r = subprocess.run(cx + inc + extra + ['-c', f, '-o', o], capture_output=True, text=True)
+        if r.returncode == 0: buildcache.put('obj', ok_, {'o': o})
         return o, r.returncode, r.stderr[-800:]
     os.makedirs(os.path.join(out, 'obj'), exist_ok=True)
     objs = []

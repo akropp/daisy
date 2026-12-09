@@ -93,9 +93,18 @@ def winlayer(arch, work, exe, imports):
     # declaration linked to whatever had that name, and err(122) reached the C library's err(3), which exits
     cc = ['/usr/bin/clang', '-arch', arch, '-O1', '-g', '-DDAISY_MANAGED', '-Wno-everything', '-Werror=implicit-function-declaration', '-fno-strict-aliasing',
           '-I', f'{H}/w64', '-I', H, '-I', f'{H}/runtime/arm64', f'-Wa,-I{H}/w64', '-c']   # runtime/arm64: x86cpu.h, which a64.h includes
+    # each object kept by the hash of its source, the layer's headers, the options and the compiler (tools/buildcache.py)
+    import buildcache  # noqa: PLC0415
+    hk = buildcache.key('w64 1', subprocess.run(['/usr/bin/clang', '--version'], capture_output=True, text=True).stdout,
+                        ('dir', f'{H}/w64', ('.h', '.inc', '.def', '.s')), ('dir', f'{H}/runtime', ('.h',)), *[x.replace(H, '<H>') for x in cc])
+    class _ok: returncode, stdout, stderr = 0, '', ''
     def one(f):
         o = f'{od}/' + os.path.basename(f).replace('.', '_') + '.o'
-        return o, subprocess.run(cc + [f, '-o', o], capture_output=True, text=True)
+        k = buildcache.key(hk, ('file', f))
+        if buildcache.get('w64', k, {'o': o}): return o, _ok
+        r = subprocess.run(cc + [f, '-o', o], capture_output=True, text=True)
+        if r.returncode == 0: buildcache.put('w64', k, {'o': o})
+        return o, r
     objs, bad = [], []
     with cf.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
         for o, r in ex.map(one, srcs):
@@ -852,18 +861,35 @@ def build(a, arch, out):
         rsp += [f'--root:{aname(x)}' for x in themes]
         if themes: print('daisynet: WPF themes compiled in: ' + ', '.join(os.path.basename(x)[22:-4] for x in themes))
     open(f'{work}/{name}.{arch}.rsp', 'w').write('\n'.join(rsp) + '\n')
-    r = subprocess.run([ilc, f'@{work}/{name}.{arch}.rsp'], capture_output=True, text=True)
-    if r.returncode and 'IL1013' in r.stdout + r.stderr and any('comstubs.xml' in x for x in rsp):
-        print('daisynet: ilc could not read the COM stub list; building without it')
-        rsp = [x for x in rsp if 'comstubs.xml' not in x]; open(f'{work}/{name}.{arch}.rsp', 'w').write('\n'.join(rsp) + '\n')
+    # the compile is the slow step (25 minutes for Greenshot): its output is kept by the hash of everything it reads
+    # (every assembly's bytes, the directives files, the options, the compiler) and reused when a conversion is made
+    # again with none of that changed: a fix to DAISY's Windows layer then costs a link (tools/buildcache.py)
+    import buildcache  # noqa: PLC0415
+    parts = ['ilc 1', ('file', ilc), arch]
+    for x in rsp:
+        m = re.match(r'(-r:|--rdxml:|--substitution:|--directpinvokelist:|--exportsfile:|-o:)?(.*)$', x)
+        pre, v = m.group(1) or '', m.group(2)
+        if pre in ('-o:', '--exportsfile:'): parts.append(pre)          # where it writes, not what it reads
+        elif os.path.isfile(v): parts += [pre, ('file', v)]
+        else: parts.append(x.replace(work, '<work>'))
+    ck = buildcache.key(*parts)
+    kept = {'program.o': f'{work}/{name}.{arch}.o', 'exports': f'{work}/{name}.exports', 'aotwarn.txt': f'{work}/aotwarn.{arch}.txt'}
+    if buildcache.get('ilc', ck, kept):
+        print(f'daisynet: {arch}: the compiled program reused (no assembly, directive or option changed since it was compiled; cache key {ck[:12]})')
+    else:
         r = subprocess.run([ilc, f'@{work}/{name}.{arch}.rsp'], capture_output=True, text=True)
-    warns = [l for l in (r.stdout + r.stderr).splitlines() if re.search(r'warning IL[23]\d{3}', l)]
-    open(f'{work}/aotwarn.{arch}.txt', 'w').write('\n'.join(warns) + '\n')
-    if warns:
-        codes = collections.Counter(re.search(r'warning (IL\d+)', l).group(1) for l in warns)
-        print(f'daisynet: {len(warns)} reflection sites the compiler could not prove ({", ".join(f"{c} {k}" for k, c in codes.most_common(6))}) -> {work}/aotwarn.{arch}.txt')
-    errs = [l for l in (r.stdout + r.stderr).splitlines() if ' error ' in l or l.startswith('Error')]
-    if r.returncode: sys.exit(f'daisynet: ilc failed ({r.returncode}) for {arch}:\n' + '\n'.join(errs[:20] or (r.stdout + r.stderr).splitlines()[-20:]))
+        if r.returncode and 'IL1013' in r.stdout + r.stderr and any('comstubs.xml' in x for x in rsp):
+            print('daisynet: ilc could not read the COM stub list; building without it')
+            rsp = [x for x in rsp if 'comstubs.xml' not in x]; open(f'{work}/{name}.{arch}.rsp', 'w').write('\n'.join(rsp) + '\n')
+            r = subprocess.run([ilc, f'@{work}/{name}.{arch}.rsp'], capture_output=True, text=True)
+        warns = [l for l in (r.stdout + r.stderr).splitlines() if re.search(r'warning IL[23]\d{3}', l)]
+        open(f'{work}/aotwarn.{arch}.txt', 'w').write('\n'.join(warns) + '\n')
+        if warns:
+            codes = collections.Counter(re.search(r'warning (IL\d+)', l).group(1) for l in warns)
+            print(f'daisynet: {len(warns)} reflection sites the compiler could not prove ({", ".join(f"{c} {k}" for k, c in codes.most_common(6))}) -> {work}/aotwarn.{arch}.txt')
+        errs = [l for l in (r.stdout + r.stderr).splitlines() if ' error ' in l or l.startswith('Error')]
+        if r.returncode: sys.exit(f'daisynet: ilc failed ({r.returncode}) for {arch}:\n' + '\n'.join(errs[:20] or (r.stdout + r.stderr).splitlines()[-20:]))
+        buildcache.put('ilc', ck, kept)
     sdk, fwn = tgt + '/sdk', tgt + '/framework'
     rt = [f'{sdk}/libbootstrapperdll.o', f'{sdk}/libRuntime.WorkstationGC.a', f'{sdk}/libeventpipe-disabled.a',
           f'{sdk}/libstdc++compat.a'] + [f'{fwn}/{x}.a' for x in NATIVE]
