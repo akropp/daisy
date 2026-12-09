@@ -160,7 +160,8 @@ uint64_t m64_call(uint64_t fn, int ni, const uint64_t *ia, int nf, const uint64_
 }
 
 /* ---------------------------------------------------------------- the untyped call (asm) */
-/* m64_gcall(fn, x[8], d[8], stk[8], out[4]): x0-x7 and d0-d7 loaded, eight stack words, the call; x0 x1 d0 d1 back */
+/* m64_gcall(fn, x[9], d[8], stk[8], out[4]): x0-x8 and d0-d7 loaded (x8: where a result returned in memory goes),
+   eight stack words, the call; x0 x1 d0 d1 back */
 void m64_gcall(void *fn, const uint64_t *x, const uint64_t *d, const uint64_t *stk, uint64_t *out);
 /* with call frame information: an exception the callee throws unwinds through it to the guard (m64exc.mm) */
 __asm__(".text\n.p2align 2\n.globl _m64_gcall\n_m64_gcall:\n .cfi_startproc\n"
@@ -171,12 +172,12 @@ __asm__(".text\n.p2align 2\n.globl _m64_gcall\n_m64_gcall:\n .cfi_startproc\n"
         " ldp x9, x10, [x3]\n stp x9, x10, [sp]\n ldp x9, x10, [x3, #16]\n stp x9, x10, [sp, #16]\n"
         " ldp x9, x10, [x3, #32]\n stp x9, x10, [sp, #32]\n ldp x9, x10, [x3, #48]\n stp x9, x10, [sp, #48]\n"
         " ldp d0, d1, [x2]\n ldp d2, d3, [x2, #16]\n ldp d4, d5, [x2, #32]\n ldp d6, d7, [x2, #48]\n"
-        " ldp x0, x1, [x17]\n ldp x2, x3, [x17, #16]\n ldp x4, x5, [x17, #32]\n ldp x6, x7, [x17, #48]\n"
+        " ldp x0, x1, [x17]\n ldp x2, x3, [x17, #16]\n ldp x4, x5, [x17, #32]\n ldp x6, x7, [x17, #48]\n ldr x8, [x17, #64]\n"
         " blr x16\n"
         " stp x0, x1, [x19]\n stp d0, d1, [x19, #16]\n"
         " add sp, sp, #64\n ldr x19, [sp, #16]\n ldp x29, x30, [sp], #32\n ret\n .cfi_endproc\n");
 void m64_call_generic(cpu_t *c, void *fn) {
-    uint64_t x[8], d[8], s[8], out[4];
+    uint64_t x[9] = {0}, d[8], s[8], out[4];
     static const int gpr[6] = {7, 6, 2, 1, 8, 9};
     for (int k = 0; k < 6; k++) x[k] = c->r[gpr[k]];
     uint64_t sp = c->r[4] + 8;                   /* above the return address: the stack arguments */
@@ -184,6 +185,21 @@ void m64_call_generic(cpu_t *c, void *fn) {
     for (int k = 0; k < 8; k++) { s[k] = LD64(0, sp + 16 + 8ull * (uint64_t)k); d[k] = c->x[k].q[0]; }
     m64_gcall(fn, x, d, s, out);
     c->r[0] = out[0]; c->r[2] = out[1];
+    c->x[0].q[0] = out[2]; c->x[0].q[1] = 0; c->x[1].q[0] = out[3]; c->x[1].q[1] = 0;
+}
+/* a function returning in memory (std::to_string's std::string): x86-64 passes the result's address as the first
+   argument (rdi) and the arguments from rsi on, arm64 passes it in x8 and the arguments from x0; rax answers the
+   address, as SysV requires */
+void m64_call_generic_sret(cpu_t *c, void *fn) {
+    uint64_t x[9] = {0}, d[8], s[8], out[4];
+    static const int gpr[5] = {6, 2, 1, 8, 9};
+    for (int k = 0; k < 5; k++) x[k] = c->r[gpr[k]];
+    x[8] = c->r[7];
+    uint64_t sp = c->r[4] + 8;
+    x[5] = LD64(0, sp); x[6] = LD64(0, sp + 8); x[7] = LD64(0, sp + 16);
+    for (int k = 0; k < 8; k++) { s[k] = LD64(0, sp + 24 + 8ull * (uint64_t)k); d[k] = c->x[k].q[0]; }
+    m64_gcall(fn, x, d, s, out);
+    c->r[0] = x[8];
     c->x[0].q[0] = out[2]; c->x[0].q[1] = 0; c->x[1].q[0] = out[3]; c->x[1].q[1] = 0;
 }
 
@@ -197,6 +213,11 @@ static void native(cpu_t *c, uint64_t a) {
     nat n;
     int known = nat_get(a, &n);
     if (known && n.raw) { n.raw(c, a); return; }   /* a raw handler sets eip itself */
+    if (known && n.sig == M64_SIG_SRET) {
+        if (m64_trace) { Dl_info di; fprintf(stderr, "m64: call (result in memory) %s from %#llx\n", dladdr((void *)(uintptr_t)a, &di) && di.dli_sname ? di.dli_sname : "?",
+                                             (unsigned long long)LD64(0, c->r[4])); }
+        m64_call_generic_sret(c, (void *)(uintptr_t)a);
+    } else
     if (known && n.sig >= 0 && (uint32_t)n.sig < m64_prog.nsig) {
         const m64_sig *s = &m64_prog.sigs[n.sig];
         if (m64_trace) fprintf(stderr, "m64: call %s from %#llx\n", s->name, (unsigned long long)LD64(0, c->r[4]));

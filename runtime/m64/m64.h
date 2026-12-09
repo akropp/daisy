@@ -24,7 +24,10 @@
 #include <stddef.h>
 
 /* one pointer the loader writes: a symbol of the Mac's libraries, at an address in the image */
-enum { M64_WEAK = 1, M64_CODE = 2 };
+/* M64_CXX: from libc++, bound to libdaisycxx.dylib (tools/cxx_kit.py: libc++ with x86-64's layouts);
+   M64_SRET: a function returning in memory, whose x86-64 caller passes the result's address in rdi (arm64: x8) */
+enum { M64_WEAK = 1, M64_CODE = 2, M64_CXX = 4, M64_SRET = 8 };
+#define M64_SIG_SRET (-2)   /* m64_native_add's sig for an untyped call returning in memory */
 typedef struct { uint64_t addr; const char *sym; int64_t addend; uint32_t flags; int32_t sig; } m64_bind;
 /* a C function's type as the SDK declares it: enc[0] the result, enc[1..n-1] the arguments (Objective-C type
    encodings); variadic: arguments past n-1 are the "..."; fmt: the index of its format argument (-1: none), fmtkind
@@ -117,6 +120,7 @@ void m64_call_host(cpu_t *c, void *fn, const char *const *enc, int n, int variad
 void m64_send_types(cpu_t *c, void *fn, const char *types, int fmt, int fmtkind, int nilterm);
 /* an untyped call: six integer, eight floating-point, two stack words in registers and eight more on the stack */
 void m64_call_generic(cpu_t *c, void *fn);
+void m64_call_generic_sret(cpu_t *c, void *fn);   /* the same for a function returning in memory */
 /* the entry for a host call into the program of the given method encoding (libffi closure); its host address */
 void *m64_typed_entry(uint64_t guest_fn, const char *types);
 uint64_t m64_typed_guest(uint64_t host_entry);   /* the program function behind a typed entry, or 0 */

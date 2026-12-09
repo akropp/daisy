@@ -25,6 +25,7 @@
 #include <stdio.h>
 extern "C" {
 #include "m64.h"
+#include <dlfcn.h>
 }
 
 extern "C" const void *objc_ehtype_vtable[];
@@ -87,6 +88,33 @@ static int enc_size(uint8_t enc) { switch (enc & 0x0f) { case 0x02: case 0x0a: r
    set it to the thrown object; an Objective-C clause wants the object's id itself (objc_begin_catch returns it) */
 static __thread void *t_adj;
 /* does a catch clause's typeinfo (the program's, or the Mac's it bound) take this exception? */
+/* C++ clause matching: the thrown type or one of its public bases (the Itanium ABI's type_info classes: a class
+   with one public non-virtual base at offset 0 is __si_class_type_info, any other with bases __vmi_class_type_info),
+   compared by name (the program's type_info and the library's for one type are different objects), the object
+   adjusted to the base's address as a catch of the base sees it */
+static uint64_t vt_of(const char *s) { void *p = dlsym(RTLD_DEFAULT, s); return p ? (uint64_t)(uintptr_t)p + 16 : 1; }
+static const char *ti_name(uint64_t ti) {
+    const char *n = (const char *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(ti + 8) & ~(1ull << 63));   /* arm64's non-unique bit */
+    return *n == '*' ? n + 1 : n;
+}
+static int base_at(uint64_t ti, const char *want, uint64_t obj, uint64_t *at, int depth) {
+    static uint64_t si, vmi;
+    if (!si) { si = vt_of("_ZTVN10__cxxabiv120__si_class_type_infoE"); vmi = vt_of("_ZTVN10__cxxabiv121__vmi_class_type_infoE"); }
+    if (!ti || depth > 64) return 0;
+    if (!strcmp(ti_name(ti), want)) { *at = obj; return 1; }
+    uint64_t v = *(const uint64_t *)(uintptr_t)ti;
+    if (v == si) return base_at(*(const uint64_t *)(uintptr_t)(ti + 16), want, obj, at, depth + 1);
+    if (v != vmi) return 0;
+    uint32_t n = *(const uint32_t *)(uintptr_t)(ti + 20);
+    for (uint32_t i = 0; i < n && i < 256; i++) {
+        uint64_t b = *(const uint64_t *)(uintptr_t)(ti + 24 + 16ull * i);
+        int64_t of = *(const int64_t *)(uintptr_t)(ti + 32 + 16ull * i), off = of >> 8;
+        if (!(of & 2)) continue;                                  /* not a public base: a catch of it does not match */
+        if (of & 1) off = *(const int64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)obj + (uint64_t)off);   /* virtual: its offset is in the vtable */
+        if (base_at(b, want, obj + (uint64_t)off, at, depth + 1)) return 1;
+    }
+    return 0;
+}
 static int matches(uint64_t ti) {
     void *thrown = *(void **)t_exc;
     t_adj = thrown;
@@ -101,10 +129,10 @@ static int matches(uint64_t ti) {
         return !strcmp(name, "id") || (k && o && [o isKindOfClass:k]);
     }
     if (objc_thrown || objc_catch) return 0;
-    const char *tn = t_ti ? t_ti->name() : "";
-    if (*tn == '*') tn++;
     if (*name == '*') name++;
-    return !strcmp(tn, name);
+    uint64_t at;
+    if (t_ti && base_at((uint64_t)(uintptr_t)t_ti, name, (uint64_t)(uintptr_t)thrown, &at, 0)) { t_adj = (void *)(uintptr_t)at; return 1; }
+    return 0;
 }
 
 /* ---------------------------------------------------------------- phase 2 over the program's frames */

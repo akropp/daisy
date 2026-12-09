@@ -102,8 +102,22 @@ static void map_image(const m64_image *I) {
     close(fd);
 }
 
-static uint64_t host_sym(const char *nm) {
+/* libdaisycxx.dylib (tools/cxx_kit.py): beside the program, or in the app's Frameworks */
+static void *g_cxx;
+static void *cxx_lib(void) {
+    if (g_cxx) return g_cxx;
+    char exe[2048], p[2200]; uint32_t n = sizeof exe;
+    if (_NSGetExecutablePath(exe, &n)) m64_die("the executable's path is too long");
+    char *s = strrchr(exe, '/'); if (s) *s = 0;
+    snprintf(p, sizeof p, "%s/libdaisycxx.dylib", exe); g_cxx = dlopen(p, RTLD_NOW | RTLD_LOCAL);
+    if (!g_cxx) { snprintf(p, sizeof p, "%s/../Frameworks/libdaisycxx.dylib", exe); g_cxx = dlopen(p, RTLD_NOW | RTLD_LOCAL); }
+    if (!g_cxx) m64_die("the program's C++ library (libdaisycxx.dylib, beside the program or in the app's Frameworks) is missing: %s", dlerror());
+    return g_cxx;
+}
+static uint64_t host_sym(const char *nm, int cxx) {
     uint64_t v = m64_raw_key(nm);
+    /* a libc++ import: the x86-64-layout libc++ first (it re-exports libc++abi) */
+    if (!v && cxx) v = (uint64_t)(uintptr_t)dlsym(cxx_lib(), nm);
     if (!v) v = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, nm);
     if (!v && strchr(nm, '$')) {
         /* x86-64's variants (stat$INODE64, fopen$DARWIN_EXTSN, write$UNIX2003): arm64 has only the one function */
@@ -117,13 +131,14 @@ static void bind_image(const m64_image *I) {
     for (uint32_t i = 0; i < I->nbind; i++) {
         const m64_bind *b = &I->binds[i];
         const char *nm = b->sym;   /* the C name (build_m64.py took the Mach-O underscore off) */
-        uint64_t v = host_sym(nm);
+        uint64_t v = host_sym(nm, b->flags & M64_CXX);
         if (!v && !(b->flags & M64_WEAK)) {
             if ((b->flags & M64_CODE) && g_nmiss < MAXMISS) {
                 uint32_t k = g_nmiss++; g_missn[k] = nm; v = (uint64_t)(uintptr_t)&g_missk[k]; m64_raw_add(v, raw_missing);
             } else fprintf(stderr, "m64: the Mac has no %s (a data symbol %s uses; it reads 0)\n", nm, I->name);
         }
         if (v && (b->flags & M64_CODE) && b->sig >= 0) m64_native_add(v, b->sig);
+        else if (v && (b->flags & M64_SRET) && !m64_raw_key(nm)) m64_native_add(v, M64_SIG_SRET);
         ST64(0, b->addr, v ? v + (uint64_t)b->addend : 0);
     }
     if (I->ntlv) {

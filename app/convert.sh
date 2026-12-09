@@ -364,11 +364,14 @@ if [ -d "$MA/Contents/MacOS" ] && [ "$HOSTARCH" = arm64 ]; then
         cp -R "$MA" "$B/$t.app" && cp "$B/m64/program" "$B/$t.app/Contents/MacOS/$m64main" && mkdir -p "$B/$t.app/Contents/Resources" \
             && cp "$B/m64/program.img" "$B/$t.app/Contents/Resources/m64.img" || { echo "FAILED: could not assemble the app"; exit 1; }
         for f in "$B"/m64/program.[0-9]*.img; do [ -f "$f" ] || continue; k=${f##*/program.}; cp "$f" "$B/$t.app/Contents/Resources/m64.$k"; done
+        # a C++ program's libc++ with x86-64's layouts (tools/cxx_kit.py): the program finds it in the app's Frameworks
+        if [ -f "$B/m64/libdaisycxx.dylib" ]; then mkdir -p "$B/$t.app/Contents/Frameworks" && cp "$B/m64/libdaisycxx.dylib" "$B/$t.app/Contents/Frameworks/"; fi
         hk=0
         for f in ${m64helpers[@]+"${m64helpers[@]}"}; do
             hk=$((hk + 1)); rel=${f#"$MA/"}; hn=$(basename "$f")
             echo "STAGE Rewriting $hn for Apple silicon"
             if MACOSX_DEPLOYMENT_TARGET=11.0 "$PY" -I -B "$K/kit/tools/build_m64.py" "$f" "$B/m64h$hk" >> "$B/build.log" 2>&1; then
+                [ -f "$B/m64h$hk/libdaisycxx.dylib" ] && { mkdir -p "$(dirname "$B/$t.app/$rel")/../Frameworks"; cp "$B/m64h$hk/libdaisycxx.dylib" "$(dirname "$B/$t.app/$rel")/../Frameworks/"; }
                 hr="$(dirname "$B/$t.app/$rel")/../Resources"; mkdir -p "$hr" && cp "$B/m64h$hk/program" "$B/$t.app/$rel" \
                     && cp "$B/m64h$hk/program.img" "$hr/$hn.m64.img" && for g in "$B/m64h$hk"/program.[0-9]*.img; do [ -f "$g" ] || continue; cp "$g" "$hr/$hn.m64.${g##*/program.}"; done
             else

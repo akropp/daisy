@@ -19,6 +19,8 @@
 #          the console; skipped otherwise)
 #   o2     exceptions (batch 2): thrown by Foundation or by the program, caught by class and superclass, @finally,
 #          rethrow, and through a block Foundation runs
+#   cx1    batch 4: C++ on libc++ (strings both sizes, to_string, streams, containers, exceptions by base class,
+#          virtuals, typeid, dynamic_cast, threads)
 #   l1     batch 3: a library of the program's own (@rpath) and a plug-in bundle (dlopen/dlsym, NSBundle), a class
 #          subclassed across images, the library's __thread variable, an exception thrown in the library
 # Prints PASS / FAIL / KNOWN-GAP / SKIP per test; the exit status is the number of failures.
@@ -35,7 +37,7 @@ fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
 
 # the unit test first: it needs no lifter and no capstone run
 if clang++ -x objective-c++ -arch arm64 -O1 -w -I "$H/runtime/m64" -I "$H/runtime/arm64" -c "$H/runtime/m64/m64exc.mm" -o "$W/m64exc.o" > "$W/abi_test.build.log" 2>&1 \
-   && clang -arch arm64 -O1 -w -fexceptions -fobjc-exceptions -I "$H/runtime/m64" -I "$H/runtime/arm64" "$T/abi_test.m" "$H/runtime/m64/m64glue.c" "$H/runtime/m64/m64abi.c" \
+   && clang -arch arm64 -O1 -w -fexceptions -fobjc-exceptions -I "$H/runtime/m64" -I "$H/runtime/arm64" "$T/abi_test.m" "$T/abi_cxx.cpp" "$H/runtime/m64/m64glue.c" "$H/runtime/m64/m64abi.c" \
         "$W/m64exc.o" -framework Foundation -lffi -lobjc -lc++ -o "$W/abi_test" >> "$W/abi_test.build.log" 2>&1 && bounded 60 "$W/abi_test" > "$W/abi_test.out" 2>&1; then
     pass "abi: $(tail -1 "$W/abi_test.out")"
 else fail "abi: $(grep -m3 -E 'FAIL|error|fault' "$W/abi_test.out" "$W/abi_test.build.log" | tr '\n' ' ')"; fi
@@ -44,7 +46,7 @@ gui=1; /bin/launchctl managername 2>/dev/null | grep -q Aqua || gui=0
 one() {   # one <name> <source> <min macOS> <frameworks> [known-gap reason]
     local n=$1 src=$2 min=$3 fw=$4 gap=${5:-} lang=() d="$W/$1"
     mkdir -p "$d"
-    case "$src" in *.m) lang=(-fobjc-arc);; esac
+    case "$src" in *.m) lang=(-fobjc-arc);; *.cpp) lang=(-std=c++17);; esac
     clang -arch x86_64 -O1 -isysroot "$SDK" -mmacosx-version-min="$min" ${lang[@]+"${lang[@]}"} $fw -o "$d/x86" "$T/$src" > "$d/build.log" 2>&1 \
         || { fail "$n: the x86_64 test program did not build ($(head -2 "$d/build.log" | tr '\n' ' '))"; return; }
     clang -arch arm64 -O1 -isysroot "$SDK" ${lang[@]+"${lang[@]}"} $fw -o "$d/native" "$T/$src" >> "$d/build.log" 2>&1 \
@@ -92,6 +94,7 @@ if [ "$gui" = 1 ]; then one app1 app1.m 11.0 "-framework Cocoa"
 elif [ "$(/usr/bin/stat -f %Su /dev/console 2>/dev/null)" = "$(id -un)" ]; then app_via_open app1 app1.m "-framework Cocoa"
 else echo "SKIP app1: no window server here and $(id -un) is not the user logged in at the console (log in there, or run from its Terminal)"; fi
 one o2 o2.m 11.0 "-framework Foundation"
+one cx1 cx1.cpp 11.0 "-lc++"
 # l1: the program's own library and a plug-in bundle (batch 3): built into a folder each (x86/, native/), the
 # rewritten program beside copies of them (as an app keeps them), the plug-in named with --with
 l1() {

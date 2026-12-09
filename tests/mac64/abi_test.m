@@ -41,13 +41,22 @@ static void G5(cpu_t *c) { int64_t s = (int64_t)(c->r[7] + c->r[6] + c->r[2] + c
 /* batch 2: an exception through a program frame, a signal at the next dispatch, a typed callback */
 static uint64_t key_sigaction, landed_rax, landed_rdx, sig_rip; static int sig_seen; static char caught_class[64];
 static void push_call(cpu_t *c, uint64_t ra, uint64_t to) { c->r[4] -= 8; ST64(0, c->r[4], ra); c->eip = to; }
-static void throw_it(void) { [NSException raise:@"M64Test" format:@"thrown by the Mac"]; }
+/* batch 4: the C++ half (abi_cxx.cpp) */
+void m64t_throw_range(void); const void *m64t_ti_exception(void); const void *m64t_ti_runtime(void); const char *m64t_what(void *);
+void *__cxa_begin_catch(void *); void __cxa_end_catch(void);
+static int throw_cxx; static char caught_what[64];
+static void throw_it(void) { if (throw_cxx) m64t_throw_range(); [NSException raise:@"M64Test" format:@"thrown by the Mac"]; }
 void objc_end_catch(void); id objc_begin_catch(void *);
 /* G6: F calls throw_it (the Mac); its call site's return address is A(6) + 5 */
 static void G6(cpu_t *c) { push_call(c, A(6) + 5, (uint64_t)(uintptr_t)throw_it); MUSTTAIL return a64_go(c); }
 /* G7: F's landing pad: what the program's catch does (objc_begin_catch / end), then F returns */
-static void G7(cpu_t *c) { landed_rax = c->r[0]; landed_rdx = c->r[2]; id o = objc_begin_catch((void *)(uintptr_t)c->r[0]);
-    snprintf(caught_class, sizeof caught_class, "%s", object_getClassName(o)); objc_end_catch(); ret(c); MUSTTAIL return a64_go(c); }
+static void G7(cpu_t *c) { landed_rax = c->r[0]; landed_rdx = c->r[2];
+    if (throw_cxx) { void *o = __cxa_begin_catch((void *)(uintptr_t)c->r[0]); snprintf(caught_what, sizeof caught_what, "%s", m64t_what(o)); __cxa_end_catch(); }
+    else { id o = objc_begin_catch((void *)(uintptr_t)c->r[0]); snprintf(caught_class, sizeof caught_class, "%s", object_getClassName(o)); objc_end_catch(); }
+    ret(c); MUSTTAIL return a64_go(c); }
+/* batch 4: a host function returning a 32-byte structure in memory, called untyped as a C++ import marked M64_SRET */
+typedef struct { long a, b, c, d; } quad;
+static quad mkquad(long x, long y) { quad q = {x, y, x + y, x * y}; return q; }
 /* G8: a signal handler of the program's: (sig, siginfo, ucontext) */
 static void G8(cpu_t *c) { sig_seen = (int)c->r[7]; uint64_t mc = LD64(0, c->r[2] + 48); sig_rip = LD64(0, mc + 16 + 128); ret(c); MUSTTAIL return a64_go(c); }
 static uint8_t sigact[16];
@@ -128,6 +137,7 @@ int main(void) {
         P->urules = urule; P->nurule = 1;
     }
     { uint64_t h = A(8); memcpy(sigact, &h, 8); }
+    uint8_t *ttype_slot = fake + 0x2000 + 12;   /* the LSDA's one type entry (filter 1), after the 12 header/call-site/action bytes */
 
     /* 1. a printf-like call: integers, a double and a string after the format, al = 1 */
     {
@@ -281,6 +291,28 @@ int main(void) {
         static const char *const enc2[] = {"d", "^?"};   /* another key: a fresh parse with no prototype */
         m64_call_host(c, (void *)apply_rect, enc2, 2, 0, -1, 0, 0);
         arm("negative control: the same callback untyped does not see the rect", xd(c, 0) != 30, "%g", xd(c, 0));
+    }
+    /* 22. batch 4: a function returning in memory, untyped (a C++ import): the result's address from rdi into x8,
+       the arguments from rsi on, rax = the address */
+    {
+        quad q = {0}; cpu_t *c = prep(0, 0);
+        c->r[7] = (uint64_t)(uintptr_t)&q; c->r[6] = 6; c->r[2] = 7;
+        m64_call_generic_sret(c, (void *)mkquad);
+        arm("an untyped call returning in memory: x8 = the program's buffer (rdi), x0/x1 = rsi/rdx, rax = the buffer",
+            q.a == 6 && q.b == 7 && q.c == 13 && q.d == 42 && c->r[0] == (uint64_t)(uintptr_t)&q, "%ld %ld %ld %ld", q.a, q.b, q.c, q.d);
+    }
+    /* 23-24. batch 4: a C++ exception the Mac throws (std::out_of_range), caught by the program's catch of a public base */
+    {
+        const void *ti = m64t_ti_exception(); memcpy(ttype_slot, &ti, 8); throw_cxx = 1; caught_what[0] = 0; landed_rdx = 0;
+        m64_call(A(6), 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        arm("std::out_of_range from the Mac lands in the program's catch (std::exception &): selector 1, what() through the base",
+            landed_rdx == 1 && !strcmp(caught_what, "index 9 of 3"), "rdx %llu what \"%s\"", (unsigned long long)landed_rdx, caught_what);
+        int got = 0;
+        ti = m64t_ti_runtime(); memcpy(ttype_slot, &ti, 8);
+        @try { m64_call(A(6), 0, 0, 0, 0, 0, 0, 0, 0, 0); } @catch (id e) { got = 1; } @catch (...) { got = 2; }
+        arm("negative control: a catch of std::runtime_error (not a base of out_of_range) does not take it; it reaches the Mac's caller",
+            got == 2 && m64_cpu()->depth == 0, "got %d depth %u", got, m64_cpu()->depth);
+        throw_cxx = 0;
     }
     printf("abi_test: %d ok, %d failed\n", oks, fails);
     return fails != 0;

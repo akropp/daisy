@@ -49,7 +49,7 @@ python3 pe2mac/macho64.py <program>           what the front end reads from a pr
 | 1 | a command-line C/ObjC program and a simple Cocoa app (window, view subclass, delegate, timer); `tests/mac64` | `tests/mac64/run.sh` on Apple silicon: the ABI check, the C programs and the Objective-C program PASS; the Cocoa app not yet run; the unit test passes (16 arms) |
 | 2 | exceptions through the program's frames; signals delivered at the next dispatch or loop back-edge with an x86-64 ucontext; typed callbacks (function pointers whose prototype the SDK spells, blocks with a signature) | written; the unit test passes 21 arms (an NSException landing in the program's @catch, one passing to the Mac's caller, a signal raised mid-call, a rect-taking callback typed vs untyped); its run is in progress |
 | 3 | the app's own libraries and frameworks (x86_64 dylibs in the bundle: lifted with the program, one image each), plug-ins and bundles loaded at run time (`dlopen` of an x86_64 Mach-O), helper programs in the app | written; `tests/mac64/l1` (a library by `@rpath`, a plug-in bundle by `dlopen` and `NSBundle`); its run is in progress; not yet a real app |
-| 4 | C++ programs: the x86-64 libc++ ABI differs from arm64's (std::string's layout), so libc++ is lifted with the program as arm2x86 does the reverse | |
+| 4 | C++ programs: the x86-64 libc++ ABI differs from arm64's (std::string's layout, type_info comparison), so the program's libc++ imports go to LLVM's libc++ built for arm64 with x86-64's choices (`tools/cxx_kit.py`) | written; `tests/mac64/cx1`, abi_test arms 22-24 |
 | 5 | AVX (the lifter's VEX forms are there; `a64_cpuid` offers SSE4.2 until then), Metal and OpenGL apps, JIT-using apps (refused by name: they write code while running) | |
 
 ## 3. Exceptions and signals (batch 2)
@@ -85,9 +85,28 @@ python3 pe2mac/macho64.py <program>           what the front end reads from a pr
 - Other programs in the app (a helper in `Contents/MacOS`, an XPC service, a login item) are rewritten one by one,
   each with its image in the `Resources` beside it (`<name>.m64.img`).
 
-## 5. Known limits
+## 5. C++ programs (batch 4)
 
-- A C++ catch of a base class of the thrown type is not matched (only the exact type, `...`, and Objective-C classes).
-- C++ programs in general: batch 4 (libc++'s layouts).
+- The program's own code holds libc++'s templates expanded with x86-64's layouts. Apple's arm64 libc++ lays a
+  std::string out differently (its "alternate" layout) and compares type_info differently, so the program's libc++
+  imports are bound to `libdaisycxx.dylib`: LLVM's libc++ (pinned source, Apache 2.0 with LLVM's exception) built for
+  arm64 by `tools/cxx_kit.py` with the classic string layout and address comparison of type_info, Apple's libc++abi
+  under it (re-exported). It goes beside the program (`Contents/Frameworks` in an app). Measured: a std::string made
+  through it has x86-64's bytes ("abc": first byte 6; a long one: capacity with bit 0 set).
+- Its inline namespace is `std::__d`; the program's `std::__1` names are renamed to it when bound. libc++'s template
+  instantiations are weak definitions that dyld merges across images by name: under `std::__1` the Mac's own libc++
+  (which the system frameworks load) took them over.
+- A function that returns a class in memory (std::to_string's std::string) takes the result's address in rdi on
+  x86-64 and in x8 on arm64; the kit lists those functions from its own debug information, and such calls are made
+  with the address moved (`m64_call_generic_sret`).
+- Exceptions: a C++ catch matches the thrown type or any public base (the Itanium type_info chain), by name.
+
+## 6. Known limits
+
+- A virtual function of the program's that the library calls and that returns a class in memory (an
+  `error_category::message` override) gets its result address in x8, not rdi: not converted yet.
+- `long double` (80-bit on x86-64, 64-bit on arm64) in libc++ calls is not converted.
+- `typeid(...).name()` of a libc++ type reads `std::__d` where the Intel Mac said `std::__1`.
+- A program's own replacement of `operator new`/`delete` is not merged into the library's allocations.
 - Struct arguments to untyped callbacks (function pointers stored in structures and called by the Mac) are not
   converted.
