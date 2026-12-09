@@ -43,13 +43,20 @@
 #   --work <folder>        where the sandboxes, logs and results go (default .scratch/regress13/<UTC time> here)
 #   --only <ERE>           only inputs whose "<category>/<name>" matches
 #   --convert-timeout <s>  per conversion (default 3600)        --run-timeout <s>  per program run (default 60)
-#   --no-suites            skip the suites   --heavy  also the arm64 glibc proof (minutes, several GB)
+#   --no-suites            skip the suites   --heavy  also the heavy suites: the Linux glibc proofs of every
+#                          architecture, the 32-bit Windows smoke, the Swing app through convert.sh (minutes each)
+#   --final                the release run: --heavy, and every app closed for this release (tests/regress13/final.list)
+#                          must be in the corpus; one missing is a FAIL, never a silent pass by omission
 #   --keep                 keep converted apps and their DAISY folders (default: removed after the checks, logs kept;
 #                          the EICAR test file is removed either way)
 #   --selftest             run this script on a made-up app and corpus (a stub convert.sh) and check its verdicts,
 #                          its timeouts and orphan cleanup, the EICAR clean-up: nothing of the real Mac is touched
 # Suites (from this checkout): every kit tool's --selftest with the app's own Python, tests/linux/build.sh,
-# tests/java/build.sh, tests/unity/*_test.sh. A suite whose tools are missing is UNKNOWN, never PASS.
+# tests/java/build.sh, tests/unity/*_test.sh; with --heavy also tests/linux-a64/glibc/proof.sh, tests/linux/dyn32/proof.sh
+# (i386), tests/linux-arm32/proof.sh, tests/linux-glift/glibc/proof.sh (riscv64, ppc64le, mips64el, mipsel, dynamic),
+# tests/m32smoke/run.sh and tests/java/swingapp.sh (the app itself is the DAISY.app given). A suite whose tools are
+# missing is UNKNOWN, never PASS. The end is a table of every check, one line each; tests/regress13/table.sh puts the
+# results.tsv of several Macs side by side.
 # Environment: DAISY_ARCH (passed to convert.sh), REGRESS_VST3_VALIDATOR / REGRESS_CLAP_VALIDATOR (paths, else
 # PATH), REGRESS_AU_REAL=1 (auval reads the account's real Components folder, not $HOME: this lets the run copy a
 # converted component there for the check and remove it after; one already there under that name is never touched),
@@ -66,7 +73,7 @@ H=$(cd "$(dirname "$0")/../.." && pwd)
 # the system's own tools first: a user folder on PATH may hold its own "env" or "grep" (one such env ran nothing and
 # returned 0); compilers and validators from other folders are still found after these
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
-DRY=""; WORK=""; ONLY=""; CT=3600; RT=60; SUITES=1; HEAVY=""; KEEP=""
+DRY=""; WORK=""; ONLY=""; CT=3600; RT=60; SUITES=1; HEAVY=""; KEEP=""; FINAL=""
 while [ $# -gt 0 ]; do
     case "$1" in
     --selftest) exec /bin/bash "$H/tests/regress13/selftest.sh" "$0";;
@@ -77,6 +84,7 @@ while [ $# -gt 0 ]; do
     --run-timeout) RT="$2"; shift;;
     --no-suites) SUITES="";;
     --heavy) HEAVY=1;;
+    --final) HEAVY=1; FINAL=1;;
     --keep) KEEP=1;;
     -h|--help) usage; exit 0;;
     --) shift; break;;
@@ -207,7 +215,34 @@ suite_list() {   # name <tab> status (run|UNKNOWN: why|SKIP: why)
     printf 'unity-cert\trun\nunity-sockpair\trun\n'
     if [ "$HOSTARCH" = x86_64 ]; then printf 'unity-ftnptr\trun\nunity-tls_bridge\trun\n'
     else printf 'unity-ftnptr\tSKIP: builds x86_64 only (the Intel Mac runs it)\nunity-tls_bridge\tSKIP: builds x86_64 only (the Intel Mac runs it)\n'; fi
-    if [ -n "$HEAVY" ]; then printf 'a64-glibc-proof\trun\n'; fi
+    if [ -n "$HEAVY" ]; then
+        printf 'a64-glibc-proof\trun\n'
+        if command -v ld.lld >/dev/null 2>&1; then printf 'i386-glibc-proof\trun\n'
+        else printf 'i386-glibc-proof\tUNKNOWN: no ld.lld on this Mac to link the i386 test program\n'; fi
+        printf 'arm32-glibc-proof\trun\n'
+        for m in riscv64 ppc64le mips64el mipsel; do printf 'glift-%s-glibc-proof\trun\n' "$m"; done
+        local lw="${LLVM_WIN:-/opt/homebrew/opt/llvm/bin}"
+        if [ -x "$lw/clang" ] && [ -x "$lw/llvm-dlltool" ] && command -v "${LLD_LINK:-lld-link}" >/dev/null 2>&1; then printf 'm32smoke\trun\n'
+        else printf 'm32smoke\tUNKNOWN: no Windows-target clang/llvm-dlltool in %s or no %s (LLVM_WIN, LLD_LINK)\n' "$lw" "${LLD_LINK:-lld-link}"; fi
+        if ! launchctl print "gui/$(id -u)" >/dev/null 2>&1; then printf 'swingapp\tUNKNOWN: nobody is logged in at this Mac'"'"'s screen (a window cannot open)\n'
+        elif command -v javac >/dev/null 2>&1 || [ -x "$JAVA_HOME/bin/javac" ] || find "$HOME/Library/Caches/DAISY/java" -path '*/bin/javac' 2>/dev/null | grep -q .; then printf 'swingapp\trun\n'
+        else printf 'swingapp\tUNKNOWN: no javac (JDK, or the kit java2mac fetches)\n'; fi
+    fi
+}
+
+# ---- the release run: every app closed for this release must be in the corpus (--final) ----
+FINAL_LIST="$H/tests/regress13/final.list"
+final_check() {   # final_check <say|plan>: one line per required app, found in the plan or not
+    local cre cnt nre what have
+    [ -f "$FINAL_LIST" ] || { [ "$1" = say ] && say FAIL "final/(list)" 0 "no $FINAL_LIST"; [ "$1" = plan ] && echo "PLAN  FINAL        no $FINAL_LIST: a real run FAILS"; return; }
+    while IFS=';' read -r cre cnt nre what; do
+        case "$cre" in ''|\#*) continue;; esac
+        cre=$(echo "$cre" | tr -d ' '); cnt=$(echo "$cnt" | tr -d ' '); nre=$(echo "$nre" | sed 's/^ *//;s/ *$//'); what=$(echo "$what" | sed 's/^ *//;s/ *$//')
+        have=$(awk -F'\t' -v c="^($cre)\$" '$8 == "corpus" && $3 == "pass" && $1 ~ c {print $2}' "$PLAN" | while read -r q; do basename "$q"; done | grep -cE "$nre")
+        if [ "$1" = plan ]; then printf 'PLAN  required     %-40s %s of %s in the corpus (%s)\n' "final/$what" "$have" "$cnt" "$cre ~ /$nre/"
+        elif [ "$have" -ge "$cnt" ]; then say PASS "final/$what" 0 "$have in the corpus ($cre); each one's own result is its line"
+        else say FAIL "final/$what" 0 "$have of $cnt in the corpus ($cre ~ /$nre/): add it, or the release run passes without it"; fi
+    done < "$FINAL_LIST"
 }
 
 checks_for() {
@@ -244,6 +279,7 @@ if [ -n "$DRY" ]; then
           || echo "PLAN  NO CONTROL   $cat: no input here must stop (its folder inputs are all files, or none): a real run FAILS this category"
     done
     if [ -n "$SUITES" ]; then suite_list | while IFS=$'\t' read -r n st; do printf 'PLAN  suite        %-40s %s\n' "$n" "$st"; done; fi
+    [ -n "$FINAL" ] && final_check plan
     exit 0
 fi
 
@@ -472,9 +508,17 @@ if [ -n "$SUITES" ]; then
         java) run_suite java 1800 /bin/sh "$H/tests/java/build.sh" "$WORK/suites/java/w";;
         unity-*) run_suite "$n" 600 /bin/bash "$H/tests/unity/${n#unity-}_test.sh";;
         a64-glibc-proof) run_suite "$n" 7200 /bin/bash "$H/tests/linux-a64/glibc/proof.sh" "$WORK/suites/$n/w" "$ARCH";;
+        i386-glibc-proof) run_suite "$n" 7200 /bin/sh "$H/tests/linux/dyn32/proof.sh" "$WORK/suites/$n/w";;
+        arm32-glibc-proof) run_suite "$n" 7200 /bin/bash "$H/tests/linux-arm32/proof.sh" "$WORK/suites/$n/w" "$ARCH" all;;
+        glift-*-glibc-proof) m=${n#glift-}; m=${m%-glibc-proof}
+            run_suite "$n" 7200 /bin/bash "$H/tests/linux-glift/glibc/proof.sh" "$m" dynamic "$WORK/suites/$n/w" "$ARCH";;
+        m32smoke) run_suite "$n" 3600 /bin/bash "$H/tests/m32smoke/run.sh" --windowed "$WORK/suites/$n/w";;
+        swingapp) run_suite "$n" 3600 /bin/bash "$H/tests/java/swingapp.sh" "$APP" "$WORK/suites/$n/w";;
         esac
     done < <(suite_list)
 fi
+
+[ -n "$FINAL" ] && final_check say
 
 # ---- every category needs a control that stopped by name ----
 for cat in $(cut -f1 "$PLAN" | sort -u); do
@@ -482,7 +526,10 @@ for cat in $(cut -f1 "$PLAN" | sort -u); do
       || say FAIL "$cat/(controls)" 0 "no input in this category stopped by name: a harness that passes everything would pass here"
 done
 
-# ---- summary ----
+# ---- summary: every check, one line each, then the counts per category ----
+echo; echo "DAISY regression on $HOSTARCH ($(sw_vers -productVersion 2>/dev/null)), converting for $ARCH, checkout $(git -C "$H" rev-parse --short HEAD 2>/dev/null)"
+printf '%-13s %-48s %s\n' RESULT CHECK WHY
+awk -F'\t' '{ printf "%-13s %-48s %s\n", $1, $2, substr($4, 1, 110) }' "$RES" | sort -k2
 echo
 printf '%-12s %5s %5s %13s %8s %5s\n' category PASS FAIL STOP-BY-NAME UNKNOWN SKIP
 awk -F'\t' '{ split($2, a, "/"); c = a[1]; cats[c] = 1; n[c, $1]++ }
