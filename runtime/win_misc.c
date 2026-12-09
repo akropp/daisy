@@ -121,7 +121,7 @@ NATIVE(advapi32, RegQueryValueExA, 6) {
 NATIVE(advapi32, RegSetValueExA, 6) {
     pthread_mutex_lock(&g_rl); reg_load();
     char *k = key_path(a[0], 0); if (!k) { pthread_mutex_unlock(&g_rl); return 6; }
-    regval *v = val_find(k, P(a[1]));
+    regval *v = val_find(k, a[1] ? (char *)P(a[1]) : "");   /* no name: the key's unnamed value (P(0) is not a null pointer on arm64) */
     if (!v && g_nrv < 4096) { v = &g_rv[g_nrv++]; v->key = k; v->name = lower_dup(a[1] ? (char *)P(a[1]) : ""); } else free(k);
     if (v) { free(v->data); v->type = a[3]; v->len = a[5]; v->data = malloc(a[5] + 1); memcpy(v->data, P(a[4]), a[5]); v->data[a[5]] = 0; reg_save(); }
     pthread_mutex_unlock(&g_rl); return 0;
