@@ -132,6 +132,10 @@ NATIVE(imm32, ImmGetCandidateListW, 4) { return 0; }
 NATIVE(user32, LoadKeyboardLayoutA, 2) { return 0x04090409u; }   /* en-US */
 NATIVE(gdi32, GetICMProfileW, 3) { set_last_error(1); return 0; }
 NATIVE(d3d9, D3DPERF_SetOptions, 1) { return 0; }
+/* d3d9.dll's switch for its debug messages (no arguments, nothing to mute here). D3DX looks it up by name around
+   every call it makes and, not finding it, looks again the next time: SFMB's text screens made 66,000 failed
+   lookups in 40 seconds, each one a search and a log line, and drew under 1 frame a second. */
+NATIVE(d3d9, DebugSetMute, 0) { return 0; }
 
 /* ---- C runtime (ucrt names) ---- */
 CDECL(msvcrt, mbrlen) { mbstate_t st; memset(&st, 0, sizeof st); return (uint32_t)mbrlen(P(a[0]), a[1], &st); }
