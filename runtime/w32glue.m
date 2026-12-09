@@ -774,7 +774,21 @@ CAMetalLayer *pe2_window_layer(uint32_t h) {
     if (pthread_main_np()) b(); else dispatch_sync(dispatch_get_main_queue(), b);
     return ly;
 }
-void pe2_window_size(uint32_t h, int *cw, int *ch) { *cw = 800; *ch = 600; if (h && w64_view(P(h))) w64_client_size(P(h), cw, ch); if (*cw <= 0) *cw = 800; if (*ch <= 0) *ch = 600; }
+void pe2_window_size(uint32_t h, int *cw, int *ch) { *cw = 800; *ch = 600; if (!h) return;
+    static WINAPI64 int (*gcr)(void *, int32_t *); if (!gcr) gcr = nfn("user32.dll", "GetClientRect");
+    int32_t r[4] = {0}; if (gcr && gcr(P(h), r)) { *cw = r[2]; *ch = r[3]; } if (*cw <= 0) *cw = 800; if (*ch <= 0) *ch = 600; }   /* a child window too: it has no view of its own */
+/* A Direct3D frame for a window with no layer of its own (a child window: an editor's document view). It is drawn
+   into the window's client area as SetDIBitsToDevice draws, so it is clipped and shown like the window's own painting. */
+int pe2_window_blit(uint32_t h, const void *px, int w, int ht) {
+    static WINAPI64 int (*isw)(void *); static WINAPI64 void *(*gdc)(void *); static WINAPI64 int (*rdc)(void *, void *);
+    static WINAPI64 int (*sdb)(void *, int, int, uint32_t, uint32_t, int, int, uint32_t, uint32_t, const void *, const uint8_t *, uint32_t);
+    if (!sdb) { isw = nfn("user32.dll", "IsWindow"); gdc = nfn("user32.dll", "GetDC"); rdc = nfn("user32.dll", "ReleaseDC"); sdb = nfn("gdi32.dll", "SetDIBitsToDevice"); }
+    if (!isw || !gdc || !rdc || !sdb || !isw(P(h))) return 0;
+    uint32_t bi[10] = {40, (uint32_t)w, (uint32_t)-ht, 1 | 32 << 16};   /* 32 bits a pixel, top row first */
+    void *d = gdc(P(h)); if (!d) return 0;
+    sdb(d, 0, 0, (uint32_t)w, (uint32_t)ht, 0, 0, 0, (uint32_t)ht, px, (const uint8_t *)bi, 0); rdc(P(h), d);
+    return 1;
+}
 void pe2_set_mode(uint32_t h, int mw, int mh) { (void)h; (void)mw; (void)mh; }
 void pe2_pump_events(void) {}
 void pe2_autoclick_frame(uint64_t f) { (void)f; }

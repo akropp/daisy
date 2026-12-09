@@ -27,6 +27,7 @@ NSView *pe2_dc_view(uint32_t dc);
 NSView *pe2_hwnd_view(uint32_t h) { wnd *w = W(h); return w ? w->view : pe2_dc_view(0); }   /* DirectDraw: runtime/ddraw.m */
 NSView *pe2_dc_view(uint32_t dc) { for (int i = (int)g_nw - 1; i >= 0; i--) if (g_w[i].hwnd && g_w[i].view) return g_w[i].view; return nil; }
 void pe2_window_size(uint32_t h, int *cw, int *ch) { wnd *w = W(h); *cw = w ? w->w : 800; *ch = w ? w->h : 600; }
+int pe2_window_blit(uint32_t h, const void *px, int w, int ht) { (void)h; (void)px; (void)w; (void)ht; return 0; }   /* every window here has its own layer */
 
 typedef struct { char name[64]; uint32_t wndproc, style, cursor; } wclass;
 static wclass g_cls[32]; static uint32_t g_ncls;

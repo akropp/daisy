@@ -16,6 +16,7 @@ CAMetalLayer *pe2_window_layer(gp h);
 __attribute__((weak)) void pe2_layer_trace(CAMetalLayer *ly);
 __attribute__((weak)) int pe2_present_surface(CAMetalLayer *ly, id<MTLTexture> src, id<MTLCommandBuffer> cb, void (*draw)(id<MTLTexture>, id<MTLTexture>));
 void pe2_window_size(gp h, int *cw, int *ch);
+int pe2_window_blit(gp h, const void *px, int w, int ht);
 void pe2_d3d_caps(uint32_t *c);
 device *g_dev;
 
@@ -433,9 +434,9 @@ static CAMetalLayer *present_to(device *d, gp hwnd, const int32_t *src, uint32_t
     if (src) { l = src[0] < 0 ? 0 : src[0]; t = src[1] < 0 ? 0 : src[1]; if (src[2] < r) r = src[2]; if (src[3] < b) b = src[3]; }
     if (r <= l || b <= t) return nil;
     *sx = l; *sy = t; *sw = r - l; *sh = b - t;
+    if (!src) { int cw, ch; pe2_window_size(hwnd, &cw, &ch); if ((uint32_t)cw < *sw) *sw = cw; if ((uint32_t)ch < *sh) *sh = ch; }
     CAMetalLayer *ly = pe2_window_layer(hwnd); if (!ly) return nil;
     if (ly.device != d->dev) { ly.device = d->dev; ly.pixelFormat = MTLPixelFormatBGRA8Unorm; ly.framebufferOnly = NO; }
-    if (!src) { int cw, ch; pe2_window_size(hwnd, &cw, &ch); if ((uint32_t)cw < *sw) *sw = cw; if ((uint32_t)ch < *sh) *sh = ch; }
     if (ly.drawableSize.width != *sw || ly.drawableSize.height != *sh) { ly.drawableSize = CGSizeMake(*sw, *sh); [CATransaction flush]; }
     return ly;
 }
@@ -445,8 +446,17 @@ static uint32_t present(device *d, const int32_t *src, gp over) {
         g_total_frames++;
         if (over && d->layer && pe2_window_layer(over) == d->layer) over = 0;     /* the device's own window, named again */
         if (over || !d->layer) {
-            uint32_t sx, sy, sw, sh; CAMetalLayer *ly = over ? present_to(d, over, src, &sx, &sy, &sw, &sh) : nil;
+            uint32_t sx = 0, sy = 0, sw = 0, sh = 0; CAMetalLayer *ly = over ? present_to(d, over, src, &sx, &sy, &sw, &sh) : nil;
             id<CAMetalDrawable> dr = ly ? [ly nextDrawable] : nil;
+            /* a window with no layer of its own (a child window): the frame is read back and drawn into it */
+            if (over && !ly && sw && sh && d->bb->parent->tex.pixelFormat == MTLPixelFormatBGRA8Unorm) {
+                id<MTLBuffer> b = [[d->dev newBufferWithLength:(NSUInteger)sw * sh * 4 options:MTLResourceStorageModeShared] autorelease];
+                id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder];
+                [be copyFromTexture:d->bb->parent->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(sx, sy, 0) sourceSize:MTLSizeMake(sw, sh, 1)
+                           toBuffer:b destinationOffset:0 destinationBytesPerRow:sw * 4 destinationBytesPerImage:(NSUInteger)sw * sh * 4];
+                [be endEncoding]; cmd_commit(d, 1); cmd_begin(d);
+                pe2_window_blit(over, b.contents, (int)sw, (int)sh);
+            }
             if (dr) {
                 if (sw > dr.texture.width) sw = (uint32_t)dr.texture.width; if (sh > dr.texture.height) sh = (uint32_t)dr.texture.height;
                 id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder];
