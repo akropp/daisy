@@ -24,12 +24,14 @@ Read from the assemblies' own metadata (names, versions, references), in this or
 
 1. `MonoGame.Framework.dll` in the folder: its references name the build. SharpDX -> **WindowsDX**: the DesktopGL
    build of the same version replaces it and SharpDX*.dll leave; if the game's own code references SharpDX, the
-   program is refused by name (Direct3D calls of its own cannot move to OpenGL by a swap). OpenTK -> WindowsGL,
-   refused (no DesktopGL line to swap in). Neither -> **DesktopGL**: kept as shipped (games ship modified MonoGame
-   builds), only the native libraries are added. Before 3.7: refused (SDL came through a Mono dllmap then).
+   game keeps WindowsDX and SharpDX, whose Direct3D 11 calls go to DAISY's own Direct3D 11 (a swap cannot move Direct3D
+   calls of its own onto OpenGL). OpenTK -> WindowsGL, and MonoGame before 3.7: the nearest DesktopGL build takes its
+   place. Neither -> **DesktopGL**: kept as shipped (games ship modified MonoGame builds), only the native libraries
+   are added.
 2. `FNA.dll` in the folder -> **FNA game**: its own FNA.dll is kept (the version it was tested with).
-3. Any assembly referencing `Microsoft.Xna.Framework*` -> **XNA**. Version 4.0 only (FNA is XNA 4.0); XNA 3.x is
-   refused by name. XNA's own files, if the game ships them, leave the build.
+3. Any assembly referencing `Microsoft.Xna.Framework*` -> **XNA**. 4.0 onto FNA (FNA is XNA 4.0); XNA 3.x onto FNA
+   too, with netfix listing the members 3.x had and 4.0 removed. XNA's own files, if the game ships them, leave the
+   build.
 
 ## XNA -> FNA
 
