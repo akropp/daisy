@@ -82,6 +82,14 @@ fi
 [ -d "$MANAGED" ] || die "no Managed folder at $MANAGED"
 say "Unity $VER, Mono ($FLAVOUR, for $TARGET), $(ls "$MANAGED"/*.dll | wc -l | tr -d ' ') assemblies, arches: $ARCHES"
 MINGW=i686-w64-mingw32   # the 32-bit Windows toolchain (Homebrew's mingw-w64): only the win32 build uses it
+# the folders mingw's gcc searches for <...> headers: the one holding windows.h first (its parent is the sysroot the
+# offsets tool reads), then gcc's own (stddef.h, stdarg.h)
+mingw_includes() {
+    local l; l=$(echo | "$MINGW-gcc" -xc -E -v - 2>&1 | sed -n '/^#include <...> search starts here:/,/^End of search list/p' | sed '1d;$d' | sed 's/^ *//')
+    while IFS= read -r q; do [ -f "$q/windows.h" ] && (cd "$q" && pwd -P); done <<<"$l"
+    while IFS= read -r q; do [ -n "$q" ] && [ ! -f "$q/windows.h" ] && (cd "$q" 2>/dev/null && pwd -P); done <<<"$l"
+    return 0
+}
 if [ "$TARGET" = win32 ] && [ "$DRY" != 1 ]; then
     command -v "$MINGW-gcc" >/dev/null || die "the win32 build needs $MINGW-gcc (mingw-w64), which is not installed"
 fi
@@ -180,6 +188,12 @@ COMMON="--disable-nls --disable-mcs-build --disable-btls --disable-dtrace --enab
 if [ ! -x "$SRC/configure" ]; then
     if [ -f "$AUTOGEN" ] && [ -f "$PIN" ] && { [ "$DRY" = 1 ] || [ "$(git -C "$SRC" rev-parse HEAD)" = "$(cat "$PIN")" ]; }; then
         run tar -xzf "$AUTOGEN" -C "$SRC" || die "the shipped configure output did not unpack"
+        # one time for every generated file, later than the patches: make never sees configure older than
+        # aclocal.m4 or a patched configure.in newer than configure, and never re-runs autotools this Mac lacks
+        if [ "$DRY" != 1 ]; then
+            touch "$SRC/.daisy-autogen-time"
+            tar -tzf "$AUTOGEN" | while IFS= read -r g; do touch -c -r "$SRC/.daisy-autogen-time" "$SRC/$g"; done
+        fi
     elif [ "$DRY" = 1 ] || { command -v autoreconf >/dev/null && command -v libtoolize >/dev/null; }; then
         ( cd "$SRC" 2>/dev/null || [ "$DRY" = 1 ]; run env NOCONFIGURE=1 ./autogen.sh ) || die "autogen failed"
     else
@@ -192,7 +206,10 @@ build() {   # build <kind compiler|runtime> <arch> <prefix>
     local cc="clang -arch $a -isysroot $SDK -mmacosx-version-min=$MINOS" flags="$COMMON $(gcflags)"
     run mkdir -p "$b"
     local extra=
-    [ "$FLAVOUR" = legacy ] && [ "$HOSTARCH" != x86_64 ] && die "the legacy runtime is built on an Intel Mac: Mono 2.6 has no offsets tool for a cross compiler"
+    # Mono 2.6 has no cross compiler support worth the name (no offsets tool, its Win32 and arch choices are the
+    # host's): its x86_64 compiler and runtime are built natively on an Intel Mac. The configure output comes from a
+    # Mac with autotools (tools/unity_autogen.sh <branch> --legacy), so the Intel Mac needs none.
+    [ "$FLAVOUR" = legacy ] && [ "$HOSTARCH" != x86_64 ] && die "the legacy runtime is built on an Intel Mac (Mono 2.6 cannot cross-compile); make its configure output on a Mac with autotools: tools/unity_autogen.sh $BRANCH --legacy"
     if [ "$kind" = runtime ]; then
         flags="$flags $(noexec_flags | tr '\n' ' ')"
         [ "$a" != "$HOSTARCH" ] && flags="$flags --host=$t"
@@ -206,9 +223,13 @@ build() {   # build <kind compiler|runtime> <arch> <prefix>
             [ -f "$SRC/mono/tools/offsets-tool/offsets-tool.py" ] || [ "$DRY" = 1 ] || die "the fork has no mono/tools/offsets-tool: build the $a compiler on a $a Mac instead"
             local lc; lc=$(find "$(xcode-select -p)" -name libclang.dylib 2>/dev/null | head -1); [ -n "$lc" ] || [ "$DRY" = 1 ] || die "no libclang.dylib for the offsets tool"
             # the 32-bit Windows target's headers are mingw's (UNITY_MINGW_SYSROOT, else what its gcc reports)
-            local sys="$SDK"; [ "$a" = i686 ] && sys="${UNITY_MINGW_SYSROOT:-$( [ "$DRY" = 1 ] && echo '<mingw sysroot>' || $MINGW-gcc -print-sysroot)}"
-            run python3 "$SRC/mono/tools/offsets-tool/offsets-tool.py" --targetdir="$CACHE/build/$BRANCH/runtime-$a" --abi="$t" \
-                --monodir="$SRC" --outfile="$off" --libclang="$lc" --sysroot="$sys"
+            local sys="$SDK"; [ "$a" = i686 ] && sys="${UNITY_MINGW_SYSROOT:-$( [ "$DRY" = 1 ] && echo '<mingw sysroot>' || mingw_includes | head -1 | sed 's|/include$||')}"
+            [ "$a" = i686 ] && [ "$DRY" != 1 ] && { [ -f "$sys/include/windows.h" ] || die "no mingw headers (windows.h) under $sys/include: set UNITY_MINGW_SYSROOT"; }
+            # the tool's own names for the targets (it refuses any other); i686-w64-mingw32 is DAISY's (patch 14)
+            local abi; case $a in arm64) abi=aarch64-apple-darwin20 ;; i686) abi=i686-w64-mingw32 ;; *) abi=x86_64-apple-darwin10 ;; esac
+            local opre=(); [ "$a" = i686 ] && [ "$DRY" != 1 ] && while IFS= read -r q; do opre+=("--prefix=$q"); done < <(mingw_includes | tail -n +2)
+            run python3 "$SRC/mono/tools/offsets-tool/offsets-tool.py" --targetdir="$CACHE/build/$BRANCH/runtime-$a" --abi="$abi" \
+                --monodir="$SRC" --outfile="$off" --libclang="$lc" --sysroot="$sys" ${opre[@]+"${opre[@]}"}
         fi
         flags="$flags --target=$t --with-cross-offsets=$off"
         cc="clang -arch $HOSTARCH -isysroot $SDK"

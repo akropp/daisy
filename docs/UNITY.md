@@ -240,13 +240,19 @@ The oracle is the corpus game, run once on the candidate, with arms that must fa
   Its file layer is `mono/io-layer`, so the Windows-path conversion is its own patch
   (`tools/unity_patches_legacy/01`, checked to apply on unity-5.0, 5.6, 2017.4 and 2018.4).
   **Intel Macs only**: Mono 2.6 has no arm64 code generator, and it builds only on an Intel Mac (it has no offsets tool
-  for a cross compiler). Moving such a game onto MonoBleedingEdge's runtime stays the way to arm64.
+  for a cross compiler). Its configure output is made on a Mac with autotools (`tools/unity_autogen.sh <branch>
+  --legacy`, seconds, nothing compiled) and shipped as `tools/unity_autogen/<branch>.tgz` + `.commit`, so the Intel
+  build Mac needs no autotools; legacy patch 00 renames `AM_CONFIG_HEADER`, which automake 1.13 and later refuse.
+  Moving such a game onto MonoBleedingEdge's runtime stays the way to arm64.
 - **32-bit engines** (a 32-bit `UnityPlayer.dll` and `mono-2.0-bdwgc.dll`). The engine keeps runtime pointers in
   32-bit fields and reads managed objects with the 32-bit layout (8-byte header, array data at 16), so no 64-bit
   runtime can sit under it, whatever the bridge does. Instead the same fork is built as a 32-bit Windows runtime
   (mingw: `--host=i686-w64-mingw32`, JIT and interpreter compiled out, libgcc linked in) and every image as a 32-bit
   Windows DLL (`<assembly>.dll.dll`, the name Mono looks for on Windows; every symbol exported, as it finds its tables
-  by GetProcAddress), compiled by a cross compiler built here with the fork's offsets tool. The runtime, the images and
+  by GetProcAddress), compiled by a cross compiler built here with the fork's offsets tool (patch 14 teaches it the
+  `i686-w64-mingw32` target and keeps its offsets for a Boehm runtime, which it otherwise dropped; the mingw headers
+  are found from `i686-w64-mingw32-gcc`'s own search list). Toolchain: Homebrew `mingw-w64`, Xcode's libclang (the
+  fork carries the Python bindings). The runtime, the images and
   the engine are then rewritten together by DAISY's 32-bit route (`tools/build.py`): one pointer width, one calling
   convention, no bridge, no thunks; the engine loads the runtime as on Windows. What the 32-bit layer had to learn:
   Boehm on Windows stops each thread with SuspendThread and reads it with GetThreadContext, which only counted and
@@ -270,6 +276,7 @@ The oracle is the corpus game, run once on the candidate, with arms that must fa
 ## 8. Commands (build machine: an Intel Mac)
 
 ```
+tools/unity_autogen.sh <branch> [--legacy]       # on a Mac with autoconf/automake/libtool, once per branch
 python3 tools/unity.py --selftest
 python3 tools/unity.py detect "<game folder>"
 python3 tools/unity.py mono-names "<game folder>/UnityPlayer.dll"
