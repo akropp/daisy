@@ -15,7 +15,8 @@
 #   o1     Objective-C: classes of the program's own (ivars, properties, class methods, super, a protocol), a
 #          struct-returning method, a category on NSString, blocks given to Foundation, formats, nil-terminated lists
 #   app1   Cocoa: a window, the program's own NSView subclass (drawRect: takes an NSRect), a delegate, a timer that
-#          quits (needs a logged-in session; skipped without a window server)
+#          quits (needs a window server: from ssh it is started through LaunchServices when this user is logged in at
+#          the console; skipped otherwise)
 #   o2     exceptions (batch 2): thrown by Foundation or by the program, caught by class and superclass, @finally,
 #          rethrow, and through a block Foundation runs
 #   l1     batch 3: a library of the program's own (@rpath) and a plug-in bundle (dlopen/dlsym, NSBundle), a class
@@ -64,7 +65,32 @@ one() {   # one <name> <source> <min macOS> <frameworks> [known-gap reason]
 one c1 c1.c 11.0 ""
 one c1-13 c1.c 13.0 ""
 one o1 o1.m 11.0 "-framework Foundation"
-if [ "$gui" = 1 ]; then one app1 app1.m 11.0 "-framework Cocoa"; else echo "SKIP app1: no window server in this session (run it from a logged-in user's Terminal)"; fi
+# app1 from a session with no window server of its own (ssh): when this user is the one logged in at the console,
+# each build is wrapped in an app and started through LaunchServices (open -W), which runs it in that user's window
+# session; its stdout comes back through open's --stdout. open does not return the app's exit status, so only the
+# output is compared there.
+app_via_open() {   # app_via_open <name> <source> <frameworks>
+    local n=$1 src=$2 fw=$3 d="$W/$1" b k
+    mkdir -p "$d"
+    clang -arch x86_64 -O1 -isysroot "$SDK" -mmacosx-version-min=11.0 -fobjc-arc $fw -o "$d/x86" "$T/$src" > "$d/build.log" 2>&1 \
+        && clang -arch arm64 -O1 -isysroot "$SDK" -fobjc-arc $fw -o "$d/native" "$T/$src" >> "$d/build.log" 2>&1 \
+        || { fail "$n: the test programs did not build ($(head -2 "$d/build.log" | tr '\n' ' '))"; return; }
+    python3 -B "$H/tools/build_m64.py" "$d/x86" "$d/out" > "$d/m64.log" 2>&1 || { fail "$n: build_m64 failed: $(tail -3 "$d/m64.log" | tr '\n' ' ' | cut -c1-300)"; return; }
+    for b in native m64; do
+        local A="$d/$b.app/Contents"; rm -rf "$d/$b.app"; mkdir -p "$A/MacOS" "$A/Resources"
+        printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>test.mac64.%s.%s</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>\n' "$n" "$n" "$b" > "$A/Info.plist"
+        if [ $b = native ]; then cp "$d/native" "$A/MacOS/$n"
+        else cp "$d/out/program" "$A/MacOS/$n"; cp "$d/out/program.img" "$A/Resources/m64.img"
+             for k in "$d"/out/program.[0-9]*.img; do [ -f "$k" ] && cp "$k" "$A/Resources/m64.${k##*/program.}"; done; fi
+        rm -f "$d/$b.out" "$d/$b.err"
+        bounded 60 /usr/bin/open -W -n --stdout "$d/$b.out" --stderr "$d/$b.err" "$d/$b.app"
+    done
+    if [ -s "$d/native.out" ] && cmp -s "$d/native.out" "$d/m64.out"; then pass "$n: $(wc -l < "$d/m64.out" | tr -d ' ') lines identical (started through LaunchServices in the console user's session)"
+    else fail "$n (through LaunchServices): first difference: $(diff "$d/native.out" "$d/m64.out" 2>&1 | head -4 | tr '\n' ' ' | cut -c1-300); stderr: $(grep -m2 'm64:' "$d/m64.err" 2>/dev/null | tr '\n' ' ' | cut -c1-300)"; fi
+}
+if [ "$gui" = 1 ]; then one app1 app1.m 11.0 "-framework Cocoa"
+elif [ "$(/usr/bin/stat -f %Su /dev/console 2>/dev/null)" = "$(id -un)" ]; then app_via_open app1 app1.m "-framework Cocoa"
+else echo "SKIP app1: no window server here and $(id -un) is not the user logged in at the console (log in there, or run from its Terminal)"; fi
 one o2 o2.m 11.0 "-framework Foundation"
 # l1: the program's own library and a plug-in bundle (batch 3): built into a folder each (x86/, native/), the
 # rewritten program beside copies of them (as an app keeps them), the plug-in named with --with
