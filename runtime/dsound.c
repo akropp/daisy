@@ -165,26 +165,32 @@ static uint32_t ds_create(gp pp) {
 }
 NATIVE_ORD(dsound, DirectSoundCreate, 1, 3) { return ds_create(a[1]); }
 NATIVE_ORD(dsound, DirectSoundCreate8, 11, 3) { return ds_create(a[1]); }
-NATIVE_ORD(dsound, DirectSoundEnumerateA, 2, 2) {
-    /* one device: the default output (NULL GUID) */
-    char *desc = lo_strdup("Primary Sound Driver"), *mod = lo_strdup("");
+/* Two entries, as Windows gives with one sound card: "Primary Sound Driver" with no GUID, then the device itself
+   with one. FMOD Ex counts only entries that have a GUID: given the first alone it found no driver, System::init
+   failed with FMOD_ERR_OUTPUT_INIT and the program played nothing. The callback stops the list by returning 0. */
+static const uint8_t DS_DEV_GUID[16] = {0x44, 0x41, 0x49, 0x53, 0x59, 0x00, 0x53, 0x4e, 0x80, 0x44, 0x6f, 0x75, 0x74, 0x70, 0x75, 0x74};
+static uint32_t ds_enum_call(uint32_t cb, uint32_t guid, uint32_t desc, uint32_t mod, uint32_t ctx) {
 #ifdef DAISY_W64
-    d9_callback4(a[0], 0, A32(desc), A32(mod), a[1]);
+    d9_callback4(cb, guid, desc, mod, ctx); return 1;
 #else
-    uint32_t args[4] = {0, A32(desc), A32(mod), a[1]};
-    pe2_callback(a[0], args, 4);
+    uint32_t args[4] = {guid, desc, mod, ctx};
+    return (uint32_t)pe2_callback(cb, args, 4);
 #endif
+}
+NATIVE_ORD(dsound, DirectSoundEnumerateA, 2, 2) {
+    char *desc = lo_strdup("Primary Sound Driver"), *mod = lo_strdup("");
+    if (!ds_enum_call(a[0], 0, A32(desc), A32(mod), a[1])) return DS_OK;
+    uint8_t *g = lo_alloc(16, 1); memcpy(g, DS_DEV_GUID, 16);
+    ds_enum_call(a[0], A32(g), A32(lo_strdup("Speakers")), A32(lo_strdup("{0.0.0.00000000}.{53494144-0059-4e53-8044-6f7574707574}")), a[1]);
     return DS_OK;
 }
 NATIVE_ORD(dsound, DirectSoundEnumerateW, 3, 2) {
-    static const uint16_t desc[] = {'P','r','i','m','a','r','y',' ','S','o','u','n','d',' ','D','r','i','v','e','r',0};
-    uint16_t *d = lo_alloc(sizeof desc, 1), *mod = lo_alloc(2, 1); memcpy(d, desc, sizeof desc);
-#ifdef DAISY_W64
-    d9_callback4(a[0], 0, A32(d), A32(mod), a[1]);
-#else
-    uint32_t args[4] = {0, A32(d), A32(mod), a[1]};
-    pe2_callback(a[0], args, 4);
-#endif
+    static const char *txt[3] = {"Primary Sound Driver", "Speakers", "{0.0.0.00000000}.{53494144-0059-4e53-8044-6f7574707574}"};
+    uint16_t *w[3], *none = lo_alloc(2, 1);
+    for (int i = 0; i < 3; i++) { size_t n = strlen(txt[i]); w[i] = lo_alloc(2 * n + 2, 1); for (size_t k = 0; k <= n; k++) w[i][k] = (uint8_t)txt[i][k]; }
+    if (!ds_enum_call(a[0], 0, A32(w[0]), A32(none), a[1])) return DS_OK;
+    uint8_t *g = lo_alloc(16, 1); memcpy(g, DS_DEV_GUID, 16);
+    ds_enum_call(a[0], A32(g), A32(w[1]), A32(w[2]), a[1]);
     return DS_OK;
 }
 NATIVE_ORD(dsound, DirectSoundCaptureCreate, 6, 3) { return 0x88780078u; }
