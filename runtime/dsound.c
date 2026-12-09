@@ -40,6 +40,7 @@ typedef struct dsbuf {
     uint16_t channels, bits; uint32_t freq, base_freq;
     int32_t volume, pan;
     int playing, looping, primary;
+    int isfloat;                                 /* 32-bit samples are IEEE float (format tag 3, or the extensible form of it) */
     double pos;                                  /* read cursor in bytes (fractional for resampling) */
     float p3[3], minDist, maxDist; uint32_t mode3d;
     notify_t *notes; uint32_t nnotes;
@@ -66,7 +67,13 @@ static float sample_at(dsbuf *b, uint32_t frame, int ch) {
     uint32_t bpf = b->channels * (b->bits / 8);
     uint32_t off = frame * bpf + (b->channels > 1 ? ch : 0) * (b->bits / 8);
     if (off + b->bits / 8 > b->size) return 0;
-    return b->bits == 16 ? *(int16_t *)(b->data + off) / 32768.0f : (b->data[off] - 128) / 128.0f;
+    const uint8_t *p = b->data + off;
+    switch (b->bits) {
+    case 16: return *(const int16_t *)p / 32768.0f;
+    case 24: return (int32_t)((uint32_t)p[0] << 8 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 24) / 2147483648.0f;
+    case 32: { if (b->isfloat) { float f; memcpy(&f, p, 4); return f; } int32_t v; memcpy(&v, p, 4); return v / 2147483648.0f; }
+    default: return (p[0] - 128) / 128.0f;
+    }
 }
 static void mix(float *out, uint32_t frames) {
     memset(out, 0, frames * 2 * sizeof(float));
@@ -116,6 +123,8 @@ static void mix(float *out, uint32_t frames) {
             if (passed) pe2_set_event_native(b->notes[k].event);
         }
     }
+    /* said once, when a buffer first puts sound in the mix: the log then tells "silent" from "nothing was played" */
+    { static int said; if (!said) for (uint32_t k = 0; k < frames * 2; k++) if (out[k] > 0.002f || out[k] < -0.002f) { said = 1; fprintf(stderr, "dsound: first sound mixed\n"); break; } }
     pthread_mutex_unlock(&g_mix);
     for (uint32_t i = 0; i < frames * 2; i++) out[i] = out[i] > 1 ? 1 : out[i] < -1 ? -1 : out[i];
 }
@@ -200,7 +209,13 @@ COM(IDirectSound8, GetCaps, 2) {
 static dsbuf *buf_new(uint32_t flags, uint32_t size, const uint8_t *wfx) {
     dsbuf *b = calloc(1, sizeof *b);
     b->flags = flags; b->size = size; b->ref = 1; b->maxDist = 1e9f; b->minDist = 1.0f;
-    if (wfx) { b->channels = *(uint16_t *)(wfx + 2); b->base_freq = b->freq = *(uint32_t *)(wfx + 4); b->bits = *(uint16_t *)(wfx + 14); }
+    if (wfx) {
+        b->channels = *(uint16_t *)(wfx + 2); b->base_freq = b->freq = *(uint32_t *)(wfx + 4); b->bits = *(uint16_t *)(wfx + 14);
+        /* float samples: tag 3, or WAVE_FORMAT_EXTENSIBLE (0xfffe, 22 more bytes) whose sub-format starts with 3.
+           FMOD Ex opens its one output buffer as 32-bit; it was left out of the mix, so an FMOD game was silent. */
+        uint16_t tag = *(uint16_t *)wfx;
+        b->isfloat = tag == 3 || (tag == 0xfffe && *(uint16_t *)(wfx + 16) >= 22 && *(uint32_t *)(wfx + 24) == 3);
+    }
     if (size) b->data = SH_ALLOC(size);
     b->obj = wrap(vt_dsb, b);
     pthread_mutex_lock(&g_mix); b->next = g_bufs; g_bufs = b; pthread_mutex_unlock(&g_mix);
@@ -213,7 +228,7 @@ COM(IDirectSound8, CreateSoundBuffer, 4) {
     dsbuf *b = buf_new(flags, primary ? 0 : size, RDPTR(desc + 4) ? P(RDPTR(desc + 4)) : 0);
     b->primary = primary;
     if (primary) { b->channels = 2; b->bits = 16; b->freq = b->base_freq = OUT_RATE; }
-    if (!primary && (!b->channels || (b->bits != 8 && b->bits != 16))) fprintf(stderr, "dsound: buffer format %u ch %u bit not mixed\n", b->channels, b->bits);
+    if (!primary && (!b->channels || (b->bits != 8 && b->bits != 16 && b->bits != 24 && b->bits != 32))) fprintf(stderr, "dsound: buffer format %u ch %u bit not mixed\n", b->channels, b->bits);
     PUTOBJ(a[2], b->obj);
     return DS_OK;
 }
