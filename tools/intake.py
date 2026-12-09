@@ -154,6 +154,48 @@ def vinfo(f):
         m = re.search(k + '\x00+([^\x00]+)', s)
         if m and m.group(1).strip().isprintable(): r[k] = m.group(1).strip()
     return r
+# The app's name. A folder a build tool made (Unity's "Build", "bin/x64/Release") named the app "Build.app"; the
+# program's own name is in its version resource (ProductName, FileDescription), a Unity game's in <name>_Data/app.info
+# (company, then product). Then the program's file name, then the folders the user dropped, whichever is not generic.
+GENERIC = {'data', 'bin', 'bin64', 'bin32', 'x64', 'x86', 'x8664', 'amd64', 'arm64', 'win64', 'win32', 'windows', 'windowsnoeditor',
+           'windowsclient', 'windowsserver', 'binaries', 'program', 'programs', 'app', 'apps', 'files', 'game', 'games', 'release', 'debug',
+           'build', 'builds', 'output', 'out', 'dist', 'publish', 'shipping', 'tmp', 'temp', 'downloads', 'desktop', 'documents',
+           'launcher', 'start', 'play', 'run', 'main', 'client', 'setup', 'install', 'installer', 'portable', 'new folder', 'newfolder'}
+VGENERIC = re.compile(r'^(unity( ?player)?|unity game|game|application|launcher|setup|install(er)?|program|app|main|client|'
+                      r'.*operating system|.*\.(exe|dll)|bootstrapper|unreal engine.*|ue4|ue5|electron|nw\.js|java\(tm\).*)$', re.I)
+def _tclean(s):
+    s = re.sub(r'[™®©]|\((tm|r|c)\)', '', s or '', flags=re.I)
+    s = re.sub(r'\s+', ' ', s.replace('/', ' ').replace(':', ' -').replace('\\', ' ')).strip(' .-')
+    return s[:60].strip()
+def _tok(s): return bool(s) and not VGENERIC.match(s) and norm(s) not in GENERIC and len(norm(s)) >= 2
+def title(folder, exe, drop='', bare=False):
+    ex = exe if os.path.isabs(exe) else os.path.join(folder, exe)
+    v = vinfo(ex)
+    # a single program dropped by itself is named by what it is (FileDescription): two tools of one product
+    # (Compil32 and ISCC, both "Inno Setup") stay two apps
+    for k in (('FileDescription', 'ProductName') if bare else ('ProductName', 'FileDescription')):
+        s = _tclean(v.get(k, ''))
+        if _tok(s): return s
+    stem = os.path.splitext(os.path.basename(ex))[0]
+    try:
+        with open(os.path.join(os.path.dirname(ex), stem + '_Data', 'app.info'), encoding='utf-8', errors='replace') as h:
+            ln = h.read(4096).splitlines()
+        s = _tclean(ln[1] if len(ln) > 1 else '')
+        if _tok(s): return s
+    except OSError: pass
+    if _tok(_tclean(stem)): return _tclean(stem)
+    # the folders: from the program's own up to what was dropped (a folder), or a bare program's folder
+    d, top = os.path.dirname(os.path.abspath(ex)), os.path.abspath(folder)
+    cands = []
+    while True:
+        cands.append(os.path.basename(d))
+        if d == top or len(d) <= len(top) or d == os.path.dirname(d): break
+        d = os.path.dirname(d)
+    if drop and os.path.isdir(drop): cands.append(os.path.basename(os.path.abspath(drop)))
+    elif drop and bare: cands.append(os.path.basename(os.path.dirname(os.path.abspath(drop))))
+    for c in cands:
+        if _tok(_tclean(c)): return _tclean(c)
+    return _tclean(stem) or 'game'
 def lnk(p):
     """the program a Windows shortcut starts: its LinkInfo path (C:\\Games\\X\\x.exe) and relative path; a shortcut
     that keeps only a shell item list has the .exe names written inside it, which are read instead"""
@@ -456,7 +498,8 @@ def linux(src, out, sniff, need=True, res=None):
     g = os.path.join(root, C[0]['path']); facts = elf2mac.identify(g)
     machine = facts.get('machine') or C[0].get('machine')
     return dict(kind='linux', package=res['kind'], folder=root, exe=C[0]['path'], bits=facts.get('cls') or (32 if machine == 'i386' else 64),
-                machine=machine, type=facts.get('type'), route=facts.get('route', ''), title=res.get('name', ''), top=root,
+                machine=machine, type=facts.get('type'), route=facts.get('route', ''), top=root,
+                title=res.get('name', '') if _tok(_tclean(res.get('name', ''))) else os.path.basename(C[0]['path']),   # a folder called Build or bin names nothing
                 needed=facts.get('needed') or [], skipped=len(res.get('skipped') or []), collisions=res.get('collisions') or [],
                 kit=res.get('kit') or '', runtime=res.get('runtime') or '',
                 candidates=[dict(exe=c['path'], score=c['score'], why=c['why']) for c in C[:12]])
@@ -732,6 +775,27 @@ def selftest():
             "Linux: a loose program's own folder is its package (its libraries sit beside it), nothing is copied", f"rc {rc}, {j} {err[-160:]}")
         say(linux_sniff(os.path.join(T, 'pe/wgame.exe')) == '' and linux_sniff(deb) == 'package' and linux_sniff(tg) == 'tar' and linux_sniff(loose) == 'package',
             'Linux: sniffing reads the kind from the first bytes (a Windows program is not Linux)', 'pe, deb, tar.gz, ELF')
+        # the app's name (title): never a folder a build tool made
+        mk('Build/JengaGame.exe', size=1 * MB, info={'ProductName': "Kuppi's Jenga Game", 'FileDescription': 'JengaGame'})
+        say(title(os.path.join(T, 'Build'), 'JengaGame.exe', os.path.join(T, 'Build')) == "Kuppi's Jenga Game", "title: a Unity build in 'Build' is named by its ProductName", title(os.path.join(T, 'Build'), 'JengaGame.exe', os.path.join(T, 'Build')))
+        mk('Build2/Game.exe', size=1 * MB, info={'ProductName': 'Unity Player'})
+        os.makedirs(os.path.join(T, 'Build2/Game_Data'), exist_ok=True)
+        with open(os.path.join(T, 'Build2/Game_Data/app.info'), 'w') as h: h.write("Kuppi\nKuppi's Jenga Game")
+        r = title(os.path.join(T, 'Build2'), 'Game.exe', os.path.join(T, 'Build2'))
+        say(r == "Kuppi's Jenga Game", "title: a generic ProductName and exe name fall to Unity's app.info product", r)
+        mk('Tools/bin/x64/Release/quill.exe', size=1 * MB)
+        r = title(os.path.join(T, 'Tools'), 'bin/x64/Release/quill.exe', os.path.join(T, 'Tools'))
+        say(r == 'quill', 'title: no version info: the program name, not bin/x64/Release', r)
+        mk('Inno/Compil32.exe', size=1 * MB, info={'ProductName': 'Inno Setup', 'FileDescription': 'Inno Setup Compiler'})
+        mk('Inno/ISCC.exe', size=1 * MB, info={'ProductName': 'Inno Setup', 'FileDescription': 'Inno Setup Command-Line Compiler'})
+        a = title(os.path.join(T, 'Inno'), 'Compil32.exe', os.path.join(T, 'Inno/Compil32.exe'), bare=True); b = title(os.path.join(T, 'Inno'), 'ISCC.exe', os.path.join(T, 'Inno/ISCC.exe'), bare=True)
+        say(a != b and a == 'Inno Setup Compiler', 'title: two programs of one product dropped one by one stay two apps', f'{a} / {b}')
+        mk('MyGame/Win64/game.exe', size=1 * MB, info={'ProductName': 'Game', 'FileDescription': 'game.exe'})
+        r = title(os.path.join(T, 'MyGame'), 'Win64/game.exe', os.path.join(T, 'MyGame'))
+        say(r == 'MyGame', 'title: generic everywhere inside: the folder the user dropped', r)
+        mk('Plain/Greenshot.exe', size=1 * MB, info={'ProductName': 'Greenshot®', 'FileDescription': 'Greenshot'})
+        r = title(os.path.join(T, 'Plain'), 'Greenshot.exe', os.path.join(T, 'setup.exe'))
+        say(r == 'Greenshot', 'title: a trademark sign is dropped from the name', r)
     finally: shutil.rmtree(T, ignore_errors=True)
     print(f"{'FAILED ' + str(len(bad)) if bad else 'all passed'}")
     return 1 if bad else 0
@@ -772,6 +836,8 @@ if sys.argv[1:2] == ['--packed']:   # the programs and libraries UPX packed (con
                 if 'upx0' in sec or 'upx1' in sec or b'UPX!' in hd or any(k == 'unpack' for k, _, _ in packers.identify(x)):
                     print(os.path.relpath(x, sys.argv[2]))
     sys.exit(0)
+if sys.argv[1:2] == ['--title']:   # <folder> <exe> <what was dropped> <1 if a bare program>: the app's name
+    print(title(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else '', sys.argv[5:6] == ['1'])); sys.exit(0)
 if sys.argv[1:2] == ['--check-exe']: print(chosen(sys.argv[2], sys.argv[3])); sys.exit(0)
 src, out = sys.argv[1], sys.argv[2]
 def java_main(j):

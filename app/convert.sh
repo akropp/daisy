@@ -387,7 +387,7 @@ if [ -d "$MA/Contents/MacOS" ]; then
     rm -rf "$B/o" "$B/thin" "$B"/lib[0-9]* "$B/build.log" "$W"; [ -d "$D/data" ] && cp -Rn "$D/data/." "$B/data/" 2>/dev/null   # files the user added to data are kept
     rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; cd "$D" || exit 1
     [ "$n" = "$t" ] || mv "$n.app" "$t.app"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleName $t" "$t.app/Contents/Info.plist" >/dev/null 2>&1
+    /usr/bin/plutil -replace CFBundleName -string "$t" "$t.app/Contents/Info.plist" >/dev/null 2>&1
     # App Nap stretched the timers of a program whose window was covered (Audacity sat on its splash screen for
     # minutes, each start-up sleep taking seconds): a converted program keeps its timing in the background, as on Windows
     /usr/libexec/PlistBuddy -c "Add :LSAppNapIsDisabled bool true" "$t.app/Contents/Info.plist" >/dev/null 2>&1
@@ -460,7 +460,7 @@ if [ $rc = 0 ] && [ -n "$j" ] && [ "$(get kind)" = java ]; then
               "CFBundleIconFile string AppIcon" "LSMinimumSystemVersion string 13.0"; do
         /usr/libexec/PlistBuddy -c "Add :$kv" "$A/Info.plist" >/dev/null 2>&1
     done
-    /usr/libexec/PlistBuddy -c "Add :CFBundleName string $t" "$A/Info.plist" >/dev/null 2>&1
+    /usr/bin/plutil -replace CFBundleName -string "$t" "$A/Info.plist" >/dev/null 2>&1
     cp "$R/daisy.icns" "$A/Resources/AppIcon.icns" 2>/dev/null
     rm -rf "$B/o" "$W"; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; cd "$D" || exit 1
     [ "$n" = "$t" ] || mv "$n.app" "$t.app"
@@ -533,7 +533,7 @@ print("\n".join(out[:cap]))' "$j" "$lf" "$lexe" "${DAISY_LINUX_SIBLINGS:-8}" > "
               "CFBundleIconFile string AppIcon" "LSMinimumSystemVersion string 14.4" "LSAppNapIsDisabled bool true"; do
         /usr/libexec/PlistBuddy -c "Add :$kv" "$A/Info.plist" >/dev/null 2>&1
     done
-    /usr/libexec/PlistBuddy -c "Add :CFBundleName string $t" "$A/Info.plist" >/dev/null 2>&1
+    /usr/bin/plutil -replace CFBundleName -string "$t" "$A/Info.plist" >/dev/null 2>&1
     cp "$R/daisy.icns" "$A/Resources/AppIcon.icns" 2>/dev/null
     rm -rf "$B/o" "$W"; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; cd "$D" || exit 1
     [ "$n" = "$t" ] || mv "$n.app" "$t.app"
@@ -578,16 +578,17 @@ why=$("$PY" -I -B "$K/kit/tools/intake.py" --packer-stop "$f" "$exe" 2>&1)
 [ -z "$why" ] || { echo "FAILED: $why"; exit 1; }
 echo "PROGRESS 12"
 
-# the title is what the user dropped: a folder's name, an archive's or installer's name, or a bare .exe's folder
-in="${1%/}"
-if [ -d "$in" ]; then in=$(basename "$in")
-     # a folder with a generic name is titled after its program instead (Compil32.exe in "data" becomes Compil32)
-     case "$(printf '%s' "$in" | tr 'A-Z' 'a-z')" in data|bin|bin64|bin32|x64|x86|x86_64|win64|win32|binaries|program|programs|app|files|game|release|tmp|'') e0=$(basename "$exe"); in="${e0%.*}";; esac
-else n0=$(basename "$in"); n0="${n0%.*}"; in=$(basename "$(dirname "$in")")
-     # a bare .exe is titled after itself: titled after its folder, every program dropped from one folder became
-     # the same app and overwrote the others ("w32"). Only a generic name (game.exe, launcher.exe) takes the folder's.
-     case "$1" in *.[eE][xX][eE]) case "$(printf '%s' "$n0" | tr 'A-Z' 'a-z')" in game|launcher|start|play|run|main|app|client|program|setup|install|installer) case "$in" in Downloads|Desktop|Documents|bin|x64|x86_64|Win64|Binaries|tmp|'') in="$n0";; esac;; *) in="$n0";; esac;; *) in="$n0";; esac
+# the app's name is the program's own (intake.py title): its version resource (ProductName, FileDescription), a Unity
+# game's <name>_Data/app.info, its file name, then the folders dropped. "Build" (Unity's output folder), bin,
+# x64, Release and the like never name an app: Kuppi's Jenga Game became Build.app. A program dropped by itself is
+# named by what it is (FileDescription), so two tools from one folder stay two apps.
+bare=0; b0=$(basename "$1" | tr 'A-Z' 'a-z'); b1=$(basename "$exe" | tr 'A-Z' 'a-z'); [ -f "$1" ] && [ "$b0" = "$b1" ] && bare=1   # the program itself, not an installer
+in=$("$PY" -I -B "$K/kit/tools/intake.py" --title "$f" "$exe" "${1%/}" "$bare" 2>/dev/null)
+if [ -z "$in" ]; then   # the reader failed: the program's file name
+    in=$(basename "$exe"); in="${in%.*}"
 fi
+# the name is set in Info.plist with plutil: PlistBuddy parses its command line, and an apostrophe ("Kuppi's Jenga
+# Game") was an unclosed quote, so the name was never set
 t="${DAISY_TITLE:-$in}"; t=$(printf '%s' "$t" | tr -d '/:'); n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9' | cut -c1-24); [ -n "$n" ] || n=game
 case "$t" in ''|.|..|-*|*/*) t="$n";; esac   # the folder below is replaced: it must be a plain child of OUT
 D="$OUT/$t"; B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1
@@ -740,7 +741,7 @@ echo "STAGE Finishing"
 rm -rf "$B"/{src,bin,bin.dSYM,obj,Resources,build.log} "$K/kit/build" "$W"; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"
 cd "$D" || exit 1
 [ "$n" = "$t" ] || mv "$n.app" "$t.app"
-/usr/libexec/PlistBuddy -c "Set :CFBundleName $t" "$t.app/Contents/Info.plist" >/dev/null 2>&1
+/usr/bin/plutil -replace CFBundleName -string "$t" "$t.app/Contents/Info.plist" >/dev/null 2>&1
 # App Nap stretched the timers of a program whose window was covered (Audacity sat on its splash screen for
 # minutes, each start-up sleep taking seconds): a converted program keeps its timing in the background, as on Windows
 /usr/libexec/PlistBuddy -c "Add :LSAppNapIsDisabled bool true" "$t.app/Contents/Info.plist" >/dev/null 2>&1
