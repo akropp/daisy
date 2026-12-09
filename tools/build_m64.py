@@ -109,7 +109,28 @@ def lib_base(path):
     return 0x600000000000 + (zlib.crc32(f'{os.path.basename(path)}:{st.st_size}'.encode()) % 2048) * 0x200000000
 
 
-def build(src, out, jobs=None, log=print, extras=(), library=False, env=()):
+def redirect(m, prefix, log):
+    """the program's own copy of a library it linked in (Mono in a Xamarin.Mac launcher) given up for the arm64 build of
+    that library the app now carries: each function of the program whose symbol starts with prefix gets, at its entry,
+    jmp [rip+0] and an 8-byte slot (14 bytes), and the slot a bind to the same name, found in that library when the
+    program starts. Its callers in the program then reach the arm64 function (the jump through the slot is a call to
+    the Mac). Returns [(slot address, name)]; a function shorter than 14 bytes is said and left."""
+    syms = sorted(m.symbols().items())
+    starts = sorted(set(a for a, _ in syms) | set(m.function_starts()))
+    out, short = [], []
+    for a, n in syms:
+        nm = n[1:] if n.startswith('_') else n
+        if not nm.startswith(prefix): continue
+        nxt = next((x for x in starts if x > a), a + 14)
+        if nxt - a < 14: short.append(nm); continue
+        m.img[a - m.base:a - m.base + 14] = b'\xff\x25\x00\x00\x00\x00' + b'\0' * 8
+        out.append((a + 6, '_' + nm))
+    if short: log(f'build_m64: {len(short)} {prefix}* functions are too short to send on (left as they are): {", ".join(short[:8])}')
+    log(f'build_m64: {len(out)} {prefix}* functions of the program sent on to the app\'s arm64 library')
+    return out
+
+
+def build(src, out, jobs=None, log=print, extras=(), library=False, env=(), redirects=(), preloads=(), export_stubs=False):
     import lift_a64, m64sigs
     os.makedirs(out, exist_ok=True)
     imgs = gather(src, extras, log)
@@ -140,6 +161,12 @@ def build(src, out, jobs=None, log=print, extras=(), library=False, env=()):
                 k += 2; continue
             if fl[k] not in flags: flags.append(fl[k])
             k += 1
+    # a library the program linked in, given up for the arm64 one the app carries (--redirect prefix): its functions
+    # become jumps through binds, before the program is read for its code
+    red = [x for pfx in redirects for x in redirect(imgs[0][1], pfx, log)]
+    imgs[0][1].binds.extend((a, n, 0, False) for a, n in red)
+    imgs[0][1].bind_lib.update((a, -2) for a, _ in red)
+    redset = {a for a, _ in red}   # a flat lookup: no image of the program's has it, the Mac's process does
     # each image: lifted, its unwind rules, its binds (to the program's own images here, to the Mac at start)
     files, units, urows = [], [], []
     for k, ((p, m, dynamic), base, slide) in enumerate(zip(imgs, bases, slides)):
@@ -166,7 +193,7 @@ def build(src, out, jobs=None, log=print, extras=(), library=False, env=()):
             lib = m.bind_lib.get(a, 1)
             mine = lib >= 1 and lib - 1 < len(own) and own[lib - 1] in index
             cands = [index[own[lib - 1]]] if mine else [k] if lib == 0 else [0] if lib == -1 else list(range(len(imgs))) if lib in (-2, -3) else []
-            v = next((exports[j][s] for j in cands if s in exports[j]), None)
+            v = None if (k == 0 and a in redset) else next((exports[j][s] for j in cands if s in exports[j]), None)   # a redirect goes to the Mac's process, never back to the program's own copy
             if v is not None: struct.pack_into('<Q', img, a - m.base, (v + add) & 0xffffffffffffffff)
             elif mine:
                 if not weak: log(f'build_m64: {os.path.basename(p)} imports {s} from {os.path.basename(own[lib - 1])}, which does not export it')
@@ -235,7 +262,7 @@ def build(src, out, jobs=None, log=print, extras=(), library=False, env=()):
         g += ['const uint64_t m64_new_guest[6] = {' + ', '.join(f'{a:#x}ull' for a in newrepl) + '};']
         log(f'build_m64: the program replaces operator new/delete ({", ".join(n[1:] for n, a in zip(NEWS, newrepl) if a)}): the library allocates through it')
     urows.sort()
-    pre = arm64_deps(imgs, exe)
+    pre = arm64_deps(imgs, exe) + [x for x in preloads if x not in arm64_deps(imgs, exe)]
     if pre: log(f'build_m64: arm64 libraries of the app\'s loaded first: {", ".join(pre)}')
     g += ['const char *const m64_preload[] = {' + ''.join(q(x) + ', ' for x in pre) + '0};',
           # environment the program starts with (NODE_OPTIONS=--jitless for a packaged Node): put before any value it has
@@ -252,12 +279,16 @@ def build(src, out, jobs=None, log=print, extras=(), library=False, env=()):
     srcs = files + [(os.path.join(rt, 'm64', x), ['-fexceptions'] if x == 'm64glue.c' else ['-std=c++17'] if x.endswith('.cpp') else [])
                     for x in ('m64glue.c', 'm64abi.c', 'm64load.c', 'm64objc.m', 'm64exc.mm') + (('m64new.cpp',) if newrepl[0] or newrepl[2] else ())] + \
            [(os.path.join(out, 'm64_image.c'), []), (os.path.join(out, 'm64_sigs.m'), [])]
-    if library:
+    if library or export_stubs:
         # each export of the library: a function becomes a stub into its lifted code (x16 = the program's address, then
-        # the untyped entry, as a callback pool slot does); a variable an absolute symbol at its address in the image
+        # the untyped entry, as a callback pool slot does); a variable an absolute symbol at its address in the image.
+        # A program's own exports too, with --export-stubs: an arm64 runtime it hands its code to looks them up by name
+        # (Mono's DllImport("__Internal") of a Xamarin.Mac launcher's xamarin_* functions, through dlsym)
         m0 = imgs[0][1]; code = [(x['addr'] + slides[0], x['addr'] + x['size'] + slides[0]) for x in m0.sects if x['flags'] & 0x80000400]
         asm, syms = ['.text', '.p2align 2'], []
+        skip = {'_main', '__mh_execute_header', '__mh_dylib_header', '__mh_bundle_header'} | {n for _, n in red}
         for n, a in sorted(exports[0].items()):
+            if n in skip or n.startswith(('_m64', '_a64_', '_g_cbt')) or (not library and not any(lo <= a < hi for lo, hi in code)): continue
             qn = '"' + n + '"'
             syms.append(n)
             if any(lo <= a < hi for lo, hi in code):
@@ -301,7 +332,12 @@ if __name__ == '__main__':
     while '--with' in a: k = a.index('--with'); extras.append(a[k + 1]); del a[k:k + 2]
     lib = '--library' in a
     if lib: a.remove('--library')
-    env = []
+    env, reds = [], []
     while '--env' in a: k = a.index('--env'); env.append(a[k + 1]); del a[k:k + 2]
+    while '--redirect' in a: k = a.index('--redirect'); reds.append(a[k + 1]); del a[k:k + 2]
+    pres = []
+    xs = '--export-stubs' in a
+    if xs: a.remove('--export-stubs')
+    while '--preload' in a: k = a.index('--preload'); pres.append(a[k + 1]); del a[k:k + 2]   # a path from the program's folder
     if len(a) != 2: print(__doc__); sys.exit(2)
-    build(os.path.abspath(a[0]), os.path.abspath(a[1]), jobs, extras=extras, library=lib, env=env)
+    build(os.path.abspath(a[0]), os.path.abspath(a[1]), jobs, extras=extras, library=lib, env=env, redirects=reds, preloads=pres, export_stubs=xs)

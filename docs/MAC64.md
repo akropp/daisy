@@ -153,15 +153,20 @@ while running cannot be run as it is. What is done instead:
    host, faults that are not its own passed to the host's handler (V8's, HotSpot's) - and a launcher (jpackage's, a
    .NET apphost) as a program. `tests/mac64/rt_test.sh` converts an Intel Electron app with an N-API module and an
    Intel jpackage-shaped Java app with a JNI library and compares each with its native build.
-   - **Mono in a Xamarin.Mac app**: a `libmonosgen-2.0.dylib` in its MonoBundle becomes Mono 6.12's arm64 build (the
-     only Mono with one; the app's mscorlib must carry 6.12's corlib version, else it stops by name), loaded by the
-     rewritten launcher before it binds (`build_m64` loads an app library that is arm64 already itself); a Mono linked
-     into the launcher is rewritten with it and starts with `MONO_ENV_OPTIONS=--interpreter`. Mono publishes no
-     checksum, so its package is pinned in rt_swap.py from a measured download, and refused until it is.
-   - **Node with the app packed inside** (pkg, nexe): pkg's payload is often V8 bytecode that only the x86-64 V8 in
-     that binary accepts, so the binary is not swapped but rewritten as a program, starting with
-     `NODE_OPTIONS=--jitless`: V8 runs in its interpreter (its JIT would ask for executable memory). A large rewrite;
-     `RT_PKG=1 tests/mac64/rt_test.sh` runs it.
+   - **Mono in a Xamarin.Mac app**: Mono 6.12's arm64 build (the only Mono with one; the app's mscorlib must carry
+     6.12's corlib version, else it stops by name), from Mono's universal package, pinned in rt_swap.py from a
+     measured download (Mono publishes no checksum). A `libmonosgen-2.0.dylib` in the MonoBundle is replaced, and the
+     rewritten launcher loads it before it binds; a Mono linked into the launcher is given up for it the same way:
+     `build_m64 --redirect mono_` puts a jump through a bind at the entry of each of the launcher's own mono_*
+     functions, so the launcher's code reaches the arm64 Mono. Either way Mono's own arm64 JIT compiles the app's IL
+     (no interpreter), and `--export-stubs` offers the launcher's own exports (the xamarin_* functions Mono reaches
+     with `DllImport("__Internal")`) by name.
+   - **Node with the app packed inside** (pkg, nexe): when its JavaScript is there as source (nexe always; pkg with
+     `--no-bytecode` or source assets), Node for arm64 of the same version runs it through a loader that does what
+     pkg's or nexe's own Node does when it starts (pkg: the prelude called with the payload; nexe: `process.__nexe`
+     and the bundle), and the program becomes a small arm64 launcher. Only when pkg packed V8 bytecode alone, which
+     only the x86-64 V8 that made it accepts, is the binary rewritten as a program, started with
+     `NODE_OPTIONS=--jitless`. `RT_PKG=1 tests/mac64/rt_test.sh` runs both.
    Python in an app (py2app, PyInstaller) has no JIT and is lifted with the app as its library.
 
 ## 8. Known limits

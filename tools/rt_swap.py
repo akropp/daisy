@@ -13,14 +13,16 @@ answer is the runtime built for arm64, not the x86-64 one rewritten:
   dotnet    a self-contained .NET app (libcoreclr.dylib and libhostfxr.dylib beside its assemblies): Microsoft's
             osx-arm64 runtime pack of the same version from NuGet
   node      a node executable the app carries as a helper: Node.js of the same version. A Node with the app packed
-            inside it (pkg, nexe: the program's JavaScript or V8 bytecode appended to that very binary) is not
-            swapped: the binary is rewritten as a program like any other, and starts with NODE_OPTIONS=--jitless, so V8
-            runs everything in its interpreter (pkg's bytecode was made by the x86-64 V8 inside it, which only that
-            same V8 accepts; its JIT would ask for executable memory, which is refused)
+            inside it (pkg, nexe) whose JavaScript is there as source (nexe always; pkg with --no-bytecode or source
+            assets): Node for arm64 of the same version runs that source through a loader doing what pkg's or nexe's
+            own Node does when it starts, and the program becomes a small arm64 launcher. Only when pkg packed V8
+            bytecode alone (which only the x86-64 V8 that made it accepts) is the binary rewritten as a program, started
+            with NODE_OPTIONS=--jitless (its JIT would ask for executable memory, which is refused)
   mono      Mono in a Xamarin.Mac app: libmonosgen-2.0.dylib (its MonoBundle) becomes Mono 6.12's arm64 build (the
             only Mono release with one; the app's class library must be 6.12's: its corlib version is checked); a
-            Mono linked into the launcher itself is rewritten with the launcher and starts with
-            MONO_ENV_OPTIONS=--interpreter (Mono's own interpreter, no JIT)
+            Mono linked into the launcher is given up for that same arm64 build (build_m64 --redirect mono_: each
+            mono_* function of the rewritten launcher jumps to the arm64 one). Mono's arm64 JIT compiles the app's IL
+            either way; the launcher's xamarin_* functions are offered to it by name (--export-stubs)
 
 What stays x86-64 after the swap - the app's own native modules (.node), JNI libraries, a jpackage or .NET apphost
 launcher - is rewritten by tools/build_m64.py: a library loaded by the swapped runtime with --library (its exports
@@ -52,7 +54,7 @@ PINS = {
 # Mono publishes no checksum for its packages: this one is pinned here, by size and SHA-256 measured from a download
 # (rt_swap.py hash <url> prints both); unpinned, it is refused
 MONO_PKG = dict(url='https://download.mono-project.com/archive/6.12.0/macos-10-universal/MonoFramework-MDK-6.12.0.206.macos10.xamarin.universal.pkg',
-                size=370007450, sha256=None)
+                size=370007450, sha256='80b0dbfa59ba9ed76dbf1393998e6a2ed2d1ccc8f5850c7a46fbe31a2aea88d8')
 MONO_CORLIB = '1A5E0066-58DC-428A-B21C-0AD6CDAE2789'   # Mono 6.12's corlib version (mono/mini/main.c MONO_CORLIB_VERSION)
 
 
@@ -305,10 +307,7 @@ def swap_dotnet(app, rt, get=None):
 
 def swap_mono(app, rt, get=None):
     mb = os.path.dirname(rt['path'])
-    corlib = next((os.path.join(d, f) for d, _, fs in os.walk(os.path.dirname(mb)) for f in fs if f == 'mscorlib.dll'), None)
-    if corlib and MONO_CORLIB.encode('utf-16le') not in open(corlib, 'rb').read() and MONO_CORLIB.encode() not in open(corlib, 'rb').read():
-        raise SystemExit(f'rt_swap: this Xamarin.Mac app was built on Mono {rt["version"]}, whose class library is not 6.12\'s; '
-                         'Mono 6.12 is the only Mono with an arm64 build, and it does not run another version\'s mscorlib')
+    mono_corlib_check(app, rt['version'])
     pk = fetch_mono(get=get)
     w = tempfile.mkdtemp(prefix='mono-', dir=CACHE)
     try:
@@ -325,12 +324,153 @@ def swap_mono(app, rt, get=None):
     return f'Mono {rt["version"]} -> Mono 6.12.0.206 for arm64'
 
 
+def mono_corlib_check(app, version):
+    corlib = next((os.path.join(d, f) for d, _, fs in os.walk(os.path.join(app, 'Contents')) for f in fs if f == 'mscorlib.dll'), None)
+    if corlib and MONO_CORLIB.encode('utf-16le') not in open(corlib, 'rb').read() and MONO_CORLIB.encode() not in open(corlib, 'rb').read():
+        raise SystemExit(f'rt_swap: this Xamarin.Mac app was built on Mono {version}, whose class library is not 6.12\'s; '
+                         'Mono 6.12 is the only Mono with an arm64 build, and it does not run another version\'s mscorlib')
+
+
+def _mono_lib(dst, get=None):
+    """Mono 6.12's arm64 libmonosgen-2.0 from the pinned universal package, thinned, at dst"""
+    pk = fetch_mono(get=get)
+    w = tempfile.mkdtemp(prefix='mono-', dir=CACHE)
+    try:
+        subprocess.run(['pkgutil', '--expand-full', pk, os.path.join(w, 'x')], check=True, capture_output=True)
+        lib = next(os.path.join(d, f) for d, _, fs in os.walk(os.path.join(w, 'x')) for f in fs if f in ('libmonosgen-2.0.1.dylib', 'libmonosgen-2.0.dylib'))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        subprocess.run(['lipo', lib, '-thin', 'arm64', '-output', dst], check=True)
+    finally:
+        shutil.rmtree(w, ignore_errors=True)
+
+
 def swap_mono_static(app, rt, get=None):
-    return f'Mono linked into {os.path.basename(rt["path"])}: rewritten with it, started with MONO_ENV_OPTIONS=--interpreter'
+    """Mono linked into the launcher: the arm64 libmonosgen goes into the MonoBundle, and the launcher is rewritten with
+    its own Mono given up for it (build_m64 --redirect mono_: each mono_* function of the launcher jumps to the arm64
+    one); Mono's own arm64 JIT then compiles the app's IL, as it does in a Xamarin.Mac app built for Apple silicon"""
+    mono_corlib_check(app, 'linked in')
+    _mono_lib(os.path.join(app, 'Contents', 'MonoBundle', 'libmonosgen-2.0.dylib'), get)
+    return f'Mono linked into {os.path.basename(rt["path"])}: given up for Mono 6.12.0.206 for arm64 (MonoBundle/libmonosgen-2.0.dylib)'
+
+
+# ---------------------------------------------------------------- Node with the app packed inside
+PKG_PRELUDE = b'(function(process, require, console, EXECPATH_FD, PAYLOAD_POSITION, PAYLOAD_SIZE) {'
+NEXE_SENTINEL = b'<nexe~~sentinel>'
+
+
+def pkg_layout(b):
+    """a pkg binary's payload and prelude (pkg's producer writes the base binary, the payload, the prelude, and
+    overwrites the five placeholders in the base with their values padded with spaces) and whether its JavaScript is
+    there as source: {payload, payload_size, prelude, prelude_size, source} or None"""
+    pre = b.rfind(PKG_PRELUDE)
+    if pre < 0: return None
+    # PAYLOAD_POSITION is a 22-byte field and PAYLOAD_SIZE an 18-byte one (their placeholders' lengths), and they end
+    # where the prelude starts
+    fields = [(len(m.group(0)), int(m.group(1))) for m in re.finditer(rb'(?<![0-9 ])(\d+) *(?![0-9 ])', b[:pre]) if len(m.group(0)) in (18, 22)]
+    f22 = {v for n, v in fields if n == 22 and v < pre}
+    f18 = {v for n, v in fields if n == 18}
+    pos = next((v for v in sorted(f22) if pre - v in f18), None)
+    if pos is None: return None
+    vfs = {}
+    i = b.find(b'VIRTUAL_FILESYSTEM', pre)
+    if i > 0:
+        j = b.find(b'{', i)
+        try: vfs = json.JSONDecoder().raw_decode(b[j:].decode('utf-8', 'replace'))[0]
+        except ValueError: vfs = {}
+    js = [v for k, v in vfs.items() if k.endswith(('.js', '.cjs', '.mjs')) and isinstance(v, dict)]
+    # pkg's stores: "0" bytecode (STORE_BLOB), "1" source (STORE_CONTENT)
+    return dict(payload=pos, payload_size=pre - pos, prelude=pre, prelude_size=len(b) - pre, source=bool(js) and all('1' in v for v in js))
+
+
+def nexe_layout(b):
+    """a nexe binary's bundled JavaScript (always source) and resources: the footer <nexe~~sentinel> and two doubles,
+    the code's and the resources' sizes, with the code and the resources right before the footer"""
+    import struct as st
+    f = b.rfind(NEXE_SENTINEL)
+    if f < 0 or f + 32 > len(b): return None
+    cs, rs = (int(x) for x in st.unpack_from('<dd', b, f + 16))
+    start = f - rs - cs
+    if start < 0 or cs <= 0: return None
+    return dict(content=start, content_size=cs, resources=start + cs, resources_size=rs, source=True)
+
+
+PKG_LOADER = """// written by DAISY (tools/rt_swap.py): the app's pkg payload run on Node for arm64. What pkg's own Node does when it
+// starts: read the prelude from the payload file, call it as pkg calls it, then run the entry point it sets
+'use strict';
+const fs = require('fs'), path = require('path'), vm = require('vm');
+const payload = path.join(__dirname, 'payload');
+const fd = fs.openSync(payload, 'r');
+const L = %LAYOUT%;
+const pre = Buffer.alloc(L.prelude_size); fs.readSync(fd, pre, 0, L.prelude_size, L.prelude);
+process.argv.splice(1, 1, 'PKG_DUMMY_ENTRYPOINT');
+const prelude = vm.runInThisContext(pre.toString(), { filename: 'pkg/prelude/bootstrap.js' });
+prelude(process, require, console, fd, L.payload, L.payload_size);
+require('module').runMain();
+"""
+NEXE_LOADER = """// written by DAISY (tools/rt_swap.py): the app's nexe bundle run on Node for arm64. What nexe's own Node does when it
+// starts: the layout of the bundle in the payload file as process.__nexe, then the bundled code
+'use strict';
+const fs = require('fs'), path = require('path'), vm = require('vm');
+const payload = path.join(__dirname, 'payload');
+const L = %LAYOUT%;
+const stat = fs.statSync(payload), fd = fs.openSync(payload, 'r');
+Object.defineProperty(process, '__nexe', { value: { layout: { stat, contentSize: L.content_size, contentStart: L.content, resourceStart: L.resources, resourceSize: L.resources_size } } });
+const code = Buffer.alloc(L.content_size); fs.readSync(fd, code, 0, L.content_size, L.content);
+process.argv.splice(1, 1);
+Object.defineProperty(process, 'execPath', { value: payload, writable: true });   // nexe reads its resources from execPath
+vm.runInThisContext(code.toString(), { filename: payload, displayErrors: true });
+"""
+LAUNCHER_C = """/* written by DAISY (tools/rt_swap.py): the program, now Node for arm64 running the app's own payload */
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    char exe[PATH_MAX], d[PATH_MAX], node[PATH_MAX + 64], js[PATH_MAX + 64]; uint32_t n = sizeof exe;
+    if (_NSGetExecutablePath(exe, &n) || !realpath(exe, d)) return 127;
+    *strrchr(d, '/') = 0;
+    snprintf(node, sizeof node, "%s/../Resources/daisy-node/%s/node", d, NAME);
+    snprintf(js, sizeof js, "%s/../Resources/daisy-node/%s/loader.js", d, NAME);
+    char **a = calloc((size_t)argc + 2, sizeof *a); a[0] = argv[0]; a[1] = js;
+    for (int i = 1; i < argc; i++) a[i + 1] = argv[i];
+    execv(node, a);
+    perror("the app's Node (arm64)"); return 127;
+}
+"""
+
+
+def swap_node_packed(app, rt, get=None):
+    """the app's JavaScript as source (nexe always; pkg with --no-bytecode or source assets): Node for arm64 of the same
+    version runs it, through a loader doing what pkg's or nexe's own Node does when it starts, and the program becomes
+    a small arm64 launcher. Bytecode only (pkg's default): None (swap() leaves the binary to be rewritten, --jitless)"""
+    b = open(rt['path'], 'rb').read()
+    nexe = NEXE_SENTINEL in b
+    lay, loader = (nexe_layout(b), NEXE_LOADER) if nexe else (pkg_layout(b), PKG_LOADER)
+    if not lay or not lay['source']: return None
+    name = os.path.basename(rt['path'])
+    dst = os.path.join(app, 'Contents', 'Resources', 'daisy-node', name); os.makedirs(dst, exist_ok=True)
+    tp = fetch_node(rt['version'], 'arm64', get=get)
+    with tarfile.open(tp) as tf:
+        m = next(x for x in tf.getmembers() if x.name.endswith('/bin/node'))
+        with tf.extractfile(m) as s, open(os.path.join(dst, 'node'), 'wb') as o: shutil.copyfileobj(s, o)
+    os.chmod(os.path.join(dst, 'node'), 0o755)
+    shutil.copy2(rt['path'], os.path.join(dst, 'payload'))
+    open(os.path.join(dst, 'loader.js'), 'w').write(loader.replace('%LAYOUT%', json.dumps(lay)))
+    src = os.path.join(dst, 'launcher.c'); open(src, 'w').write(LAUNCHER_C)
+    r = subprocess.run(['clang', '-arch', 'arm64', '-O1', f'-DNAME="{name}"', src, '-o', rt['path']], capture_output=True, text=True)
+    os.remove(src)
+    if r.returncode: raise SystemExit(f'rt_swap: the launcher for {name} did not build: {r.stderr[-400:]}')
+    return f'Node {rt["version"]} for arm64 running {name}\'s packed source ({"nexe" if nexe else "pkg"})'
 
 
 def swap_node(app, rt, get=None):
-    if rt.get('packaged'): return f'Node {rt["version"]} with the app packed inside ({os.path.basename(rt["path"])}): rewritten, started with NODE_OPTIONS=--jitless'
+    if rt.get('packaged'):
+        r = swap_node_packed(app, rt, get)
+        if r: return r
+        rt['bytecode_only'] = True
+        return f'Node {rt["version"]} with the app packed inside as V8 bytecode ({os.path.basename(rt["path"])}): rewritten, started with NODE_OPTIONS=--jitless'
     tp = fetch_node(rt['version'], 'arm64', get=get)
     with tarfile.open(tp) as tf:
         m = next(x for x in tf.getmembers() if x.name.endswith('/bin/node'))
@@ -351,15 +491,23 @@ def swap(app, dry=False, get=None):
     left = x86_files(os.path.join(app, 'Contents')) if not dry else []
     main = plistlib.load(open(os.path.join(app, 'Contents', 'Info.plist'), 'rb')).get('CFBundleExecutable')
     mp = os.path.join(app, 'Contents', 'MacOS', main or '')
-    # programs that keep their runtime inside them: the environment that keeps it off its JIT
-    env = {}
-    for rt in rts:
-        if rt['kind'] == 'node' and rt.get('packaged'): env[rt['path']] = ['NODE_OPTIONS=--jitless']
-        if rt['kind'] == 'mono-static': env[rt['path']] = ['MONO_ENV_OPTIONS=--interpreter']
-    return dict(runtimes=rts, swapped=done, env=env,
+    return dict(runtimes=rts, swapped=done, args=program_args(app, rts, mp),
                 main_native=bool(main) and 'arm64' in macho_archs(mp) and 'x86_64' not in macho_archs(mp),
                 libraries=[p for p, k in left if k in ('lib', 'bundle')],
                 programs=[p for p, k in left if k == 'exe'])
+
+
+def program_args(app, rts, mp):
+    """what the rewrite of a program left x86-64 needs (build_m64 arguments): a packed Node whose bytecode only its own
+    V8 reads runs that V8 without its JIT; a Xamarin.Mac launcher gives its own Mono up for the arm64 one (when linked
+    in) and offers its xamarin_* functions to Mono by name either way (DllImport("__Internal"))"""
+    args = {}
+    for rt in rts:
+        if rt['kind'] == 'node' and rt.get('bytecode_only'): args[rt['path']] = ['--env', 'NODE_OPTIONS=--jitless']
+        if rt['kind'] == 'mono-static':
+            args[rt['path']] = ['--redirect', 'mono_', '--preload', os.path.relpath(os.path.join(app, 'Contents', 'MonoBundle', 'libmonosgen-2.0.dylib'), os.path.dirname(rt['path'])), '--export-stubs']
+        if rt['kind'] == 'mono': args[mp] = ['--export-stubs']
+    return args
 
 
 def selftest():
@@ -411,14 +559,31 @@ def selftest():
             subprocess.run(['clang', '-arch', 'x86_64', src, '-o', os.path.join(x, 'MacOS', name)], capture_output=True)
         plistlib.dump({'CFBundleExecutable': 'XamApp'}, open(os.path.join(x, 'Info.plist'), 'wb'))
         if os.path.isfile(os.path.join(x, 'MacOS', 'XamApp')):
-            got = {(r['kind'], r.get('packaged', False)) for r in detect(os.path.join(t, 'X.app'))}
+            rts = detect(os.path.join(t, 'X.app'))
+            got = {(r['kind'], r.get('packaged', False)) for r in rts}
             arm('a packaged Node and a launcher with Mono linked in are found', got == {('node', True), ('mono-static', False)}, got)
-            r = swap(os.path.join(t, 'X.app'))
-            arm('both are left to be rewritten as programs, with NODE_OPTIONS=--jitless and MONO_ENV_OPTIONS=--interpreter',
-                sorted(sum(r['env'].values(), [])) == ['MONO_ENV_OPTIONS=--interpreter', 'NODE_OPTIONS=--jitless'] and len(r['programs']) == 2, r)
+            for r in rts:
+                if r['kind'] == 'node': r['bytecode_only'] = True
+            a = program_args(os.path.join(t, 'X.app'), rts, os.path.join(x, 'MacOS', 'XamApp'))
+            xa = a.get(os.path.join(x, 'MacOS', 'XamApp'), [])
+            arm('the Mono launcher is rewritten with its mono_* sent to MonoBundle/libmonosgen and its exports offered; no interpreter',
+                xa == ['--redirect', 'mono_', '--preload', '../MonoBundle/libmonosgen-2.0.dylib', '--export-stubs'] and 'interpreter' not in str(a), a)
+            arm('a bytecode-only packed Node runs its own V8 without the JIT', a.get(os.path.join(x, 'MacOS', 'Packed')) == ['--env', 'NODE_OPTIONS=--jitless'], a)
         else: arm('the x86-64 fixtures built (clang)', False)
-        try: fetch_mono() if not MONO_PKG['sha256'] else None
-        except SystemExit as e: arm('Mono 6.12 is refused until it is pinned (Mono publishes no checksum)', 'not pinned' in str(e), e)
+        arm('Mono 6.12 is pinned by size and SHA-256', MONO_PKG['size'] > 0 and re.fullmatch(r'[0-9a-f]{64}', MONO_PKG['sha256'] or ''), MONO_PKG)
+        # pkg: the base (with the two filled placeholder fields among its bytes), the payload, the prelude with its
+        # virtual file system; source (store "1") or bytecode only (store "0")
+        for src_, want in ((True, True), (False, False)):
+            vfs = {'/snapshot/app/index.js': {'0': [0, 10], '1': [10, 20]} if src_ else {'0': [0, 10]}}
+            base = bytearray(b'\x00' * 300); base[10:32] = b'300'.ljust(22); base[40:58] = b'100'.ljust(18)
+            blob = bytes(base) + b'P' * 100 + PKG_PRELUDE + b' const VIRTUAL_FILESYSTEM = ' + json.dumps(vfs).encode() + b'; })'
+            L = pkg_layout(blob)
+            arm(f'pkg layout: payload 300+100, prelude at 400, source {want}', L and (L['payload'], L['payload_size'], L['prelude'], L['source']) == (300, 100, 400, want), L)
+        import struct as st
+        blob = b'BINARY' + b'console.log(1)' + b'RES' + NEXE_SENTINEL + st.pack('<dd', 14, 3)
+        L = nexe_layout(blob)
+        arm('nexe layout: the code before the resources before the footer', L and (L['content'], L['content_size'], L['resources'], L['resources_size']) == (6, 14, 20, 3), L)
+        arm('negative control: a binary with no pkg prelude has no pkg layout', pkg_layout(b'\x00' * 300 + b'300'.ljust(22)) is None)
         os.makedirs(os.path.join(t, 'Plain.app', 'Contents', 'MacOS'))
         arm('negative control: an app with none of them has nothing to swap', detect(os.path.join(t, 'Plain.app')) == [], detect(os.path.join(t, 'Plain.app')))
     print(f'rt_swap selftest: {fails[0]} failed'); return 1 if fails[0] else 0

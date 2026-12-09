@@ -91,20 +91,27 @@ if [ -n "$jk" ]; then
         [ $crc = $nrc ] || fail "java: exit $crc (native $nrc): $(grep -m2 -E 'm64:|launcher:|Exception' "$J/cv.err" | tr '\n' ' ' | cut -c1-300)"
     else fail "java: m64_rtapp.sh: $(grep -E 'rt_swap:|build_m64:|m64_rtapp:' "$J/rtapp.err" | tail -2 | tr '\n' ' ' | cut -c1-300)"; fi
 fi
-# ---- node packed with pkg (RT_PKG=1: needs npx, and the x86-64 Node inside is a large program to rewrite): the
-# binary is rewritten as a program and runs with NODE_OPTIONS=--jitless; its output must equal pkg's arm64 build's
+# ---- node packed with pkg (RT_PKG=1, needs npx): (a) its JavaScript packed as source (--no-bytecode): Node for arm64
+# of the same version runs it through DAISY's loader; (b) packed as V8 bytecode (pkg's default): the binary is
+# rewritten as a program, V8 without its JIT (a large rewrite). Each output must equal pkg's own arm64 build's
 if [ "${RT_PKG:-0}" = 1 ] && command -v npx >/dev/null; then
-    N="$W/pkg"; rm -rf "$N"; mkdir -p "$N/x/Packed.app/Contents/MacOS"
-    (cd "$N" && cp "$S/hello-pkg.js" . && npx --yes pkg@5.8.1 -t node18-macos-x64 hello-pkg.js -o x64 > build.log 2>&1 && npx --yes pkg@5.8.1 -t node18-macos-arm64 hello-pkg.js -o arm64 >> build.log 2>&1) \
+    N="$W/pkg"; rm -rf "$N"; mkdir -p "$N"; cp "$S/hello-pkg.js" "$N/"
+    (cd "$N" && npx --yes pkg@5.8.1 -t node18-macos-arm64 hello-pkg.js -o arm64 > build.log 2>&1 \
+        && npx --yes pkg@5.8.1 -t node18-macos-x64 --no-bytecode --public-packages '*' --public hello-pkg.js -o x64src >> build.log 2>&1 \
+        && npx --yes pkg@5.8.1 -t node18-macos-x64 hello-pkg.js -o x64bc >> build.log 2>&1) \
         || fail "pkg: the packed binaries did not build ($(tail -2 "$N/build.log" | tr '\n' ' '))"
-    if [ -x "$N/x64" ]; then
-        cp "$N/x64" "$N/x/Packed.app/Contents/MacOS/Packed"
-        printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>Packed</string><key>CFBundleIdentifier</key><string>test.mac64.pkg</string></dict></plist>\n' > "$N/x/Packed.app/Contents/Info.plist"
-        if bounded 14400 bash "$H/tools/m64_rtapp.sh" "$N/x/Packed.app" "$N/w" > "$N/rtapp.out" 2> "$N/rtapp.err"; then
-            (bounded 300 "$N/arm64" > "$N/arm64.out" 2>&1); (bounded 600 "$N/x/Packed.app/Contents/MacOS/Packed" > "$N/cv.out" 2> "$N/cv.err")
-            same "pkg: a packed Node app rewritten, V8 without its JIT" "$N/arm64.out" "$N/cv.out"
-        else fail "pkg: m64_rtapp.sh: $(grep -E 'rt_swap:|build_m64:|m64_rtapp:' "$N/rtapp.err" | tail -2 | tr '\n' ' ' | cut -c1-300)"; fi
-    fi
-else echo "SKIP pkg: RT_PKG=1 and npx run it (a long rewrite)"; fi
+    (bounded 300 "$N/arm64" > "$N/arm64.out" 2>&1)
+    for v in src bc; do
+        [ -x "$N/x64$v" ] || continue
+        [ $v = bc ] && [ "${RT_PKG_BYTECODE:-0}" != 1 ] && { echo "SKIP pkg bytecode: RT_PKG_BYTECODE=1 runs it (it rewrites the whole x86-64 Node)"; continue; }
+        A="$N/$v/Packed.app/Contents"; mkdir -p "$A/MacOS" && cp "$N/x64$v" "$A/MacOS/Packed"
+        printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>Packed</string><key>CFBundleIdentifier</key><string>test.mac64.pkg</string></dict></plist>\n' > "$A/Info.plist"
+        if bounded 14400 bash "$H/tools/m64_rtapp.sh" "$N/$v/Packed.app" "$N/w$v" > "$N/rtapp.$v.out" 2> "$N/rtapp.$v.err"; then
+            arch_is "pkg $v" "$A/MacOS/Packed" arm64
+            (bounded 600 "$A/MacOS/Packed" > "$N/cv.$v.out" 2> "$N/cv.$v.err")
+            same "pkg $v: $(head -1 "$N/rtapp.$v.out" | sed 's/^STAGE //' | cut -c1-80)" "$N/arm64.out" "$N/cv.$v.out"
+        else fail "pkg $v: m64_rtapp.sh: $(grep -E 'rt_swap:|build_m64:|m64_rtapp:' "$N/rtapp.$v.err" | tail -2 | tr '\n' ' ' | cut -c1-300)"; fi
+    done
+else echo "SKIP pkg: RT_PKG=1 and npx run it"; fi
 echo "rt_test: $FAILS failed (work: $W)"
 exit "$FAILS"
