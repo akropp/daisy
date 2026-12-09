@@ -123,6 +123,10 @@ static void mix(float *out, uint32_t frames) {
             if (passed) pe2_set_event_native(b->notes[k].event);
         }
     }
+    /* PE2_AUDIO_DUMP=<file>: the mix as it goes to the output, raw 32-bit float stereo at OUT_RATE (to check sound
+       without ears: `sox -r 48000 -e float -b 32 -c 2 file.raw out.wav`, or read it with a script) */
+    { static FILE *df; static int asked; if (!asked) { asked = 1; const char *e = getenv("PE2_AUDIO_DUMP"); if (e) df = fopen(e, "wb"); }
+      if (df) fwrite(out, sizeof(float), frames * 2, df); }
     /* said once, when a buffer first puts sound in the mix: the log then tells "silent" from "nothing was played" */
     { static int said; if (!said) for (uint32_t k = 0; k < frames * 2; k++) if (out[k] > 0.002f || out[k] < -0.002f) { said = 1; fprintf(stderr, "dsound: first sound mixed\n"); break; } }
     pthread_mutex_unlock(&g_mix);
