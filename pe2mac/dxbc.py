@@ -289,7 +289,8 @@ class Gen:
         elif nm in ('ld_raw', 'ld_structured'):
             st = nm == 'ld_structured'; ro = o[3 if st else 2]; r = g.rawptr(ro); k = g.tmp; g.tmp += 1
             g.w(f'uint a{k} = {g.word(r, g.src(o[1], [0], "uint"), g.src(o[2], [0], "uint") if st else None)};')
-            g.put(o[0], f'{ty("uint", len(c))}({", ".join(f"{r["n"]}[a{k} + {ro.swz[z]}u]" for z in c)})', 'uint')
+            rn = r["n"]; parts = ", ".join(f"{rn}[a{k} + {ro.swz[z]}u]" for z in c)   # (no nested quotes: Python 3.9)
+            g.put(o[0], f'{ty("uint", len(c))}({parts})', 'uint')
         elif nm in ('store_raw', 'store_structured'):
             st = nm == 'store_structured'; r = g.rawptr(o[0]); k = g.tmp; g.tmp += 1
             g.w(f'uint a{k} = {g.word(r, g.src(o[1], [0], "uint"), g.src(o[2], [0], "uint") if st else None)};')

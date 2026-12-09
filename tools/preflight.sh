@@ -15,6 +15,16 @@ case "$W" in /tmp/*|/private/tmp/*) bad "work dir under /tmp is wiped on restart
 ok "checkout $H ($(cd "$H" && (git rev-parse --short HEAD 2>/dev/null || cat .daisy-head 2>/dev/null || echo 'no git: synced copy')))"
 for s in "$H"/tests/*/*.sh "$H"/tests/*/*/*.sh; do [ -f "$s" ] && bash -n "$s" 2>/dev/null || { [ -f "$s" ] && bad "syntax error in $s"; }; done
 ok "every test script parses"
+# the tools run on the system Python too (build_app.sh, a build Mac without DAISY's own): macOS's is 3.9, which
+# refuses a 3.12-only f-string (a nested quote of the same kind, a backslash in an expression)
+if [ -x /usr/bin/python3 ]; then
+    bad=$(/usr/bin/python3 -c 'import sys
+for p in sys.argv[1:]:
+    try: compile(open(p).read(), p, "exec")
+    except SyntaxError as e: print(f"{p}:{e.lineno}: {e.msg}")' "$H"/tools/*.py "$H"/pe2mac/*.py 2>&1 | head -5)
+    [ -z "$bad" ] || bad "tools that the system Python ($(/usr/bin/python3 -V 2>&1)) cannot parse: $bad"
+    ok "tools/*.py and pe2mac/*.py parse on $(/usr/bin/python3 -V 2>&1)"
+fi
 free=$(df -g "$(dirname "$W")" 2>/dev/null | awk 'NR==2{print $4}'); [ -n "$free" ] && [ "$free" -ge 8 ] || bad "under 8 GB free where $W lives (${free:-?} GB)"
 ok "${free} GB free"
 mkdir -p "$W/logs" || bad "cannot create $W"

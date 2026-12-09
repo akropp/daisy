@@ -31,7 +31,7 @@
 Nothing here runs the program's code at build time, and nothing translates at run time: the program's x86-64 code
 becomes C, and an arm64 program's code LLVM IR, compiled once by clang into the Mac program."""
 import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
-import os, io, re, json, hashlib, time, struct, stat, subprocess, tarfile, gzip, bz2, lzma, shutil, tempfile
+import os, io, re, glob, json, hashlib, time, struct, stat, subprocess, tarfile, gzip, bz2, lzma, shutil, tempfile
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # ================================================================ ELF
@@ -2932,7 +2932,7 @@ class Link:
                    for n, sig, why, lib in self.bridge_ids)
                + ('{0, 0, 0, 0, 0, 0}' if not self.bridge_ids else '') + '};',
                f'static const lx_link lx_link_desc = {{{len(self.inits)}, lx_inits, {len(self.irel)}, lx_irels, {len(self.tls)}, lx_tlsmods, {self.tls_size}ull, '
-               f'{q(self.ldso.bias) if self.ldso else 0}, {q(self.start + self.base)}, {len(self.mods)}, lx_mods, {len(self.bridge_ids)}, lx_bridge_fns, {q(self.guest_fn('vsnprintf'))}, {q(self.guest_fn('_dl_allocate_tls'))}, {q(self.guest_fn('malloc'))}}};']
+               f'{q(self.ldso.bias) if self.ldso else 0}, {q(self.start + self.base)}, {len(self.mods)}, lx_mods, {len(self.bridge_ids)}, lx_bridge_fns, {q(self.guest_fn("vsnprintf"))}, {q(self.guest_fn("_dl_allocate_tls"))}, {q(self.guest_fn("malloc"))}}};']
         return '\n'.join(out) + '\n'
 
     def stub_at(self):
@@ -7019,6 +7019,20 @@ def selftest():
             have_cs = True
         except ImportError:
             have_cs = False
+        # every tool parses on the system Python (macOS's 3.9: build_app.sh and a build Mac without DAISY's own run them
+        # there); a 3.12-only f-string once stopped DAISY.app's build. A planted one must be found (negative control)
+        if os.path.exists('/usr/bin/python3'):
+            chk = 'import sys\nfor p in sys.argv[1:]:\n    try: compile(open(p).read(), p, "exec")\n    except SyntaxError as e: print(f"{p}:{e.lineno}: {e.msg}")'
+            files = sorted(glob.glob(os.path.join(H, 'tools', '*.py')) + glob.glob(os.path.join(H, 'pe2mac', '*.py')))
+            r = subprocess.run(['/usr/bin/python3', '-c', chk] + files, capture_output=True, text=True)
+            planted = os.path.join(d, 'nested.py'); open(planted, 'w').write('x = 1\ny = f"{ {"a": x}["a"] }"\n')
+            r2 = subprocess.run(['/usr/bin/python3', '-c', chk, planted], capture_output=True, text=True)
+            vr = subprocess.run(['/usr/bin/python3', '-V'], capture_output=True, text=True).stdout.strip()
+            old = tuple(map(int, vr.split()[1].split('.')[:2])) < (3, 12) if vr else False
+            arm(f'every tools/*.py and pe2mac/*.py ({len(files)}) parses on the system Python ({vr})'
+                + (', and a planted 3.12-only f-string is caught there' if old else ''),
+                not r.stdout.strip() and r.returncode == 0 and (not old or 'nested.py' in r2.stdout), (r.stdout or r.stderr)[-400:] or r2.stdout)
+        else: print('UNKNOWN the system Python parse check: no /usr/bin/python3')
         if have_cs: hoisted_table_arm(arm)
         else: print('UNKNOWN  the hoisted jump-table arm: capstone is not installed in this Python')
         if not have_cs:

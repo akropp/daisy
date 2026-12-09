@@ -149,7 +149,9 @@ def replay(data, out, summary=False, hexn=0):
             elif kind == 3: c, r = struct.unpack_from('<II', p); extra = f' on connection {c}' + (f', reference channel {r}' if r else '')
             elif kind in (7, 8): w, h = struct.unpack_from('<QQ', p); extra = f' {"visual target" if w == 1 else "content"} hwnd 0x{h:x}'
             elif kind == 9: h, m = struct.unpack_from('<QQ', p); extra = f' hwnd 0x{h:x} message 0x{m:x}'
-            elif kind == 11: ptr, tr, ui = struct.unpack_from('<QII', p); extra = f' 0x{ptr:x} = {"system UI font" if ui else p[16:].split(b"\\0")[0].decode("utf-8", "replace")}' + (f' traits 0x{tr:x}' if tr else '')
+            elif kind == 11:
+                ptr, tr, ui = struct.unpack_from('<QII', p); nm = "system UI font" if ui else p[16:].split(b"\0")[0].decode("utf-8", "replace")
+                extra = f' 0x{ptr:x} = {nm}' + (f' traits 0x{tr:x}' if tr else '')
             out.write(f'{ms:10.3f} ms  {k}{"" if kind in (1, 2, 7, 8, 11) else f" {ch}" if kind == 3 else f" channel {ch}"}{extra}\n')
     out.write(f'{nrec} records, {nbatch} batches, {sum(counts.values())} commands\n')
     for n, c in counts.most_common(): out.write(f'  {c:7} {n}\n')

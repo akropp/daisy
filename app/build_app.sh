@@ -17,8 +17,12 @@ rsync -aL --exclude __pycache__ --exclude '*.pyc' --exclude '.DS_Store' "$H/pe2m
 # SHA-256 checked (tools/elf2mac.py debfetch), kept in DAISY's cache. A DAISY without the helper is not built: it
 # would refuse every Linux plug-in ("this DAISY has no Linux plug-in helper")
 LXR="${DAISY_DEBROOT:-$HOME/Library/Caches/DAISY/lxplug-root}"
+# elf2mac runs on the Python DAISY ships (DAISY_BUNDLE's standalone 3.12 for this Mac's processor), else DAISY_PY, else
+# the system's (3.9 on macOS: tools/*.py keep to what it parses, checked by the elf2mac selftest and preflight)
+BPY="${DAISY_BUNDLE:-$HOME/Work/pe2mac-data/py}/inst/cpython-3.12.14-macos-$([ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && echo aarch64 || echo x86_64)-none/bin/python3"
+[ -x "$BPY" ] || BPY="${DAISY_PY:-python3}"
 if [ ! -e "$LXR/usr/lib/x86_64-linux-gnu/libc.so.6" ]; then
-    "${DAISY_PY:-python3}" -B "$H/tools/elf2mac.py" debfetch amd64 "$LXR" libc6 libc6-dev libcrypt1 libcrypt-dev libgcc-s1 libgcc-14-dev linux-libc-dev \
+    "$BPY" -B "$H/tools/elf2mac.py" debfetch amd64 "$LXR" libc6 libc6-dev libcrypt1 libcrypt-dev libgcc-s1 libgcc-14-dev linux-libc-dev \
         || { echo "build_app: the Debian root for the Linux plug-in helper could not be fetched"; exit 1; }
 fi
 LLD_PATH="/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:/usr/local/opt/lld/bin:/usr/local/opt/llvm/bin:/usr/local/bin"
