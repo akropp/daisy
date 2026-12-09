@@ -55,6 +55,20 @@ G(EnumFontFamiliesExW, int, gdc *d, const uint8_t *lf, WINAPI64 int (*cb)(const 
     for (NSString *fam in all) { if ([fam hasPrefix:@"."]) continue; if (want[0] && ![[NSFontManager sharedFontManager] availableMembersOfFontFamily:face(fam)].count) continue; uint16_t fc[32] = {0}; NSUInteger k = fam.length > 31 ? 31 : fam.length; [fam getCharacters:fc range:NSMakeRange(0, k)]; for (int bold = 0; bold < (want[0] ? 2 : 1); bold++) { gobj *o = mkfont(-32, bold ? 700 : 400, 0, fc); uint8_t e[348], t[100]; memset(e, 0, 348); logfont(o, e); memcpy(e + 92, fc, 64); const char *st = bold ? "Bold" : "Regular"; for (int i = 0; st[i]; i++) e[220 + 2 * i] = st[i]; const char *sc = "Western"; for (int i = 0; sc[i]; i++) e[284 + 2 * i] = sc[i]; memset(t, 0, 100); tm(o, t); uint32_t nt[4] = {bold ? 0x20 : 0x40, CTFontGetUnitsPerEm(o->ct), CTFontGetUnitsPerEm(o->ct), CTFontGetUnitsPerEm(o->ct) / 2}; memcpy(t + 60, nt, 16); uint32_t sig[6] = {0x3, 0, 0, 0, 0x1, 0}; memcpy(t + 76, sig, 24); r = GCALL(int, cb, 4, W32_LOW(e, sizeof e), W32_LOW(t, sizeof t), 4, lp); CFRelease(o->ct); free(o); if (!r) return r; } } return r; } }
 static int glyphs(gobj *f, const uint16_t *s, int n, CGGlyph *g) { CTFontGetGlyphsForCharacters(f->ct, s, g, n); return n; }
 static int adv(gobj *f, CGGlyph g) { if (g == 0xffff) return 0; return (int)lround(CTFontGetAdvancesForGlyphs(f->ct, kCTFontOrientationHorizontal, &g, NULL, 1)); }
+/* the characters a font has, as runs (GLYPHSET: size, flags, characters, runs, then {first, count} per run). D3DX's
+   fonts ask for it by name and D3DXCreateFont fails with "out of memory" when it is not there (SFMB stopped on it). */
+G(GetFontUnicodeRanges, uint32_t, gdc *d, uint32_t *gs) {
+    CFCharacterSetRef cs = CTFontCopyCharacterSet(cur(d)->ct); uint32_t nr = 0, ng = 0; uint16_t *r = gs ? (uint16_t *)(gs + 4) : NULL; int run = 0;
+    for (uint32_t c = 0x20; c < 0x10000; c++) {
+        if ((c >= 0xd800 && c <= 0xdfff) || !CFCharacterSetIsCharacterMember(cs, (UniChar)c)) { run = 0; continue; }
+        if (!run) { if (r) { r[2 * nr] = (uint16_t)c; r[2 * nr + 1] = 0; } nr++; run = 1; }
+        if (r) r[2 * nr - 1]++;
+        ng++;
+    }
+    CFRelease(cs);
+    if (gs) { gs[0] = 16 + 4 * nr; gs[1] = 0; gs[2] = ng; gs[3] = nr; }
+    return 16 + 4 * nr;
+}
 G(GetGlyphIndicesW, uint32_t, gdc *d, const uint16_t *s, int n, uint16_t *o, uint32_t fl) { glyphs(cur(d), s, n, o); if (fl & 1) for (int i = 0; i < n; i++) if (!o[i]) o[i] = 0xffff; return n; }
 static int ext(gdc *d, const uint16_t *s, int n, int32_t *o) { gobj *f = cur(d); if (n < 0) { n = 0; while (s[n]) n++; } CGGlyph *g = malloc(n * 2 + 2); glyphs(f, s, n, g); int w = 0; for (int i = 0; i < n; i++) w += adv(f, g[i]); free(g); o[0] = w; o[1] = f->asc + f->desc; return 1; }
 G(GetTextExtentPoint32W, int, gdc *d, const uint16_t *s, int n, int32_t *o) { return ext(d, s, n, o); }
