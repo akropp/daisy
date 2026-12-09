@@ -35,6 +35,7 @@ static __attribute__((noreturn)) void no_code(cpu_t *c, uint64_t a) {
     fflush(0); _exit(73);
 }
 static void stub(cpu_t *c, int k);
+__thread int lx_resuming;
 void a64_go(cpu_t *c) {
     /* a signal waiting for this thread is taken here, where every register is in cpu_t (docs/LINUX.md section 4) */
     if (__builtin_expect(lx_sig_flag, 0)) lx_check(c);
@@ -48,12 +49,13 @@ void a64_go(cpu_t *c) {
         while (lo < hi) { uint32_t k = (lo + hi) / 2; if (m[k].orig < a) lo = k + 1; else hi = k; }
         break;
     }
-    if (m && lo < cnt && m[lo].orig == a) MUSTTAIL return m[lo].fn(c);
+    if (m && lo < cnt && m[lo].orig == a) { lx_resuming = 0; MUSTTAIL return m[lo].fn(c); }
     /* a runtime function at a guest address (__tls_get_addr, the start-up steps): it does its work and returns */
     if (a - LX_STUB_BASE < 16ull * LX_NSTUB && !(a & 15)) { stub(c, (int)((a - LX_STUB_BASE) / 16)); MUSTTAIL return a64_go(c); }
     /* inside a block: a signal handler returned to the faulting instruction (or the one after it). The block that
        starts before it jumps there from its resume table, or stops the program if the address is not a resume point */
-    if (m && lo && a - m[lo - 1].orig < (1u << 20)) { LX_RESUME(c) = a; MUSTTAIL return m[lo - 1].fn(c); }
+    if (m && lo && lx_resuming && a - m[lo - 1].orig < (1u << 20)) { lx_resuming = 0; LX_RESUME(c) = a; MUSTTAIL return m[lo - 1].fn(c); }
+    lx_resuming = 0;
     no_code(c, a);
 }
 

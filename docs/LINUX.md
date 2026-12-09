@@ -686,7 +686,21 @@ packages (45 MB): 72 modules, nothing unresolved, once the following were in pla
   is X's (before the event); the wheel by its size on both axes; STRING as Latin-1. 32-bit: renameat2 flags, the 16-bit
   ids' overflow value, eventfd, epoll and memfd_create (i386, ARM, MIPS), page-aligned shared mappings mapped for real.
   Kept as they are, said so: dup3's O_CLOEXEC is set just after the dup (macOS has no dup3); the eight resize edges of
-  _NET_WM_MOVERESIZE (no Mac call); the 32-bit record locks are still granted without a lock.
+  _NET_WM_MOVERESIZE (no Mac call).
+- **The second mousepad run (rc 75), and what followed.** "signal handler returned inside lifted code where no resume
+  point is at 0x10006033430" was no signal: that address is libpango-1.0.so.0 + 0x33430, case 4 of a switch in a static
+  function (the one that fills an item's properties from its attributes) whose table base (lea r8) is loaded at the
+  function's top, before a loop, an early ret and the other switch: no resolver found it, the case was never a block,
+  and a jump into a block's middle took the runtime's signal-return path. Now: DiscElf.hoisted_tables walks back to
+  that lea (any other write to the register stops it; selftest arm with its negative control), and the runtime takes
+  the in-block path only after rt_sigreturn (lx_resuming); any other jump there is named as code that was not lifted.
+  mousepad's plug-ins ("Failed to load plugin") were not in the link: it lists usr/lib/<triplet>/mousepad/plugins and
+  opens each by path, so no name of them is in its bytes; a program's own folder of that shape is now linked. mremap
+  (64-bit): shrink in place, grow in place when the next host pages are free, else move. Every system call number in
+  the tables (x86-64, generic, i386, ARM EABI, MIPS o32 and n64, ppc64) is checked against Debian's linux-libc-dev
+  (tests/linux/sysnr_check.py; armhf's index checked against InRelease): 1,052 numbers, none differ. 32-bit record
+  locks are the Mac's (the 32-bit and 64-bit struct flock of each ISA, MIPS's command numbers); 32-bit SysV shared
+  memory (shmget/shmat/shmdt/shmctl and ipc()) is an unlinked file mapped MAP_SHARED into the window per attach.
 
 ## 5c. Qt 5 and Qt 6 (begun 2026-12-09, JuffEd and FeatherPad)
 

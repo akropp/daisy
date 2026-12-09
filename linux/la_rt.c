@@ -107,6 +107,7 @@ __attribute__((weak)) int lx_x11_poll(struct pollfd *fds, int n, int timeout) { 
 __attribute__((weak)) int64_t lx_bridge(cpu_t *c, uint32_t id) { (void)c; fprintf(stderr, "linux: bridge %u from an arm64 program\n", id); _exit(70); }
 __attribute__((weak)) int64_t la_bridge(la_cpu *c, uint32_t id) { (void)c; fprintf(stderr, "linux: bridge %u: this program has no bridged libraries\n", id); _exit(70); }
 int lx_deliver(cpu_t *c, lx_thread *t, uint64_t rip, int64_t nr) { (void)c; (void)t; (void)rip; (void)nr; _exit(70); }
+__thread int lx_resuming;   /* (lx_syscall's rt_sigreturn: x86-64 only) */
 
 /* ---------------------------------------------------------------- dispatch */
 static __thread la_cpu *la_cur;     /* this thread's registers (a fault report reads pc from here) */

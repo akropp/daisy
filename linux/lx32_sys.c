@@ -397,6 +397,104 @@ static int vcall(uint32_t nr, const uint32_t *a, int64_t *r) {
     return 0;
 }
 
+/* ---------------------------------------------------------------- record locks */
+/* fcntl's record locks, the Mac's own (real locks, seen by other processes). The 32-bit struct flock is l_type,
+   l_whence (shorts), l_start, l_len (4-byte longs), then l_pid - MIPS puts a long l_sysid before l_pid; struct flock64
+   (F_*LK64, and the OFD locks 36-38) has 8-byte l_start and l_len, at offset 4 on i386 (long long aligned to 4) and 8 on
+   ARM EABI and MIPS o32 (aligned to 8). MIPS numbers the commands F_GETLK 14, F_SETLK 6, F_SETLKW 7, F_GETLK64 33,
+   F_SETLK64 34, F_SETLKW64 35; i386 and ARM 5, 6, 7, 12, 13, 14. l_type: RDLCK 0, WRLCK 1, UNLCK 2 on all three.
+   Returns -1000 for a command that is no lock */
+static int64_t lock32(int fd, int lcmd, uint8_t *o) {
+    int get = 0, wait = 0, w64 = 0, ofd = lcmd >= 36 && lcmd <= 38;
+#if defined(LX32_MIPS)
+    switch (lcmd) { case 14: get = 1; break; case 6: break; case 7: wait = 1; break; case 33: get = w64 = 1; break;
+                    case 34: w64 = 1; break; case 35: wait = w64 = 1; break; default: if (!ofd) return -1000; }
+#else
+    switch (lcmd) { case 5: get = 1; break; case 6: break; case 7: wait = 1; break; case 12: get = w64 = 1; break;
+                    case 13: w64 = 1; break; case 14: wait = w64 = 1; break; default: if (!ofd) return -1000; }
+#endif
+    if (ofd) { w64 = 1; get = lcmd == 36; wait = lcmd == 38; }
+#if defined(LX32_ARM) || defined(LX32_MIPS)
+    const int s64 = 8;
+#else
+    const int s64 = 4;
+#endif
+#if defined(LX32_MIPS)
+    const int pid32 = 16;   /* after l_sysid */
+#else
+    const int pid32 = 12;
+#endif
+    struct flock fl; memset(&fl, 0, sizeof fl);
+    int16_t lt, wh; memcpy(&lt, o, 2); memcpy(&wh, o + 2, 2); fl.l_whence = wh;
+    if (w64) { int64_t st, ln; memcpy(&st, o + s64, 8); memcpy(&ln, o + s64 + 8, 8); fl.l_start = st; fl.l_len = ln; }
+    else { int32_t st, ln; memcpy(&st, o + 4, 4); memcpy(&ln, o + 8, 4); fl.l_start = st; fl.l_len = ln; }
+    fl.l_type = lt == 0 ? F_RDLCK : lt == 1 ? F_WRLCK : F_UNLCK;
+    if (fcntl(fd, get ? F_GETLK : wait ? F_SETLKW : F_SETLK, &fl) < 0) return -lx32_errno(errno);
+    if (get) {
+        int16_t t = fl.l_type == F_RDLCK ? 0 : fl.l_type == F_WRLCK ? 1 : 2, w2 = (int16_t)fl.l_whence; int32_t pid = ofd ? -1 : fl.l_pid;
+        memcpy(o, &t, 2); memcpy(o + 2, &w2, 2);
+        if (w64) { int64_t st = fl.l_start, ln = fl.l_len; memcpy(o + s64, &st, 8); memcpy(o + s64 + 8, &ln, 8); memcpy(o + s64 + 16, &pid, 4); }
+        else {
+            if (fl.l_start > INT32_MAX || fl.l_len > INT32_MAX) return -75;   /* EOVERFLOW: the 32-bit structure cannot hold it */
+            int32_t st = (int32_t)fl.l_start, ln = (int32_t)fl.l_len; memcpy(o + 4, &st, 4); memcpy(o + 8, &ln, 4); memcpy(o + pid32, &pid, 4);
+        }
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------- SysV shared memory */
+/* a segment is an unlinked file, so each attach maps the same memory MAP_SHARED into the window (and a fork's child
+   shares it); freed at IPC_RMID once the last attach is gone, as Linux frees it */
+#define NSHM32 256
+static struct { int fd; uint32_t size; int nattach, removed, used; } shm32[NSHM32];
+static struct { uint32_t at, span; int seg; } shmat32[512];
+static pthread_mutex_t shm32_mu = PTHREAD_MUTEX_INITIALIZER;
+static void shm32_maybe_free(int k) {
+    if (shm32[k].removed && shm32[k].nattach <= 0) { close(shm32[k].fd); memset(&shm32[k], 0, sizeof shm32[k]); }
+}
+static int64_t shm32_get(int32_t key, uint32_t size) {
+    if (key) return -LX_EINVAL;                               /* IPC_PRIVATE only (no other process shares a key here) */
+    char t[PATH_MAX]; const char *d = getenv("TMPDIR"); snprintf(t, sizeof t, "%s/lx-shm.XXXXXX", d && *d ? d : "/tmp");
+    int fd = mkstemp(t); if (fd < 0) return -lx32_errno(errno);
+    unlink(t);
+    uint64_t hp = (uint64_t)getpagesize(); uint32_t sz = (uint32_t)(((uint64_t)size + hp - 1) & ~(hp - 1));
+    if (ftruncate(fd, sz) < 0) { close(fd); return -lx32_errno(errno); }
+    pthread_mutex_lock(&shm32_mu);
+    for (int k = 0; k < NSHM32; k++) if (!shm32[k].used) {
+        shm32[k].used = 1; shm32[k].fd = fd; shm32[k].size = sz; pthread_mutex_unlock(&shm32_mu); return k + 1;
+    }
+    pthread_mutex_unlock(&shm32_mu); close(fd); return -28;   /* ENOSPC */
+}
+static int64_t shm32_at(int id, uint32_t want) {
+    int k = id - 1; if (k < 0 || k >= NSHM32 || !shm32[k].used) return -LX_EINVAL;
+    uint64_t hp = (uint64_t)getpagesize(); uint32_t sz = shm32[k].size;
+    if (want && (want & (hp - 1))) return -LX_EINVAL;
+    uint32_t r = lx32_map(want, sz, want != 0, 0);
+    if (!r) return -12;
+    if (mmap(G2H(r), sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, shm32[k].fd, 0) == MAP_FAILED) { lx32_unmap(r, sz); return -lx32_errno(errno); }
+    pthread_mutex_lock(&shm32_mu);
+    int s = 0; while (s < 512 && shmat32[s].span) s++;
+    if (s < 512) { shmat32[s].at = r; shmat32[s].span = sz; shmat32[s].seg = k; }
+    shm32[k].nattach++;
+    pthread_mutex_unlock(&shm32_mu);
+    return r;
+}
+static int64_t shm32_dt(uint32_t at) {
+    pthread_mutex_lock(&shm32_mu);
+    for (int s = 0; s < 512; s++) if (shmat32[s].span && shmat32[s].at == at) {
+        int k = shmat32[s].seg; uint32_t sz = shmat32[s].span; shmat32[s].span = 0;
+        shm32[k].nattach--; shm32_maybe_free(k); pthread_mutex_unlock(&shm32_mu);
+        lx32_unmap(at, sz);                                   /* (private zero pages again) */
+        return 0;
+    }
+    pthread_mutex_unlock(&shm32_mu); return -LX_EINVAL;
+}
+static int64_t shm32_ctl(int id, int cmd) {
+    int k = id - 1; if (k < 0 || k >= NSHM32 || !shm32[k].used) return -LX_EINVAL;
+    if ((cmd & 0xff) == 0) { pthread_mutex_lock(&shm32_mu); shm32[k].removed = 1; shm32_maybe_free(k); pthread_mutex_unlock(&shm32_mu); }   /* IPC_RMID */
+    return 0;   /* IPC_STAT / IPC_SET: answered without a change */
+}
+
 /* ---------------------------------------------------------------- memory */
 static int64_t do_mmap(uint32_t addr, uint32_t len, uint32_t prot, uint32_t fl, int fd, uint64_t off) {
     if (!len) return -LX_EINVAL;
@@ -568,11 +666,7 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
         case 2: RET(fcntl(I(0), F_SETFD, I(2) & FD_CLOEXEC));
         case 3: { int f = fcntl(I(0), F_GETFL); if (f < 0) return -lx32_errno(errno); return lx_open_flags(f); }
         case 4: RET(fcntl(I(0), F_SETFL, open_flags(a[2] & (0x400 | 0x800))));
-        case 5: case 12: {   /* F_GETLK, F_GETLK64: no other process here holds a lock this layer knows of */
-            uint8_t *o = P(2); w16(o, 2); return 0;   /* l_type = F_UNLCK */
-        }
-        case 6: case 7: case 13: case 14: return 0;   /* F_SETLK(W)(64): granted (one process; advisory) */
-        default: return -LX_EINVAL;
+        default: { int64_t r = lock32(I(0), (int)a[1], P(2)); if (r != -1000) return r; return -LX_EINVAL; }
         }
     case LX32_ioctl:
         switch (a[1]) {
@@ -813,6 +907,20 @@ static int64_t sys(uint32_t nr, const uint32_t *a, cpu_t *c) {
         for (int64_t k = 0; k < n; k++) { uint8_t *x = o + k * EPEV_SIZE; memset(x, 0, EPEV_SIZE); memcpy(x, &evs[k], 4); memcpy(x + EPEV_DATA, &data[k], 8); }
         return n;
     }
+    /* SysV shared memory: the direct calls, and the old multiplexer ipc() (SHMAT 21, SHMDT 22, SHMGET 23, SHMCTL 24;
+       shmat writes the address through its third argument there) */
+    case LX32_shmget: return shm32_get((int32_t)a[0], a[1]);
+    case LX32_shmat: return shm32_at(I(0), a[1]);
+    case LX32_shmdt: return shm32_dt(a[0]);
+    case LX32_shmctl: return shm32_ctl(I(0), I(1));
+    case LX32_ipc:
+        switch (a[0] & 0xffff) {
+        case 21: { int64_t r = shm32_at(I(1), a[4]); if (r < 0) return r; if (a[3]) { uint32_t v = (uint32_t)r; memcpy(G2H(a[3]), &v, 4); } return 0; }
+        case 22: return shm32_dt(a[4]);
+        case 23: return shm32_get((int32_t)a[1], a[2]);
+        case 24: return shm32_ctl(I(1), I(2));
+        default: return -LX_ENOSYS;
+        }
     case LX32_memfd_create: {   /* an unlinked file in the temporary folder */
         char t[PATH_MAX]; const char *d = getenv("TMPDIR"); snprintf(t, sizeof t, "%s/lx-memfd.XXXXXX", d && *d ? d : "/tmp");
         int fd = mkstemp(t); if (fd < 0) return -lx32_errno(errno);

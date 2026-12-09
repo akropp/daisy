@@ -207,6 +207,10 @@ enum {
     LM32_clone3 = 435,
     LM32_close_range = 436,
     LM32_faccessat2 = 439,
+    LM32_shmget = 395,
+    LM32_shmctl = 396,
+    LM32_shmat = 397,
+    LM32_shmdt = 398,
     LM32_COUNT = 440
 };
 static const char *const lm32_names[LM32_COUNT] __attribute__((unused)) = {
@@ -242,8 +246,8 @@ static const char *const lm32_names[LM32_COUNT] __attribute__((unused)) = {
     0, 0, 0, "renameat2", 0, "getrandom", "memfd_create", 0, 0, 0, "membarrier", 0,
     0, 0, 0, 0, 0, 0, "statx", "rseq", 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, "clock_gettime64", 0, 0, "clock_getres_time64", "clock_nanosleep_time64",
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "shmget",
+    "shmctl", "shmat", "shmdt", 0, 0, 0, 0, "clock_gettime64", 0, 0, "clock_getres_time64", "clock_nanosleep_time64",
     "timer_gettime64", "timer_settime64", "timerfd_gettime64", "timerfd_settime64", "utimensat_time64", "pselect6_time64", "ppoll_time64", 0, 0, 0, 0, 0,
     0, "rt_sigtimedwait_time64", "futex_time64", 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, "clone3", "close_range", 0, 0, "faccessat2",
@@ -282,8 +286,8 @@ static const short lm32_ids[LM32_COUNT] __attribute__((unused)) = {
     0, 0, 0, 353, 0, 355, 356, 0, 0, 0, 375, 0,
     0, 0, 0, 0, 0, 0, 383, 386, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 403, 0, 0, 406, 407,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 395,
+    396, 397, 398, 0, 0, 0, 0, 403, 0, 0, 406, 407,
     408, 409, 410, 411, 412, 413, 414, 0, 0, 0, 0, 0,
     0, 421, 422, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 435, 436, 0, 0, 439,

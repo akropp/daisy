@@ -8,6 +8,10 @@
 #include "x86cpu.h"
 typedef struct lx_cpu { cpu_t c; uint64_t resume; } lx_cpu;
 #define LX_RESUME(c) (((lx_cpu *)(c))->resume)
+/* set by rt_sigreturn: the next dispatch may land inside a block (a fault's retry or skip). Any other dispatch to an
+   address inside a block is a jump to code discovery never made a block (a jump table entry it missed), and is named
+   as that, not as a signal return */
+extern __thread int lx_resuming;
 /* the syscall instruction; nonzero when control moved (a signal frame was built, or rt_sigreturn restored the
    registers): the lifted code then dispatches on c->eip instead of falling through */
 int lx_syscall(cpu_t *c, uint64_t next);

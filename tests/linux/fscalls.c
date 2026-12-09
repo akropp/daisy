@@ -119,6 +119,10 @@ void _start_c(long *sp) {
     sc(28, pg + 4096, 32768, 4, 0, 0, 0);                                   /* MADV_DONTNEED on 32 KB from 4 KB in */
     int z = 1; for (int k = 4096; k < 4096 + 32768; k++) if (pm[k]) z = 0;
     check(z && pm[0] == 7 && pm[4096 + 32768] == 7, "madvise MADV_DONTNEED: the range reads back zero, the bytes around it kept", z);
+    /* mremap: grown (moved if it must), the old bytes kept, the new ones zero; then shrunk in place */
+    long rm = sc(25, pg, 65536, 1 << 20, 1, 0, 0);                        /* MREMAP_MAYMOVE */
+    check(rm > 0 && ((char *)rm)[0] == 7 && ((char *)rm)[65535] == 7 && ((char *)rm)[(1 << 20) - 1] == 0, "mremap: 64 KB grown to 1 MB keeps its bytes, the rest zero", rm);
+    check(rm > 0 && sc(25, rm, 1 << 20, 4096, 0, 0, 0) == rm, "mremap: shrunk in place", rm);
     /* a file mapping at a 4 KB offset (not a 16 KB host page): its bytes, as Linux maps them */
     long f3 = sc(257, AT_FDCWD, (long)path2, O_RDWR | O_TRUNC, 0644, 0, 0);
     static char blk[8192]; for (int k = 0; k < 8192; k++) blk[k] = (char)(k / 4096 + 'A');

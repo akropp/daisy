@@ -1321,7 +1321,7 @@ SYSCALLS = [
     ('brk', 12, 214, E, 1), ('rt_sigaction', 13, 134, E, 1), ('rt_sigprocmask', 14, 135, E, 1), ('rt_sigreturn', 15, 139, E, 1),
     ('ioctl', 16, 29, T, 1), ('pread64', 17, 67, D, 1), ('pwrite64', 18, 68, D, 1), ('readv', 19, 65, D, 1),
     ('writev', 20, 66, D, 1), ('access', 21, None, D, 1), ('pipe', 22, None, D, 1), ('select', 23, None, T, 1),
-    ('sched_yield', 24, 124, D, 1), ('mremap', 25, 216, E, 0), ('msync', 26, 227, T, 0), ('madvise', 28, 233, E, 1),
+    ('sched_yield', 24, 124, D, 1), ('mremap', 25, 216, E, 1), ('msync', 26, 227, T, 0), ('madvise', 28, 233, E, 1),
     ('shmget', 29, 194, E, 1), ('shmat', 30, 196, E, 1), ('shmctl', 31, 195, E, 1), ('shmdt', 67, 197, E, 1), ('pselect6', 270, 72, T, 1),
     ('pause', 34, None, D, 1), ('alarm', 37, None, D, 1), ('dup', 32, 23, D, 1), ('dup2', 33, None, D, 1), ('nanosleep', 35, 101, D, 1), ('getpid', 39, 172, D, 1),
     ('socket', 41, 198, T, 1), ('connect', 42, 203, T, 1), ('clone', 56, 220, E, 1), ('fork', 57, None, D, 1),
@@ -1460,7 +1460,7 @@ I386_SYSCALLS = [
     ('getrlimit', 76, 1), ('getrusage', 77, 1), ('gettimeofday', 78, 1), ('symlink', 83, 1), ('readlink', 85, 1),
     ('mmap', 90, 1), ('munmap', 91, 1), ('truncate', 92, 1), ('ftruncate', 93, 1), ('fchmod', 94, 1),
     ('socketcall', 102, 1), ('setitimer', 104, 0), ('stat', 106, 0), ('lstat', 107, 0), ('fstat', 108, 0),
-    ('wait4', 114, 1), ('sysinfo', 116, 1), ('ipc', 117, 0), ('fsync', 118, 1), ('sigreturn', 119, 1), ('clone', 120, 1),
+    ('wait4', 114, 1), ('sysinfo', 116, 1), ('ipc', 117, 1), ('fsync', 118, 1), ('sigreturn', 119, 1), ('clone', 120, 1),
     ('uname', 122, 1), ('modify_ldt', 123, 0), ('mprotect', 125, 1), ('sigprocmask', 126, 1), ('getpgid', 132, 1),
     ('fchdir', 133, 1), ('personality', 136, 1), ('_llseek', 140, 1), ('getdents', 141, 0), ('_newselect', 142, 1),
     ('flock', 143, 1), ('msync', 144, 1), ('readv', 145, 1), ('writev', 146, 1), ('getsid', 147, 1), ('fdatasync', 148, 1),
@@ -1483,7 +1483,7 @@ I386_SYSCALLS = [
     ('symlinkat', 304, 1), ('readlinkat', 305, 1), ('fchmodat', 306, 1), ('faccessat', 307, 1), ('pselect6', 308, 1),
     ('ppoll', 309, 1), ('set_robust_list', 311, 1), ('get_robust_list', 312, 1), ('getcpu', 318, 1), ('utimensat', 320, 1),
     ('eventfd', 323, 1), ('fallocate', 324, 1), ('eventfd2', 328, 1), ('epoll_create1', 329, 1), ('dup3', 330, 1),
-    ('pipe2', 331, 1), ('prlimit64', 340, 1), ('renameat2', 353, 1), ('getrandom', 355, 1), ('memfd_create', 356, 1),
+    ('pipe2', 331, 1), ('prlimit64', 340, 1), ('renameat2', 353, 1), ('getrandom', 355, 1), ('memfd_create', 356, 1), ('shmget', 395, 1), ('shmctl', 396, 1), ('shmat', 397, 1), ('shmdt', 398, 1),
     ('socket', 359, 1), ('socketpair', 360, 1), ('connect', 362, 1), ('membarrier', 375, 1), ('statx', 383, 1),
     ('arch_prctl', 384, 1), ('rseq', 386, 1), ('clock_gettime64', 403, 1), ('clock_getres_time64', 406, 1),
     ('clock_nanosleep_time64', 407, 1), ('utimensat_time64', 412, 1), ('pselect6_time64', 413, 1), ('ppoll_time64', 414, 1),
@@ -1550,7 +1550,7 @@ ARM_SYSCALLS = [
     ('pselect6', 335), ('ppoll', 336), ('set_robust_list', 338), ('get_robust_list', 339), ('getcpu', 345),
     ('utimensat', 348), ('timerfd_create', 350), ('eventfd', 351), ('fallocate', 352), ('timerfd_settime', 353),
     ('timerfd_gettime', 354), ('eventfd2', 356), ('epoll_create1', 357), ('dup3', 358), ('pipe2', 359), ('accept4', 366),
-    ('prlimit64', 369), ('renameat2', 382), ('getrandom', 384), ('memfd_create', 385), ('membarrier', 389),
+    ('shmat', 305), ('shmdt', 306), ('shmget', 307), ('shmctl', 308), ('prlimit64', 369), ('renameat2', 382), ('getrandom', 384), ('memfd_create', 385), ('membarrier', 389),
     ('statx', 397), ('rseq', 398), ('clock_gettime64', 403), ('clock_getres_time64', 406),
     ('clock_nanosleep_time64', 407), ('timer_gettime64', 408), ('timer_settime64', 409), ('timerfd_gettime64', 410),
     ('timerfd_settime64', 411), ('utimensat_time64', 412), ('pselect6_time64', 413), ('ppoll_time64', 414),
@@ -1602,7 +1602,7 @@ MIPS_O32_SYSCALLS = [
     406), ('clock_nanosleep_time64', 407), ('timer_gettime64', 408), ('timer_settime64', 409), ('timerfd_gettime64',
     410), ('timerfd_settime64', 411), ('utimensat_time64', 412), ('pselect6_time64', 413), ('ppoll_time64', 414),
     ('rt_sigtimedwait_time64', 421), ('futex_time64', 422), ('clone3', 435), ('close_range', 436), ('faccessat2',
-    439),
+    439), ('shmget', 395), ('shmctl', 396), ('shmat', 397), ('shmdt', 398),
 ]
 
 
@@ -2716,6 +2716,18 @@ class Link:
                 n = n.decode()
                 if n in seen or not (self.files.get(n) or n in BRIDGES): continue
                 seen.add(n); out.append((n, f'named in {where}'))
+        # a program's own plug-ins: the shared objects in a folder named after it under a library folder
+        # (usr/lib/<triplet>/mousepad/plugins/libmousepad-plugin-*.so). It lists that folder and opens each by its path
+        # (GModule), so no name of them is in its bytes; without them in the link, ld.so's dlopen found nothing
+        # ("Failed to load plugin"). Only the program's own folder: other libraries' module folders (GTK's print
+        # backends, GIO's modules) bring closures of their own and are named, not guessed
+        prog = os.path.basename(self.path)
+        for top, _, files in os.walk(self.root):
+            rel = os.path.relpath(top, self.root).replace(os.sep, '/') + '/'
+            if not re.match(rf'(usr/)?lib(64)?/([^/]+/)?{re.escape(prog)}/', rel): continue
+            for fn in sorted(files):
+                if re.search(r'\.so(\.[0-9]+)*$', fn) and fn not in seen and os.path.isfile(os.path.join(top, fn)):
+                    seen.add(fn); out.append((fn, f'a plug-in in {rel.rstrip("/")} (the program lists that folder)'))
         # Qt finds its plug-ins by listing its plug-in folders, not by name: a program on QtGui gets the xcb platform
         # plug-in and the image-format and icon-engine plug-ins the package has (docs/LINUX.md 5c)
         if any(m.name.startswith(('libQt5Gui.so', 'libQt6Gui.so')) for m in self.mods):
@@ -3002,7 +3014,50 @@ def lift_classes():
                     t = (B + struct.unpack_from('<i', self.pe.img, T + 4 * e)[0]) & 0xffffffff
                     if not self.in_code(t) or abs(t - r) > 0x10000: break
                     out.add(t); self.cases.add(t)
+            out |= self.hoisted_tables()
             out |= self.stride_targets()
+            return out
+
+        def hoisted_tables(self):
+            """the gcc/clang table whose base was loaded once, before a loop, far from the jump (libpango's item
+            properties: lea r8, [rip + T] at the function's top, then `movsxd rax, [r8 + rax*4]; add rax, r8; jmp rax`
+            inside the loop, past other cases and an early ret). Disc64 finds the lea in the function an unwind table
+            bounds; an ELF has none, and the entries it knows (case targets among them) are no function starts, so a
+            case was never made a block and the switch jumped to code that was not lifted. Here the walk goes back
+            instruction by instruction (at most 600) to the lea of that register; any other write to it on the way
+            stops it (that lea would not be the base). The cases are bounded by the compare that guards the index, else
+            by the code and 64 KB around the jump."""
+            out, ins, base = set(), self.insns, self.pe.base
+            order = sorted(ins); at = {r: k for k, r in enumerate(order)}
+            fam = lambda i, rg: re.sub(r'^[re]|[xlhdwb]$|[dwb]$', '', i.reg_name(rg)) if rg else ''
+            for k, r in enumerate(order):
+                i = ins[r]
+                if L.flow_mn(i.mnemonic) != 'jmp' or i.operands[0].type != X.X86_OP_REG: continue
+                jr = i.operands[0].reg; rb = load = bound = None
+                for j in range(k - 1, max(-1, k - 12), -1):
+                    b = ins[order[j]]; o = b.operands
+                    if b.mnemonic in ('ret', 'call') or L.flow_mn(b.mnemonic) == 'jmp': break
+                    if rb is None:
+                        if b.mnemonic == 'add' and len(o) == 2 and o[0].type == X.X86_OP_REG and o[0].reg == jr and o[1].type == X.X86_OP_REG: rb = o[1].reg
+                    elif load is None:
+                        if b.mnemonic == 'movsxd' and o[0].reg == jr and o[1].type == X.X86_OP_MEM and o[1].mem.scale == 4 \
+                                and not o[1].mem.disp and o[1].mem.base == rb: load = j
+                    elif b.mnemonic == 'cmp' and len(o) == 2 and o[1].type == X.X86_OP_IMM and 0 <= o[1].imm < 4096: bound = o[1].imm + 1; break
+                if load is None: continue
+                T = None
+                for j in range(load - 1, max(-1, load - 600), -1):
+                    b = ins[order[j]]; o = b.operands
+                    if b.mnemonic == 'lea' and o and o[0].type == X.X86_OP_REG and o[0].reg == rb and o[1].type == X.X86_OP_MEM \
+                            and o[1].mem.base == X.X86_REG_RIP:
+                        T = b.address + b.size + o[1].mem.disp - base; break
+                    if o and o[0].type == X.X86_OP_REG and fam(b, o[0].reg) == fam(b, rb) and b.mnemonic not in ('cmp', 'test', 'push', 'bt'): break
+                    if b.mnemonic in ('call',) and fam(b, rb) in ('a', 'c', 'd', 'si', 'di', '8', '9', '10', '11'): break   # a call clobbers it
+                if T is None: continue
+                for e in range(bound or 256):
+                    if not 0 <= T + 4 * e <= len(self.pe.img) - 4: break
+                    t = (T + struct.unpack_from('<i', self.pe.img, T + 4 * e)[0]) & 0xffffffff
+                    if not self.in_code(t) or abs(t - r) > 0x10000: break
+                    out.add(t); self.cases.add(t)
             return out
 
         def stride_targets(self):
@@ -3759,6 +3814,41 @@ def _is_elf32(p, em=3):
 
 
 def _is_i386(p): return _is_elf32(p, 3)
+
+
+def hoisted_table_arm(arm):
+    """DiscElf.hoisted_tables on a hand-made function shaped like libpango's: the table's base (lea r8) at the top, an
+    early ret and a jmp between it and the switch, so the 12-instruction window of the other resolvers misses it"""
+    import capstone, types
+    from capstone import x86_const as X_
+    T = 0x1100
+    code = bytearray(0x1200)
+    def put(at, b): code[at:at + len(b)] = b
+    put(0x1000, b'\x4c\x8d\x05' + struct.pack('<i', T - 0x1007))      # lea r8, [rip + T]
+    put(0x1007, b'\x48\x89\xfa')                                      # mov rdx, rdi
+    put(0x100a, b'\xeb\x04')                                          # jmp 0x1010
+    put(0x100c, b'\xc3\x90\x90\x90')                                 # ret (an early return), padding
+    put(0x1010, b'\x83\x79\x10\x02')                                 # cmp dword ptr [rcx + 0x10], 2
+    put(0x1014, b'\x77\x40')                                          # ja 0x1056
+    put(0x1016, b'\x8b\x41\x10')                                      # mov eax, [rcx + 0x10]
+    put(0x1019, b'\x49\x63\x04\x80')                                 # movsxd rax, dword ptr [r8 + rax*4]
+    put(0x101d, b'\x4c\x01\xc0')                                      # add rax, r8
+    put(0x1020, b'\xff\xe0')                                          # jmp rax
+    for k, t in enumerate((0x1030, 0x1040, 0x1050)): put(t, b'\xc3'); put(T + 4 * k, struct.pack('<i', t - T))
+    put(0x1056, b'\xc3')
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64); md.detail = True
+    insns = {i.address: i for i in md.disasm(bytes(code[0x1000:0x1060]), 0x1000)}
+    DiscElf, _ = lift_classes()
+    fake = types.SimpleNamespace(insns=insns, pe=types.SimpleNamespace(base=0, img=bytes(code)), cases=set(),
+                                 in_code=lambda a: 0x1000 <= a < 0x1060)
+    got = DiscElf.hoisted_tables(fake)
+    arm('a jump table whose base register was loaded at the function\'s top (past an early ret and a jmp: libpango\'s '
+        'shape) gives its cases, bounded by the compare (3)', got == {0x1030, 0x1040, 0x1050}, sorted(map(hex, got)))
+    put(0x1007, b'\x4d\x31\xc0')                                      # xor r8, r8: the base overwritten between
+    insns = {i.address: i for i in md.disasm(bytes(code[0x1000:0x1060]), 0x1000)}
+    fake.insns = insns; fake.cases = set()
+    got2 = DiscElf.hoisted_tables(fake)
+    arm('negative control: another write to the base register between the lea and the jump stops the walk (no cases)', not got2, sorted(map(hex, got2)))
 
 
 def lift_classes32():
@@ -6812,6 +6902,8 @@ def selftest():
             have_cs = True
         except ImportError:
             have_cs = False
+        if have_cs: hoisted_table_arm(arm)
+        else: print('UNKNOWN  the hoisted jump-table arm: capstone is not installed in this Python')
         if not have_cs:
             print('UNKNOWN  the i386 lifter arms (jump tables, int 0x80, gs:): capstone is not installed in this Python')
         else:

@@ -891,6 +891,33 @@ int64_t lx_sys(int id, const uint64_t *a, cpu_t *c) {
         if ((a[2] & 4) && !lx_mod_at((uint64_t)(uintptr_t)p, 1)) lxc_code_note((uint64_t)(uintptr_t)p, a[1], "mmap PROT_EXEC");
         return (int64_t)(uintptr_t)p;
     }
+    case LX_mremap: {
+        /* no mremap on macOS. Shrinking: the tail's whole host pages unmapped. Growing: in place when the host pages
+           after it are free (an anonymous mapping: glibc's realloc of a large chunk), else moved (MREMAP_MAYMOVE: a
+           fresh read-write mapping, the old bytes copied, the old range unmapped) - a moved file mapping becomes a
+           private copy of its bytes. MREMAP_FIXED moves it to the address given; MREMAP_DONTUNMAP is refused */
+        uint64_t old = a[0], osz = a[1], nsz = a[2], fl = a[3], pg = (uint64_t)getpagesize();
+        if (fl & ~3ull || (old & 4095) || !nsz || ((fl & 2) && !(fl & 1))) return -LX_EINVAL;
+        uint64_t oend = (old + osz + pg - 1) & ~(pg - 1), nend = (old + nsz + pg - 1) & ~(pg - 1);
+        if (!(fl & 2)) {
+            if (nsz <= osz) {
+                if (oend > nend) munmap((void *)(uintptr_t)nend, oend - nend);
+                return (int64_t)old;
+            }
+            if (nend <= oend) { memset((void *)(uintptr_t)(old + osz), 0, nsz - osz); return (int64_t)old; }   /* within its host pages */
+            void *ext = mmap((void *)(uintptr_t)oend, nend - oend, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (ext == (void *)(uintptr_t)oend) { memset((void *)(uintptr_t)(old + osz), 0, oend - (old + osz)); return (int64_t)old; }
+            if (ext != MAP_FAILED) munmap(ext, nend - oend);
+            if (!(fl & 1)) return -12;   /* ENOMEM: it cannot grow where it is and may not move */
+        }
+        void *dst = (fl & 2) ? mmap(P(4), nsz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0)
+                             : mmap(0, nsz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (dst == MAP_FAILED) return -lx_errno(errno);
+        memcpy(dst, (void *)(uintptr_t)old, osz < nsz ? osz : nsz);
+        uint64_t lo = (old + pg - 1) & ~(pg - 1);
+        if (oend > lo) munmap((void *)(uintptr_t)lo, oend - lo);   /* whole host pages of the old range */
+        return (int64_t)(uintptr_t)dst;
+    }
     case LX_munmap: {
         /* Linux pages are 4 KB, Apple silicon's 16 KB: unmap only whole host pages inside the range */
         uint64_t pg = (uint64_t)getpagesize(), lo = (a[0] + pg - 1) & ~(pg - 1), hi = (a[0] + a[1]) & ~(pg - 1);
@@ -1197,7 +1224,8 @@ int lx_syscall(cpu_t *c, uint64_t next) {
     int64_t r = id >= 0 ? lx_sys(id, a, c) : -LX_ENOSYS;
     if (id == LX_rt_sigreturn) {
         /* every register came back from the frame (rax, rcx and r11 too); go on where it says, unless a signal it
-           unblocked is waiting */
+           unblocked is waiting. That address may be inside a block (the faulting instruction or the one after) */
+        lx_resuming = 1;
         lx_deliver(c, t, c->eip, -1);
         return 1;
     }
