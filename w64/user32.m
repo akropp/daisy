@@ -534,7 +534,7 @@ static void tray_balloon(W64Tray *t, const uint8_t *d, uint32_t cb) {   /* on th
 W64(shell32, Shell_NotifyIconW, int, uint32_t m, const uint8_t *d) {
     if (!d) return 0;
     uint32_t cb, uid, fl, cbm; w64win *w; gobj *ic; memcpy(&cb, d, 4); memcpy(&w, d + 8, 8); memcpy(&uid, d + 16, 4); memcpy(&fl, d + 20, 4); memcpy(&cbm, d + 24, 4); memcpy(&ic, d + 32, 8);
-    if (getenv("W64_TRACE")) fprintf(stderr, "w64: Shell_NotifyIcon %u id %u flags %#x icon %p\n", m, uid, fl, (void *)ic);
+    if (getenv("W64_TRACE") || getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: Shell_NotifyIcon %u id %u flags %#x icon %p\n", m, uid, fl, (void *)ic);
     __block int ok = 0;
     on_main(^{
         int k = -1, fr = -1;
@@ -563,6 +563,7 @@ W64(shell32, Shell_NotifyIconW, int, uint32_t m, const uint8_t *d) {
    window after <ms> (hex or decimal virtual-key codes; 0x28 Down, 9 Tab, 0x0d Return). The keys go into this program's
    own message queue only, never to the system. Unset, nothing runs. */
 static int hk_fire(unsigned vk);   /* the hot key block below */
+static void hk_report(unsigned vk);
 static w64win *g_seen[512]; static int g_nseen;
 static int g_tskip;   /* a failed "s" or a button not clicked: the "b", "?" and "x" after it are skipped (said so) until the next "@" */
 static void test_seen_now(void) { g_nseen = 0; for (int i = 0; i < g_nw && g_nseen < 512; i++) if (g_w[i] && W(g_w[i]) && !g_w[i]->parent && g_w[i]->win && g_w[i]->win.isVisible) g_seen[g_nseen++] = g_w[i]; }
@@ -609,7 +610,8 @@ static void *test_keys(void *a) {
                up to 30 s for this one to be registered */
             unsigned vk = (unsigned)strtoul(p + 1, (char **)&p, 0); int id = -1;
             for (int tries = 0; tries < 300 && (id = hk_fire(vk)) < 0; tries++) usleep(100000);
-            fprintf(stderr, "w64: test hotkey 0x%x %s\n", vk, id >= 0 ? "fired" : "not registered (30 s)"); }
+            if (id >= 0) fprintf(stderr, "w64: test hotkey 0x%x fired\n", vk);
+            else hk_report(vk); }
         else if (*p == '^') {   /* "^<vk>": the key with Control held (Ctrl+Tab, Ctrl+C) */
             unsigned vk = (unsigned)strtoul(p + 1, (char **)&p, 0); w64win *f = tgt && W(tgt) ? tgt : g_focus;
             g_key[0x11] = 0x80; if (f) { post(f, 0x100, 0x11, 1); post(f, 0x100, vk, 1); post(f, 0x101, vk, (int64_t)0xc0000001); post(f, 0x101, 0x11, (int64_t)0xc0000001); }
@@ -672,6 +674,15 @@ __attribute__((constructor)) static void test_keys_start(void) { const char *e =
 static void hk_err(uint32_t e) { uint8_t *t = w64_teb(); if (t) *(uint32_t *)(t + 0x68) = e; }   /* the thread's last error */
 typedef struct { void *hw; int id; uint32_t mod, vk, tid; EventHotKeyRef ref; } hotkey_t;
 static hotkey_t g_hot[256]; static int g_nhot; static pthread_mutex_t g_hotm = PTHREAD_MUTEX_INITIALIZER;
+static int g_hkcalls, g_hkrefused;   /* for the test hook's report */
+/* the test hook's report when its key is not registered: what the program did register and how many calls it made
+   (a key never asked for, or one refused) */
+static void hk_report(unsigned vk) {
+    char b[600]; int n = 0; pthread_mutex_lock(&g_hotm);
+    for (int i = 0; i < g_nhot && n < 500; i++) if (g_hot[i].ref) n += snprintf(b + n, sizeof b - (size_t)n, " 0x%x/%x", g_hot[i].vk, g_hot[i].mod);
+    pthread_mutex_unlock(&g_hotm); b[n] = 0;
+    fprintf(stderr, "w64: test hotkey 0x%x not registered (30 s); %d RegisterHotKey calls, %d refused; registered:%s\n", vk, g_hkcalls, g_hkrefused, n ? b : " none");
+}
 static OSStatus (*hk_reg)(UInt32, UInt32, EventHotKeyID, EventTargetRef, OptionBits, EventHotKeyRef *);
 static OSStatus (*hk_unreg)(EventHotKeyRef);
 static int hk_mac_key(uint32_t vk) {
@@ -716,7 +727,15 @@ static int hk_init(void) {
     if (r) { fprintf(stderr, "w64: RegisterHotKey: InstallEventHandler failed (%d)\n", (int)r); return 0; }
     state = 1; return 1;
 }
+static int hk_register(void *w, int id, uint32_t mod, uint32_t vk);
 U(RegisterHotKey, int, void *w, int id, uint32_t mod, uint32_t vk) {
+    __atomic_add_fetch(&g_hkcalls, 1, __ATOMIC_RELAXED);
+    int r = hk_register(w, id, mod, vk);
+    if (!r) __atomic_add_fetch(&g_hkrefused, 1, __ATOMIC_RELAXED);
+    if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: RegisterHotKey %p id %d mod 0x%x vk 0x%x -> %s (%s thread)\n", w, id, mod, vk, r ? "registered" : "refused", pthread_main_np() ? "main" : "a program");
+    return r;
+}
+static int hk_register(void *w, int id, uint32_t mod, uint32_t vk) {
     int key = hk_mac_key(vk & 0xff); if (key < 0 || !hk_init()) { hk_err(1409); return 0; }   /* ERROR_HOTKEY_ALREADY_REGISTERED: what a program shows the user */
     UInt32 m = (mod & 2 ? cmdKey : 0) | (mod & 1 ? optionKey : 0) | (mod & 4 ? shiftKey : 0) | (mod & 8 ? controlKey : 0);
     pthread_mutex_lock(&g_hotm);
