@@ -337,19 +337,25 @@ findmono() { for x in "$1"/bin/*mono-bdwgc "$1"/bin/*mono-boehm "$1"/bin/*mono-s
 # the runtime that runs it is this copy's own, with its JIT: a build tool that never ships.
 classlibs() {
     local cs="$CACHE/src/$BRANCH-classlibs" pro="$CACHE/build/$BRANCH/classlibs" key
-    key="$PSUM $BCL"
+    key="$PSUM $BCL r2"   # r2: the class library's runtime with Unity's Boehm settings
     if [ -f "$pro/.done" ] && [ "$(cat "$pro/.done")" = "$key" ] && [ -d "$pro/$BCL" ]; then say "class library $BCL: cached at $pro"; return; fi
     local cc="clang -arch $HOSTARCH -isysroot $SDK -mmacosx-version-min=$MINOS"
     run rm -rf "$cs" "$pro"; run mkdir -p "$pro"
     run cp -R "$SRC" "$cs"
     say "class library $BCL: configure, the runtime and mcs with monolite (this takes a while once)"
-    # the C errors clang 16 and later make of old C (Xcode's clang 17: boehm-gc.c passes MonoObject ** for void **),
-    # the same relaxations the 32-bit runtime build gets: this runtime is a build tool, its code is the fork's as it is
-    local CLRELAX="-Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=incompatible-function-pointer-types -Wno-error=implicit-function-declaration -Wno-error=implicit-int"
+    # the C errors clang 16 and later make of old C that are harmless here: pointer types that differ only in what they
+    # point to (Xcode's clang 17: boehm-gc.c passes MonoObject ** for void **). An implicit declaration stays an error:
+    # on arm64 it would cut a returned pointer to an int
+    local CLRELAX="-Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=incompatible-function-pointer-types"
+    # Boehm configured as Unity configures it (COMMON: no thread-local allocation, no parallel marking, no thread
+    # discovery). Without them this runtime - the one that runs mcs - crashed in GC_unregister_my_thread_inner as each
+    # of mcs's threads ended (arm64, the M4); the runtime and compiler builds, which have them, run. Only
+    # --disable-mcs-build is left out: this build is the one that makes mcs
+    local clcommon; clcommon=$(printf '%s\n' $COMMON | grep -vx -- '--disable-mcs-build' | tr '\n' ' ')
     local gcf; gcf=$(gcflags "$cs") || exit 1   # read before the cd, outside the subshell: a die there would only end it
     ( cd "$cs" 2>/dev/null || [ "$DRY" = 1 ]
       runlog "$OUT/logs/configure-classlibs.log" env CC="$cc" CXX="${cc/clang/clang++}" CFLAGS="-O1 -g $CLRELAX" \
-          ./configure --prefix="$pro/prefix" --disable-nls --disable-btls --disable-dtrace --enable-unity-define=yes --with-unityjit=yes $gcf &&
+          ./configure --prefix="$pro/prefix" $clcommon --with-unityjit=yes $gcf &&
       runlog "$OUT/logs/monolite.log" make get-monolite-latest &&
       runlog "$OUT/logs/make-classlibs.log" make -j"$JOBS" native_unit_test_dirs= managed_unit_test_dirs= &&
       # the profile for the Windows players (HOST_PLATFORM=win32), as Unity's build.pl makes it after the main build
