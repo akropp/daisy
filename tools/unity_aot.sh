@@ -97,6 +97,13 @@ else
 fi
 [ -d "$MANAGED" ] || die "no Managed folder at $MANAGED"
 say "Unity $VER, Mono ($FLAVOUR, for $TARGET), $(ls "$MANAGED"/*.dll | wc -l | tr -d ' ') assemblies, arches: $ARCHES"
+# the machine ready before the long build (tools/preflight.sh): run from a checkout (not from inside DAISY.app, whose kit
+# has no checkout to check), its work dir the out dir. A named 32-bit toolchain is checked when the game is 32-bit;
+# with none named, the pinned one is fetched below. Nothing here needs capstone
+if [ "$DRY" != 1 ] && [ -f "$H/app/convert.sh" ] && [ -f "$H/tools/preflight.sh" ]; then
+    pf=(); [ "$TARGET" = win32 ] && [ -n "${DAISY_MINGW_BIN:-}" ] && pf=(mingw)
+    bash "$H/tools/preflight.sh" "$H" "$OUT" ${pf[@]+"${pf[@]}"} | sed 's/^/unity_aot: /'; [ "${PIPESTATUS[0]}" = 0 ] || die "not ready to build (tools/preflight.sh above)"
+fi
 MINGW=i686-w64-mingw32   # the 32-bit Windows toolchain: only the win32 build uses it
 # llvm-mingw (clang, lld, the UCRT; its i686-w64-mingw32-gcc is clang under the gcc name) or mingw-w64's gcc. A
 # toolchain outside PATH is named by DAISY_MINGW_BIN (its bin folder): llvm-mingw is unpacked where the build Mac keeps
