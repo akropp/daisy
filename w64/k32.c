@@ -978,6 +978,19 @@ W64(user32, VkKeyScanW, int16_t, uint16_t c) {
 K(ProcessIdToSessionId, int, uint32_t pid, uint32_t *s) { if (s) *s = 1; return 1; }   /* the one interactive session */
 K(IsWow64Process2, int, void *h, uint16_t *proc, uint16_t *native) { if (proc) *proc = 0; if (native) *native = 0x8664; return 1; }   /* a native 64-bit process on an x64 machine */
 K(GetCurrentPackageFullName, int32_t, uint32_t *n, uint16_t *o) { return 15700; }   /* APPMODEL_ERROR_NO_PACKAGE: not a Store app */
+/* the rest of the package-identity family: a desktop program has no package, and Windows says so with
+   APPMODEL_ERROR_NO_PACKAGE (15700), or APPMODEL_ERROR_NO_APPLICATION (15703) for the application id. Greenshot and
+   every .NET program built for both the Store and the desktop ask GetPackageFullName for its own process at start. A
+   length the caller passed is left as it was, as Windows leaves it. */
+K(GetPackageFullName, int32_t, void *proc, uint32_t *n, uint16_t *o) { return 15700; }
+K(GetPackageFamilyName, int32_t, void *proc, uint32_t *n, uint16_t *o) { return 15700; }
+K(GetPackageId, int32_t, void *proc, uint32_t *n, uint8_t *o) { return 15700; }
+K(GetCurrentPackageFamilyName, int32_t, uint32_t *n, uint16_t *o) { return 15700; }
+K(GetCurrentPackageId, int32_t, uint32_t *n, uint8_t *o) { return 15700; }
+K(GetCurrentPackagePath, int32_t, uint32_t *n, uint16_t *o) { return 15700; }
+K(GetCurrentPackageInfo, int32_t, uint32_t f, uint32_t *n, uint8_t *o, uint32_t *c) { if (c) *c = 0; return 15700; }
+K(GetApplicationUserModelId, int32_t, void *proc, uint32_t *n, uint16_t *o) { return 15703; }
+K(GetCurrentApplicationUserModelId, int32_t, uint32_t *n, uint16_t *o) { return 15703; }
 K(GetActiveProcessorGroupCount, uint16_t, void) { return 1; }
 K(SetThreadInformation, int, void *t, int cls, void *p, uint32_t n) { return 1; }   /* power throttling hints */
 K(SetCurrentDirectoryA, int, const char *p) { uint16_t w[1024]; return WFN("SetCurrentDirectoryW", int (*)(const uint16_t *))(a2w(p, w, 1024)); }

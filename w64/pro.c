@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <ctype.h>
 #include <math.h>
 #include <time.h>
 #include <errno.h>
@@ -371,3 +372,65 @@ K(RoActivateInstance, uint32_t, hstr *cls, void **o) {
     return uf_make(f, o); }
 W64(ole32, CoGetMalloc, uint32_t, uint32_t ctx, void **o) { if (!o) return 0x80070057u; *o = &im_obj; return 0; }
 W64(shell32, SHGetMalloc, uint32_t, void **o) { if (!o) return 0x80070057u; *o = &im_obj; return 0; }
+
+/* urlmon FindMimeFromData: the MIME type of some data, as Internet Explorer's sniffer decides it. The first bytes win
+   when they are a known signature; otherwise the type the caller proposed, then the name's extension, then text or
+   binary from the bytes themselves. Without FMFD_RETURNUPDATEDIMGMIMES (0x20) Windows still names PNG and JPEG by
+   their old IE names (image/x-png, image/pjpeg), and programs compare against those. The answer is allocated with
+   CoTaskMemAlloc (malloc here) and the caller frees it with CoTaskMemFree. Greenshot asks it for each image it is
+   given by drag and drop or the clipboard. */
+static int mime_ci(const uint8_t *b, uint32_t n, const char *s) { size_t k = strlen(s); return n >= k && !strncasecmp((const char *)b, s, k); }
+static const char *mime_bytes(const uint8_t *b, uint32_t n, int upd, int *sure) {
+    *sure = 1;
+    if (n >= 8 && !memcmp(b, "\x89PNG\r\n\x1a\n", 8)) return upd ? "image/png" : "image/x-png";
+    if (n >= 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff) return upd ? "image/jpeg" : "image/pjpeg";
+    if (n >= 6 && (!memcmp(b, "GIF87a", 6) || !memcmp(b, "GIF89a", 6))) return "image/gif";
+    if (n >= 14 && b[0] == 'B' && b[1] == 'M') return "image/bmp";
+    if (n >= 4 && (!memcmp(b, "II*\0", 4) || !memcmp(b, "MM\0*", 4))) return "image/tiff";
+    if (n >= 4 && !memcmp(b, "\0\0\1\0", 4)) return "image/x-icon";
+    if (n >= 12 && !memcmp(b, "RIFF", 4) && !memcmp(b + 8, "WEBP", 4)) return "image/webp";
+    if (n >= 12 && !memcmp(b, "RIFF", 4) && !memcmp(b + 8, "WAVE", 4)) return "audio/wav";
+    if (n >= 12 && !memcmp(b, "RIFF", 4) && !memcmp(b + 8, "AVI ", 4)) return "video/avi";
+    if (n >= 4 && !memcmp(b, "%PDF", 4)) return "application/pdf";
+    if (n >= 2 && !memcmp(b, "%!", 2)) return "application/postscript";
+    if (n >= 4 && !memcmp(b, "PK\3\4", 4)) return "application/x-zip-compressed";
+    if (n >= 2 && b[0] == 0x1f && b[1] == 0x8b) return "application/x-gzip-compressed";
+    if (n >= 2 && b[0] == 'M' && b[1] == 'Z') return "application/x-msdownload";
+    if (n >= 5 && !memcmp(b, "{\\rtf", 5)) return "text/richtext";
+    if (n >= 3 && (!memcmp(b, "ID3", 3) || (b[0] == 0xff && (b[1] & 0xe0) == 0xe0))) return "audio/mpeg";
+    if (n >= 8 && !memcmp(b + 4, "ftyp", 4)) return "video/mp4";
+    uint32_t i = 0; if (n >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf) i = 3;   /* a UTF-8 mark */
+    while (i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n')) i++;
+    if (mime_ci(b + i, n - i, "<?xml")) return "text/xml";
+    static const char *html[] = {"<!doctype html", "<html", "<head", "<body", "<script", "<title", "<table", "<a href", "<div", "<p>", "<br", "<iframe", 0};
+    for (int k = 0; html[k]; k++) if (mime_ci(b + i, n - i, html[k])) return "text/html";
+    *sure = 0;
+    if (!n) return 0;
+    for (i = 0; i < n; i++) if (b[i] < 0x20 && b[i] != '\t' && b[i] != '\r' && b[i] != '\n' && b[i] != 0x0c && b[i] != 0x1b) return "application/octet-stream";
+    return "text/plain";
+}
+static const char *mime_ext(const char *u, int upd) {
+    const char *q = u + strcspn(u, "?#"), *d = q; while (d > u && d[-1] != '.' && d[-1] != '/' && d[-1] != '\\') d--;
+    if (d == u || d[-1] != '.') return 0;
+    char e[16]; size_t k = (size_t)(q - d); if (k >= sizeof e) return 0; for (size_t i = 0; i < k; i++) e[i] = (char)tolower((unsigned char)d[i]); e[k] = 0;
+    static const char *t[][2] = {{"png", 0}, {"jpg", 0}, {"jpeg", 0}, {"jpe", 0}, {"gif", "image/gif"}, {"bmp", "image/bmp"}, {"dib", "image/bmp"},
+        {"tif", "image/tiff"}, {"tiff", "image/tiff"}, {"ico", "image/x-icon"}, {"webp", "image/webp"}, {"svg", "image/svg+xml"},
+        {"pdf", "application/pdf"}, {"ps", "application/postscript"}, {"zip", "application/x-zip-compressed"}, {"gz", "application/x-gzip-compressed"},
+        {"htm", "text/html"}, {"html", "text/html"}, {"xml", "text/xml"}, {"txt", "text/plain"}, {"css", "text/css"}, {"js", "application/javascript"},
+        {"json", "application/json"}, {"rtf", "application/msword"}, {"mp3", "audio/mpeg"}, {"wav", "audio/wav"}, {"avi", "video/avi"},
+        {"mp4", "video/mp4"}, {"exe", "application/x-msdownload"}, {"dll", "application/x-msdownload"}, {0, 0}};
+    for (int i = 0; t[i][0]; i++) if (!strcmp(e, t[i][0])) return t[i][1] ? t[i][1] : i == 0 ? (upd ? "image/png" : "image/x-png") : (upd ? "image/jpeg" : "image/pjpeg");
+    return 0;
+}
+W64(urlmon, FindMimeFromData, uint32_t, void *bc, const uint16_t *url, const void *buf, uint32_t n, const uint16_t *prop, uint32_t fl, uint16_t **out, uint32_t res) {
+    if (!out || (!buf && !url)) return 0x80070057;   /* E_INVALIDARG */
+    *out = 0; int upd = (fl & 0x20) != 0, sure = 0; char u8[1024] = "", p8[256] = "";
+    if (url) w64_wide(url, u8, sizeof u8); if (prop) w64_wide(prop, p8, sizeof p8);
+    const char *m = buf ? mime_bytes(buf, n, upd, &sure) : 0;
+    if (!sure) { const char *e = url ? mime_ext(u8, upd) : 0;
+        if (p8[0]) m = p8; else if (e) m = e; }
+    if (!m) return 0x80004005;   /* E_FAIL: no data and nothing in the name */
+    size_t k = strlen(m); uint16_t *o = malloc((k + 1) * 2); if (!o) return 0x8007000e;
+    for (size_t i = 0; i <= k; i++) o[i] = (uint8_t)m[i];
+    *out = o; return 0;
+}

@@ -136,8 +136,12 @@ Status key: DONE seen on screen · WIP · OPEN.
 - A2 WIP Greenshot 1.3.304 (41 + 203 assemblies, WinForms + WPF parts): every plug-in loads; settings read and written
   (runtime directives for settings collections, their enumerators, other settings types and their [TypeConverter]s);
   global hotkeys (Carbon hot keys; Print Screen/Scroll Lock/Pause = F13/F14/F15, Ctrl = Command); copied images reach
-  the Mac pasteboard as PNG and TIFF and pasted ones come back (clipboard capture, editor paste). Open: other programs'
-  windows in the window-capture list (only this program's own), tray balloons (NIF_INFO ignored), Office export (C# dynamic).
+  the Mac pasteboard as PNG and TIFF and pasted ones come back (clipboard capture, editor paste); other Mac programs'
+  windows are in the window-capture list and captured by PrintWindow (CGWindowList handles, ScreenCaptureKit one-window
+  capture; Screen Recording permission); tray balloons are Mac notifications (click = NIN_BALLOONUSERCLICK); private-use
+  language tags (de-x-franconia) answer as on Windows 10; GetPackageFullName = APPMODEL_ERROR_NO_PACKAGE; FindMimeFromData
+  sniffs. Automated check: tests/net/greenshot_e2e.sh. Office export stays out on purpose: it drives Word, Excel,
+  PowerPoint and Outlook through COM, and there is no Office COM server on a Mac to drive.
 - A3 OPEN reflection gaps from the compiler's own list (aotwarn.<arch>.txt): batch per app, not per crash.
 - A4 OPEN arm64 for every managed app (KeePass done) + universal default.
 - A5 OPEN XNA 4.0 -> FNA; MonoGame (DesktopGL) -> NativeAOT. A6 DONE 12-08 Unity Mono full AOT, no interpreter,
