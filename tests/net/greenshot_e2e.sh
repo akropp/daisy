@@ -111,7 +111,9 @@ if [ "$stopped" = 1 ]; then fail "Greenshot did not quit from the tray menu in $
 else pass "quit from the tray menu (exit $rc after ${t}s)"; fi
 if grep -qiE '^[[:space:]]*CaptureMousepointer[[:space:]]*=[[:space:]]*True' "$INI" 2>/dev/null; then pass "setting saved: Greenshot.ini CaptureMousepointer=True"
 else fail "setting not saved: Greenshot.ini says $(grep -i 'CaptureMousepointer' "$INI" 2>/dev/null | tr -d '\r' | head -1)"; fi
-n=$(grep -m1 -E 'w64: MISSING|daisy: exception' "$LOG"); [ -n "$n" ] && echo "NOTE first problem line: $(echo "$n" | cut -c1-160)"
+# Greenshot's Photobucket plug-in ships language_photobucket-fr_FR.xml; the culture name it cuts from that file name is
+# not a language tag, Windows throws there too and Greenshot skips the file (Language.cs ScanFiles), so it is no problem
+n=$(grep -E 'w64: MISSING|daisy: exception' "$LOG" | grep -v 'language_photobucket-fr_FR' | head -1); [ -n "$n" ] && echo "NOTE first problem line: $(echo "$n" | cut -c1-160)"
 n=$(grep -m1 'balloon tips' "$LOG"); [ -n "$n" ] && echo "NOTE ${n#w64: }"
 echo "greenshot_e2e: $FAILS failed (log $LOG)"
 exit "$FAILS"

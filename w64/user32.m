@@ -87,9 +87,14 @@ static void mouse_watch(void) {   /* main thread, once */
     [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; mouse_apply(); }];
     [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; g_letgo = 0; mouse_apply(); }];
 }
-static void events(int wait) {
-    @autoreleasepool { autoclick(); mouse_watch(); NSEvent *e; NSDate *until = wait ? [NSDate dateWithTimeIntervalSinceNow:0.5] : nil;
-    while ((e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES])) { until = nil; w64win *w = of(e.window); if (!w) w = g_focus; int fwd = 1;
+/* a click in a window that is not the program's (the menu bar's tray icons, a Cocoa menu) is that window's own: it was
+   also sent to the focused program window as a mouse message, so a right-click on a tray icon reached the editor */
+#define W64_MOUSE_EVENTS (NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown | NSEventMaskRightMouseUp | \
+    NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp | NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | \
+    NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged | NSEventMaskScrollWheel)
+static void events_until(double secs) {   /* Cocoa's events until one comes or secs pass; 0: only those waiting */
+    @autoreleasepool { autoclick(); mouse_watch(); NSEvent *e; NSDate *until = secs > 0 ? [NSDate dateWithTimeIntervalSinceNow:secs] : nil;
+    while ((e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES])) { until = nil; w64win *w = of(e.window); if (!w && !(e.window && (NSEventMaskFromType(e.type) & W64_MOUSE_EVENTS))) w = g_focus; int fwd = 1;
         if (w) { NSPoint p = e.window == w->win ? e.locationInWindow : [w->win convertPointFromScreen:[NSEvent mouseLocation]]; double H = w->win.contentView.bounds.size.height;
             switch (e.type) {
             case NSEventTypeKeyDown: { int cmd = (e.modifierFlags & NSEventModifierFlagCommand) != 0, desk = w->kid || w->menu || w->owner; if (cmd && desk && e.keyCode != 12 && e.keyCode != 4) { g_key[0x11] = 0x80; keyev(w, e.keyCode, 1, e.isARepeat); keyev(w, e.keyCode, 0, 0); fwd = 0; } else if (!cmd) { keyev(w, e.keyCode, 1, e.isARepeat); g_chars = e.characters.length ? [e.characters characterAtIndex:0] : 0; if (desk && g_chars >= 32 && g_chars < 0xf700 && g_chars != 127 && !(e.modifierFlags & NSEventModifierFlagControl)) g_typed[e.keyCode & 127] = (uint16_t)g_chars; else g_typed[e.keyCode & 127] = 0; fwd = 0; } break; }
@@ -105,12 +110,17 @@ static void events(int wait) {
             default: break; } }
         else if (getenv("PE2_INPUTLOG") && (e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeKeyDown)) fprintf(stderr, "w64: event %d with no window of ours\n", (int)e.type);
         if (fwd) [NSApp sendEvent:e]; } } }
+static void events(int wait) { events_until(wait ? 0.5 : 0); }
 /* Core Animation sends the main thread's layer changes to the screen when the run loop goes to sleep; this loop polls for
    events and may never sleep, so it flushes them itself. Without it a Metal layer added for a game never reached the
    screen and every frame presented into it was dropped (presentedTime 0). */
 void w64_main_loop(void) { for (;;) @autoreleasepool { if (g_app) events(1); else CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, true); [CATransaction flush]; } }
 static void plug_wait_hook(void);   /* plugwin.h */
-static void pump(int wait) { drain(); if (wait) { pthread_mutex_lock(&g_m); qwait(10); pthread_mutex_unlock(&g_m); plug_wait_hook(); drain(); } }
+/* A .NET program's Main runs on the Mac main thread (w64/managed.c), so nothing else runs Cocoa: its waits must. With
+   only the queue wait, no click or key from a person reached it, the menu-bar tray icon never answered, and anything
+   sent to the main queue (the test hook's tray click) waited forever. The wait is the same 10 ms, spent in Cocoa. */
+static void main_pump(int wait) { @autoreleasepool { if (NSApp) events_until(wait ? 0.01 : 0); else CFRunLoopRunInMode(kCFRunLoopDefaultMode, wait ? 0.01 : 0, true); [CATransaction flush]; } }
+static void pump(int wait) { drain(); if (pthread_main_np()) { main_pump(wait); if (wait) plug_wait_hook(); drain(); return; } if (wait) { pthread_mutex_lock(&g_m); qwait(10); pthread_mutex_unlock(&g_m); plug_wait_hook(); drain(); } }
 typedef struct { w64win *w; uint64_t id; uint32_t ms, tid; uint64_t due; void *f; } tmr; static tmr g_tm[256]; static uint64_t g_tid = 1000;
 static uint64_t nowms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }
 static int due(msg64 *o, w64win *w) { uint32_t me = self(); uint64_t t = nowms(); for (int i = 0; i < 256; i++) if (g_tm[i].ms && g_tm[i].tid == me && (!w || g_tm[i].w == w) && t >= g_tm[i].due) { g_tm[i].due = t + g_tm[i].ms; memset(o, 0, sizeof *o); o->h = g_tm[i].w; o->m = 0x113; o->w = g_tm[i].id; o->l = (int64_t)g_tm[i].f; o->t = (uint32_t)t; return 1; } return 0; }
@@ -623,8 +633,10 @@ static void *test_keys(void *a) {
             if (f) { int32_t q[2] = {x, y}; w_user32_ScreenToClient(f, q); post(f, 0x200, 0, (int64_t)((uint16_t)q[0] | (uint32_t)(uint16_t)q[1] << 16)); }
             if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test pointer %d,%d\n", x, y); }
         else if (*p == 't') {   /* "t": the first tray icon is right-clicked (its menu opens) */
-            p++; __block int ok = 0; on_main(^{ for (int i = 0; i < 32 && !ok; i++) if (g_tray[i]) { int32_t q[2]; w_user32_GetCursorPos(q); [g_tray[i] post:0x204 at:q]; [g_tray[i] post:0x205 at:q]; if (g_tray[i]->ver >= 3) [g_tray[i] post:0x7B at:q]; ok = 1; } });
-            fprintf(stderr, "w64: test tray menu %s\n", ok ? "opened" : "missing: no tray icon"); }
+            p++; __block int ok = 0; dispatch_semaphore_t sem = dispatch_semaphore_create(0);   /* bounded: a main thread that never runs Cocoa is said, not waited on */
+            dispatch_async(dispatch_get_main_queue(), ^{ for (int i = 0; i < 32 && !ok; i++) if (g_tray[i]) { int32_t q[2]; w_user32_GetCursorPos(q); [g_tray[i] post:0x204 at:q]; [g_tray[i] post:0x205 at:q]; if (g_tray[i]->ver >= 3) [g_tray[i] post:0x7B at:q]; ok = 1; } dispatch_semaphore_signal(sem); });
+            int late = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0;
+            fprintf(stderr, "w64: test tray menu %s\n", late ? "missing: the main thread did not answer in 10 s" : ok ? "opened" : "missing: no tray icon"); }
         else if (*p == 'n') { p++; test_seen_now(); }   /* "n": remember the windows on screen now, for "?" */
         else if (*p == '?') {   /* "?<text>": wait up to 30 s for a window of this program on screen whose title holds text; "?" alone: one not on screen at the last "n". It becomes the target. */
             char c[128]; int k = 0; for (p++; *p && *p != ',' && k < 127; p++) c[k++] = *p; c[k] = 0;

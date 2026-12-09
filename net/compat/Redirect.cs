@@ -250,7 +250,7 @@ namespace DAISY.Compat
             AppDomain.CurrentDomain.FirstChanceException += (s, e) =>
             {
                 var x = e.Exception; var st = Environment.StackTrace.Split('\n');   // the stack at the throw: this handler is called there
-                var m = x.Message.Split('\n')[0]; for (var i = x.InnerException; i != null; i = i.InnerException) m += " <- " + i.GetType().Name + ": " + i.Message.Split('\n')[0];
+                var m = x.Message.Replace("\r", "").Replace('\n', ' ');   // the whole message: a CultureNotFoundException names the culture on its second line for (var i = x.InnerException; i != null; i = i.InnerException) m += " <- " + i.GetType().Name + ": " + i.Message.Split('\n')[0];
                 Console.Error.WriteLine($"daisy: exception {x.GetType().FullName}: {m}\n   " + string.Join("\n   ", st.Skip(4).Take(8)).Trim());
             };
         }
