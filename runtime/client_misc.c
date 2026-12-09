@@ -216,6 +216,8 @@ NATIVE(ole32, CoCreateInstance, 5) {
     extern uint32_t pe2_wic_create(void);   /* runtime/wic.m: the imaging factory (CLSID_WICImagingFactory, ...Factory2) */
     extern uint32_t pe2_xaudio2_object(const uint32_t *g);   /* runtime/xaudio32.c: XAudio2 2.0-2.7 */
     { uint32_t x = pe2_xaudio2_object(g); if (x) { *(uint32_t *)P(a[4]) = x; return 0; } }
+    extern uint32_t pe2_msxml_object(const uint32_t *clsid, const uint32_t *iid);   /* runtime/msxml32.c: MSXML's DOMDocument, read-only */
+    { uint32_t x = pe2_msxml_object(g, a[3] ? P(a[3]) : 0); if (x) { *(uint32_t *)P(a[4]) = x; return 0; } }
     if (g[0] == 0xcacaf262u || g[0] == 0x317d06e8u) { *(uint32_t *)P(a[4]) = pe2_wic_create(); return 0; } fprintf(stderr, "pe2: CoCreateInstance %08x not available\n", g[0]); *(uint32_t *)P(a[4]) = 0; return 0x80040154; }
 NATIVE(ole32, StringFromGUID2, 3) {
     /* a null GUID reads as GUID_NULL: VLC formats one on its way out when the WASAPI device list is not there */
