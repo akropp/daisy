@@ -53,7 +53,7 @@ Two ways to place it were weighed:
 
 ### (ii) Mono's interpreter — RULED OUT
 
-It runs IL by interpretation while the game plays. The owner's rule is rewrite, never translate; it is left out of
+It runs IL by interpretation while the game plays. DAISY's rule is rewrite, never translate; it is left out of
 the runtime build so it cannot be reached by accident (`--enable-minimal=...,interpreter`, `--disable-interpreter`
 where the fork has it).
 
@@ -324,11 +324,12 @@ sha256 of every image), `<out>/skipped.txt` (the methods not compiled), `<out>/l
 
 **MonoBleedingEdge route (Unity 2020.2 and later; 2017.1-2020.1 on Intel): on.** `tools/unity.py detect` routes it,
 `app/convert.sh` compiles the scripts with `unity_aot.sh` and builds with `daisy64.py --unity-aot`; intake no longer
-refuses it. Jenga (Unity 2021.3) converted through DAISY.app and ran on Apple silicon: 140 of 140 images, Direct3D 11,
-PlayerPrefs kept in the persistent registry. That run still let full AOT leave methods to the interpreter; the
-interpreter has since been removed from the runtime (no `mono_interp_*` symbol is allowed in it, the images are
-`--aot=full`, the bridge sets `MONO_AOT_MODE_FULL`), and the run on that runtime is the next proof. Intel: the x86_64
-runtime and all 140 images built from the fork.
+refuses it. The runtime holds no interpreter (no `mono_interp_*` symbol is allowed in it, the images are
+`--aot=full`, the bridge sets `MONO_AOT_MODE_FULL`). Jenga (Unity 2021.3) converted through DAISY.app runs on both
+chips on that runtime: Apple silicon (140 of 140 images, Direct3D 11, no JIT, no exception, no curl error after the
+select fix, PlayerPrefs kept in the persistent registry) and Intel (the x86_64 runtime and all 140 images, Direct3D 11
+at 1920x1080, after every thread got its thread block on first use). Those were 40-second runs; a longer play session
+with input and saves through the regression run is the remaining proof.
 
 The fork patches (`tools/unity_patches`, applied in order on the pinned fork commit; a changed set comes off the
 clone before the new one goes on, and a patch that does not apply stops the build):
@@ -350,12 +351,12 @@ clone before the new one goes on, and a patch that does not apply stops the buil
 
 The legacy runtime has its own set (`tools/unity_patches_legacy`, 01: Windows paths in `mono/io-layer`).
 
-**Legacy runtime and 32-bit engines: written, not yet built** (section 7). Both need a first build of their Mono on
-an Intel build Mac (Mono 2.6 builds only on Intel; the 32-bit runtime needs the mingw cross compiler and the fork's
-offsets tool), which is waiting for the owner's go. What they need from DAISY itself is done: the converter routes
-them (a legacy game is refused by name on Apple silicon, a 32-bit legacy game everywhere), the 32-bit layer stops
-threads for the collector by handshake with exact registers on both arches, and exception records reach the program
-on arm64 (`tests/m32smoke/run.sh`'s thr32 runs both on each slice).
+**Legacy games (Unity 5 to 2018) and 32-bit engines: written, not yet built or run** (section 7). Legacy games take
+the MonoBleedingEdge runtime on both chips; 32-bit engines take the fork built as a 32-bit Windows runtime with the
+pinned llvm-mingw kit, rewritten with the engine by the 32-bit route. What they need from DAISY's 32-bit layer is in
+code with its selftests: threads stopped for the collector by handshake with exact registers on both arches, and
+exception records reaching the program on arm64 (`tests/m32smoke/run.sh`'s thr32 runs both on each slice). Each
+still needs its first build and a real game.
 
 **Not yet proved in a game:** unitytls (offline: `tests/unity/tls_bridge_test.sh`, `tests/unity/cert_test.sh`; the
 oracle is an HTTPS request from a script), `Marshal` function pointers (offline: `tests/unity/ftnptr_test.sh`; the

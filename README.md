@@ -65,8 +65,8 @@ their own editor windows. They work in Logic and any other host.
 - Unity games: IL2CPP games, and Mono games from Unity 2020.2 on (on Intel Macs from Unity 2017.1 on). Their C# code
   is compiled ahead of time when you convert
 - XNA and MonoGame games
-- Linux programs for x86-64, 32-bit x86, arm64 and 32-bit ARM, with their libraries, using SDL, OpenGL, Vulkan or X11
-  windows and Linux sound
+- Linux programs for x86-64, 32-bit x86 and arm64, with their libraries, using SDL, OpenGL, Vulkan or X11 windows and
+  Linux sound (programs for RISC-V, POWER, MIPS and 32-bit ARM are on their way)
 - Java programs, including games using LWJGL
 - 32-bit Mac apps that current macOS won't open: SDL games, Cocoa apps and Carbon apps
 - Steam games whose only protection is Steam itself
