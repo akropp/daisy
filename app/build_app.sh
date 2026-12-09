@@ -81,6 +81,7 @@ cp "$X/sdl2/libSDL2-2.0.0.dylib" "$C/Frameworks/"; cp "$X/sdl2/LICENSE.txt" "$C/
 # the malware check (tools/malscan.py, docs/SECURITY.md): YARA-X 1.25.0's yr (BSD-3) and the compiled rules
 # (ReversingLabs, MIT, + DAISY's EICAR test rule; tools/rules/build.sh makes them with this same yr)
 cp "$X/yarax/yr" "$C/Resources/bin/"; cp "$X/yarax/LICENSE" "$C/Resources/bin/yr-LICENSE"
+codesign -s - -f "$C/Resources/bin/yr" 2>/dev/null   # run below before the signing pass, and macOS 27 kills a linker-only signature
 mkdir -p "$C/Resources/kit/rules"; cp "$X/yararules/daisy.yarc" "$C/Resources/kit/rules/"; cp "$X/yararules/LICENSE" "$C/Resources/kit/rules/ReversingLabs-LICENSE"
 # the compiled rules must carry this checkout's EICAR rule (tools/rules/daisy_test.yara: malware = "EICAR test file"),
 # the scan's positive control: an older daisy.yarc had a description only, and the malware check's own selftest failed
