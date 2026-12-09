@@ -72,6 +72,53 @@ SPECIAL = {
     'mono_unity_set_vprintf_func': 'the Mac va_list is formatted here; the engine gets "%s" and a Windows va_list of the finished text',
     'mono_unity_install_unitytls_interface': 'the runtime gets a table of Mac stand-ins for the engine\'s TLS functions (TLS_C); callbacks go back through Windows-convention stand-ins',
 }
+# A legacy engine (Unity 5 to 2018, built for Mono 2.6) on the MonoBleedingEdge runtime (unity.py detect: runtime
+# "mbe"). Of the 215 runtime functions a 5.6 engine resolves, 206 are MBE's under the same name with the same
+# arguments; these are answered here. Their bodies are C, with a0..a7 the engine's arguments. The ones that call the
+# runtime name what they call; none calls the function of its own name unless REAL is in its body.
+LEGACY = {
+    # Mono 2.6's loader kept a per-thread "last error"; MBE reports through MonoError and keeps none
+    'mono_loader_get_last_error': ['return 0;   /* no pending loader error: MBE reports each where it happens */'],
+    'mono_loader_error_prepare_exception': ['return 0;   /* only ever called with a last error, of which there is none */'],
+    # (argc, argv, base dir): Unity's 2.6 extension; the base dir only fed AppDomain setup, which MBE does itself
+    'mono_set_commandline_arguments': ['return rt("mono_runtime_set_main_args")(a0, a1, 0, 0, 0, 0, 0, 0);'],
+    # the 2.6 liveness API: begin = allocate the state, then stop the world; end = finalize, start the world, free.
+    # MBE allocates its blocks through a callback it is given (a Mac realloc here) and names the world stop differently
+    'mono_unity_liveness_allocate_struct': ['return rt("mono_unity_liveness_allocate_struct")(a0, a1, keep(a2), a3, (uint64_t)(uintptr_t)lv_realloc, 0, 0, 0);'],
+    'mono_unity_liveness_calculation_begin': ['uint64_t st = rt("mono_unity_liveness_allocate_struct")(a0, a1, keep(a2), a3, (uint64_t)(uintptr_t)lv_realloc, 0, 0, 0);',
+                                              'rt("mono_unity_stop_gc_world")(0, 0, 0, 0, 0, 0, 0, 0);', 'return st;'],
+    'mono_unity_liveness_calculation_end': ['rt("mono_unity_liveness_finalize")(a0, 0, 0, 0, 0, 0, 0, 0);', 'rt("mono_unity_start_gc_world")(0, 0, 0, 0, 0, 0, 0, 0);',
+                                            'return rt("mono_unity_liveness_free_struct")(a0, 0, 0, 0, 0, 0, 0, 0);'],
+    'mono_unity_liveness_stop_gc_world': ['return rt("mono_unity_stop_gc_world")(0, 0, 0, 0, 0, 0, 0, 0);'],
+    'mono_unity_liveness_start_gc_world': ['return rt("mono_unity_start_gc_world")(0, 0, 0, 0, 0, 0, 0, 0);'],
+    # Windows SEH: the engine hands the runtime an EXCEPTION_POINTERS from its own __except, for a fault in managed code.
+    # On the Mac the runtime catches its own faults (signals) before any Windows handler sees them, so what reaches the
+    # engine's filter is never the runtime's: EXCEPTION_CONTINUE_SEARCH, the engine's crash path goes on
+    'mono_unity_seh_handler': ['return 0;   /* EXCEPTION_CONTINUE_SEARCH */'],
+    # the engine's crash reporter, called by 2.6's SEH for a fault nobody handled: no Windows SEH in this runtime
+    'mono_unity_set_unhandled_exception_handler': ['return 0;'],
+    # lengths were 32-bit (mono_array_size_t = guint32 in 2.6) and are 64-bit now: the engine's upper half is not defined
+    'mono_array_new': ['REAL(mono_array_new);', 'return f_(a0, a1, (uint32_t)a2, 0, 0, 0, 0, 0);'],
+    'mono_array_new_specific': ['REAL(mono_array_new_specific);', 'return f_(a0, (uint32_t)a1, 0, 0, 0, 0, 0, 0);'],
+    'mono_array_new_full': ['REAL(mono_array_new_full);', 'int rank = (int)rt("mono_class_get_rank")(a1, 0, 0, 0, 0, 0, 0, 0); if (rank < 1 || rank > 32) rank = 1;',
+                            'uintptr_t n[32]; intptr_t lo[32]; const uint32_t *ln = (const uint32_t *)(uintptr_t)a2; const int32_t *lb = (const int32_t *)(uintptr_t)a3;',
+                            'for (int i = 0; i < rank; i++) { n[i] = ln ? ln[i] : 0; lo[i] = lb ? lb[i] : 0; }',
+                            'return f_(a0, a1, (uint64_t)(uintptr_t)n, lb ? (uint64_t)(uintptr_t)lo : 0, 0, 0, 0, 0);'],
+    # MBE added a MonoError argument: a local one; a failure answers NULL, as 2.6 did for a missing attribute
+    'mono_reflection_get_custom_attrs_by_type': ['REAL(mono_reflection_get_custom_attrs_by_type);', '_Alignas(16) uint8_t e[128] = {0};',
+                                                 'uint64_t r = f_(a0, a1, (uint64_t)(uintptr_t)e, 0, 0, 0, 0, 0);',
+                                                 'if (*(uint16_t *)e) { rt("mono_error_cleanup")((uint64_t)(uintptr_t)e, 0, 0, 0, 0, 0, 0, 0); return 0; }', 'return r;'],
+    'mono_reflection_type_get_handle': ['mfn t = (mfn)dlsym(rt_open(), "mono_reflection_type_get_type"); if (t) return t(a0, 0, 0, 0, 0, 0, 0, 0);',
+                                        '_Alignas(16) uint8_t e[128] = {0}; uint64_t r = rt("mono_reflection_type_get_handle")(a0, (uint64_t)(uintptr_t)e, 0, 0, 0, 0, 0, 0);',
+                                        'if (*(uint16_t *)e) { rt("mono_error_cleanup")((uint64_t)(uintptr_t)e, 0, 0, 0, 0, 0, 0, 0); return 0; }', 'return r;'],
+    # MBE added an exception callback: none
+    'mono_domain_try_unload': ['REAL(mono_domain_try_unload);', 'return f_(a0, a1, 0, 0, 0, 0, 0, 0);'],
+}
+LEGACY_RUNTIME_VERSION = 'v4.0.30319'   # the only runtime MBE has; a 5.6 engine asks for v2.0.50727
+LEGACY_C = r"""
+/* MBE's liveness allocates its blocks through this (a size of 0 frees) */
+static void *lv_realloc(void *p, int size, void *ud) { if (!size) { free(p); return 0; } return realloc(p, (size_t)size); }
+"""
 MONO_AOT_MODE_FULL = 3   # enum MonoAotMode: NONE 0, NORMAL 1, HYBRID 2, FULL 3, LLVMONLY 4, INTERP 5 (mono/mini/jit.h)
 NARGS = 8
 RPOOL = 512   # Mac entries per shape for GetDelegateForFunctionPointer (fp_c, rpool)
@@ -343,12 +390,14 @@ static const tls_iface *tls_wrap(const void *engine_table) {
 }
 '''
 
-def bridge_c(names):
-    out = [BRIDGE_HEAD, TLS_C]
+def bridge_c(names, legacy=False):
+    out = [BRIDGE_HEAD, TLS_C] + ([LEGACY_C] if legacy else [])
     for nm in names:
         if not re.fullmatch(r'(unity_)?mono_[a-z0-9_]+', nm): continue   # the fork's unity_mono_* are asked for too
         body = [f'REAL({nm});']
-        if nm == 'mono_add_internal_call':
+        if legacy and nm in LEGACY:
+            body = list(LEGACY[nm])
+        elif nm == 'mono_add_internal_call':
             body += ['const char *n = (const char *)(uintptr_t)a0;',
                      'const void *t = n ? unity_icall_bind(n, (const void *)(uintptr_t)a1) : 0;',
                      '/* a name the scripts never declare (a module this game does not ship) is not registered */',
@@ -361,6 +410,8 @@ def bridge_c(names):
                      f'if (m) m({MONO_AOT_MODE_FULL}, 0, 0, 0, 0, 0, 0, 0);',
                      'else if ((m = (mfn)dlsym(rt_open(), "mono_jit_set_aot_only"))) m(1, 0, 0, 0, 0, 0, 0, 0);',
                      'else stop("the runtime cannot run ahead-of-time code only (no mono_jit_set_aot_mode, no mono_jit_set_aot_only)", 0);',
+                     *([f'/* a legacy engine asks for the 2.0 runtime; MBE has only {LEGACY_RUNTIME_VERSION} (its scripts\' 2.0 references are remapped) */',
+                        f'a1 = (uint64_t)(uintptr_t){cstr(LEGACY_RUNTIME_VERSION)};'] if legacy else []),
                      'uint64_t r = f_(P8_);',
                      'rt("mono_dl_fallback_register")((uint64_t)(uintptr_t)dl_load, (uint64_t)(uintptr_t)dl_sym, (uint64_t)(uintptr_t)dl_close, 0, 0, 0, 0, 0);',
                      '/* Marshal\'s function pointers between the scripts and Windows code (Mono patch 09, docs/UNITY.md 4.5) */',
@@ -406,7 +457,7 @@ def bridge_c(names):
         for k in SYNC.get(nm, ()) if nm not in SPECIAL else ():
             pre += (f'static __thread const void *tl_{nm}_{k};\n'
                     f'static uint64_t sy_{nm}_{k}(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t g) {{ return eng(tl_{nm}_{k}, a, b, c, d, e, g); }}\n')
-        note = SPECIAL.get(nm) or ('unsure argument positions; check-headers settles them' if nm in UNSURE else '')
+        note = ('legacy engine on MBE (LEGACY)' if legacy and nm in LEGACY else None) or SPECIAL.get(nm) or ('unsure argument positions; check-headers settles them' if nm in UNSURE else '')
         out.append(pre + (f'/* {note} */\n' if note else '') + f'W64(mono_bridge, {nm}, uint64_t, {A8}) {{\n    ' +
                    '\n    '.join(b.replace('P8_', P8) for b in body) + '\n}\n')
     return ''.join(out)
@@ -766,16 +817,18 @@ def check_headers(src, names):
 
 # ---------------------------------------------------------------------------------------------------------------
 
-def gen_all(game, outdir):
+def gen_all(game, outdir, managed=None):
     import unity
     r = unity.detect(game)
     if r.get('route') != 'aot': raise SystemExit(f'unity_gen: not an ahead-of-time Unity game: {r.get("why")}')
     folder = r['folder']; engine = os.path.join(folder, r['engine'])
     names = unity.mono_names(engine)
-    b = unity.boundary(os.path.join(folder, r['managed']), engine)
+    legacy = r.get('runtime') == 'mbe' and r.get('flavour') == 'legacy'
+    # the assemblies the game runs with: unity_aot.sh's (a legacy game's carry the 4.x library's P/Invokes, not 2.0's)
+    b = unity.boundary(managed or os.path.join(folder, r['managed']), engine)
     icalls, pinv = from_boundary(b)
     os.makedirs(outdir, exist_ok=True)
-    for fn, text in (('mono_bridge.c', bridge_c(names)),):
+    for fn, text in (('mono_bridge.c', bridge_c(names, legacy=legacy)),):
         open(os.path.join(outdir, fn + '.tmp'), 'w').write(text); os.replace(os.path.join(outdir, fn + '.tmp'), os.path.join(outdir, fn))
     t, rep = thunks_c(icalls, pinv, delegates=delegates_from_boundary(b))
     open(os.path.join(outdir, 'mono_thunks.c.tmp'), 'w').write(t); os.replace(os.path.join(outdir, 'mono_thunks.c.tmp'), os.path.join(outdir, 'mono_thunks.c'))
@@ -821,14 +874,30 @@ def selftest():
     arm('mono_jit_init_version sets full AOT (no interpreter) before init', b.index('m(3, 0') < b.index('uint64_t r = f_(a0', b.index('W64(mono_bridge, mono_jit_init_version')), '')
     arm('... and on the legacy runtime, which has only mono_jit_set_aot_only, sets that before init', b.index('mono_jit_set_aot_only"))) m(1, 0') < b.index('uint64_t r = f_(a0', b.index('W64(mono_bridge, mono_jit_init_version')), '')
     arm('mono_set_dirs translates both path arguments', 'a0 = wpath(a0);\n    a1 = wpath(a1);' in b[b.index('mono_set_dirs, '):], '')
+    # a legacy engine (Unity 5.6) on MBE: the nine functions MBE lacks and the ones whose arguments changed
+    lnames = sorted(set(names) | set(LEGACY) | {'mono_runtime_invoke'})
+    lb = bridge_c(lnames, legacy=True)
+    missing9 = ('mono_loader_error_prepare_exception', 'mono_loader_get_last_error', 'mono_set_commandline_arguments', 'mono_unity_liveness_calculation_begin',
+                'mono_unity_liveness_calculation_end', 'mono_unity_liveness_start_gc_world', 'mono_unity_liveness_stop_gc_world', 'mono_unity_seh_handler',
+                'mono_unity_set_unhandled_exception_handler')
+    def entry(src, nm): i = src.index(f'W64(mono_bridge, {nm}, '); return src[i:src.index('\n}\n', i)]
+    arm('legacy: none of the nine functions MBE lacks looks itself up in the runtime',
+        all(f'REAL({n})' not in entry(lb, n) and f'rt("{n}")' not in entry(lb, n) for n in missing9), [n for n in missing9 if f'REAL({n})' in entry(lb, n)])
+    arm('legacy: mono_jit_init_version asks MBE for its own runtime version, the 2.0 one never reaches it',
+        'a1 = (uint64_t)(uintptr_t)"v4.0.30319";' in entry(lb, 'mono_jit_init_version') and 'v4.0.30319' not in entry(b, 'mono_jit_init_version'), '')
+    arm('legacy: array lengths are cut to the 32 bits the engine passed', '(uint32_t)a2' in entry(lb, 'mono_array_new') and '(uint32_t)a1' in entry(lb, 'mono_array_new_specific'), '')
+    arm('legacy: the liveness struct gets the engine callback wrapped and a Mac realloc as the fifth argument',
+        'keep(a2), a3, (uint64_t)(uintptr_t)lv_realloc' in entry(lb, 'mono_unity_liveness_allocate_struct') and 'a4 = keep(a4)' not in entry(lb, 'mono_unity_liveness_allocate_struct'), '')
+    arm('the MBE engine keeps its own five-argument liveness struct (no legacy adapter without legacy)', 'a4 = keep(a4);' in entry(b, 'mono_unity_liveness_allocate_struct'), '')
     # compile both, for both arches, and make the arm64 entry points the way daisy64.py does
     T = tempfile.mkdtemp(prefix='unity-gen-')
     try:
         open(f'{T}/mono_bridge.c', 'w').write(b); open(f'{T}/mono_thunks.c', 'w').write(t)
+        open(f'{T}/mono_bridge_legacy.c', 'w').write(lb)
         inc = ['-I', H + '/w64']
         shutil.copy(H + '/runtime/arm64/x86cpu.h', f'{T}/x86cpu.h')
         for arch in ('x86_64', 'arm64'):
-            for f in ('mono_bridge.c', 'mono_thunks.c'):
+            for f in ('mono_bridge.c', 'mono_thunks.c', 'mono_bridge_legacy.c'):
                 r = subprocess.run(['clang', '-fsyntax-only', '-arch', arch, '-Wno-everything', '-Werror=implicit-function-declaration', '-Werror=incompatible-pointer-types'] + inc + ['-I', T, f'{T}/{f}'], capture_output=True, text=True)
                 arm(f'{f} compiles for {arch}', r.returncode == 0, (r.stderr or r.stdout)[:600])
         for f, want in (('mono_bridge.c', nW + len(re.findall(r'^static WINAPI64 ', TLS_C, re.M))), ('mono_thunks.c', None)):
@@ -846,8 +915,8 @@ def selftest():
 def main(a):
     if not a or a[0] in ('-h', '--help'): print(__doc__); return 0
     if a[0] == '--selftest': return 0 if selftest() else 1
-    if a[0] == 'all' and len(a) == 3:
-        rep = gen_all(a[1], a[2])
+    if a[0] == 'all' and len(a) in (3, 4):   # [<managed>: the assemblies unity_aot.sh made, when they differ from the game's]
+        rep = gen_all(a[1], a[2], a[3] if len(a) == 4 else None)
         print(json.dumps({k: (v if not isinstance(v, list) else len(v)) for k, v in rep.items()}))
         return 0
     if a[0] == 'bridge' and len(a) == 3:

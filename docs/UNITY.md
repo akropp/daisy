@@ -7,7 +7,7 @@ ship decides the route.
 |---|---|---|
 | IL2CPP | `GameAssembly.dll` beside the exe (the scripts, already machine code) + `X_Data/il2cpp_data` | native: GameAssembly.dll is rewritten like any DLL. Nothing runs as IL, nothing is compiled while running. Works today (intake.py names it "Unity IL2CPP" and goes on). |
 | Mono, MonoBleedingEdge (2017.1 and later) | `X_Data/Managed/*.dll` (IL) + `MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll` | ahead of time (this document): every method compiled to machine code before the app ships; the runtime has no JIT and no interpreter. |
-| Mono, legacy (Unity 5 to 2018 with the old runtime) | `X_Data/Managed/*.dll` + `X_Data/Mono/mono.dll` (Mono 2.6, .NET 3.5 profile) | full AOT with the legacy fork, Intel only (section 7); a 32-bit engine on either runtime: section 7 |
+| Mono, legacy (Unity 5 to 2018 with the old runtime) | `X_Data/Managed/*.dll` + `X_Data/Mono/mono.dll` (Mono 2.6, .NET 3.5 profile) | the MonoBleedingEdge runtime (unity-2021.3-mbe) with its 4.x class library under the game's scripts, full AOT, both Mac arches (section 7); a 32-bit engine: section 7 |
 
 `MonoBleedingEdge`'s runtime JIT-compiles IL into machine code while the game runs. That is translation at run time,
 which DAISY does not do: `--jit` / `W64_JIT` is gone (daisy64.py refuses it), and the Mono interpreter is ruled out
@@ -229,6 +229,24 @@ The oracle is the corpus game, run once on the candidate, with arms that must fa
 
 ## 7. The other two runtimes: legacy Mono and 32-bit engines
 
+- **Legacy Mono on MonoBleedingEdge (the route since 2026-12-08).** A legacy game's engine is given the MBE runtime
+  (`unity-2021.3-mbe`, the fork the Jenga route already builds for both arches) instead of Mono 2.6, so it runs on
+  Apple silicon natively and on Intel from one build. What that takes:
+  - the engine's runtime functions: a 5.6 engine resolves 215, MBE exports 206 of them under the same name; the bridge
+    (`unity_gen.py` LEGACY, used when `detect` says runtime "mbe") answers the 9 it lacks (the 2.6 loader's last
+    error, `mono_set_commandline_arguments` -> `mono_runtime_set_main_args`, the 2.6 liveness begin/end/world-stop over
+    MBE's liveness API with a Mac realloc, the Windows SEH entry points) and adapts the exported ones whose arguments
+    changed (array lengths 32 -> 64 bits, a MonoError argument added, `mono_domain_try_unload`'s callback), and asks
+    MBE for its own runtime version (v4.0.30319) where the engine asks for v2.0.50727;
+  - the class library: the fork's own 4.x `unityjit-win32` profile (the one Unity's Windows players ship), built once by
+    `unity_aot.sh` (mcs bootstrapped with Mono's published monolite for this corlib version), and the closure the
+    game's assemblies reach copied over its 2.0 framework copies (`unity.py legacy-bcl`; framework = the ECMA,
+    Microsoft and Mono public keys); the runtime remaps the scripts' 2.0/3.5 references to 4.0. The 4.5
+    `machine.config` goes beside the game's 2.0 one;
+  - the layouts the engine reads directly: MonoObject, MonoString (length at 16, chars at 20), MonoArray (bounds,
+    32-bit length, data at 32), MonoMethod (flags, iflags first) and MonoReflectionType (type at 16) are the same in
+    both forks.
+  The Mono 2.6 build below stays for reference; nothing routes to it.
 - **Legacy Mono** (Unity 5.0 to 2018.4 games on the old runtime: `X_Data/Mono/mono.dll`, mscorlib 2.0, the 3.5
   profile). Its fork is Mono 2.6 (`unity-5.x`, `unity-2017.x`, `unity-2018.x` branches; `unity.py` picks
   `unity-<major>.<minor>`, then `-staging`, then the last of that line). That Mono has a JIT-free full-AOT mode on
@@ -265,8 +283,8 @@ The oracle is the corpus game, run once on the candidate, with arms that must fa
   `clang -DTSTATE_SELFTEST -x c runtime/tstate.h` runs the handshake on real threads. Both
   Mac arches. A 32-bit game on the legacy runtime is refused by name: Mono 2.6 cannot cross-compile to 32-bit x86 from
   a 64-bit Mac.
-- **In the converter** (`app/convert.sh`): a legacy-runtime game is compiled by unity_aot.sh and built by daisy64
-  `--unity-aot` on an Intel Mac, and refused by name on Apple silicon; a 32-bit game's runtime and images are compiled
+- **In the converter** (`app/convert.sh`): a legacy-runtime game is compiled by unity_aot.sh (on MBE, with the 4.x
+  library) and built by daisy64 `--unity-aot` on either Mac arch; a 32-bit game's runtime and images are compiled
   by unity_aot.sh, copied over the game's own runtime and beside its assemblies, and named to build.py after `--auto`
   (Mono makes the images' names while it runs, so no scan finds them). A Unity Mono game no route compiles is refused
   by name: its Windows Mono would JIT.

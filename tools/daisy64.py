@@ -233,7 +233,7 @@ if _lj:   # the LuaJIT bridge, made from this DLL's own exports
     open(B + '/src/w64/luajit_bridge.c', 'w').write(_src)
     print(f'LuaJIT bridge: {_lj["exports"]} exports' + (f', {len(_unk)} not carried (stop by name if called): ' + ', '.join(_unk[:8]) if _unk else ''), flush=True)
 if UNITY:   # the bridge to the Mac runtime and the scripts' thunks, made from this game's own engine and assemblies
-    _r = subprocess.run([sys.executable, '-I', '-B', H + '/tools/unity_gen.py', 'all', folder, B + '/src/w64'], capture_output=True, text=True)
+    _r = subprocess.run([sys.executable, '-I', '-B', H + '/tools/unity_gen.py', 'all', folder, B + '/src/w64', UNITY + '/managed'], capture_output=True, text=True)
     if _r.returncode: sys.exit('daisy64: unity_gen: ' + (_r.stderr or _r.stdout).strip()[-800:])
     print('unity:', (_r.stdout.strip().splitlines() or ['?'])[-1], flush=True)
 if ARCH == 'arm64':
@@ -339,6 +339,15 @@ if host == 'local':   # build on this Mac: the app and the program's files go to
         # so the build stops here instead, naming them.
         _fw = f'{L}/{name}.app/Contents/Frameworks'; os.makedirs(_fw, exist_ok=True)
         _md = os.path.join(L, 'data', sub, _u['managed'])
+        if _u.get('runtime') == 'mbe' and _u.get('flavour') == 'legacy':
+            # a legacy game on the MBE runtime: the 4.x class library unity_aot.sh chose goes in over the game's 2.0
+            # framework copies (its own assemblies come back unchanged), and the 4.x runtime's machine.config beside
+            # the 2.0 one it ships
+            for f in os.listdir(UNITY + '/managed'):
+                if f.lower().endswith('.dll'): shutil.copy2(f'{UNITY}/managed/{f}', f'{_md}/{f}')
+            if os.path.isfile(f'{UNITY}/etc/mono/4.5/machine.config') and _u.get('data'):
+                _e = os.path.join(L, 'data', sub, _u['data'], 'Mono', 'etc', 'mono', '4.5'); os.makedirs(_e, exist_ok=True)
+                shutil.copy2(f'{UNITY}/etc/mono/4.5/machine.config', f'{_e}/machine.config')
         _need = sorted(f for f in os.listdir(_md) if f.lower().endswith('.dll'))
         _imgs = {f for f in os.listdir(UNITY + '/managed') if f.endswith('.dll.dylib')}
         _miss = [f for f in _need if f + '.dylib' not in _imgs]
@@ -350,10 +359,11 @@ if host == 'local':   # build on this Mac: the app and the program's files go to
         # there (SetThreadErrorMode not found, System.Console dead); its os="!windows" maps send gdi32 and gdiplus to
         # Linux and Mac libraries the app does not have. Every Windows P/Invoke reaches DAISY's own functions through
         # the bridge's dl fallback, as on Windows, so the app's config maps nothing
-        _cf = os.path.join(L, 'data', sub, 'MonoBleedingEdge', 'etc', 'mono', 'config')
-        if os.path.isfile(_cf):
-            with open(_cf + '.tmp', 'w') as _h: _h.write('<configuration>\n</configuration>\n')
-            os.replace(_cf + '.tmp', _cf)
+        for _cf in (os.path.join(L, 'data', sub, 'MonoBleedingEdge', 'etc', 'mono', 'config'),   # a legacy player keeps it under X_Data/Mono
+                    os.path.join(L, 'data', sub, _u.get('data') or '-', 'Mono', 'etc', 'mono', 'config')):
+            if os.path.isfile(_cf):
+                with open(_cf + '.tmp', 'w') as _h: _h.write('<configuration>\n</configuration>\n')
+                os.replace(_cf + '.tmp', _cf)
         for _f in _out + [f'{L}/{name}.app']:
             _c = subprocess.run(['codesign', '-s', '-', '-f', _f], capture_output=True, text=True)
             if _c.returncode: sys.exit(f'daisy64: codesign {_f}: {_c.stderr.strip()}')

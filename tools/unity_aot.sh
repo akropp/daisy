@@ -65,6 +65,10 @@ ROUTE=$(J route); WHY=$(J why)
 [ "$ROUTE" = aot ] || die "not compiled ahead of time: route '$ROUTE': $WHY"
 VER=$(J version); MANAGED="$GAME/$(J managed)"; CANDS=$(J branches); OKARCH=$(J arches)
 FLAVOUR=$(J flavour); TARGET=$(J target); TARGET=${TARGET:-mac}
+# a legacy-runtime game (Unity 5 to 2018) runs on the MBE runtime with the fork's own 4.x class library
+# (tools/unity.py detect: runtime "mbe", bcl the profile): from here on it is built as a MonoBleedingEdge game
+RUNTIME=$(J runtime); BCL=$(J bcl); GAMEFLAVOUR=$FLAVOUR
+[ "$RUNTIME" = mbe ] && FLAVOUR=bleedingedge
 # three builds of the fork (docs/UNITY.md 7):
 #   mac, bleedingedge - the Mac runtime and Mac images, x86_64 and arm64 (the bridge joins them to the engine)
 #   mac, legacy       - the Mono 2.6-era runtime of Unity 5 to 2018 (.NET 3.5 profile), x86_64 only: no arm64 back end
@@ -279,6 +283,51 @@ findlib() {   # the runtime library: the Mac dylib (Mono 2.6 calls it libmono.0.
     ls "$1"/lib/libmonobdwgc-2.0.dylib "$1"/lib/libmonoboehm-2.0.dylib "$1"/lib/libmono-2.0.dylib "$1"/lib/libmono.0.dylib 2>/dev/null | head -1 || true; }
 findmono() { for x in "$1"/bin/*mono-bdwgc "$1"/bin/*mono-boehm "$1"/bin/*mono-sgen "$1"/bin/mono; do [ -x "$x" ] && file "$x" | grep -q Mach-O && { echo "$x"; return; }; done; [ "$DRY" = 1 ] && echo "$1/bin/mono" || true; }
 
+# ---- 2b. the class library a legacy game's scripts run on -----------------------------------------------------------
+# The fork's own 4.x library (profile $BCL, e.g. unityjit-win32: the Windows flavour Unity's own Windows players ship,
+# so the scripts see Windows paths, which the runtime patches turn into the game's Mac folders), built once per branch
+# and patch set. mcs builds inside its source tree, so a copy of the clone is configured in place (an in-tree configure
+# of the shared clone would stop its out-of-tree runtime builds). The C# compiler is bootstrapped with monolite, the
+# prebuilt compiler Mono publishes for this corlib version (fetched by the fork's own make get-monolite-latest);
+# the runtime that runs it is this copy's own, with its JIT: a build tool that never ships.
+classlibs() {
+    local cs="$CACHE/src/$BRANCH-classlibs" pro="$CACHE/build/$BRANCH/classlibs" key
+    key="$PSUM $BCL"
+    if [ -f "$pro/.done" ] && [ "$(cat "$pro/.done")" = "$key" ] && [ -d "$pro/$BCL" ]; then say "class library $BCL: cached at $pro"; return; fi
+    local cc="clang -arch $HOSTARCH -isysroot $SDK -mmacosx-version-min=$MINOS"
+    run rm -rf "$cs" "$pro"; run mkdir -p "$pro"
+    run cp -R "$SRC" "$cs"
+    say "class library $BCL: configure, the runtime and mcs with monolite (this takes a while once)"
+    ( cd "$cs" 2>/dev/null || [ "$DRY" = 1 ]
+      runlog "$OUT/logs/configure-classlibs.log" env CC="$cc" CXX="${cc/clang/clang++}" CFLAGS="-O1 -g -Wno-error=int-conversion -Wno-error=incompatible-function-pointer-types" \
+          ./configure --prefix="$pro/prefix" --disable-nls --disable-btls --disable-dtrace --enable-unity-define=yes --with-unityjit=yes $(gcflags) &&
+      runlog "$OUT/logs/monolite.log" make get-monolite-latest &&
+      runlog "$OUT/logs/make-classlibs.log" make -j"$JOBS" native_unit_test_dirs= managed_unit_test_dirs= &&
+      # the profile for the Windows players (HOST_PLATFORM=win32), as Unity's build.pl makes it after the main build
+      runlog "$OUT/logs/make-classlibs-$BCL.log" make -C mcs -j"$JOBS" HOST_PLATFORM="${BCL##*-}" ) || die "the class library failed: see $OUT/logs/*classlibs*.log and monolite.log"
+    if [ "$DRY" != 1 ]; then
+        [ -f "$cs/mcs/class/lib/$BCL/mscorlib.dll" ] || die "the class library build made no $BCL/mscorlib.dll (see $OUT/logs/make-classlibs-$BCL.log)"
+        mkdir -p "$pro/$BCL" "$pro/etc/mono/4.5"
+        cp -p "$cs/mcs/class/lib/$BCL"/*.dll "$pro/$BCL/"
+        # the 4.x runtime reads <config dir>/mono/4.5/machine.config (configuration sections, the web stack's handlers);
+        # a legacy game ships only 2.0's
+        cp -p "$cs/data/net_4_5/machine.config" "$pro/etc/mono/4.5/machine.config" || die "no data/net_4_5/machine.config in the fork"
+        printf '%s\n' "$key" > "$pro/.done"
+    fi
+}
+if [ -n "$BCL" ]; then
+    classlibs
+    # the game's own assemblies with the library's in place of its 2.0 framework copies (tools/unity.py legacy-bcl)
+    run rm -rf "$OUT/managed-in" "$OUT/etc"
+    if [ "$DRY" = 1 ]; then run python3 -I -B "$H/tools/unity.py" legacy-bcl "$MANAGED" "$CACHE/build/$BRANCH/classlibs/$BCL" "$OUT/managed-in"
+    else
+        python3 -I -B "$H/tools/unity.py" legacy-bcl "$MANAGED" "$CACHE/build/$BRANCH/classlibs/$BCL" "$OUT/managed-in" > "$OUT/bcl.json" || die "legacy-bcl failed"
+        say "class library: $(python3 -I -c 'import json,sys; j=json.load(open(sys.argv[1])); print(f"{len(j[\"replace\"])} framework assemblies replaced, {len(j[\"add\"])} added, {len(j[\"keep\"])} of the game kept")' "$OUT/bcl.json")"
+        cp -R "$CACHE/build/$BRANCH/classlibs/etc" "$OUT/etc"
+    fi
+    MANAGED="$OUT/managed-in"
+fi
+
 # ---- 3 + 4. per arch: runtime, compiler, AOT images ----------------------------------------------------------------
 mkdir -p "$OUT/managed" "$OUT/runtime"
 run cp -p "$MANAGED"/*.dll "$OUT/managed/"
@@ -344,7 +393,7 @@ done
 if [ "$DRY" = 0 ]; then
     {
         echo "unity $VER"; echo "fork $REPO $BRANCH $COMMIT"; echo "arches $ARCHES"; echo "gc $(gcflags)"; echo "noexec $(noexec_flags | tr '\n' ' ')"
-        echo "flavour $FLAVOUR target $TARGET"
+        echo "flavour $GAMEFLAVOUR runtime ${RUNTIME:-own} bcl ${BCL:-game} target $TARGET"
         ( cd "$OUT" && find runtime managed -type f \( -name '*.dylib' -o -name '*.dll.dll' -o -name 'mono-2.0-bdwgc.dll' \) -print0 | sort -z | xargs -0 shasum -a 256 )
     } > "$OUT/manifest.txt"
     # mono prints one "Compiled: N/M ... Failed: K" style line per image and, with print-skipped, each method left out

@@ -630,11 +630,9 @@ if [ -n "$managed" ]; then
 elif [ "$bits" = 64 ]; then
 # A Unity Mono game: its IL is compiled ahead of time with Unity's own Mono of the game's version (tools/unity_aot.sh,
 # docs/UNITY.md), cached per Unity version. IL2CPP and non-Unity programs go on as native programs. A game on Unity's
-# legacy runtime (Unity 5 to 2018, .NET 3.5) is compiled on an Intel Mac only: that Mono has no arm64 code generator.
+# legacy runtime (Unity 5 to 2018, .NET 3.5) runs on the MonoBleedingEdge runtime with its 4.x class library, on both
+# Mac arches (unity.py detect, runtime "mbe"; the bridge answers the legacy engine, unity_gen.py LEGACY).
 ua=""; IFS=$'\t' read -r uroute uflav utarget urt umg uwhy <<< "$(unity_info "$f")"
-if [ "$uroute" = aot ] && [ "$uflav" = legacy ] && [ "$A64" != x86_64 ]; then
-    echo "FAILED: this Unity game runs on Unity's legacy Mono runtime (Unity 5 to 2018), which has no Apple silicon version: convert it on an Intel Mac (DAISY_ARCH=x86_64 there). $uwhy"; exit 1
-fi
 # a Unity Mono game no route compiles (unity.py names why) would run its Windows Mono, whose JIT writes code while it
 # runs: refused by name instead of failing later
 [ "$uroute" = refuse ] && [ "$uflav" != - ] && { echo "FAILED: $uwhy"; exit 1; }

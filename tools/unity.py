@@ -164,6 +164,45 @@ def corlib_profile(managed):
     try: r = clrmeta.Meta(p).row(0x20, 1); return '%d.%d.%d.%d' % tuple(r[1:5])
     except Exception: return None
 
+# a legacy-runtime game (Unity 5 to 2018) runs on this MBE fork branch: its configure output is shipped
+# (tools/unity_autogen) and its class library is built with it (unity_aot.sh classlibs)
+LEGACY_MBE_BRANCH = 'unity-2021.3-mbe'
+LEGACY_BCL = 'unityjit-win32'
+# what a 2.0/3.5-profile game ships that the 4.x library replaces: the framework's own assemblies, known by their
+# public key tokens (ECMA, Microsoft, Mono's own). A game's other assemblies (UnityEngine, its scripts and plug-ins) stay.
+FRAMEWORK_KEYS = {'b77a5c561934e089', 'b03f5f7f11d50a3a', '31bf3856ad364e35', '0738eb9f132ed756', 'cc7b13ffcd2ddd51'}
+
+def legacy_bcl(managed, profile, out=None):
+    """the 4.x class library under a legacy game's scripts: every assembly of the profile that the game's own
+    assemblies reach (by reference, transitively from mscorlib and each non-framework assembly), the game's 2.0
+    copies of those replaced. Returns (replace, add, keep): names replaced, names added from the profile, game names
+    kept. With out, the result is written there (the game's own assemblies copied beside the profile's)."""
+    game = {os.path.basename(f)[:-4].lower(): f for f in glob.glob(os.path.join(glob.escape(managed), '*.dll'))}
+    prof = {os.path.basename(f)[:-4].lower(): f for f in glob.glob(os.path.join(glob.escape(profile), '*.dll'))}
+    def refs(f):
+        try: return [n.lower() for n, _ in clrmeta.Meta(f).refs()]
+        except Exception: return []
+    def framework(f):
+        try:
+            m = clrmeta.Meta(f); r = m.row(0x20, 1); key = m.blob(r[6]) if len(r) > 6 else b''
+            import hashlib
+            tok = hashlib.sha1(key).digest()[-8:][::-1].hex() if key else ''
+            return tok in FRAMEWORK_KEYS or m.name().lower() == 'mscorlib'
+        except Exception: return False
+    own = {n for n, f in game.items() if not (n in prof and framework(f))}
+    need, todo = set(), ['mscorlib'] + [r for n in sorted(own) for r in refs(game[n])]
+    while todo:
+        n = todo.pop()
+        if n in need or n in own or n not in prof: continue
+        need.add(n); todo += refs(prof[n])
+    replace = sorted(n for n in need if n in game); add = sorted(n for n in need if n not in game)
+    if out:
+        os.makedirs(out, exist_ok=True)
+        import shutil
+        for n in own: shutil.copy2(game[n], os.path.join(out, os.path.basename(game[n])))
+        for n in need: shutil.copy2(prof[n], os.path.join(out, os.path.basename(prof[n])))
+    return replace, add, sorted(own)
+
 def fork_branches(ver, legacy=False):
     """branches of Unity-Technologies/mono to try, best first. The runtime must be the one the game's own class
     libraries (Managed/mscorlib.dll) were built against: corlib's internal calls are matched by name and signature
@@ -228,10 +267,15 @@ def detect(path):
         return r
     r['target'] = 'mac'
     if r['flavour'] == 'legacy':
-        # the legacy runtime is a Mono 2.6-era fork (.NET 3.5 profile): it has a JIT-free full-AOT mode for x86-64
-        # (configure --enable-minimal=jit, no interpreter is built unless asked) but no arm64 code generator at all
-        r.update(route='aot', arches=['x86_64'],
-                 why='Unity Mono, legacy runtime (Mono 2.6 era, .NET 3.5 profile): every assembly compiled ahead of time with the matching legacy fork, the runtime built with its JIT compiled out; Intel Macs only (that fork has no arm64 code generator)')
+        # The legacy engine (Unity 5 to 2018 on Mono 2.6) is given the MonoBleedingEdge runtime instead: Mono 2.6 has
+        # no arm64 code generator and cannot cross-compile, while the MBE fork runs natively on both Mac arches and
+        # already carries the game's engine API (the engine resolves 215 runtime functions; 206 are MBE's under the
+        # same name, the other 9 and the few whose arguments changed are answered by the bridge, unity_gen.py LEGACY).
+        # The game's 2.0-profile class library is replaced by the fork's own 4.x (unityjit, Windows flavour, as the
+        # Windows players of Unity 2018+ ship it): the scripts' references to mscorlib 2.0, System 2.0 and System.Core
+        # 3.5 are remapped by the runtime to 4.0, as Unity's own upgrade of the scripting runtime did.
+        r.update(route='aot', arches=['x86_64', 'arm64'], runtime='mbe', branches=[LEGACY_MBE_BRANCH], bcl=LEGACY_BCL,
+                 why=f'Unity Mono, legacy runtime (Unity 5 to 2018): the scripts run on the MonoBleedingEdge runtime ({LEGACY_MBE_BRANCH}) with its 4.x class library, every assembly compiled ahead of time, both Mac arches')
         return r
     arches = ['x86_64']
     # the fork gained an arm64 macOS port with Unity's Apple silicon editor (2020.2); before that it has none
@@ -567,8 +611,8 @@ def selftest():
         g = os.path.join(T, 'Five'); pe(g + '/Five.exe'); touch(g + '/Five_Data/Mono/mono.dll', b'MZ'); touch(g + '/Five_Data/Managed/a.dll', b'MZ')
         touch(g + '/Five_Data/mainData', b'\0' * 20 + b'5.6.7f1\0' + b'\0' * 20)
         r = detect(g)
-        arm('legacy Mono (Unity 5.6) takes the ahead-of-time route on Intel with the unity-5.6 fork, version read from mainData',
-            (r['route'], r['flavour'], r['version'], r.get('target'), r.get('arches'), r['branches'][0]) == ('aot', 'legacy', '5.6.7f1', 'mac', ['x86_64'], 'unity-5.6') and len(set(r['branches'])) == len(r['branches']), r)
+        arm('legacy Mono (Unity 5.6, version read from mainData) runs on the MBE runtime and its 4.x library, both Mac arches',
+            (r['route'], r['flavour'], r['version'], r.get('target'), r.get('arches'), r['branches'], r.get('runtime'), r.get('bcl')) == ('aot', 'legacy', '5.6.7f1', 'mac', ['x86_64', 'arm64'], [LEGACY_MBE_BRANCH], 'mbe', LEGACY_BCL), r)
         # 6. 32-bit MonoBleedingEdge: the fork built as a 32-bit Windows runtime, rewritten with the engine
         g = os.path.join(T, 'ThirtyTwo'); pe(g + '/ThirtyTwo.exe', machine=0x14c); pe(g + '/UnityPlayer.dll', machine=0x14c, ver='2019.4.1f1_x'); pe(g + '/MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll', machine=0x14c); touch(g + '/ThirtyTwo_Data/Managed/a.dll', b'MZ')
         r = detect(g); arm('32-bit Unity Mono takes the 32-bit Windows runtime route (target win32), both Mac arches', (r['route'], r['bits'], r.get('target'), r.get('arches')) == ('aot', 32, 'win32', ['x86_64', 'arm64']), r)
@@ -622,6 +666,9 @@ def main(a):
         else:
             for k, v in r.items(): print(f'{k}: {v}')
         return 0 if r['route'] in ('aot', 'native') else 2
+    if a[0] == 'legacy-bcl' and len(a) in (3, 4):   # <game Managed> <profile dir> [<out dir>]
+        rp, ad, kp = legacy_bcl(a[1], a[2], a[3] if len(a) == 4 else None)
+        print(json.dumps(dict(replace=rp, add=ad, keep=kp))); return 0
     if a[0] == 'mono-names' and len(a) == 2:
         for n in mono_names(a[1]):
             print(n + ('\t' + CALLBACK_FNS[n] if n in CALLBACK_FNS else ''))
