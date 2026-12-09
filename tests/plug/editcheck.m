@@ -27,7 +27,9 @@ int main(int argc, char **argv) {
         void *h = dlopen(bin.fileSystemRepresentation, RTLD_NOW); if (!h) { printf("FAIL edit: %s\n", dlerror()); return 1; }
         AEffect *(*entry)(amc) = (AEffect *(*)(amc))dlsym(h, "VSTPluginMain"); AEffect *e = entry ? entry(master) : NULL;
         if (!e) { printf("FAIL edit: no AEffect\n"); return 1; }
-        if (!(e->flags & 1)) { printf("FAIL edit: the plug-in reports no editor\n"); return 1; }
+        /* exit 3: the plug-in has no editor of its own (Airwindows and mda plug-ins draw none; a Linux plug-in's editor is
+           off by design, linux/plug/lxplug.c): nothing to check, which is not a failure; the host shows its own controls */
+        if (!(e->flags & 1)) { printf("NONE edit: the plug-in has no editor of its own\n"); return 3; }
         e->dispatcher(e, 0, 0, 0, NULL, 0); e->dispatcher(e, 10, 0, 0, NULL, 48000); e->dispatcher(e, 11, 0, 512, NULL, 0);
         ERect *r = NULL; e->dispatcher(e, 13, 0, 0, &r, 0);
         int w = r ? r->right - r->left : 0, hgt = r ? r->bottom - r->top : 0;

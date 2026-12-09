@@ -398,7 +398,9 @@ check_plugins() {   # check_plugins <item folder> -> sets F (failures), U (unkno
             if [ "$fmt" = vst2 ] && { [ "$ARCH" = "$HOSTARCH" ] || [ "$ARCH" = universal ]; }; then
                 if [ -x "$WORK/bin/editcheck" ]; then
                     bounded 120 "$IT/editcheck-$k.log" "$WORK/bin/editcheck" "$b" "$IT/editor-$k.png"
-                    if [ "$BRC" = 0 ] && [ "$BT" = 0 ]; then N="$N; $k editor ok"; P=$((P + 1)); else F="$F; $k editor: $(tail -1 "$IT/editcheck-$k.log" | cut -c1-100)"; fi
+                    if [ "$BRC" = 0 ] && [ "$BT" = 0 ]; then N="$N; $k editor ok"; P=$((P + 1))
+                    elif [ "$BRC" = 3 ] && [ "$BT" = 0 ] && grep -q '^NONE edit:' "$IT/editcheck-$k.log"; then N="$N; $k has no editor of its own (nothing to draw)"   # a plug-in with no GUI: its sound check still decides
+                    else F="$F; $k editor: $(tail -1 "$IT/editcheck-$k.log" | cut -c1-100)"; fi
                 else U="$U; $k editor: editcheck did not build"; fi
             fi
             if [ "$fmt" = clap ]; then
