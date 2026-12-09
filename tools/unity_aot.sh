@@ -101,6 +101,13 @@ mingw_includes() {
     while IFS= read -r q; do [ -n "$q" ] && [ ! -f "$q/windows.h" ] && case "$q" in */lib/clang/*|*/lib/gcc/*) false;; *) true;; esac && (cd "$q" 2>/dev/null && pwd -P); done <<<"$l"
     return 0
 }
+# no toolchain named and none on PATH: DAISY's pinned llvm-mingw, fetched (checked by SHA-256) and unpacked once into
+# its caches (tools/mingw_kit.py; DAISY_MINGW_CACHE moves it), only now that a 32-bit game needs it
+if [ "$TARGET" = win32 ] && [ -z "${DAISY_MINGW_BIN:-}" ] && ! command -v "$MINGW-gcc" >/dev/null; then
+    if [ "$DRY" = 1 ]; then python3 -I -B "$H/tools/mingw_kit.py" bin --dry-run >/dev/null
+    else MB=$(python3 -I -B "$H/tools/mingw_kit.py" bin) || die "the 32-bit Windows toolchain could not be fetched (tools/mingw_kit.py said why, above)"
+         export PATH="$MB:$PATH"; fi
+fi
 if [ "$TARGET" = win32 ] && [ "$DRY" != 1 ]; then
     command -v "$MINGW-gcc" >/dev/null || die "the win32 build needs $MINGW-gcc (llvm-mingw or mingw-w64): put its bin folder in DAISY_MINGW_BIN"
     say "32-bit Windows toolchain: $(command -v "$MINGW-gcc") ($("$MINGW-gcc" --version 2>/dev/null | head -1))"

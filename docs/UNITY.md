@@ -270,7 +270,9 @@ The oracle is the corpus game, run once on the candidate, with arms that must fa
   by GetProcAddress), compiled by a cross compiler built here with the fork's offsets tool (patch 14 teaches it the
   `i686-w64-mingw32` target and keeps its offsets for a Boehm runtime, which it otherwise dropped; the mingw headers
   are found from `i686-w64-mingw32-gcc`'s own search list). Toolchain: llvm-mingw (clang, lld, UCRT; the 32-bit layer
-  has the UCRT) or mingw-w64, found through `DAISY_MINGW_BIN`; Xcode's libclang (the fork carries the Python
+  has the UCRT) or mingw-w64, found through `DAISY_MINGW_BIN`, else on PATH, else DAISY's pinned llvm-mingw
+  (`tools/mingw_kit.py`: release 20261202, 119 MB, size and SHA-256 checked, unpacked once into
+  `~/Library/Caches/DAISY/mingw` or `DAISY_MINGW_CACHE`, fetched only when a 32-bit Unity game is converted); Xcode's libclang (the fork carries the Python
   bindings). Patch 15 gives the fork's configure an `i*86-*-mingw*` cross target (it set `TARGET_WIN32` only on a
   Windows host, and an unknown target silently kept the host's arch); the configure output it changes is tied to
   the patches by `tools/unity_autogen/<branch>.inputs`, so output made without it is refused, not used.
