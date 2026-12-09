@@ -825,12 +825,15 @@ if sys.argv[1:2] == ['--packer-stop']:   # <folder> <exe>: why the program (or a
     d = os.path.dirname(ex); fs = [ex] + sorted(os.path.join(d, n) for n in os.listdir(d) if n.lower().endswith('.dll')) if os.path.isdir(d) else [ex]
     for x in fs:
         r = packers.identify(x)
-        if any(k == 'unpack' for k, _, _ in r):
-            print(f'{os.path.basename(x)} is still packed with UPX: upx -d could not unpack it (see upx.log)'); sys.exit(0)
+        un = [n for k, n, _ in r if k == 'unpack']
+        if un:
+            print(f'{os.path.basename(x)} is still packed with {un[0]}: ' + ('upx -d' if un[0] == 'UPX' else 'DAISY') + ' could not unpack it (see upx.log)'); sys.exit(0)
         m = packers.stop_message(x)
         if m: print(m); sys.exit(0)
     sys.exit(0)
-if sys.argv[1:2] == ['--packed']:   # the programs and libraries UPX packed (convert.sh unpacks them in a clone with upx -d)
+if sys.argv[1:2] == ['--packed']:   # <folder> [packer]: the programs and libraries packed with something DAISY unpacks
+    # (convert.sh does it in a clone: upx -d for UPX, petite.py for PEtite); with a packer's name, only that one's
+    only = sys.argv[3] if len(sys.argv) > 3 else None
     import packers
     for t, _, fs in os.walk(sys.argv[2]):
         for n in fs:
@@ -840,8 +843,9 @@ if sys.argv[1:2] == ['--packed']:   # the programs and libraries UPX packed (con
                 try:
                     with open(x, 'rb') as h: hd = h.read(4096)
                 except OSError: hd = b''
-                if 'upx0' in sec or 'upx1' in sec or b'UPX!' in hd or any(k == 'unpack' for k, _, _ in packers.identify(x)):
-                    print(os.path.relpath(x, sys.argv[2]))
+                un = {n for k, n, _ in packers.identify(x) if k == 'unpack'}
+                if 'upx0' in sec or 'upx1' in sec or b'UPX!' in hd: un.add('UPX')
+                if only in un if only else un: print(os.path.relpath(x, sys.argv[2]))
     sys.exit(0)
 if sys.argv[1:2] == ['--title']:   # <folder> <exe> <what was dropped> <1 if a bare program>: the app's name
     print(title(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else '', sys.argv[5:6] == ['1'])); sys.exit(0)

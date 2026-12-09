@@ -8,6 +8,7 @@ rewrite, with no name).
 
 Three answers:
   unpack     UPX: UPX's own unpacker (upx -d) restores the original file in a clone of the game folder (convert.sh).
+             PEtite 2.x: tools/petite.py does what its stub does, in the same clone.
   packer     a compressor DAISY cannot unpack statically yet (MPRESS, ASPack, PECompact, ...): stopped with its name.
              Each has an undocumented, version-specific stub and stream layout; a static decoder for one is added only
              with real samples to prove it on, never guessed.
@@ -26,7 +27,7 @@ SECTIONS = {
     '.mpress1': ('MPRESS', 'packer'), '.mpress2': ('MPRESS', 'packer'),
     '.aspack': ('ASPack', 'packer'),
     'pec2': ('PECompact', 'packer'), 'pec2to': ('PECompact', 'packer'), 'pec2mo': ('PECompact', 'packer'), 'pecompact2': ('PECompact', 'packer'),
-    '.petite': ('Petite', 'packer'), 'petite': ('Petite', 'packer'),
+    '.petite': ('Petite', 'unpack'), 'petite': ('Petite', 'unpack'),
     '.nsp0': ('NsPack', 'packer'), '.nsp1': ('NsPack', 'packer'), '.nsp2': ('NsPack', 'packer'), 'nsp0': ('NsPack', 'packer'), 'nsp1': ('NsPack', 'packer'),
     'mew': ('MEW', 'packer'), '.upack': ('Upack', 'packer'), 'kkrunchy': ('kkrunchy', 'packer'), '.rlpack': ('RLPack', 'packer'),
     '.wwp32': ('WWPack32', 'packer'), '.pklstb': ('PKLITE32', 'packer'), '.yp': ("yoda's Crypter", 'packer'),
@@ -50,7 +51,7 @@ ENTRY = [
 ]
 
 MESSAGE = {
-    'unpack': '{f} is packed with {n}; it is unpacked with UPX\'s own unpacker (upx -d) before the rewrite',
+    'unpack': '{f} is packed with {n}; it is unpacked in a clone of the game folder before the rewrite',
     'packer': ('{f} is packed with {n}: its code is compressed and only expands when it runs. DAISY reads programs '
                'without running them and cannot unpack {n} yet (UPX it can). An unpacked copy of the program converts.'),
     'protector': ('{f} is protected with {n} (copy protection). DAISY never removes or works around copy protection, '
@@ -154,6 +155,9 @@ def selftest():
     arm('MPRESS sections stop the conversion with the name MPRESS',
         kinds(pe([('.MPRESS1', WX, rnd), ('.MPRESS2', WX, plain)], entry_sec=1)) == [('packer', 'MPRESS')], kinds(pe([('.MPRESS1', WX, rnd)])))
     asp = b'\x60\xe8\x03\x00\x00\x00\xe9\xeb\x04\x5d\x45\x55\xc3\xe8\x01'
+    arm('PEtite is named and sent to DAISY\'s own unpacker, not stopped',
+        kinds(pe([('.text', WX, b'\0' * 512), ('petite', WX, rnd)], entry_sec=1)) == [('unpack', 'Petite')] and stop_message('x.dll', None, pe([('petite', WX, rnd)])) is None,
+        kinds(pe([('.text', WX, b'\0' * 512), ('petite', WX, rnd)], entry_sec=1)))
     arm('ASPack is named by its entry code even when its sections are renamed',
         kinds(pe([('.text', WX, rnd), ('.zz', WX, plain)], asp, entry_sec=1)) == [('packer', 'ASPack')], kinds(pe([('.text', WX, rnd), ('.zz', WX, plain)], asp, 1)))
     pec = b'\xb8\x00\x10\x40\x00\x50\x64\xff\x35\x00\x00\x00\x00\x64\x89\x25\x00\x00\x00\x00\x33\xc0\x89\x08\x50\x45\x43\x6f\x6d\x70\x61\x63\x74\x32\x00'
