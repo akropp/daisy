@@ -139,6 +139,7 @@ class Disc:
         self.stop = set()                   # keys after which flow does not fall through
         self.entries = set()
         self.problems = defaultdict(list)
+        self.undec_mode = {}                # undecodable address -> 1 Thumb, 0 ARM (the mode the run that reached it was in)
         self.itshadow = set()               # keys inside an IT block (never a block start)
         self.mapk = [a for a, _ in src.maps]
         self.cands, self.unexplained = set(), []   # computed code addresses; jumps no table explains
@@ -247,7 +248,7 @@ class Disc:
         # the run ended without a stop: the next bytes did not decode, or the 64 KB read ended (go on from there)
         if self.in_code(last) and not self.is_data(last):
             if n_ok and last - a >= (1 << 16) - 4: work.append(key(last, t))
-            else: self.problems['undecodable'].append(last)
+            else: self.problems['undecodable'].append(last); self.undec_mode[last] = 1 if t else 0
 
     def pcval(self, i, t):
         return i.address + (4 if t else 8)

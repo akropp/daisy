@@ -4268,6 +4268,31 @@ def arm_fingerprint():
     return h.hexdigest()
 
 
+def arm_undecodable_lines(rw, mods, img):
+    """each place the 32-bit ARM discovery stopped at bytes that decode as nothing, named for the build log: the module,
+    the function symbol it is in (or follows), the mode, the bytes, and what they look like - zero fill, a UDF trap
+    (deliberate: __builtin_trap), or other (to be read). Every one, not just the first: a reader decides from these
+    whether it is data or code the decoder lacks. Kept with the lift cache, so a cached unit reports them too."""
+    out = []
+    for a in sorted(set(rw.problems.get('undecodable', []))):
+        t = rw.undec_mode.get(a, 0); b = rw.read(a, 4) or b''
+        where = f'{a:#x}'
+        for m in mods:
+            if m.lo + m.bias <= a < m.hi + m.bias:
+                best = None
+                for nm, val, sz, typ, bind, shn in list(m.e.symbols('.symtab')) + list(m.e.symbols('.dynsym')):
+                    st = (val & ~1) + m.bias
+                    if nm and typ == 2 and st <= a and (best is None or st > best[1]): best = (nm, st, sz)
+                where = f'{a:#x} {m.name}' + ((f' {best[0]}+{a - best[1]:#x}' + ('' if a < best[1] + best[2] else ' (past its end)')) if best else '')
+                break
+        hw = int.from_bytes(b[:2], 'little') if len(b) >= 2 else 0; w = int.from_bytes(b[:4], 'little') if len(b) >= 4 else 0
+        if not b or not any(b): what = 'zero fill'
+        elif (t and (hw & 0xff00) == 0xde00) or (not t and (w & 0x0ff000f0) == 0x07f000f0): what = 'UDF (a deliberate trap)'
+        else: what = 'to be read'
+        out.append(f'    undecodable {where} {"Thumb" if t else "ARM"} bytes {b.hex()}: {what}')
+    return out
+
+
 def build_arm(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cache=True):
     """a 32-bit ARM Linux program -> a native Mac program at <out>/<name> (docs/LINUX.md 8d): static as it is, dynamic as
     a glibc set with Debian's armhf ld.so, libc and the GCC runtime from the armhf userland kit when the package lacks them"""
@@ -4319,6 +4344,7 @@ def build_arm(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
                 info = json.load(open(meta))
                 lifted += [os.path.join(cdir, f) for f in info['objects']]
                 print(f'{m.name}: lifted code from the cache ({info["instructions"]} instructions in {info["blocks"]} blocks)')
+                for ln in info.get('problems', []): print(ln)   # what its first lift reported, every time it is used
                 continue
         t0 = time.time()
         only = [(m.lo + m.bias, m.hi + m.bias) for m in mods] if mods else None
@@ -4333,14 +4359,16 @@ def build_arm(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
         print(f'{what}: ARM {img.elf.kind() if not mods else "unit " + prefix}, {lf.stats["instructions"]} instructions in {lf.stats["blocks"]} blocks, '
               f'{rw.stats["computed"]} computed jumps, {rw.stats["candidates"]} computed code addresses'
               + (f', {bad} not lifted: ' + ', '.join(f'{k} x{len(v)}' for k, v in sorted(lf.unimpl.items(), key=lambda kv: -len(kv[1]))[:8]) if bad else ''))
-        for k, v in sorted(rw.problems.items()): print(f'  PROBLEM {k}: {len(v)} (first at {v[0]:#x})')
+        plines = [f'  PROBLEM {k}: {len(v)} (first at {v[0]:#x})' for k, v in sorted(rw.problems.items())]
+        plines += arm_undecodable_lines(rw, mods or [], img)
+        for ln in plines: print(ln)
         objs = [compile_(f, CFLAGS_LIFT_ARM, ['-I', udir]) for f in files]
         print(f'  {prefix}: lifted and compiled in {time.time() - t0:.0f} s')
         if cdir:
             tmp = cdir + f'.tmp{os.getpid()}'; shutil.rmtree(tmp, ignore_errors=True); os.makedirs(tmp)
             for o in objs: shutil.copyfile(o, os.path.join(tmp, os.path.basename(o)))
             json.dump(dict(module=mods[0].name, objects=[os.path.basename(o) for o in objs], instructions=lf.stats['instructions'],
-                           blocks=lf.stats['blocks']), open(os.path.join(tmp, 'unit.json'), 'w'))
+                           blocks=lf.stats['blocks'], problems=plines), open(os.path.join(tmp, 'unit.json'), 'w'))
             shutil.rmtree(cdir, ignore_errors=True); os.makedirs(os.path.dirname(cdir), exist_ok=True); os.replace(tmp, cdir)
         lifted += objs
     with open(os.path.join(src, 'lx32_image.c'), 'w') as f:
