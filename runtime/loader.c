@@ -544,6 +544,17 @@ static uint32_t load_module(const char *name) {
     snprintf(m->name, sizeof m->name, "%s", r->name);
     m->base = base; m->size = size; m->entry_rva = rd32(img + opt + 16); m->is_dll = (chars & 0x2000) != 0;
     { uint32_t ce = clr_native_entry(img, opt); if (ce) m->entry_rva = ce; }
+    /* static TLS. The slot is given before the module's imports load: Windows gives the program slot 0, and a program
+       built to rely on it reads its thread data as fs:[0x2c][0] with no index (Mario.exe of SFMB: its
+       discord_game_sdk.dll, loaded first as an import, had taken slot 0, so every "static initialised once" check
+       read the library's data, skipped the constructor and the program called through a null object) */
+    uint32_t tlsd = rd32(img + opt + 96 + 8 * 9);
+    if (tlsd) {
+        m->tls_index = g_tls_count++;
+        m->tls_start = rd32(img + tlsd); m->tls_end = rd32(img + tlsd + 4); m->tls_zero = rd32(img + tlsd + 16);
+        uint32_t *idxp = P(rd32(img + tlsd + 8)); *idxp = m->tls_index;
+        m->has_tls = 1;
+    }
     pthread_mutex_unlock(&g_ldr);
 
     /* imports */
@@ -573,14 +584,7 @@ static uint32_t load_module(const char *name) {
         for (uint32_t i = m_missing0; i < g_nmissing; i++) fprintf(stderr, " %s", g_missing[i]);
         fprintf(stderr, "\n");
     }
-    /* static TLS */
-    uint32_t tlsd = rd32(img + opt + 96 + 8 * 9);
-    if (tlsd) {
-        m->has_tls = 1; m->tls_index = g_tls_count++;
-        m->tls_start = rd32(img + tlsd); m->tls_end = rd32(img + tlsd + 4); m->tls_zero = rd32(img + tlsd + 16);
-        uint32_t *idxp = P(rd32(img + tlsd + 8)); *idxp = m->tls_index;
-        tls_for_thread(pe2_teb);
-    }
+    if (m->has_tls) tls_for_thread(pe2_teb);
     m->refs = 1;
     if (m->is_dll) { m->pristine = malloc(m->size); memcpy(m->pristine, img, m->size); }
     dll_attach(m);
