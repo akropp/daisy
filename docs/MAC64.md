@@ -46,9 +46,9 @@ python3 pe2mac/macho64.py <program>           what the front end reads from a pr
 
 | batch | what | state |
 |---|---|---|
-| 1 | a command-line C/ObjC program and a simple Cocoa app (window, view subclass, delegate, timer); `tests/mac64` | written; the unit test passes (16 arms); the lifted runs (`tests/mac64/run.sh`, on an Apple-silicon Mac) not yet run |
-| 2 | exceptions through the program's frames; signals delivered at the next dispatch or loop back-edge with an x86-64 ucontext; typed callbacks (function pointers whose prototype the SDK spells, blocks with a signature) | written; the unit test passes 21 arms (an NSException landing in the program's @catch, one passing to the Mac's caller, a signal raised mid-call, a rect-taking callback typed vs untyped) |
-| 3 | the app's own libraries and frameworks (x86_64 dylibs in the bundle: lifted with the program, one image each), plug-ins and bundles loaded at run time (`dlopen` of an x86_64 Mach-O), helper programs in the app | written; `tests/mac64/l1` (a library by `@rpath`, a plug-in bundle by `dlopen` and `NSBundle`); not yet run on a real app |
+| 1 | a command-line C/ObjC program and a simple Cocoa app (window, view subclass, delegate, timer); `tests/mac64` | `tests/mac64/run.sh` on Apple silicon: the ABI check, the C programs and the Objective-C program PASS; the Cocoa app not yet run; the unit test passes (16 arms) |
+| 2 | exceptions through the program's frames; signals delivered at the next dispatch or loop back-edge with an x86-64 ucontext; typed callbacks (function pointers whose prototype the SDK spells, blocks with a signature) | written; the unit test passes 21 arms (an NSException landing in the program's @catch, one passing to the Mac's caller, a signal raised mid-call, a rect-taking callback typed vs untyped); its run is in progress |
+| 3 | the app's own libraries and frameworks (x86_64 dylibs in the bundle: lifted with the program, one image each), plug-ins and bundles loaded at run time (`dlopen` of an x86_64 Mach-O), helper programs in the app | written; `tests/mac64/l1` (a library by `@rpath`, a plug-in bundle by `dlopen` and `NSBundle`); its run is in progress; not yet a real app |
 | 4 | C++ programs: the x86-64 libc++ ABI differs from arm64's (std::string's layout), so libc++ is lifted with the program as arm2x86 does the reverse | |
 | 5 | AVX (the lifter's VEX forms are there; `a64_cpuid` offers SSE4.2 until then), Metal and OpenGL apps, JIT-using apps (refused by name: they write code while running) | |
 

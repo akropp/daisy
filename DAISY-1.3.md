@@ -35,7 +35,7 @@ The release check is `tests/regress13/run.sh --final` on an Apple-silicon Mac an
 | route | state | proven on | proof, or what is open | doc |
 |---|---|---|---|---|
 | .NET Framework and .NET Core programs, WinForms, single-file bundles | DONE | both | KeePass: database, tree, rich entry panel, COM, identity, built for x86_64 and arm64 | MANAGED.md |
-| Greenshot (244 assemblies, WinForms with WPF parts) | WRITTEN | - | every plug-in loads; settings, global hot keys, the Mac pasteboard, other apps' windows, notifications in code; its end-to-end run (`tests/net/greenshot_e2e.sh`) in progress on both chips. Office export is left out (it drives Office through COM, which has no Mac server) | |
+| Greenshot (244 assemblies, WinForms with WPF parts) | WRITTEN | - | every plug-in loads; settings, global hot keys, the Mac pasteboard, other apps' windows, notifications in code; its end-to-end run (`tests/net/greenshot_e2e.sh`): the first pass on Apple silicon had 10 FAIL before the first-run and culture fixes; the rerun is in progress. Office export is left out (it drives Office through COM, which has no Mac server) | |
 | WPF | WRITTEN | - | a minimal window (`tests/wpf/hello`), the renderer on CoreGraphics, text on CoreText, Line Services and PTS from wine-mono's PresentationNative (MIT); not yet a real WPF program | WPF.md |
 | XNA 4.0 and 3.x onto FNA; MonoGame (DesktopGL, WindowsDX, WindowsGL, before 3.7) | WRITTEN | - | the routes and swaps with selftests; not yet a real game | MANAGED.md |
 
@@ -67,7 +67,7 @@ The release check is `tests/regress13/run.sh --final` on an Apple-silicon Mac an
 | i386, glibc | DONE | Apple silicon | `tests/linux/dyn32/proof.sh`: libc, libm, pthreads, TLS; Intel not yet run | LINUX.md 8b |
 | arm64, static and glibc | DONE | Apple silicon | `tests/linux-a64/glibc/proof.sh`: libm, a dlopen'd library, signals | LINUX.md 1 |
 | riscv64, ppc64le, mips64el, glibc static and dynamic | DONE | Apple silicon | `tests/linux-glift/glibc/proof.sh`; Intel not yet run; no real app yet | LINUX.md 1b, 1c |
-| mipsel, glibc | DONE (static) / WRITTEN (dynamic) | Apple silicon | the dynamic proof failed in ld.so's lazy resolver and was fixed after; its rerun is pending | LINUX.md 1c |
+| mipsel, glibc | DONE (static) / WRITTEN (dynamic) | Apple silicon | the dynamic proof failed in ld.so's lazy resolver and was fixed after; its rerun is queued | LINUX.md 1c |
 | 32-bit ARM (armhf, armel) | DONE (static) / OPEN (glibc) | both (static) | the static probe matches the Mac's own output; the glibc run fails until code reached only through data tables is found | LINUX.md 8d |
 | SDL2, OpenGL, EGL, Vulkan (MoltenVK), X11, audio, threads, signals | DONE | Apple silicon | the `tests/linux` suite; Intel static suite | LINUX.md 3-6 |
 | packages: AppImage, .deb, .rpm, .tar, snap, makeself, GOG `.sh` | DONE (unpack and pick) | - | selftests; a package app end to end waits on the x86-64 dynamic row above | LINUX.md |
@@ -78,7 +78,8 @@ The release check is `tests/regress13/run.sh --final` on an Apple-silicon Mac an
 | route | state | proven on | proof, or what is open | doc |
 |---|---|---|---|---|
 | 32-bit (i386) Mac apps current macOS will not open | DONE | Intel (1.2); Apple silicon for plug-ins | on Apple silicon an i386 VST and an i386 Audio Unit run; an app not yet | |
-| Intel-only 64-bit Mac apps on Apple silicon (batches 1-3: Cocoa apps, exceptions, signals, callbacks, their own libraries and plug-ins) | WRITTEN | - | unit tests; `tests/mac64/run.sh` not yet run on a real app. AVX, Metal and OpenGL apps are the next batches | MAC64.md |
+| Intel-only 64-bit Mac programs on Apple silicon, batch 1 (C and Objective-C programs) | DONE | Apple silicon | `tests/mac64/run.sh`: the ABI, C and Objective-C programs PASS; the Cocoa app not yet run | MAC64.md |
+| Intel-only 64-bit Mac apps, batches 2-3 (exceptions, signals, callbacks, their own libraries, plug-ins and helper programs) | WRITTEN | - | unit tests; their runs are in progress; not yet a real app. AVX, Metal and OpenGL apps are the next batches | MAC64.md |
 
 ### Audio plug-ins (each becomes VST 3, VST 2, Audio Unit and CLAP)
 
