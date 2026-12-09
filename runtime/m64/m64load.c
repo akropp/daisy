@@ -148,7 +148,8 @@ static void bind_image(const m64_image *I) {
         if (!v && !(b->flags & M64_WEAK)) {
             if ((b->flags & M64_CODE) && g_nmiss < MAXMISS) {
                 uint32_t k = g_nmiss++; g_missn[k] = nm; v = (uint64_t)(uintptr_t)&g_missk[k]; m64_raw_add(v, raw_missing);
-            } else fprintf(stderr, "m64: the Mac has no %s (a data symbol %s uses; it reads 0)\n", nm, I->name);
+            } else if (strcmp(nm, "_objc_empty_vtable") && strcmp(nm, "objc_empty_vtable"))   /* x86-64's runtime only: every class names it, and 0 is what arm64's runtime reads there */
+                fprintf(stderr, "m64: the Mac has no %s (a data symbol %s uses; it reads 0)\n", nm, I->name);
         }
         if (v && (b->flags & M64_CODE) && b->sig >= 0) m64_native_add(v, b->sig);
         else if (v && (b->flags & M64_SRET) && !m64_raw_key(nm)) m64_native_add(v, M64_SIG_SRET);
@@ -190,7 +191,8 @@ static void preload(void) {
     if (self_path(self, sizeof self)) return;
     char *s = strrchr(self, '/'); if (s) *s = 0;
     for (int i = 0; m64_preload[i]; i++) {
-        snprintf(p, sizeof p, "%s/%s", self, m64_preload[i]);
+        if (m64_preload[i][0] == '/') snprintf(p, sizeof p, "%s", m64_preload[i]);   /* a Mac library standing in (build_m64 STANDINS) */
+        else snprintf(p, sizeof p, "%s/%s", self, m64_preload[i]);
         if (!dlopen(p, RTLD_NOW | RTLD_GLOBAL)) m64_die("the app's library %s (arm64) could not be loaded: %s", m64_preload[i], dlerror());
     }
 }

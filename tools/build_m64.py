@@ -56,6 +56,39 @@ def resolve(path, loader, exe, rpaths):
     return os.path.realpath(path) if os.path.isfile(path) else None
 
 
+# Libraries of the Mac's that its Intel half has and its Apple-silicon half does not (they are in the x86-64 shared
+# cache only, for Rosetta): an Intel program linking them gets the nearest library the Mac has for arm64. OpenSSL 0.9.8:
+# LibreSSL's versioned libcrypto and libssl keep 0.9.8's functions and the start of its structures (DH: pad, version,
+# p, g, length, pub_key, priv_key), which a program built against 0.9.8's headers reads directly (Transmission 3.00)
+STANDINS = {'/usr/lib/libcrypto.0.9.8.dylib': ('/usr/lib/libcrypto.46.dylib', '/usr/lib/libcrypto.44.dylib', '/usr/lib/libcrypto.42.dylib'),
+            '/usr/lib/libssl.0.9.8.dylib': ('/usr/lib/libssl.48.dylib', '/usr/lib/libssl.46.dylib', '/usr/lib/libssl.44.dylib')}
+
+
+def mac_has(path):
+    """the Mac's arm64 half can load this library (most are in the shared cache, not on disk: only dlopen tells)"""
+    import ctypes
+    try: ctypes.CDLL(path); return True
+    except OSError: return False
+
+
+def system_standins(imgs, log):
+    """(the -l flags to drop, the arm64 libraries to load first) for the Mac libraries the images link that this Mac's
+    arm64 half lacks"""
+    drop, pre = set(), []
+    for p, m, _ in imgs:
+        for lp, weak in m.dylibs:
+            if not lp.startswith('/usr/lib/') or mac_has(lp): continue
+            drop.add('-l' + os.path.basename(lp)[3:].split('.')[0])
+            sub = next((x for x in STANDINS.get(lp, ()) if mac_has(x)), None)
+            if sub:
+                if sub not in pre: pre.append(sub)
+                log(f'build_m64: {os.path.basename(p)} links {lp}, which this Mac has for Intel code only: {sub} instead')
+            elif not weak:
+                log(f'build_m64: {os.path.basename(p)} links {lp}, which this Mac has for Intel code only and DAISY has nothing for: '
+                    'a function of it stops the program by name when called')
+    return drop, pre
+
+
 def arm64_deps(imgs, exe):
     """libraries of the app's the images link that are arm64 already (a runtime tools/rt_swap.py replaced: Mono's
     libmonosgen in a Xamarin.Mac app): the arm64 program loads them itself before binding (their paths from the
@@ -167,6 +200,9 @@ def build(src, out, jobs=None, log=print, extras=(), library=False, env=(), redi
     imgs[0][1].binds.extend((a, n, 0, False) for a, n in red)
     imgs[0][1].bind_lib.update((a, -2) for a, _ in red)
     redset = {a for a, _ in red}   # a flat lookup: no image of the program's has it, the Mac's process does
+    # the Mac's libraries the images link that its arm64 half does not have: not linked; a stand-in loaded first
+    std_drop, std_pre = system_standins(imgs, log)
+    flags = [f for f in flags if f not in std_drop]
     # each image: lifted, its unwind rules, its binds (to the program's own images here, to the Mac at start)
     files, units, urows = [], [], []
     for k, ((p, m, dynamic), base, slide) in enumerate(zip(imgs, bases, slides)):
@@ -262,7 +298,7 @@ def build(src, out, jobs=None, log=print, extras=(), library=False, env=(), redi
         g += ['const uint64_t m64_new_guest[6] = {' + ', '.join(f'{a:#x}ull' for a in newrepl) + '};']
         log(f'build_m64: the program replaces operator new/delete ({", ".join(n[1:] for n, a in zip(NEWS, newrepl) if a)}): the library allocates through it')
     urows.sort()
-    pre = arm64_deps(imgs, exe) + [x for x in preloads if x not in arm64_deps(imgs, exe)]
+    pre = arm64_deps(imgs, exe) + [x for x in preloads if x not in arm64_deps(imgs, exe)] + [x for x in std_pre if x not in preloads]
     if pre: log(f'build_m64: arm64 libraries of the app\'s loaded first: {", ".join(pre)}')
     g += ['const char *const m64_preload[] = {' + ''.join(q(x) + ', ' for x in pre) + '0};',
           # environment the program starts with (NODE_OPTIONS=--jitless for a packaged Node): put before any value it has

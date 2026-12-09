@@ -32,10 +32,19 @@ C_HEADERS = ['stdio.h', 'stdlib.h', 'string.h', 'strings.h', 'math.h', 'pthread.
              'objc/runtime.h', 'objc/message.h', 'Block.h', 'zlib.h']
 
 
+# frameworks whose umbrella header is not <F/F.h>
+UMBRELLA = {'IOKit': 'IOKit/IOKitLib.h', 'Kernel': None, 'System': None, 'vecLib': 'Accelerate/Accelerate.h'}
+
+
 def header_lines(frameworks):
+    """the SDK headers for the C library and each framework the program links: its umbrella header, when the SDK has
+    one (IOKit's is IOKitLib.h; a framework with none, or one the SDK no longer carries, is left out: its functions are
+    called untyped, which the generic adapter does for integer and pointer arguments)"""
     out = [f'#include <{h}>' for h in C_HEADERS]
+    root = os.path.join(sdk(), 'System', 'Library', 'Frameworks')
     for fw in frameworks:
-        out.append(f'#import <{fw}/{fw}.h>')
+        h = UMBRELLA.get(fw, f'{fw}/{fw}.h')
+        if h and os.path.isfile(os.path.join(root, h.split('/')[0] + '.framework', 'Headers', h.split('/', 1)[1])): out.append(f'#import <{h}>')
     return out
 
 
