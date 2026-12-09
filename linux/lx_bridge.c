@@ -71,14 +71,18 @@ static void *open_host(const char *lib, int must) {
             if (!strcmp(fn, "self")) { h = SELF; break; }
             if (*fn == '/') { h = dlopen(fn, RTLD_NOW | RTLD_LOCAL); continue; }
             const char *fl = getenv("DAISY_FNALIBS");
-            const char *fmt[] = {"%s/%s", "%s/../Frameworks/%s", "%s/osx/%s", "%s/%s", "%s/%s"};
-            const char *base[] = {dir, dir, fl, "/opt/homebrew/lib", "/usr/local/lib"};
-            for (unsigned w = 0; !h && w < 5; w++) if (base[w]) { snprintf(p, sizeof p, fmt[w], base[w], fn); h = dlopen(p, RTLD_NOW | RTLD_LOCAL); }
+            /* DAISY's cache of the pinned Mac libraries (tools/elf2mac.py MAC_LIBS: the same SDL2 and MoltenVK the app
+               ships), for a program built outside DAISY.app */
+            char ml[1024]; const char *mle = getenv("DAISY_MAC_LIBS"), *home = getenv("HOME");
+            if (mle && *mle) snprintf(ml, sizeof ml, "%s", mle); else snprintf(ml, sizeof ml, "%s/Library/Caches/DAISY/mac-libs", home ? home : "");
+            const char *fmt[] = {"%s/%s", "%s/../Frameworks/%s", "%s/osx/%s", "%s/%s", "%s/%s", "%s/%s"};
+            const char *base[] = {dir, dir, fl, ml, "/opt/homebrew/lib", "/usr/local/lib"};
+            for (unsigned w = 0; !h && w < 6; w++) if (base[w]) { snprintf(p, sizeof p, fmt[w], base[w], fn); h = dlopen(p, RTLD_NOW | RTLD_LOCAL); }
         }
         done[k] = h;
     }
     if (!done[k] && must) {
-        fprintf(stderr, "linux: the Mac's %s library was not found (beside the program, $DAISY_FNALIBS/osx, /opt/homebrew/lib%s%s)\n",
+        fprintf(stderr, "linux: the Mac's %s library was not found (beside the program, $DAISY_FNALIBS/osx, DAISY's mac-libs cache, /opt/homebrew/lib%s%s)\n",
                 lib, *hosts[k].env ? ", $" : "", hosts[k].env);
         fflush(0); _exit(79);
     }

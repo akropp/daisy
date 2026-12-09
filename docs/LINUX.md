@@ -701,6 +701,14 @@ packages (45 MB): 72 modules, nothing unresolved, once the following were in pla
   (tests/linux/sysnr_check.py; armhf's index checked against InRelease): 1,052 numbers, none differ. 32-bit record
   locks are the Mac's (the 32-bit and 64-bit struct flock of each ISA, MIPS's command numbers); 32-bit SysV shared
   memory (shmget/shmat/shmdt/shmctl and ipc()) is an unlinked file mapped MAP_SHARED into the window per attach.
+- **The Mac libraries behind the bridges, outside DAISY.app (2026-12-08).** SDL2 2.32.10 and MoltenVK 1.4.2 - the
+  universal (x86_64 + arm64) files the app ships in its Frameworks - are pinned in tools/elf2mac.py MAC_LIBS (each
+  release archive's SHA-256 and the library's inside it; the disk image attached read-only, never shown) and fetched
+  into DAISY's cache (~/Library/Caches/DAISY/mac-libs, DAISY_MAC_LIBS) by any build that bridges them; linux/
+  lx_bridge.c looks there after the app's own folders. The Intel suite needs no DAISY_SDL2 any more. The other bridges
+  are the system's (OpenGL.framework) or the layer's own (X11, ALSA, PulseAudio); EGL has no Mac library DAISY ships.
+  GTK 3 printing: the Print to File back-end is linked (PDF, PostScript, SVG through cairo); CUPS's is not, and GTK
+  skips a back-end that does not load, so the dialog lists no printers from it rather than failing.
 
 ## 5c. Qt 5 and Qt 6 (begun 2026-12-09, JuffEd and FeatherPad)
 

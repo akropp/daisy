@@ -1742,6 +1742,55 @@ MACH_OF = {v['em']: k for k, v in MACH.items()}
 # the package was built against (in the kit). host: the Mac library's file names, looked for beside the program, in
 # the FNA kit ($DAISY_FNALIBS/osx), then the usual folders; env: a variable naming the file directly.
 LX_BRIDGE_NR = 0x4c580000
+# The Mac libraries behind the bridges that are not the system's: SDL2 and MoltenVK, both universal (x86_64 and arm64),
+# the same files DAISY.app ships in its Frameworks folder (app/build_app.sh). A build from a checkout (the test suites,
+# an Intel build Mac) takes them from here instead: each release archive pinned by SHA-256, and the library inside it
+# too, unpacked into DAISY's cache (DAISY_MAC_LIBS), where linux/lx_bridge.c looks after the app's own folders.
+#   name: (url, archive SHA-256, kind, member, member SHA-256, file name, licence member)
+MAC_LIBS = {
+    'sdl2': ('https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.dmg',
+             '4a7ac31640d70214e848f994be8a12849c0f97918a7e6c2e27a40036166d1a7f', 'dmg', 'SDL2.framework/Versions/A/SDL2',
+             'bc96277325b2e1dc75a13cf70f5ddcf63005d29e93f54a8b7adc7f5c3c017b91', 'libSDL2-2.0.0.dylib', 'License.txt'),
+    'vulkan': ('https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar',
+               'f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e', 'tar', 'MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib',
+               'aef00b13bcc808adf15b85bef9ae67393d92be7ed5dfe41cad16fa809e4a4c5f', 'libMoltenVK.dylib', 'MoltenVK/LICENSE'),
+}
+MAC_LIBS_DIR = os.environ.get('DAISY_MAC_LIBS') or os.path.expanduser('~/Library/Caches/DAISY/mac-libs')
+
+
+def mac_libs(names, where=None, fetch=None):
+    """the pinned Mac libraries named (MAC_LIBS keys), fetched and checked on first use: {name: path}. A file already
+    there is used only when its SHA-256 is the pinned one"""
+    import tarfile, tempfile, urllib.request
+    where = where or MAC_LIBS_DIR; os.makedirs(where, exist_ok=True); out = {}
+    for n in names:
+        if n not in MAC_LIBS: continue
+        url, ash, kind, member, msh, fn, lic = MAC_LIBS[n]
+        dst = os.path.join(where, fn)
+        if os.path.isfile(dst) and hashlib.sha256(open(dst, 'rb').read()).hexdigest() == msh: out[n] = dst; continue
+        if fetch: b = fetch(url)
+        else:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'DAISY'}), timeout=600) as r: b = r.read(256 << 20)
+        if hashlib.sha256(b).hexdigest() != ash: raise SystemExit(f'elf2mac: {url} is not the pinned file (SHA-256 differs)')
+        with tempfile.TemporaryDirectory(prefix='daisy-maclib-') as t:
+            arc = os.path.join(t, os.path.basename(url)); open(arc, 'wb').write(b)
+            if kind == 'tar':
+                with tarfile.open(arc) as tf:
+                    lib = tf.extractfile(member).read(); lt = tf.extractfile(lic).read()
+            else:   # a disk image: attached read-only, never shown, at a folder of its own
+                mnt = os.path.join(t, 'mnt'); os.makedirs(mnt)
+                r = subprocess.run(['hdiutil', 'attach', '-nobrowse', '-readonly', '-noautoopen', '-mountpoint', mnt, arc], capture_output=True, text=True)
+                if r.returncode: raise SystemExit(f'elf2mac: {os.path.basename(url)}: hdiutil attach: {r.stderr.strip()[-300:]}')
+                try: lib = open(os.path.join(mnt, member), 'rb').read(); lt = open(os.path.join(mnt, lic), 'rb').read()
+                finally: subprocess.run(['hdiutil', 'detach', mnt, '-force'], capture_output=True)
+        if hashlib.sha256(lib).hexdigest() != msh: raise SystemExit(f'elf2mac: {member} in {os.path.basename(url)} is not the pinned library')
+        open(dst + '.tmp', 'wb').write(lib); os.chmod(dst + '.tmp', 0o755); os.replace(dst + '.tmp', dst)
+        open(os.path.join(where, f'{n}-LICENSE.txt'), 'wb').write(lt)
+        print(f'elf2mac: the Mac\'s {fn} ({os.path.basename(url)}) fetched and checked into {where}')
+        out[n] = dst
+    return out
+
+
 BRIDGES = {
     'libSDL2-2.0.so.0': dict(name='sdl2', headers=['usr/include/SDL2'], export=r'SDL_\w+', also=('libGL.so.1', 'libvulkan.so.1')),
     # OpenGL: Apple's OpenGL.framework (the context is the Mac's: SDL_GL_CreateContext makes it); glX/egl functions
@@ -2728,6 +2777,15 @@ class Link:
             for fn in sorted(files):
                 if re.search(r'\.so(\.[0-9]+)*$', fn) and fn not in seen and os.path.isfile(os.path.join(top, fn)):
                     seen.add(fn); out.append((fn, f'a plug-in in {rel.rstrip("/")} (the program lists that folder)'))
+        # GTK 3's print dialog loads the print back-ends it finds in its printbackends folder: the "file" one (Print to
+        # File: PDF, PostScript, SVG through cairo, no other library) is linked, so printing has somewhere to go; the
+        # CUPS one (libcups, a print server) is left out - GTK skips a back-end that does not load and lists no
+        # printers from it, which is what a Mac without CUPS's Linux client gets
+        if any(m.name.startswith('libgtk-3.so') for m in self.mods):
+            for top, _, files in os.walk(self.root):
+                if os.path.basename(top) == 'printbackends' and '/gtk-3.0/' in top + '/' and 'libprintbackend-file.so' in files \
+                        and 'libprintbackend-file.so' not in seen:
+                    seen.add('libprintbackend-file.so'); out.append(('libprintbackend-file.so', 'GTK 3\'s Print to File back-end'))
         # Qt finds its plug-ins by listing its plug-in folders, not by name: a program on QtGui gets the xcb platform
         # plug-in and the image-format and icon-engine plug-ins the package has (docs/LINUX.md 5c)
         if any(m.name.startswith(('libQt5Gui.so', 'libQt6Gui.so')) for m in self.mods):
@@ -3439,6 +3497,9 @@ def build(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(), cac
         for w, ns in lib_sources(link, link.root, link.roots[1] if len(link.roots) > 1 else None).items(): print(f'  from {w}: {", ".join(ns)}')
         for n, why_a, nsym in link.absent: print(f'  absent: {n}: {why_a}; its {nsym} functions answer 0')
         for n, what, nfun, nref in link.bridged: print(f'  bridged: {n} -> the Mac\'s {what} ({nfun} functions, {nref} refused by name: variadic, structures by value)')
+        # the Mac libraries behind them that DAISY.app carries in its Frameworks: from the pinned cache for a build
+        # outside the app (lx_bridge.c looks there too)
+        if not os.environ.get('DAISY_NO_MAC_LIBS'): mac_libs({what for _, what, _, _ in link.bridged})
         for k, v in sorted(link.problems.items()):
             print(f'  PROBLEM {k}: {len(v)}: ' + ', '.join(map(str, v[:12])))
     inc = ['-I', os.path.join(H, 'runtime', 'arm64'), '-I', os.path.join(H, 'linux')]
@@ -4860,6 +4921,7 @@ def build_a64(elf, out, name=None, arch='arm64', root=None, kit=None, dlopen=(),
         for w, ns in lib_sources(link, link.root, link.roots[1] if len(link.roots) > 1 else None).items(): print(f'  from {w}: {", ".join(ns)}')
         for n, why_a, nsym in link.absent: print(f'  absent: {n}: {why_a}; its {nsym} functions answer 0')
         for n, what, nfun, nref in link.bridged: print(f'  bridged: {n} -> the Mac\'s {what} ({nfun} functions, {nref} refused by name)')
+        if not os.environ.get('DAISY_NO_MAC_LIBS'): mac_libs({what for _, what, _, _ in link.bridged})
         for k, v in sorted(link.problems.items()): print(f'  PROBLEM {k}: {len(v)}: ' + ', '.join(map(str, v[:12])))
         seeds_all = {link.base + x for x in link.seeds}
         start = link.start + link.base
@@ -6621,6 +6683,10 @@ def selftest():
             try: deb_index('amd64', fetch=lambda u: ix + b'!', where=os.path.join(d, 'debidx3')); bi = ''
             except SystemExit as ex: bi = str(ex)
             arm('negative control: an index that is not the pinned one is refused', 'not the pinned one' in bi, bi)
+            try: mac_libs({'sdl2'}, where=os.path.join(d, 'maclibs'), fetch=lambda u: b'not the release'); ml = ''
+            except SystemExit as ex: ml = str(ex)
+            arm('the Mac\'s SDL2 for a build outside DAISY.app is the pinned release: another file is refused by name, and the bridge '
+                'looks in that cache', 'not the pinned file' in ml and 'Library/Caches/DAISY/mac-libs' in open(os.path.join(H, 'linux', 'lx_bridge.c')).read(), ml)
             nf = deb_fetch_named('amd64', os.path.join(d, 'named'), ['libpng16-16t64', 'zlib-virtual'], fetch=dfetch, where=os.path.join(d, 'debidx'))
             kd = deb_fetch_named('amd64', os.path.join(d, 'namedk'), ['game-data'], keep=True, fetch=dfetch, where=os.path.join(d, 'debidx'))
             try: deb_fetch_named('amd64', os.path.join(d, 'named2'), ['no-such-pkg'], fetch=dfetch, where=os.path.join(d, 'debidx')); nn = ''

@@ -19,8 +19,8 @@
 # missing-library line; it is then stopped. Apps draw windows: run this from a logged-in session on the Mac (Terminal,
 # or Screen Sharing), not from a plain ssh shell, or the app rows read FAIL for want of a window server.
 # Needs (tools/preflight.sh checks them first, and that the work folder is absolute and fresh): the Mac's clang, ld.lld
-# (DAISY_LLVM: an LLVM folder with bin/ld.lld; else ~/toolchains/llvm-22.1.8, ~/toolchains/llvm-mingw-20261202, Homebrew's), a Python with capstone (DAISY_PY), network access to snapshot.debian.org, and SDL2 for Blob Wars
-# (DAISY_SDL2, else /usr/local/lib/libSDL2-2.0.0.dylib). ONLY=<row name substring> runs the matching rows only.
+# (DAISY_LLVM: an LLVM folder with bin/ld.lld; else ~/toolchains/llvm-22.1.8, ~/toolchains/llvm-mingw-20261202, Homebrew's), a Python with capstone (DAISY_PY), network access to snapshot.debian.org and github.com
+# (the pinned SDL2 and MoltenVK, tools/elf2mac.py MAC_LIBS; DAISY_SDL2 to use another). ONLY=<row name substring> runs the matching rows only.
 # Exit status 0 only when every row is PASS.
 set -u
 D="$(cd "$(dirname "$0")/../.." && pwd)"; cd "$D" || exit 2
@@ -104,8 +104,11 @@ script_row "armhf all" "$LOGS/arm32.log" bash tests/linux-arm32/proof.sh "$W/arm
 for m in riscv64 ppc64le mips64el mipsel; do for k in static dynamic; do
     script_row "glift $m $k" "$LOGS/glift-$m-$k.log" bash tests/linux-glift/glibc/proof.sh "$m" "$k" "$W/glift-$m-$k" x86_64
 done; done
-[ -n "${DAISY_SDL2:-}" ] || { [ -e /usr/local/lib/libSDL2-2.0.0.dylib ] && export DAISY_SDL2=/usr/local/lib/libSDL2-2.0.0.dylib; }
-if want "Blob Wars" && [ -z "${DAISY_SDL2:-}" ]; then row "Blob Wars" UNKNOWN "no SDL2 on this Mac (set DAISY_SDL2 to a libSDL2-2.0.0.dylib built for x86_64)"
+# the Mac's SDL2 (and MoltenVK) for the bridges: the pinned universal builds DAISY.app ships, fetched and SHA-256
+# checked into DAISY's cache (tools/elf2mac.py MAC_LIBS); the conversion fetches them too, this only makes the row's
+# failure say so early. DAISY_SDL2 still names another file
+if want "Blob Wars" && ! "$PY" -B -c "import sys; sys.path.insert(0, 'tools'); import elf2mac as E; E.mac_libs({'sdl2', 'vulkan'})" > "$LOGS/mac-libs.log" 2>&1; then
+    row "Blob Wars" FAIL "the pinned SDL2 could not be fetched: $(tail -1 "$LOGS/mac-libs.log" | cut -c1-120)"
 else app_row "Blob Wars" blobwars; fi
 app_row "mousepad" mousepad
 
