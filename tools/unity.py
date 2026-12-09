@@ -253,7 +253,11 @@ def detect(path):
     if not asm:
         r.update(route='refuse', why=f'no IL assemblies in {r["managed"]}'); return r
     if r['bits'] == 32 and r['flavour'] == 'legacy':
-        r.update(route='refuse', why='a 32-bit Unity game on the legacy Mono runtime (Unity 5 to 2018): Mono 2.6 cannot compile for 32-bit x86 from a 64-bit Mac (it has no offsets tool for a cross compiler), and its own JIT cannot run under DAISY')
+        # a 32-bit legacy engine: the MBE fork as a 32-bit Windows runtime (below), with the 4.x class library, and in
+        # X_Data/Mono/mono.dll (the name the legacy engine loads) DAISY's legacy shim (tools/unity_legacy32.py): it
+        # passes every function straight on to mono-2.0-bdwgc.dll and answers the legacy ones MBE lacks or changed
+        r.update(route='aot', target='win32', arches=['x86_64', 'arm64'], runtime='mbe', branches=[LEGACY_MBE_BRANCH], bcl=LEGACY_BCL,
+                 why=f'Unity Mono, legacy runtime, 32-bit: the {LEGACY_MBE_BRANCH} fork built as a 32-bit Windows runtime with its 4.x class library, every image a 32-bit Windows DLL, the legacy engine joined to it by a shim mono.dll, all rewritten with the engine by the 32-bit route')
         return r
     if r['bits'] == 32:
         # a 32-bit engine keeps runtime pointers in 32-bit fields and reads managed objects with the 32-bit layout
@@ -617,7 +621,8 @@ def selftest():
         g = os.path.join(T, 'ThirtyTwo'); pe(g + '/ThirtyTwo.exe', machine=0x14c); pe(g + '/UnityPlayer.dll', machine=0x14c, ver='2019.4.1f1_x'); pe(g + '/MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll', machine=0x14c); touch(g + '/ThirtyTwo_Data/Managed/a.dll', b'MZ')
         r = detect(g); arm('32-bit Unity Mono takes the 32-bit Windows runtime route (target win32), both Mac arches', (r['route'], r['bits'], r.get('target'), r.get('arches')) == ('aot', 32, 'win32', ['x86_64', 'arm64']), r)
         g = os.path.join(T, 'OldThirtyTwo'); pe(g + '/Old32.exe', machine=0x14c); touch(g + '/Old32_Data/Mono/mono.dll', b'MZ'); touch(g + '/Old32_Data/Managed/a.dll', b'MZ')
-        r = detect(g); arm('a 32-bit game on the legacy runtime is refused by name', r['route'] == 'refuse' and r['bits'] == 32 and 'legacy' in r['why'], r)
+        r = detect(g); arm('a 32-bit game on the legacy runtime takes the 32-bit Windows route on MBE with the 4.x library',
+            (r['route'], r['bits'], r.get('target'), r.get('runtime'), r.get('bcl'), r['branches']) == ('aot', 32, 'win32', 'mbe', LEGACY_BCL, [LEGACY_MBE_BRANCH]), r)
         # 7. version from globalgamemanagers when the engine binary carries none
         g = os.path.join(T, 'Ggm'); pe(g + '/Ggm.exe'); pe(g + '/UnityPlayer.dll'); pe(g + '/MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll'); touch(g + '/Ggm_Data/Managed/a.dll', b'MZ')
         touch(g + '/Ggm_Data/globalgamemanagers', b'\0' * 48 + b'2020.3.48f1\0' + b'\0' * 16)

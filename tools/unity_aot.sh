@@ -85,17 +85,25 @@ else
 fi
 [ -d "$MANAGED" ] || die "no Managed folder at $MANAGED"
 say "Unity $VER, Mono ($FLAVOUR, for $TARGET), $(ls "$MANAGED"/*.dll | wc -l | tr -d ' ') assemblies, arches: $ARCHES"
-MINGW=i686-w64-mingw32   # the 32-bit Windows toolchain (Homebrew's mingw-w64): only the win32 build uses it
+MINGW=i686-w64-mingw32   # the 32-bit Windows toolchain: only the win32 build uses it
+# llvm-mingw (clang, lld, the UCRT; its i686-w64-mingw32-gcc is clang under the gcc name) or mingw-w64's gcc. A
+# toolchain outside PATH is named by DAISY_MINGW_BIN (its bin folder): llvm-mingw is unpacked where the build Mac keeps
+# its large files, not installed into the system.
+[ -n "${DAISY_MINGW_BIN:-}" ] && export PATH="$DAISY_MINGW_BIN:$PATH"
+mingw_is_clang() { "$MINGW-gcc" --version 2>/dev/null | grep -qi clang; }
 # the folders mingw's gcc searches for <...> headers: the one holding windows.h first (its parent is the sysroot the
 # offsets tool reads), then gcc's own (stddef.h, stdarg.h)
 mingw_includes() {
     local l; l=$(echo | "$MINGW-gcc" -xc -E -v - 2>&1 | sed -n '/^#include <...> search starts here:/,/^End of search list/p' | sed '1d;$d' | sed 's/^ *//')
     while IFS= read -r q; do [ -f "$q/windows.h" ] && (cd "$q" && pwd -P); done <<<"$l"
-    while IFS= read -r q; do [ -n "$q" ] && [ ! -f "$q/windows.h" ] && (cd "$q" 2>/dev/null && pwd -P); done <<<"$l"
+    # the compiler's own headers (stddef.h, intrinsics) stay out: the offsets tool parses with Xcode's libclang, which
+    # brings its own, and llvm-mingw's newer clang's would not all parse there
+    while IFS= read -r q; do [ -n "$q" ] && [ ! -f "$q/windows.h" ] && case "$q" in */lib/clang/*|*/lib/gcc/*) false;; *) true;; esac && (cd "$q" 2>/dev/null && pwd -P); done <<<"$l"
     return 0
 }
 if [ "$TARGET" = win32 ] && [ "$DRY" != 1 ]; then
-    command -v "$MINGW-gcc" >/dev/null || die "the win32 build needs $MINGW-gcc (mingw-w64), which is not installed"
+    command -v "$MINGW-gcc" >/dev/null || die "the win32 build needs $MINGW-gcc (llvm-mingw or mingw-w64): put its bin folder in DAISY_MINGW_BIN"
+    say "32-bit Windows toolchain: $(command -v "$MINGW-gcc") ($("$MINGW-gcc" --version 2>/dev/null | head -1))"
 fi
 
 # ---- 2. the fork, at the matching branch ---------------------------------------------------------------------------
@@ -189,14 +197,27 @@ COMMON="--disable-nls --disable-mcs-build --disable-btls --disable-dtrace --enab
 
 # configure and the Makefile.in files are generated (autogen.sh needs autoconf, automake and libtool, which a Mac does
 # not have): the output DAISY ships for this branch's pinned commit is used when it exists, autogen.sh otherwise
+# The shipped output holds for the patches that change the generators' input (configure.ac, Makefile.am, m4: patch 15
+# adds a cross target to configure.ac) as they were when it was made: <branch>.inputs records them. Output made for
+# another set is not used (a configure without patch 15 would quietly build the wrong cross compiler), and a clone
+# whose configure came from another set gets the new output over it.
+INSUM=$( { for p in "$PATCHES"/*.patch; do [ -e "$p" ] || continue; grep -qE '^\+\+\+ b/(.*configure\.(ac|in)|.*Makefile\.am|.*\.m4)$' "$p" && cat "$p"; done; true; } | shasum -a 256 | cut -c1-16)
+if [ -f "$AUTOGEN" ] && [ -x "$SRC/configure" ] && [ "$(cat "$SRC/.daisy-autogen-inputs" 2>/dev/null)" != "$INSUM" ] && [ "$DRY" != 1 ]; then
+    say "the clone's configure was made for other patches: the configure output is unpacked again"
+    rm -f "$SRC/configure"
+fi
 if [ ! -x "$SRC/configure" ]; then
     if [ -f "$AUTOGEN" ] && [ -f "$PIN" ] && { [ "$DRY" = 1 ] || [ "$(git -C "$SRC" rev-parse HEAD)" = "$(cat "$PIN")" ]; }; then
+        AGIN="${AUTOGEN%.tgz}.inputs"
+        [ "$DRY" = 1 ] || [ "$(cat "$AGIN" 2>/dev/null)" = "$INSUM" ] \
+            || die "the shipped configure output for $BRANCH was made for other patches (tools/unity_autogen/$(basename "$AGIN") is not $INSUM): make it again on a Mac with autotools: tools/unity_autogen.sh $BRANCH"
         run tar -xzf "$AUTOGEN" -C "$SRC" || die "the shipped configure output did not unpack"
         # one time for every generated file, later than the patches: make never sees configure older than
         # aclocal.m4 or a patched configure.in newer than configure, and never re-runs autotools this Mac lacks
         if [ "$DRY" != 1 ]; then
             touch "$SRC/.daisy-autogen-time"
             tar -tzf "$AUTOGEN" | while IFS= read -r g; do touch -c -r "$SRC/.daisy-autogen-time" "$SRC/$g"; done
+            printf '%s\n' "$INSUM" > "$SRC/.daisy-autogen-inputs"
         fi
     elif [ "$DRY" = 1 ] || { command -v autoreconf >/dev/null && command -v libtoolize >/dev/null; }; then
         ( cd "$SRC" 2>/dev/null || [ "$DRY" = 1 ]; run env NOCONFIGURE=1 ./autogen.sh ) || die "autogen failed"
@@ -248,7 +269,8 @@ build() {   # build <kind compiler|runtime> <arch> <prefix>
     # Mono 2.6 is C of 2009: clang 16 made its implicit declarations and loose pointer types errors, and it inlines
     # the gnu89 way; the defines are Unity's own for this runtime on the Mac
     [ "$FLAVOUR" = legacy ] && OLDC="$OLDC -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=return-type -fgnu89-inline -D_XOPEN_SOURCE=1 -DMONO_DISABLE_SHM=1 -DDISABLE_SHARED_HANDLES=1"
-    [ "$a" = i686 ] && [ "$kind" = runtime ] && OLDC="-Wno-error=int-conversion -Wno-error=incompatible-pointer-types"   # gcc, not clang
+    # gcc's two, and with llvm-mingw clang's: implicit declarations and function pointer types are errors since clang 16
+    [ "$a" = i686 ] && [ "$kind" = runtime ] && OLDC="-Wno-error=int-conversion -Wno-error=incompatible-pointer-types$(mingw_is_clang && echo ' -Wno-error=incompatible-function-pointer-types -Wno-error=implicit-function-declaration -Wno-error=implicit-int')"
     local cxx="${cc/clang/clang++}"; cxx="${cxx/-gcc/-g++}"   # clang -> clang++, mingw's gcc -> g++
     say "$kind $a: configure $flags"
     ( cd "$b" 2>/dev/null || [ "$DRY" = 1 ]
@@ -369,6 +391,13 @@ for a in $ARCHES; do
     # the 32-bit runtime goes under the name the engine loads; the images beside their assemblies; nothing to join
     if [ "$TARGET" = win32 ]; then
         run cp -p "$LIB" "$OUT/runtime/mono-2.0-bdwgc.dll"
+        if [ -n "$BCL" ]; then
+            # a legacy engine loads X_Data/Mono/mono.dll: DAISY's shim under that name, over the runtime beside it
+            # (tools/unity_legacy32.py: every function passed on, the legacy ones MBE changed or lacks answered)
+            run mkdir -p "$OUT/obj/$a/shim"
+            run python3 -I -B "$H/tools/unity_legacy32.py" "$(J folder)/$(J engine)" "$LIB" "$OUT/obj/$a/shim"
+            run "$MINGW-gcc" -shared -O2 -static-libgcc -o "$OUT/runtime/mono.dll" "$OUT/obj/$a/shim/shim.c" "$OUT/obj/$a/shim/stubs.s" "$OUT/obj/$a/shim/mono.def"
+        fi
         for x in $ASMS; do [ -f "$OUT/obj/$a/$x.dll" ] || [ "$DRY" = 1 ] && run cp -p "$OUT/obj/$a/$x.dll" "$OUT/managed/$x.dll"; done
         continue
     fi
@@ -402,5 +431,5 @@ if [ "$DRY" = 0 ]; then
     say "methods not compiled ahead of time: $(grep -c -i 'skip' "$OUT/skipped.txt" || true) (list: $OUT/skipped.txt)"
 fi
 [ "$FAILED" = 0 ] || die "$FAILED assemblies did not compile; the game cannot run without every image"
-if [ "$TARGET" = win32 ]; then say "done: $OUT/runtime/mono-2.0-bdwgc.dll (the 32-bit Windows runtime) and $OUT/managed/*.dll.dll (the images): rewrite them with the engine (docs/UNITY.md 7)"
+if [ "$TARGET" = win32 ]; then say "done: $OUT/runtime/mono-2.0-bdwgc.dll (the 32-bit Windows runtime)$( [ -n "$BCL" ] && echo ', $OUT/runtime/mono.dll (the legacy engine'"'"'s shim)' || true) and $OUT/managed/*.dll.dll (the images): rewrite them with the engine (docs/UNITY.md 7)"
 else say "done: $OUT/runtime (the Mac runtime), $OUT/managed (assemblies + their images)"; fi

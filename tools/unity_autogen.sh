@@ -95,5 +95,7 @@ mkdir -p "$H/tools/unity_autogen"
 # owner and group are not the generating machine's; the times are kept (the build Mac touches them after unpacking)
 ( cd "$SRC" && tar --uid 0 --gid 0 --uname root --gname wheel -czf "$H/tools/unity_autogen/$BRANCH.tgz" -T "$LIST" )
 printf '%s\n' "$COMMIT" > "$H/tools/unity_autogen/$BRANCH.commit"
+# the patches that change the generators' input, as unity_aot.sh sums them: output made for other ones is not used
+( for p in "$PATCHES"/*.patch; do [ -e "$p" ] || continue; grep -qE '^\+\+\+ b/(.*configure\.(ac|in)|.*Makefile\.am|.*\.m4)$' "$p" && cat "$p"; done; true ) | shasum -a 256 | cut -c1-16 > "$H/tools/unity_autogen/$BRANCH.inputs"
 say "packed $n generated files: tools/unity_autogen/$BRANCH.tgz ($(du -h "$H/tools/unity_autogen/$BRANCH.tgz" | cut -f1)), commit $COMMIT"
 grep -E '^(configure|aclocal\.m4|config\.h\.in|libgc/configure|eglib/configure)$' "$LIST" | sed 's/^/unity_autogen:   /'

@@ -269,8 +269,15 @@ The oracle is the corpus game, run once on the candidate, with arms that must fa
   Windows DLL (`<assembly>.dll.dll`, the name Mono looks for on Windows; every symbol exported, as it finds its tables
   by GetProcAddress), compiled by a cross compiler built here with the fork's offsets tool (patch 14 teaches it the
   `i686-w64-mingw32` target and keeps its offsets for a Boehm runtime, which it otherwise dropped; the mingw headers
-  are found from `i686-w64-mingw32-gcc`'s own search list). Toolchain: Homebrew `mingw-w64`, Xcode's libclang (the
-  fork carries the Python bindings). The runtime, the images and
+  are found from `i686-w64-mingw32-gcc`'s own search list). Toolchain: llvm-mingw (clang, lld, UCRT; the 32-bit layer
+  has the UCRT) or mingw-w64, found through `DAISY_MINGW_BIN`; Xcode's libclang (the fork carries the Python
+  bindings). Patch 15 gives the fork's configure an `i*86-*-mingw*` cross target (it set `TARGET_WIN32` only on a
+  Windows host, and an unknown target silently kept the host's arch); the configure output it changes is tied to
+  the patches by `tools/unity_autogen/<branch>.inputs`, so output made without it is refused, not used.
+  A 32-bit **legacy** engine (Unity 5 to 2018) takes the same route with the 4.x class library; it loads
+  `X_Data/Mono/mono.dll`, which becomes DAISY's shim (`tools/unity_legacy32.py`): a jump per function to
+  `mono-2.0-bdwgc.dll` beside it, and C for the legacy functions MBE changed or lacks (the 64-bit bridge's LEGACY
+  table, at 32 bits; array lengths need no adapting there). The runtime, the images and
   the engine are then rewritten together by DAISY's 32-bit route (`tools/build.py`): one pointer width, one calling
   convention, no bridge, no thunks; the engine loads the runtime as on Windows. What the 32-bit layer had to learn:
   Boehm on Windows stops each thread with SuspendThread and reads it with GetThreadContext, which only counted and

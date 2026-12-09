@@ -675,8 +675,19 @@ else   # 32-bit: the program and its libraries are rewritten and linked with the
         # a link there (mono-2.0-bdwgc.dll -> a file of the user's) would have cp write through it, out of the build
         in_data() { "$PY" -I -c 'import os, sys; b = os.path.realpath(sys.argv[1]); r = os.path.realpath(sys.argv[2]); sys.exit(0 if r.startswith(b + os.sep) else 1)' "$B/data" "$1"; }
         in_data "$gd/$urt" && in_data "$gd/$umg" || { echo "FAILED: the game's Mono runtime or Managed folder is a link out of its folder ($urt, $umg)"; exit 1; }
+        if [ "$uflav" = legacy ]; then
+            # a legacy engine (Unity 5 to 2018) loads X_Data/Mono/mono.dll: DAISY's shim goes there, the MBE runtime beside
+            # it, the 4.x class library over the game's 2.0 framework assemblies, and the 4.x machine.config
+            ud="$(dirname "$gd/$urt")"
+            cp "$B/unity/runtime/mono.dll" "$gd/$urt" && cp "$B/unity/runtime/mono-2.0-bdwgc.dll" "$ud/mono-2.0-bdwgc.dll" \
+                || { echo "FAILED: could not put the compiled Mono runtime in place"; exit 1; }
+            for i in "$B/unity/managed/"*.dll; do case "$i" in *.dll.dll) continue;; esac; cp "$i" "$gd/$umg/" || { echo "FAILED: could not put $(basename "$i") in place"; exit 1; }; done
+            [ -f "$B/unity/etc/mono/4.5/machine.config" ] && mkdir -p "$ud/etc/mono/4.5" && cp "$B/unity/etc/mono/4.5/machine.config" "$ud/etc/mono/4.5/"
+            uextra=("$(basename "$urt")" "mono-2.0-bdwgc.dll")
+        else
         cp "$B/unity/runtime/mono-2.0-bdwgc.dll" "$gd/$urt" || { echo "FAILED: could not put the compiled Mono runtime in place"; exit 1; }
         uextra=("$(basename "$urt")")
+        fi
         for i in "$B/unity/managed/"*.dll.dll; do
             cp "$i" "$gd/$umg/" || { echo "FAILED: could not put $(basename "$i") beside its assembly"; exit 1; }
             uextra+=("$(basename "$i")")     # one argument each: an assembly's name may hold a space
