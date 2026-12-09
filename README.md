@@ -115,7 +115,7 @@ You need macOS 13 or later with Xcode or the command line developer tools (`xcod
 straight from the repository you also need Python 3.12 or later with the `capstone` module
 (`python3 -m pip install capstone`).
 
-The finished app is self-contained, so `app/build_app.sh` also packs in four things that are too big to check in, or
+The finished app is self-contained, so `app/build_app.sh` also packs in five things that are too big to check in, or
 aren't ours to. It finds each one through an environment variable:
 
 | Variable | What it points at |
@@ -124,13 +124,15 @@ aren't ours to. It finds each one through an environment variable:
 | `DAISY_SC` | The shader tools: `bin/conv12` and the other converters, the DirectX shader compiler, and Apple's Metal shader converter library (`lib/`) |
 | `DAISY_SYS` | Microsoft's redistributable Visual C++ runtime DLLs (`vcruntime140.dll`, `msvcp140.dll` and the rest), x64 |
 | `DAISY_SYS32` | The same DLLs for x86, from Microsoft's x86 redistributable |
+| `DAISY_NET` | `bin/netfix` and `bin/DAISY.Compat.dll`, built from `net/` with the .NET SDK (`net/build.sh`) |
 
 Then:
 
 ```sh
 git clone https://github.com/nullmoth/daisy.git
 cd daisy
-DAISY_BUNDLE=/path/to/py DAISY_SC=/path/to/sc DAISY_SYS=/path/to/sys DAISY_SYS32=/path/to/sys32 bash app/build_app.sh ./build
+DAISY_BUNDLE=/path/to/py DAISY_SC=/path/to/sc DAISY_SYS=/path/to/sys DAISY_SYS32=/path/to/sys32 DAISY_NET=/path/to/net \
+  bash app/build_app.sh ./build
 ```
 
 The app ends up at `build/DAISY.app`.
