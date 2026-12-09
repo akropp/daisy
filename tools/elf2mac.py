@@ -7,6 +7,7 @@
                                                 becomes a folder (its Linux "/"); one JSON line: the folder, what was
                                                 refused, and the programs in it best first ({path, score, why})
   elf2mac.py rank <folder> [name]               the programs in an unpacked folder, best first
+  elf2mac.py debfetch <amd64|arm64> <out> [--deb] <package> ...   named Debian 13 packages (pinned, checked), unpacked or saved
   elf2mac.py build <elf> <out folder> [--name N] [--arch arm64] [--root <package folder>] [--kit <userland folder>]
                     [--dlopen libA.so.1,libB.so] [--no-cache]
                                                 an x86-64 Linux program -> a native arm64 Mac program (a dynamic one
@@ -946,6 +947,34 @@ def deb_deps(info, R, fetch=None, where=None):
         done.append(f'{d["Package"]} {d["Version"]}')
     if done: print(f'elf2mac: {len(done)} Debian 13 packages it needs, fetched and checked: {", ".join(done)}')
     deb_postinst(R.root)
+    return done
+
+
+def deb_fetch_named(arch, out, names, keep=False, fetch=None, where=None):
+    """named Debian 13 packages from the pinned snapshot, no dependency closure: each checked against the pinned index's
+    size and SHA-256, then unpacked into out (a Linux "/" for building test programs, with Debian's merged /lib ->
+    usr/lib and /lib64 -> usr/lib64) or, keep=True, saved there as the .deb itself (an app's package, converted as a
+    user's download is). A name the index lacks stops by name. Returns [path or 'name version', ...]."""
+    import urllib.request
+    idx, prov = deb_index(arch, fetch, where)
+    miss = [n for n in names if n not in idx and n not in prov]
+    if miss: raise SystemExit(f'elf2mac: Debian 13 {arch} has no package {", ".join(miss)}')
+    os.makedirs(out, exist_ok=True); R = None if keep else _Root(out); done = []
+    for n in names:
+        d = idx.get(n) or idx[prov[n]]; size = int(d.get('Size') or 0)
+        url = f'https://snapshot.debian.org/archive/debian/{DEBIAN_SNAPSHOT}/{d["Filename"]}'
+        if fetch: b = fetch(url)
+        else:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'DAISY'}), timeout=600) as r: b = r.read(size + 1)
+        if len(b) != size or hashlib.sha256(b).hexdigest() != d.get('SHA256'):
+            raise SystemExit(f'elf2mac: {d["Package"]} from the Debian snapshot is not the file its index names (size or SHA-256 differs)')
+        if keep:
+            f = os.path.join(out, os.path.basename(d['Filename'])); open(f + '.tmp', 'wb').write(b); os.replace(f + '.tmp', f); done.append(f)
+        else:
+            _deb_data(io.BytesIO(b), R); done.append(f'{d["Package"]} {d["Version"]}')
+    if not keep:
+        for ln, to in (('lib', 'usr/lib'), ('lib64', 'usr/lib64')):
+            if not os.path.lexists(os.path.join(out, ln)) and os.path.isdir(os.path.join(out, to)): os.symlink(to, os.path.join(out, ln))
     return done
 
 
@@ -6413,6 +6442,16 @@ def selftest():
             try: deb_index('amd64', fetch=lambda u: ix + b'!', where=os.path.join(d, 'debidx3')); bi = ''
             except SystemExit as ex: bi = str(ex)
             arm('negative control: an index that is not the pinned one is refused', 'not the pinned one' in bi, bi)
+            nf = deb_fetch_named('amd64', os.path.join(d, 'named'), ['libpng16-16t64', 'zlib-virtual'], fetch=dfetch, where=os.path.join(d, 'debidx'))
+            kd = deb_fetch_named('amd64', os.path.join(d, 'namedk'), ['game-data'], keep=True, fetch=dfetch, where=os.path.join(d, 'debidx'))
+            try: deb_fetch_named('amd64', os.path.join(d, 'named2'), ['no-such-pkg'], fetch=dfetch, where=os.path.join(d, 'debidx')); nn = ''
+            except SystemExit as ex: nn = str(ex)
+            arm('debfetch: named packages only (no closure: libpng16-16t64\'s own Depends are not fetched), a virtual name by its '
+                'provider, unpacked with lib -> usr/lib; --deb keeps the checked .deb itself; a name the index lacks stops by name',
+                nf == ['libpng16-16t64 1', 'libz-new 1'] and os.path.islink(os.path.join(d, 'named', 'lib'))
+                and os.path.exists(os.path.join(d, 'named', 'lib', 'x86_64-linux-gnu', 'libz.so.1'))
+                and [os.path.basename(x) for x in kd] == ['game-data_1_amd64.deb'] and open(kd[0], 'rb').read() == dd['game-data']
+                and 'no-such-pkg' in nn, (nf, kd, nn))
         finally:
             DEBIAN_INDEX.clear(); DEBIAN_INDEX.update(saved)
         # the program is the package's own, never a dependency's executable
@@ -6779,6 +6818,10 @@ def main():
         open(os.path.join(H, 'linux', 'lm32_sysnr.h'), 'w').write(gen_header_mips()); print('wrote linux/lm32_sysnr.h'); return 0
     if a[0] == 'unpack' and len(a) == 3:
         print(json.dumps(unpack(a[1], a[2], deps=True))); return 0
+    if a[0] == 'debfetch' and len(a) >= 4:   # debfetch <amd64|arm64> <out> [--deb] <package> ...
+        keep = '--deb' in a; names = [x for x in a[3:] if x != '--deb']
+        for x in deb_fetch_named(a[1], a[2], names, keep): print(x)
+        return 0
     if a[0] == 'rank' and len(a) >= 2:
         print(json.dumps(rank(a[1], a[2] if len(a) > 2 else ''))); return 0
     if a[0] == 'identify' and len(a) == 2:
