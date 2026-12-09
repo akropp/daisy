@@ -218,6 +218,13 @@ void a64_go(cpu_t *c) {
     }
 }
 
+/* the collector's stop (runtime/tstate.h, k32_core.c) is the Windows route's: a runtime without it (the 32-bit Mac
+   route, m32/) gets these defaults, a poll word nothing ever sets. Weak, so tstate.h's own are taken where they are
+   linked; without them every m32 program failed to link (pe2_poll_word, pe2_safepoint, pe2_ts_cpu undefined). */
+__attribute__((weak)) volatile uint32_t *pe2_poll_word(void) { static volatile uint32_t never; return &never; }
+__attribute__((weak)) void pe2_ts_cpu(void *cpu) { (void)cpu; }
+__attribute__((weak)) void pe2_safepoint(void) { }
+
 /* ---------------------------------------------------------------- native -> guest */
 static __thread cpu_t *t_cpu;
 static cpu_t *cpu_get(void) {
