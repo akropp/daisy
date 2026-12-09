@@ -1071,9 +1071,15 @@ PATHDIRS = ('usr/bin', 'usr/games', 'bin', 'usr/local/bin', 'usr/sbin', 'sbin', 
 def _elf_info(p):
     """(machine, kind) of an ELF file, or None"""
     try:
-        with open(p, 'rb') as h: hd = h.read(1 << 16)
-        if hd[:4] != b'\x7fELF': return None
-        e = Elf(hd, p)
+        with open(p, 'rb') as h:
+            hd = h.read(1 << 16)
+            if hd[:4] != b'\x7fELF': return None
+            try: e = Elf(hd, p)
+            except (ValueError, struct.error):
+                # the section headers or the dynamic section past the first 64 KB (a 300 KB game, /usr/games/blobwars):
+                # the whole file, up to 512 MB
+                if os.path.getsize(p) > (512 << 20): return None
+                h.seek(0); e = Elf(h.read(), p)
         return EM.get(e.machine, f'em{e.machine}'), e.kind()
     except (OSError, ValueError, struct.error):
         return None
@@ -6264,6 +6270,13 @@ def selftest():
         finally:
             os.environ.pop('DAISY_DEB_INDEX_CACHE', None)
             DEBIAN_INDEX.clear(); DEBIAN_INDEX.update(saved)
+        # a program whose dynamic section's strings lie past its first 64 KB (Debian's /usr/games/blobwars: its section
+        # headers sit at 297 KB) is still a program to rank (the whole file is read when 64 KB are not enough)
+        bigp = put('bigprog', _elf(etype=3, interp='/lib64/ld-linux-x86-64.so.2', needed=['lib' + 'x' * 70000 + '.so.1', 'libc.so.6'], pie=True))
+        try: Elf(open(bigp, 'rb').read(1 << 16), bigp); cut_ = 'parsed'
+        except (ValueError, struct.error): cut_ = 'cut'
+        arm('a program whose headers lie past 64 KB is found by its ELF header (the first 64 KB alone do not parse: '
+            f'{cut_})', _elf_info(bigp) == ('x86_64', 'pie') and cut_ == 'cut', (_elf_info(bigp), cut_))
         arm('the x86-64 and arm64 userland kits carry the headers every bridge reads (each BRIDGES header under a pinned package)',
             all(any(f_.startswith(n_ + '_') for f_, *_ in USERLAND['x86_64']) and any(f_.startswith(n_ + '_') for f_, *_ in USERLAND['arm64'])
                 for n_ in ('libsdl2-dev', 'libgl-dev', 'libegl-dev', 'mesa-common-dev', 'x11proto-dev', 'libx11-dev', 'libxcb1-dev',
