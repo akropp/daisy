@@ -16,7 +16,7 @@ CAMetalLayer *pe2_window_layer(gp h);
 __attribute__((weak)) void pe2_layer_trace(CAMetalLayer *ly);
 __attribute__((weak)) int pe2_present_surface(CAMetalLayer *ly, id<MTLTexture> src, id<MTLCommandBuffer> cb, void (*draw)(id<MTLTexture>, id<MTLTexture>));
 void pe2_window_size(gp h, int *cw, int *ch);
-int pe2_window_blit(gp h, const void *px, int w, int ht);
+int pe2_window_blit(gp h, const void *px, int w, int ht, const int32_t *dst);
 void pe2_d3d_caps(uint32_t *c);
 device *g_dev;
 
@@ -434,13 +434,13 @@ static CAMetalLayer *present_to(device *d, gp hwnd, const int32_t *src, uint32_t
     if (src) { l = src[0] < 0 ? 0 : src[0]; t = src[1] < 0 ? 0 : src[1]; if (src[2] < r) r = src[2]; if (src[3] < b) b = src[3]; }
     if (r <= l || b <= t) return nil;
     *sx = l; *sy = t; *sw = r - l; *sh = b - t;
-    if (!src) { int cw, ch; pe2_window_size(hwnd, &cw, &ch); if ((uint32_t)cw < *sw) *sw = cw; if ((uint32_t)ch < *sh) *sh = ch; }
     CAMetalLayer *ly = pe2_window_layer(hwnd); if (!ly) return nil;
+    if (!src) { int cw, ch; pe2_window_size(hwnd, &cw, &ch); if ((uint32_t)cw < *sw) *sw = cw; if ((uint32_t)ch < *sh) *sh = ch; }
     if (ly.device != d->dev) { ly.device = d->dev; ly.pixelFormat = MTLPixelFormatBGRA8Unorm; ly.framebufferOnly = NO; }
     if (ly.drawableSize.width != *sw || ly.drawableSize.height != *sh) { ly.drawableSize = CGSizeMake(*sw, *sh); [CATransaction flush]; }
     return ly;
 }
-static uint32_t present(device *d, const int32_t *src, gp over) {
+static uint32_t present(device *d, const int32_t *src, const int32_t *dst, gp over) {
     @autoreleasepool {
         enc_end(d); cmd_begin(d);
         g_total_frames++;
@@ -448,14 +448,15 @@ static uint32_t present(device *d, const int32_t *src, gp over) {
         if (over || !d->layer) {
             uint32_t sx = 0, sy = 0, sw = 0, sh = 0; CAMetalLayer *ly = over ? present_to(d, over, src, &sx, &sy, &sw, &sh) : nil;
             id<CAMetalDrawable> dr = ly ? [ly nextDrawable] : nil;
-            /* a window with no layer of its own (a child window): the frame is read back and drawn into it */
+            /* a window with no layer of its own (a child window): the frame is read back and drawn into it, scaled to the
+               destination rectangle (its whole client area when none is given) as Present scales */
             if (over && !ly && sw && sh && d->bb->parent->tex.pixelFormat == MTLPixelFormatBGRA8Unorm) {
                 id<MTLBuffer> b = [[d->dev newBufferWithLength:(NSUInteger)sw * sh * 4 options:MTLResourceStorageModeShared] autorelease];
                 id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder];
                 [be copyFromTexture:d->bb->parent->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(sx, sy, 0) sourceSize:MTLSizeMake(sw, sh, 1)
                            toBuffer:b destinationOffset:0 destinationBytesPerRow:sw * 4 destinationBytesPerImage:(NSUInteger)sw * sh * 4];
                 [be endEncoding]; cmd_commit(d, 1); cmd_begin(d);
-                pe2_window_blit(over, b.contents, (int)sw, (int)sh);
+                pe2_window_blit(over, b.contents, (int)sw, (int)sh, dst);
             }
             if (dr) {
                 if (sw > dr.texture.width) sw = (uint32_t)dr.texture.width; if (sh > dr.texture.height) sh = (uint32_t)dr.texture.height;
@@ -502,8 +503,8 @@ static uint32_t present(device *d, const int32_t *src, gp over) {
     }
     return D3D_OK;
 }
-COM(IDirect3DDevice9, Present, 5) { return present(g_dev, a[1] ? P(a[1]) : 0, a[3]); }
-COM(D3DSwap, Present, 6) { return present(g_dev, a[1] ? P(a[1]) : 0, a[3]); }
+COM(IDirect3DDevice9, Present, 5) { return present(g_dev, a[1] ? P(a[1]) : 0, a[2] ? P(a[2]) : 0, a[3]); }
+COM(D3DSwap, Present, 6) { return present(g_dev, a[1] ? P(a[1]) : 0, a[2] ? P(a[2]) : 0, a[3]); }
 COM(IDirect3DDevice9, GetBackBuffer, 5) { DEV; d->bb->ref++; PUTOBJ(a[4], d->bb->obj); return D3D_OK; }
 COM(IDirect3DDevice9, Reset, 2) {
     @autoreleasepool { DEV; uint32_t ppv[14]; pp_in(ppv, P(a[1])); uint32_t *pp = ppv;

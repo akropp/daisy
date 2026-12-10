@@ -139,7 +139,7 @@ void pe2_layer_trace(CAMetalLayer *ly) { dispatch_async(dispatch_get_main_queue(
         (void *)sup, wn ? wn.title.UTF8String : "none", wn ? (int)wn.isVisible : -1, ly.frame.size.width, ly.frame.size.height, ly.frame.origin.x, ly.frame.origin.y, ly.hidden, ly.opacity,
         ly.drawableSize.width, ly.drawableSize.height, (unsigned long)NSApp.windows.count, (void *)NSApp.keyWindow.contentView.layer, (unsigned long)NSApp.keyWindow.contentView.layer.sublayers.count, (void *)sup.contents);
     if (wn) fprintf(stderr, "d3d: window alpha %.2f opaque %d occlusion %lu, content view hidden %d alpha %.2f subviews %lu\n", wn.alphaValue, wn.isOpaque, (unsigned long)wn.occlusionState, wn.contentView.isHidden, wn.contentView.alphaValue, (unsigned long)wn.contentView.subviews.count); }); }
-int pe2_window_blit(gp h, const void *px, int w, int ht) { (void)h; (void)px; (void)w; (void)ht; return 0; }   /* 32-bit programs only so far (runtime/w32glue.m) */
+int pe2_window_blit(gp h, const void *px, int w, int ht, const int32_t *dst) { (void)dst; (void)h; (void)px; (void)w; (void)ht; return 0; }   /* 32-bit programs only so far (runtime/w32glue.m) */
 void pe2_window_size(gp h, int *cw, int *ch) { *cw = 800; *ch = 600; if (h && w64_view((void *)(uintptr_t)h)) w64_client_size((void *)(uintptr_t)h, cw, ch); if (*cw <= 0) *cw = 800; if (*ch <= 0) *ch = 600; }
 void pe2_set_mode(gp h, int w, int hh) { (void)h; (void)w; (void)hh; }  /* fullscreen is the window's size on the Mac */
 void pe2_pump_events(void) {}            /* the program's own message loop pumps on 64-bit */
